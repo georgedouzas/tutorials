@@ -147,7 +147,7 @@
 
 ## 6. Remaining chapters (C2, C8)
 
-- [ ] 6.1 Write the remaining Complexity Science chapters in reading order, one section per run, each section passing
+- [x] 6.1 Write the remaining Complexity Science chapters in reading order, one section per run, each section passing
   the gates of 5.1. Write reading notes to Zotero as each chapter is raised. Verify: every approved chapter is
   written, and `complexity-science` is in `_raised.txt`.
   - [x] 6.1a Audit chapters 1-7 under design C11 (2026-11-28): replace hand-written NumPy/SciPy/NetworkX code with
@@ -155,7 +155,7 @@
     beside every remaining fallback. Verify: each chapter passes the checker, harvest and render again, and the audit
     report lists every remaining fallback with its issue number or its teaching reason.
 - [x] 6.2 Write the remaining System Design chapters the same way. Verify as in 6.1.
-  - [ ] 6.2a Chapter 13, ML, LLM and agent systems (`ml-llm-and-agent-systems`), added by the owner on 2026-11-27,
+  - [x] 6.2a Chapter 13, ML, LLM and agent systems (`ml-llm-and-agent-systems`), added by the owner on 2026-11-27,
     before the case studies. First add its sources to Zotero (C33 Publications, C31 Textbooks), approved the same day:
     Sculley et al. 2015; Yu et al. 2022 (Orca); Kwon et al. 2023 (vLLM); Pope et al. 2022; Leviathan et al. 2023;
     Lewis et al. 2020; Malkov and Yashunin 2018; Johnson, Douze and Jegou 2019, all with PDFs; Huyen 2022 and 2025 as
