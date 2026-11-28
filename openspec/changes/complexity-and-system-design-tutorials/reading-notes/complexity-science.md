@@ -855,3 +855,58 @@ Design C11 applies; fallbacks name the package issue. No links to chapter 14.
 - Package observations: `epsilon_machine` over-splits the even process (C_μ 1.46, 1.92, 2.19, 2.42, 2.56 for max_length 2-6, against 0.918; new package issue); no (c, d)-entropy or scaling exponents in `entropy`
   (new package issue; S_{c,d} computed from eq. 6.59); `information(kind='mutual')` has no Gaussian or neighbour estimator (Gaussian MI via `total-correlation`); `AgeingRandomWalkSystem` is a decaying-up-probability
   walk, not Thurner's [t^β] walk; `SampleSpaceReducingSystem` restarts at the top state, so p_W ≈ p_1 instead of Zipf at the top.
+
+## Chapter 16: tipping-points-and-resilience (task 6.1, 2026-11-28)
+
+PDFs read read-only with `pdftotext -layout` from `~/Zotero/storage`; nothing written to Zotero. Sections: §1 `sec-tipping-mechanisms`, §2 `sec-basin-stability`, §3 `sec-early-warning`, §4 `sec-cascades-climate`. Statements:
+`def-tipping`, `prp-cusp`, `def-basin-stability`, `prp-basin-stability`, `def-early-warning`, `prp-csd`, `def-climate-models`, `prp-climate`. Figures `fig-cusp-hysteresis`, `fig-early-warning`.
+
+### Sources
+
+- `datserisNonlinearDynamicsConcise2022` (PDF PW4T2U9L; printed page = PDF page - 8): Secs. 2.1.2-2.1.3 (pp. 22-23, eq. 2.2), 4.1-4.1.1 (pp. 53-55), 12.2-12.3 (pp. 196-206, eqs. 12.2-12.7), Further Reading (pp. 206-207), Exercises 12.4-12.6
+  (pp. 208-209). The main source.
+- `jensenComplexityScienceStudy2023` (PDF 6MWNDKQZ): Ch. 13, Secs. 13.1-13.2 (pp. 387-394, eqs. 13.1-13.20).
+- `grosComplexAdaptiveDynamical2015` (PDF U9F6TD42): Sec. 2.3.1 (pp. 61-66, eqs. 2.37-2.42); the text layer garbles symbols, so equations were read from the layout and only clean phrases quoted.
+- Row 16 lists no other sources.
+
+### Proved, quoted, discrepancies
+
+- Proved: the cusp's fixed-point count, folds, hysteresis width 4(μ2/3)^{3/2} and the square-root law of the recovery rate; binomial moments and CLT of the basin-stability estimate, one-dimensional basins as intervals, tipping
+  probabilities summing to one; the stationary law and autocorrelation of the restoring walk and of the Ornstein-Uhlenbeck process and their relation by sampling, with the (μ1c - μ1)^{-1/2} variance near the fold; the frozen-neighbour
+  condition of the cascade network; the fixed point, Hopf point and relaxation-limit period of the van der Pol model.
+- Quoted, not proved: the relaxation limit itself (the period converges as α → ∞), checked numerically (78.8, 61.7, 57.8 → 56.6 kyr); Datseris's classification of tipping mechanisms; Jensen's Q(t).
+- Datseris's eq. (12.7) is the package's van der Pol model under (x, y) → (-x, -y); with his parameters the package's unforced period is 114 kyr ("approximately 100 kyr" in the book). Datseris reads the folds of the energy balance
+  model (2.2) as ε ≈ 0.45 and 0.8; computed 0.453 and 0.813.
+
+### Package (scikit-complexity 0.9.0)
+
+- Everything runs on the package; no fallback. Jensen's walk (13.1) is a `DynamicalSystem` with a noise amplitude stepped by `EulerMaruyamaSolver(dt=1.0)` (the default internal step 0.001 makes long noisy runs slow); Datseris's eq. (12.3)
+  with one strength per magnet is built from `MassPointElement`, `HarmonicPotentialInteraction`, `DampingInteraction` and `MagnetInteraction`; an Ornstein-Uhlenbeck ensemble is `WeakeningOrnsteinUhlenbeckSystem` with ell = 1e4.
+- Observations for the owner: `basin_stability` bounds on a vector state (`bob.x`) draw one value shared by all components, and `vectorized=True` fails on vector states (worked around with a factory taking x, y);
+  `executor='process'` fails to pickle a local function; `stability` without points returns the complex roots of the cusp as fixed points; `SuteraFraedrichTippingSystem` runs to NaN after bifurcation- and noise-induced tipping and
+  to a negative temperature (-293.6 K) after rate-induced tipping; `RampedStochasticFoldSystem` with phi1 = phi0 divides by zero.
+
+## Chapter 17: time-series-and-model-discovery (task 6.1, 2026-11-28)
+
+PDFs read read-only with `pdftotext -layout` from `~/Zotero/storage`; nothing written to Zotero. Sections: §1 `sec-delay-embedding`, §2 `sec-recurrences`, §3 `sec-surrogates-prediction`, §4 `sec-series-networks`,
+§5 `sec-cross-mapping`, §6 `sec-equations-from-data`, following row 17 of the coverage plan (§2 of the row split into §2-§4 here; SINDy, DMD, Kramers-Moyal and a reservoir in §6). Design C11 applies; fallbacks name the
+package issue. No links to chapter 16.
+
+### Sources
+
+- `datserisNonlinearDynamicsConcise2022` (PDF PW4T2U9L): Secs. 6.1-6.4.2 (pp. 89-99), (6.1)-(6.4); Secs. 7.3-7.4 (pp. 110-116), (7.5)-(7.6), Code 7.2, Fig. 7.5; Sec. 8.4 (pp. 130-132), (8.4)-(8.5).
+- `jensenComplexityScienceStudy2023` (PDF 6MWNDKQZ): Sec. 9.3 (pp. 241-244), (9.22)-(9.27); Sec. 10.5 (pp. 307-308), (10.102)-(10.108).
+- `grosComplexAdaptiveDynamical2015` (PDF U9F6TD42): Sec. 5.1.3 (pp. 150-154), (5.16)-(5.25), Fig. 5.3.
+- `brunton2016discovering` (PDF NSQL6E99, the arXiv 1509.03580 preprint): Secs. 1-4, eq. (7), Code 1, Secs. 3.2-3.3.3, 4.1.1-4.1.2; cited by section, as the preprint's pages differ from the PNAS pages.
+
+### Notes and discrepancies
+
+- Datseris eq. 7.5 normalises the cross-map weights by the largest neighbour distance, Code 7.2 by the nearest; both give the same skill to three decimals. Datseris reads the skill of embedding x and estimating y as the
+  influence of x on y; the drive-response runs (Rössler-driven Lorenz, k = 2) show the response's embedding estimating the drive (0.58) and not the reverse (0.02), the literature (Sugihara) reading, which the chapter adopts.
+- Jensen eq. 9.25 ends in ξ^X(t − 2) for ξ^Z(t); eq. 10.107 has exp(−2νDt) where eq. 10.108 has e^{−2νt}.
+- Proved here: delay-map failures (resonant delay, the sinusoid ellipse, symmetric measurements), Poincaré recurrence, Kac's lemma via the ergodic theorem, exactness of Fourier and amplitude-adjusted surrogates, uniformity of the
+  rank test, direct transfer entropy in a structural model, cross-map convergence for Lipschitz targets, the STLSQ fixed point, exact DMD, and the Euler-step Kramers-Moyal bias.
+- Literature values: Takens and Sauer-Yorke-Casdagli conditions, Lorenz D0 ≈ 2.06 and λ ≈ 0.906, Hénon λ ≈ 0.42, the three-gap theorem, Stark's forced embedding, Sugihara's two-species model, Barnett's TE-Granger equivalence.
+- Package observations: no Fourier or amplitude-adjusted surrogates (`surrogate_test` shuffles only), no nearest-neighbour prediction, no conditional or direct transfer entropy, no convergent cross mapping, and
+  `sparse_identification` is continuous-time only (discrete-time SINDy written by hand); all new package issues. Rosenstein's `lyapunov(kind='largest')` overestimates the Lorenz exponent (1.1-1.9) unless `skip` drops the first
+  steps (0.88 with skip 10, length 40); the default SINDy threshold 0.1 drops the damping terms −0.1 of Brunton's oscillator.
