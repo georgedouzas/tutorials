@@ -757,7 +757,36 @@ PDFs read read-only with `pdftotext -layout` from `~/Zotero/storage` (Gros's sym
 
 ### Package (scikit-complexity 0.9.0)
 
-- New package issues (not filed; repro in the report): `ActivePassiveFlockingSystem` cannot give its second kind flocking, a target speed or noise, so Charbonneau's calm/panicked crowd needs a
-  NumPy/SciPy fallback; `CharbonneauTrafficSystem` brakes one random driver per step instead of each driver with probability $p$ (mean speed 10.0 for 300 cars against Charbonneau's 8.6) and takes
+- Package issues #113 and #114: `ActivePassiveFlockingSystem` (#113) cannot give its second kind flocking, a target speed or noise, so Charbonneau's calm/panicked crowd needs a
+  NumPy/SciPy fallback; `CharbonneauTrafficSystem` (#114) brakes one random driver per step instead of each driver with probability $p$ (mean speed 10.0 for 300 cars against Charbonneau's 8.6) and takes
   about five minutes for 300 cars and 5000 steps; `DelayedCarFollowingSystem` rejects $T = 0$.
 - Gros's ant ODE is not in the package; it is a `DynamicalSystem` analysed with `stability`.
+
+## Chapter 13: agent-based-models (task 6.1, 2026-11-28)
+
+PDFs read read-only with `pdftotext -layout` from `~/Zotero/storage`; nothing written to Zotero. Sections: §1 `sec-abm-rules`, §2 `sec-schelling`, §3 `sec-sugarscape`,
+§4 `sec-opinion`, §5 `sec-agents-mean-field`, following row 13 of the coverage plan. Design C11 applies: every computation the package can do uses scikit-complexity 0.9.0
+(Mesa underneath); fallbacks carry a comment naming the package issue. No links to chapter 12.
+
+### Sources
+
+- `downeyThinkComplexity2018` (PDF 2FIW8VKJ): Ch. 9 (no page numbers): Schelling (50%, 65%, 76% for p = 0.3; 82% for p = 0.4), Sugarscape rules, carrying capacity about 250,
+  lifespans 60-100, migration waves, emergence, Exercise 9-1 (Big Sort).
+- `jensenComplexityScienceStudy2023` (PDF 6MWNDKQZ): Sec. 3.5 (pp. 64-69), mean-field modelling and forecasting; Sec. 11.2 (pp. 328-337), Schelling's tolerance (11.3) with
+  τ_seg ≈ 1/3, the stochastic block model (11.4)-(11.35), Fig. 11.3.
+- `bertinStatisticalPhysicsComplex2021` (PDF KDKI5MLF): Sec. 4.1 (pp. 130-137), block Schelling model (4.1)-(4.19); Sec. 4.4 (pp. 146-150), Bouchaud-Mézard (4.53)-(4.67), Fig. 4.4.
+- `grosComplexAdaptiveDynamical2015` (PDF U9F6TD42): Secs. 4.3.1 (pp. 128-129), nervous rats (4.43)-(4.47); 4.3.4 (pp. 134-136), bounded confidence (4.54)-(4.58).
+- `thurnerIntroductionTheoryComplex2018` (PDF YSNMV9AR): Sec. 4.8.8 (pp. 205-207), social dynamics, voter and co-evolving voter models.
+
+### Notes and discrepancies
+
+- Bertin eq. 4.19 (two kinds) reverses the signs of entropy and utility relative to eq. 4.10 and is "maximised"; his eq. 4.62 for the probability current is garbled ("T p(w)").
+- Jensen eq. 11.27 adds the entropy (+s/β) where eq. 11.11 subtracts it; eq. 11.31 writes αu(ρ) for αρu(ρ) (the result is right); his u is a cost, so altruism favours separation for
+  his linear u, unlike Bertin's peaked utility.
+- Gros eq. 4.57 as printed has ρ̇ = D_o Δρ²; with his continuity equation and current the sign must be negative (anti-diffusion), derived in prp-opinion-laws (3).
+- Proved here, not in the sources: the uniform stationary law of random unit exchange and its geometric limit; the exact finite-N stationary variance of kinetic exchange with saving,
+  (1 − λ)(N − 1)/((1 + 2λ)(N − 1) + 2 + λ), whose limit matches the literature's gamma shape 1 + 3λ/(1 − λ).
+- Literature values: Moore percolation threshold 0.41, Axelrod's critical q, voter consensus time N² ln 2, the Dragulescu-Yakovenko and Chakraborti-Chakrabarti models,
+  Hegselmann-Krause order preservation.
+- Package observations: the package's `RatsSystem` is a contagion model with threshold contagion = calming, not Gros's comfort-zone rats; Axelrod runs of 300 steps do not order even at q = 2–3;
+  the random sequential `BoltzmannWealthSystem` gives a law near, not equal to, the geometric one (0.456 broke against 0.5).
