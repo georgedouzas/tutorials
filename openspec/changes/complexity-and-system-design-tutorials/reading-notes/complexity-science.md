@@ -693,3 +693,71 @@ the coverage plan. Design C11 applies: every computation the package can do uses
   site-percolation threshold $0.593$, the Zapperi-Lauritsen-Stanley self-organised branching process.
 - Measured on small lattices and short runs, the fitted exponents are far from the literature: sandpile $\tau \approx 1.05$ (bounded fit) against $1.22$ from moments;
   crackling $\gamma \approx 1.5$; the mean-field $\gamma$ of the branching process $1.64$ against $2$; the forest-fire balance holds to a few per cent.
+
+## Chapter 11: synchronization (task 6.1, 2026-11-28)
+
+PDFs read read-only with `pdftotext -layout` from `~/Zotero/storage`; nothing written to Zotero. Sections: §1 `sec-locking`, §2 `sec-kuramoto`, §3 `sec-delays-pulses`,
+§4 `sec-network-sync`, following row 11 of the coverage plan. Design C11 applies: every computation the package can do uses scikit-complexity 0.9.0; fallbacks carry a
+comment naming the package issue.
+
+### Datseris and Parlitz (2022)
+
+- `datserisNonlinearDynamicsConcise2022` (PDF PW4T2U9L): Secs. 9.2 (pp. 140-146), 9.3 (pp. 146-150), 10.2.1-10.2.2 (pp. 161-164), App. B (pp. 217-218). Used: forced
+  Van der Pol (9.3), winding numbers, devil's staircase and Arnold tongues (Figs. 9.4-9.8, Code 9.1); Adler equation (9.4)-(9.6); Kuramoto (9.7)-(9.8) with $K_c \approx 2$;
+  coupled Rössler (9.9), $k \approx 0.037$; Rössler-driven Lorenz (9.11), $k_{GS} \approx 6.66$, CLEs (9.12); MSF (10.1)-(10.3), (B.1)-(B.8); ring chimera (10.4), Fig. 10.5.
+
+### Gros (2015), Jensen (2023), Bertin (2021)
+
+- `grosComplexAdaptiveDynamical2015` (PDF U9F6TD42): Secs. 9.1-9.4 (pp. 293-311): driven damped oscillator (9.1)-(9.4); Kuramoto (9.5)-(9.21), applause; delays (9.22)-(9.29),
+  Fig. 9.6; aggregate averaging and coupled logistic maps (9.30)-(9.38); Terman-Wang (9.39)-(9.40).
+- `jensenComplexityScienceStudy2023` (PDF 6MWNDKQZ): Secs. 7.1-7.2 (pp. 164-174), 8.5.3 (pp. 216-224): onset (7.1)-(7.19), Lorentzian; chimeras (7.20)-(7.21), Fig. 7.4;
+  Laplacian Box 8.2, Fig. 8.15; phase relaxation (8.113)-(8.122).
+- `bertinStatisticalPhysicsComplex2021` (PDF KDKI5MLF): Sec. 7.3 (pp. 219-227): Kuramoto (7.29)-(7.50); oscillator death (7.51)-(7.62).
+
+### Notes and discrepancies
+
+- Gros eq. 9.21 states $r = \sqrt{1 - K_c/K}$ as the exact solution for any $g$; it is exact only for the Lorentzian (normal root 0.715 against 0.450 at $K = 2$).
+- Jensen's Lorentzian $K^2 = \frac{8\pi\gamma^3}{\pi\gamma^2\epsilon^3}(\epsilon - \epsilon_c)$ should be $\frac{4\gamma^2}{\epsilon^3}(\epsilon - \epsilon_c)$; his drifting-oscillator argument uses
+  $n_{as}(\psi + \pi) = n_{as}(\psi)$, valid only with $\omega \to -\omega$; his time scales (8.122) omit $\epsilon$ and his eigenvalue indexing changes between (8.110) and (8.122).
+- Gros's bound $\kappa > 3/8$ for logistic maps at $r = 4$ is sufficient only; the transverse exponent $\ln 2 + \ln|1 - 2\kappa|$ gives $1/4 < \kappa < 3/4$ (package: $\kappa = 0.3$ synchronises).
+- Gros leaves the delayed stability criterion (9.26) as an exercise; the chapter proves it from the characteristic equation $\lambda = -a(1 + e^{-\lambda T})$ and adds the anti-phase case,
+  which the package's delayed pair selects from random phases (bistability).
+- Literature values: Mirollo-Strogatz absorption and synchrony, Ott-Antonsen reduction, uniform-$g$ discontinuous onset $K_c = 4\gamma/\pi$, Van der Pol period $(3 - 2\ln 2)\mu$,
+  twisted states on rings, the incoherent $\langle r^2\rangle$ enhancement $1/(1 - K/K_c)$, critical survival of finite-size fluctuations.
+
+## Chapter 12: collective-motion (task 6.1, 2026-11-28)
+
+PDFs read read-only with `pdftotext -layout` from `~/Zotero/storage` (Gros's symbol fonts read from page images); nothing written to Zotero. Sections: §1 `sec-flocking`, §2 `sec-stigmergy`,
+§3 `sec-traffic-flow`, §4 `sec-crowds`, following row 12 of the coverage plan. Statements: `def-flocking-models`, `prp-flock-order`, `def-stigmergy`, `prp-ant-decision`, `def-car-following`,
+`prp-traffic-stability`, `def-crowd-model`, `prp-crowd-balance`. Design C11 applies; fallbacks name the missing package feature.
+
+### Sources
+
+- `charbonneauNaturalComplexityModeling2017` (PDF RNV4L6HW): Ch. 10 (pp. 224-248): forces (10.1)-(10.10), buffer (Fig. 10.4, p. 232), zoo and table 10.1 (pp. 235-239), compactness (10.11),
+  active/passive (10.4, pp. 240-242), panic (10.5, pp. 242-245), exercises 1-2 (pp. 245-246); Ch. 7 (pp. 154-161): road model, flux (7.6)-(7.9), isolated-car speed 9.4 (footnote, p. 161).
+- `downeyThinkComplexity2018` (PDF 2FIW8VKJ): Ch. 10 (no page numbers): "Traffic Jams", "Random Perturbation" (capacity 25 -> 20 -> 10), "Boids", "The Boid Algorithm", "Arbitration",
+  "Emergence and Free Will", "Exercises".
+- `jensenComplexityScienceStudy2023` (PDF 6MWNDKQZ): Sec. 11.1 (pp. 325-327): Vicsek (11.1)-(11.2), density, coexistence, topological neighbours of starlings.
+- `grosComplexAdaptiveDynamical2015` (PDF U9F6TD42): Secs. 4.3.2-4.4.2 (pp. 129-139): bees, ants, stigmergy, (4.48)-(4.50) and the Jacobian at a pure state, ACO; (4.51)-(4.53), hiking humans;
+  car following (4.59)-(4.71).
+- `bertinStatisticalPhysicsComplex2021` (PDF KDKI5MLF): Sec. 3.5 (pp. 116-122): BDG kinetic model, (3.89)-(3.112), Fig. 3.9; Sec. 4.2 (pp. 137-142): Langevin traffic (4.21)-(4.38).
+
+### Proved, quoted, discrepancies
+
+- Proved: global-alignment and full-noise limits of the Vicsek order, including the sinc law and $\mathbb E\varphi^2 = 1/N$; the homogeneous BDG equation and the threshold line from Bertin's quoted
+  coefficient (3.109) (the coefficients themselves are quoted, not derived); Gros's ant decision (conservation, the two fixed points, stability from the Jacobian); car-following capacity and the
+  delay condition $2\lambda T > 1$ for amplification of slow oscillations (with $2\lambda T \leq 1$ never amplifying); the long-wave dispersion of the moment equations; momentum, cruising speed
+  $v_0 + \alpha/\mu$ and agitation $\eta^2\Delta t/(3\mu(2 - \mu\Delta t))$ of the force model.
+- Bertin eq. (4.37), $D_{\mathrm{eff}} = D + (\rho u^2)'/\gamma$, drops $\partial_tw$, which is of the same order; keeping it gives $D - \rho^2u'^2/\gamma$, the criterion of the package's
+  `TrafficDensityEquationSystem` and of the direct linearisation; at $\rho = 0.3$, $D_1 = 0.2$ the package's density grows where Bertin's interval predicts stability. His $\rho_c$, $\rho_s$ (4.38) follow from (4.37).
+- Gros (4.68) writes $\cos^2(iT\omega)$ for $\cos^2(T\omega)$; his result is right.
+- Charbonneau's claim that the flocking force obeys action-reaction (exercise 1) holds for repulsion only; his passive agents flock ($\alpha = 1$), the package's do not.
+- Charbonneau's "2% of panicked agents ... almost 45 degrees" is for his initial state; the fallback gives tens of degrees, varying with the state, and a monotone loss of distance (5.8 -> 4.4 at 20%).
+- Unsourced standard notions: polar order as the length of the mean heading; Dijkstra's algorithm as a check of ACO; the Ornstein-Uhlenbeck variance; the strong law and the CLT (linked).
+
+### Package (scikit-complexity 0.9.0)
+
+- New package issues (not filed; repro in the report): `ActivePassiveFlockingSystem` cannot give its second kind flocking, a target speed or noise, so Charbonneau's calm/panicked crowd needs a
+  NumPy/SciPy fallback; `CharbonneauTrafficSystem` brakes one random driver per step instead of each driver with probability $p$ (mean speed 10.0 for 300 cars against Charbonneau's 8.6) and takes
+  about five minutes for 300 cars and 5000 steps; `DelayedCarFollowingSystem` rejects $T = 0$.
+- Gros's ant ODE is not in the package; it is a `DynamicalSystem` analysed with `stability`.
