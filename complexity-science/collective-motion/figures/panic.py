@@ -8,7 +8,7 @@ from figstyle import *  # noqa: E402,F403
 import numpy as np  # noqa: E402
 from scipy.spatial import cKDTree  # noqa: E402
 
-# Fallback to NumPy and SciPy: the package's ActivePassiveFlockingSystem has no second kind that flocks (new package issue).
+# Fallback to NumPy and SciPy: the package's ActivePassiveFlockingSystem has no second kind that flocks (scikit-complexity #113).
 
 
 def trajectory(panic, n=342, steps=5000, r0=0.025, eps=25.0, rf=0.1, mu=10.0, dt=0.01, seed=1, agent=-1):
