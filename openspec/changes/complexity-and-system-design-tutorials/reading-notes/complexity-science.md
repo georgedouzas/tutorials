@@ -790,3 +790,68 @@ PDFs read read-only with `pdftotext -layout` from `~/Zotero/storage`; nothing wr
   Hegselmann-Krause order preservation.
 - Package observations: the package's `RatsSystem` is a contagion model with threshold contagion = calming, not Gros's comfort-zone rats; Axelrod runs of 300 steps do not order even at q = 2–3;
   the random sequential `BoltzmannWealthSystem` gives a law near, not equal to, the geometric one (0.456 broke against 0.5).
+
+## Chapter 14: evolution-and-games (task 6.1, 2026-11-28)
+
+PDFs read read-only with `pdftotext -layout` from `~/Zotero/storage` (Gros's equations from page images); nothing written to Zotero. Sections: §1 `sec-replicator`, §2 `sec-moran`, §3 `sec-fitness-landscapes`,
+§4 `sec-coevolution`, §5 `sec-games`, §6 `sec-innovation`, §7 `sec-competition` (the two section gaps of row 14, innovation and ecological competition, are §6 and §7). Statements: `def-replicator`, `prp-replicator`, `def-moran`,
+`prp-moran`, `def-nk-model`, `prp-nk-extremes`, `def-coevolution`, `prp-tangled-balance`, `def-games`, `prp-games`, `def-innovation`, `prp-autocatalytic`, `def-competition`, `prp-competition`.
+
+### Sources
+
+- `thurnerIntroductionTheoryComplex2018` (PDF YSNMV9AR): Secs. 5.3.1 (pp. 237-241), 5.4.1-5.4.3.3 (pp. 247-255), 5.4.4 (p. 261), 5.5.1 (pp. 265-270), 5.6.4-5.6.4.1 (pp. 288-291).
+- `grosComplexAdaptiveDynamical2015` (PDF U9F6TD42): Secs. 8.5 (pp. 274-279), 8.6 (pp. 279-282), 8.7 (pp. 282-286).
+- `bertinStatisticalPhysicsComplex2021` (PDF KDKI5MLF): Sec. 5.2 (pp. 161-166).
+- `jensenComplexityScienceStudy2023` (PDF 6MWNDKQZ): Sec. 11.3 (pp. 337-343).
+- `downeyThinkComplexity2018` (PDF 2FIW8VKJ): Chs. 11-12, by section heading.
+- Listed in row 14 but not used: Thurner 5.1-5.2, Gros 8.1-8.4, Jensen 3.4 and 10.6, Bertin 5.3-5.4.
+
+### Proved, quoted, discrepancies
+
+- Proved: takeover of the fittest and Fisher's theorem; the quasispecies as the top eigenvector (symmetric W); bounds $\alpha m(m - 1)/(2\omega) < 1 \leq \alpha m(m + 1)/(2\omega)$ on the survivors of the homogeneous
+  network (Gros states $\sqrt{2\omega/\alpha}$ for large N); Moran fixation and its limits; NK at K = 0 and K = N - 1 ($2^N/(N + 1)$ maxima); Tangled Nature balances (11.42), (11.46); hawk-dove, dilemma and the rock-paper-scissors
+  invariant; Thurner's "no cycle, $\lambda_1 = 0$; a cycle, $\lambda_1 \geq 1$" (trace argument); GLV stability, the Lotka-Volterra invariant and Gros's Gamma distribution.
+- Quoted, not proved: Perron-Frobenius (simple positive top eigenvector, monotone spectral radius); NKCS $K_c \sim CS$ and the maximum of fitness at $K_c$; the BDG-type coefficients do not appear here.
+- Slips: Thurner calls M positive semi-definite (it is nonnegative) and writes "$p_{12} < 0$ and $p_{12} > 0$" for $p_{21} > 0$; Gros's restriction "$b_0 = -d_0$" for $b = 2\tilde b_0$; the package's quasispecies is the
+  continuous-time loss model ($x_0 = 1 - u/\sigma$), not a discrete $(1 + \sigma)(1 - u)$ model.
+- One NKCS run peaks in fitness at K = 6, not at $K_c$ = 2; reported as such.
+
+### Package (scikit-complexity 0.9.0)
+
+- `stability(..., points=...)` names the components of a vector state by index, `species.x[0]`.
+- C11 pass: constant-fitness replicators run on `ReplicatorDynamicsSystem` with constant payoff rows; the predator-prey runs on `LotkaVolterraSystem` (r = f1, a = -p12, b = p21, d = -f2; p21 < 0 on
+  `GeneralizedLotkaVolterraSystem`); the birth-death walk and the decay without influx on `NeutralMacroecologySystem`; Downey's evolution on `BitStringEvolutionSystem` (differential reproduction, as in his
+  notebook; his differential-survival variant is not in the package and no longer run); walk lengths on `NKLandscapeSystem` climbers.
+- Fallbacks: `NKLandscapeSystem` does not expose its landscape or a genotype's fitness (local maxima counted on hand-built landscapes, also in `figures/nk_maxima.py`; scikit-complexity #116);
+  `EigenQuasispeciesSystem` takes only a forward-mutation chain, not a matrix W; `JainKrishnaSystem` takes no given catalytic matrix M. The last two (scikit-complexity #117) are integrated as `DynamicalSystem`s.
+
+## Chapter 15: information-and-complexity-measures (task 6.1, 2026-11-28)
+
+PDFs read read-only with `pdftotext -layout` from `~/Zotero/storage`; nothing written to Zotero. Sections: §1 `sec-entropy`, §2 `sec-entropy-rates`, §3 `sec-mutual-transfer`,
+§4 `sec-complexity-measures`, §5 `sec-info-emergence`, §6 `sec-generalised-entropies` (the section gap of coverage row 99, with Jensen's group entropies), following row 15 of the coverage plan.
+Design C11 applies; fallbacks name the package issue. No links to chapter 14.
+
+### Sources
+
+- `lindgrenInformationTheoryComplex2024` (PDF J3EYSWSK): Ch. 2 (pp. 5-19), S[P] (2.7), the 7/4 example (2.8), additivity (2.11), K[P0; P] (2.13)-(2.14), concavity (2.16), MaxEnt (2.18)-(2.27),
+  Bose-Einstein (Sec. 2.2.1); Ch. 3 (pp. 21-43), block entropies (3.8)-(3.14), correlation information (3.15)-(3.21), Markov examples (3.27)-(3.35), correlation complexity (3.36)-(3.39), even process (3.40)-(3.43).
+- `thurnerIntroductionTheoryComplex2018` (PDF YSNMV9AR): Secs. 6.1-6.2.3 (pp. 313-348), Boltzmann by Lagrange (6.23)-(6.24), SK axioms (pp. 341-343); Secs. 6.2.4-6.6 (pp. 348-393),
+  classification theorem (6.49)-(6.60), special cases (6.61)-(6.65), Table 6.2, extensivity (6.76)-(6.78), constrained coins, ageing walk, join-a-club (6.83)-(6.84), Pólya (6.115)-(6.116), SSR (6.121)-(6.130).
+  The printed page is the PDF page minus 13.
+- `grosComplexAdaptiveDynamical2015` (PDF U9F6TD42): Secs. 5.2-5.3 (pp. 154-177), resolution (5.32), MaxEnt densities (5.33)-(5.40), XOR Markov chain (5.42)-(5.47), MI (5.48)-(5.53), KL (5.54)-(5.57),
+  excess entropy (5.63)-(5.67) and frozen superposition (p. 174).
+- `jensenComplexityScienceStudy2023` (PDF 6MWNDKQZ): Secs. 9.1-9.2 (pp. 232-240), MI (9.7), Granger (9.8), examples (9.10)-(9.14), TE (9.15), (9.16)-(9.21); Sec. 9.4 (pp. 245-256), group entropies
+  (9.39)-(9.55); Sec. 9.5 (pp. 256-273), LZ (9.56)-(9.61), coins, γ coefficients, Ω and Σ (9.62)-(9.85), group-entropy complexity (9.86)-(9.90).
+- `datserisNonlinearDynamicsConcise2022` (PDF PW4T2U9L): Secs. 5.1-5.2 (pp. 71-75), (5.1)-(5.5); Sec. 6.4.3 (pp. 99-100), permutation entropy; Secs. 7.1-7.2 (pp. 105-108), MI with surrogates, TE.
+
+### Notes and discrepancies
+
+- Misprints: Jensen "TE_{Y→Y} from Y to X" before (9.15); "N(X) = log N" for H(X) (p. 238); "s(l_{m-1} + ,N)" in (9.56); "γ_mag" for γ_mar in (9.77); (9.83) lacks the minus sign; Fig. 9.9 labels a = 3/4 as
+  "4/3 copy". Thurner's box (6.57) gives 0 ≤ c < 1 against Theorem 1's 0 < c ≤ 1.
+- Notation: the chapter writes Lindgren's s and η as h and E, the tutorial's symbols, and D_KL for his K[P0; P]; entropies in bits with log_2.
+- Proved here, not in the sources: the equality of Lindgren's two forms of η and of the two limits (left as exercises in his 3.1.2 and 3.3); the phrase bound C_LZ ≤ p + 1 for period p; the Markov ε-machine
+  (C_μ = H(π), E ≤ C_μ); DTC ≥ 0 with equality iff independent; the derivation of (6.77)-(6.78) as Thurner gives it, with the limit exchange stated as an assumption.
+- Literature values: c_LZ → h (Ziv-Lempel), E ≤ C_μ in general (Shalizi-Crutchfield), Rosso's plane, Hoel's causal emergence, Miller-Madow bias, Pinsker, Jaynes's die, Barnett's TE = Granger equivalence.
+- Package observations: `epsilon_machine` over-splits the even process (C_μ 1.46, 1.92, 2.19, 2.42, 2.56 for max_length 2-6, against 0.918; new package issue); no (c, d)-entropy or scaling exponents in `entropy`
+  (new package issue; S_{c,d} computed from eq. 6.59); `information(kind='mutual')` has no Gaussian or neighbour estimator (Gaussian MI via `total-correlation`); `AgeingRandomWalkSystem` is a decaying-up-probability
+  walk, not Thurner's [t^β] walk; `SampleSpaceReducingSystem` restarts at the top state, so p_W ≈ p_1 instead of Zipf at the top.
