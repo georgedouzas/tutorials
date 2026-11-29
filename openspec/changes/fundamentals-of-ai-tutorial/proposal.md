@@ -53,23 +53,23 @@ It also holds many of the papers.
   - System Design chapter 13, ML, LLM and agent systems, changes to cover composing these into services: pipelines,
     capacity, SLOs, cost and failure. For internals it links to this tutorial. The System Design spec and coverage
     record in the change `complexity-and-system-design-tutorials` are updated to match.
-- **Software.** The tutorial works at two levels.
-  - **High level: scikit-ai** (`skai`), the owner's library of task components with a scikit-learn API. It covers
-    generation, embedding, classification, extraction, retrieval and pipelines, on open models through its Hugging
-    Face backend. It is the main software: whenever a chapter uses a model as a component, it uses scikit-ai.
-  - **Low level: PyTorch and Hugging Face** (`transformers`, `peft`, `diffusers`, `tokenizers`). These show how the
-    mechanism works inside, for example an attention kernel, a KV cache, a LoRA update or a diffusion step.
+- **Software: scikit-ai in every code block** (owner decision, 2026-11-29). scikit-ai (`skai`) is the owner's library
+  of task components with a scikit-learn API, on open models through its Hugging Face backend. Every code block of the
+  tutorial uses it: models are loaded, run, trained, adapted and evaluated through scikit-ai, including the blocks that
+  show a mechanism, such as attention weights, a KV cache, a LoRA update or a diffusion step. NumPy and matplotlib may
+  work on values that scikit-ai returns.
 
-  scikit-ai is young (0.3.0). Missing features found while planning are filed as GitHub issues, and the owner
-  implements them. A chapter uses the new feature once it is released. Until then, it uses the low-level code and
-  records the gap in the coverage record.
+  scikit-ai is young (0.3.0). A missing feature or a bug is **blocking**: writing stops at that block, an issue is
+  opened on `georgedouzas/scikit-ai` describing the feature or bug on its own terms, and the owner implements it. There
+  is no fallback to PyTorch or `transformers` code. Issues never mention the tutorial or its chapters.
 
   The environment is pinned, `.venv-ai`. Examples combine two kinds of model:
-  - small models trained from scratch inside the chapter, for illustration;
+  - small models trained from scratch inside the chapter through scikit-ai, for illustration;
   - small open models from the Hugging Face Hub, downloaded once into a cache outside the repo, with pinned revisions
     (for example, GPT-2 124M and SmolLM2-135M).
 
-  Work too heavy for a CPU, such as multi-GPU training or 7B-parameter inference, appears only as illustrative code.
+  Work too heavy for a CPU, such as multi-GPU training or 7B-parameter inference, appears only as illustrative code,
+  also written with scikit-ai.
 - **Sources.** Papers missing from Zotero (for example attention, FlashAttention, ZeRO, LoRA, QLoRA, GPTQ, DPO, DDPM,
   CLIP and the scaling laws) are proposed to the owner and added with PDFs only after approval.
 - **Home page.** The Machine learning track lists three tutorials: mathematics for machine learning, machine learning,
@@ -98,7 +98,8 @@ It also holds many of the papers.
   row are narrowed to the composition view. That chapter is not yet written.
 - **Dependencies:**
   - `.venv-ai`, with a pinned `requirements.lock`, including `scikit-ai[hf]` at a pinned release;
-  - GitHub issues on `georgedouzas/scikit-ai` for missing features (#9-#19 opened 2026-11-27);
+  - GitHub issues on `georgedouzas/scikit-ai` for missing features (#9-#19 opened 2026-11-27, reworded 2026-11-29 so that none
+    mentions the tutorial);
   - a Hugging Face cache outside the repo, of roughly 2–4 GB of small models;
   - network access the first time each model is downloaded.
 

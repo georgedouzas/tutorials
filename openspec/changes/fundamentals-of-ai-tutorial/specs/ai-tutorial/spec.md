@@ -70,11 +70,10 @@ as a definition.
 - **WHEN** the content checker runs on a written chapter of the tutorial
 - **THEN** it reports every statement with exactly ten examples and ten exercises, and no finding
 
-### Requirement: scikit-ai is the high-level software
-Wherever a chapter uses a model as a component (generating, embedding, classifying, extracting, retrieving, adapting
-or evaluating), the code SHALL use scikit-ai. Lower-level PyTorch and Hugging Face code SHALL be used to show a
-mechanism inside a model, or where scikit-ai lacks the feature. Each such gap SHALL be recorded with the number of
-its scikit-ai issue.
+### Requirement: Every code block uses scikit-ai
+Every code block of the tutorial SHALL use scikit-ai to load, run, train, adapt and evaluate models, including blocks
+that show a mechanism inside a model. NumPy and matplotlib MAY work on values that scikit-ai returns. No block SHALL
+call PyTorch, `transformers`, `peft` or `diffusers` directly.
 
 #### Scenario: Embedding documents for retrieval
 - **WHEN** a reader reads the retrieval chapter's example that embeds and searches documents
@@ -82,12 +81,25 @@ its scikit-ai issue.
 
 #### Scenario: Showing the attention computation
 - **WHEN** a chapter computes attention scores step by step
-- **THEN** the code uses PyTorch tensors directly, because the point is the mechanism
+- **THEN** the code reads the attention weights through scikit-ai and computes on them with NumPy, and no block
+  imports `torch` or `transformers`
+
+### Requirement: A scikit-ai gap blocks the block
+When a block needs a feature that scikit-ai lacks, or meets a bug in it, the block SHALL NOT be written with other
+code. Writing stops at that block, and the gap SHALL be filed as an issue on `georgedouzas/scikit-ai`. The issue
+SHALL describe the feature or bug on its own terms and SHALL NOT mention the tutorial, its chapters or this
+repository.
 
 #### Scenario: A missing feature
-- **WHEN** a chapter needs a feature that scikit-ai lacks
-- **THEN** the coverage record names the scikit-ai issue, and the chapter uses lower-level code until the feature is
+- **WHEN** a block needs a feature that scikit-ai lacks, or meets a bug in it
+- **THEN** that block is not written, an issue describing the feature or bug is opened on `georgedouzas/scikit-ai`,
+  the chapter's report and the coverage record list it as blocking, and the block is written once the feature is
   released
+
+#### Scenario: Reading a scikit-ai issue
+- **WHEN** someone reads an issue opened on `georgedouzas/scikit-ai` for this tutorial
+- **THEN** it describes the feature or bug, its API and its use cases, and mentions neither the tutorial nor its
+  chapters
 
 ### Requirement: Runnable examples
 Examples and exercises SHALL compute their results with code that the content checker runs and compares with the
@@ -95,7 +107,7 @@ recorded output, using fixed seeds and the tutorial's pinned environment. Every 
 profile's time limit on a CPU. A model trained for illustration SHALL be small enough to train inside its block.
 
 #### Scenario: Training a small model
-- **WHEN** the content checker runs a block that trains a small transformer from scratch
+- **WHEN** the content checker runs a block that trains a small transformer from scratch through scikit-ai
 - **THEN** training finishes within the time limit, and the printed loss matches the recorded output
 
 ### Requirement: Downloaded models are pinned and cached

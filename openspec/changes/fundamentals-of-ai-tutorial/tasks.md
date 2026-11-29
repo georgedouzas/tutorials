@@ -35,9 +35,12 @@
   - the report gives the total cache size.
 - [x] 2.4a Open scikit-ai issues for the features the chapters need (D4a). Done 2026-11-27: #9-#19 on
   `georgedouzas/scikit-ai`.
-- [ ] 2.4b Keep a "scikit-ai" table in the coverage record: per chapter, the components used and the open issues it
-  waits on. When an issue is released, bump the pin and move the chapter's code to the feature. Verify: every gap
-  that a chapter's report names has an issue number in the table.
+- [x] 2.4c Reword #9-#19 so that none mentions the tutorial or a chapter (owner rule, 2026-11-29). Done: each "Needed
+  by" line became a "Use cases" line. Verify: no issue body matches "tutorial" or "chapter".
+- [ ] 2.4b Keep a "scikit-ai" table in the coverage record: per chapter, the components used and the blocking issues
+  it waits on. When an issue is released, bump the pin and write the blocked blocks. Verify: every block a chapter's
+  report names as blocked has an issue number in the table, and `grep -rE "import (torch|transformers|peft|diffusers)"
+  fundamentals-of-ai` finds nothing.
 - [ ] 2.4 Add `fundamentals-of-ai` to the `machine-learning` group of `_filters/harvest.py`. Verify: `harvest.py`
   reports no problems.
 

@@ -93,7 +93,7 @@ See proposal.md for why. The relevant current state:
 - **Alternatives considered.** A GPU (MPS) runner with frozen outputs was rejected, because results would depend on
   hardware. Running everything from scratch with no downloads was rejected by the owner.
 
-**D4a. Two levels of software: scikit-ai above, PyTorch below (owner decision, 2026-11-27).**
+**D4a. scikit-ai in every code block (owner decisions, 2026-11-27 and 2026-11-29).**
 - **scikit-ai at a pinned release.** scikit-ai (`skai`, `scikit-ai[hf]`, 0.3.0 at the time of writing) is the
   high-level library. Its components are scikit-learn estimators named by input and output, with interchangeable
   backends:
@@ -103,12 +103,19 @@ See proposal.md for why. The relevant current state:
   - `Retriever`, `TopK` and `ForEach`;
   - presets and recipes.
 
-  Chapters use them wherever a model is used as a component, and fit them into `Pipeline` and `GridSearchCV` where
-  that teaches model selection.
+  Every code block uses them, and fits them into `Pipeline` and `GridSearchCV` where that teaches model selection.
 - **Its HF backend.** Chapters always pass a small model explicitly, because its default chat model (Qwen2.5-1.5B) is
   too slow on CPU. Its `dummy` backend can script deterministic outputs for agent and pipeline examples.
-- **PyTorch and Hugging Face directly.** Used where the subject is the mechanism, such as attention, KV caching,
-  quantization arithmetic, LoRA updates or diffusion sampling, and where scikit-ai has no feature yet.
+- **Mechanisms too.** Blocks whose subject is a mechanism, such as attention, KV caching, quantization arithmetic,
+  LoRA updates or diffusion sampling, also go through scikit-ai: they use what it exposes of a model's internals.
+  NumPy and matplotlib may work on the values it returns. No block calls PyTorch, `transformers`, `peft` or
+  `diffusers` directly; those stay installed only as scikit-ai's own dependencies.
+- **A gap blocks (2026-11-29).** When a block needs a feature that scikit-ai lacks, or meets a bug, writing stops at
+  that block. There is no fallback code. An issue is opened on `georgedouzas/scikit-ai` that describes the feature or
+  the bug on its own terms (the API wanted, a minimal reproduction, the use cases), and never mentions the tutorial,
+  its chapters or this repository. The chapter's report and the coverage record list the blocking issues; the chapter
+  resumes once the owner releases the feature and the pin is bumped. The other chapters' sections that are not
+  blocked can go on meanwhile.
 - **Feature gaps.** Gaps found while planning were filed on 2026-11-27, and the owner implements them:
   - #9 pinned revisions and offline runs;
   - #10 local LoRA and QLoRA fine-tuning;
@@ -121,8 +128,7 @@ See proposal.md for why. The relevant current state:
   - #17 scorers for generative components;
   - #18 token, latency and throughput metrics;
   - #19 preference tuning (DPO).
-- **Gaps found later.** New gaps found while writing are filed the same way, and listed in the report and the
-  coverage record. A chapter moves to the scikit-ai feature once it is released, and the lock file is bumped.
+  The issues were reworded on 2026-11-29: each "Needed by" line naming a chapter became a neutral "Use cases" line.
 - **Alternative considered.** Raw `transformers` everywhere. Rejected by the owner, because scikit-ai is meant to be
   the reader's working tool, and the tutorial doubles as its proving ground.
 
@@ -230,7 +236,7 @@ then how it is trained, then how it runs, then how it is adapted, then what is b
 - **[Overlap with System Design]** Two tutorials discuss the same objects.
   → D3's rule: the derivation lives here, and the use as a given quantity lives there. Each links to the other.
 - **[scikit-ai is immature]** Features are missing, and the API may change between releases.
-  → The release is pinned. Gaps go to issues, and lower-level code bridges them meanwhile. A version bump is a
+  → The release is pinned. Gaps go to issues and block the affected blocks until released. A version bump is a
   deliberate run with `--update`, checked chapter by chapter.
 - **[Commercial books]** Huyen's *AI Engineering* is metadata only.
   → It is not cited by page unless the owner saves a PDF. Sections rely on the books and papers with PDFs.
