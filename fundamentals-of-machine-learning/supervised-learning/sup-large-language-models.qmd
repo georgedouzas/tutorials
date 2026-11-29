@@ -1,0 +1,1491 @@
+---
+pagetitle: "Large Language Models (LLMs)"
+---
+
+# Large Language Models (LLMs) {#sec-sup-large-language-models}
+
+Large Language Models represent the scaling of Transformer architectures to unprecedented sizes, with billions or even trillions
+of parameters. Models like GPT-4, PaLM, and LLaMA have demonstrated remarkable capabilities including few-shot learning,
+reasoning, and even emergent abilities that appear only at scale. Training these models requires sophisticated techniques that go
+far beyond standard supervised learning.
+
+For more on this topic, see @bishop2024deeplearning [Sec. 12.3.5] and @theodoridis2025ml [Sec. 19.4].
+
+## Pre-training: Next Token Prediction
+
+The pre-training objective is ordinary maximum likelihood for a model of sequences, factorized token by token. It is
+stated first because everything else in this section modifies it.
+
+:::: {.statement-box}
+::: {#def-sup-language-modeling-objective}
+#### Next-token prediction objective
+
+**Objective:** LLMs are trained on the simple but powerful task of predicting the next token in a sequence. Given a sequence of
+tokens $x_1, x_2, \ldots, x_t$, predict $x_{t+1}$:
+
+$$L_{\text{LM}} = -\sum_{t=1}^{T-1} \log p(x_{t+1} \mid x_1, \ldots, x_t; \boldsymbol{\theta})$$
+
+This is the negative log-likelihood, equivalent to cross-entropy loss. The model learns to assign high probability to the actual
+next token.
+
+:::
+
+::::
+
+**Why This Works:** Next token prediction is a form of self-supervised learning—we create supervision from the data itself without
+manual labeling. By training on trillions of tokens from the internet, books, and code, the model learns: - Grammar and syntax (to
+predict grammatically correct continuations) - Facts and knowledge (to predict factually accurate continuations) - Reasoning
+patterns (to predict logically consistent continuations) - Common sense (to predict plausible continuations)
+
+**Training Data:** Modern LLMs are trained on massive corpora: - **GPT-3:** 300B tokens (45TB of text) - **PaLM:** 780B tokens -
+**LLaMA:** 1.4T tokens
+
+Data sources include web pages, books, Wikipedia, code repositories, and scientific papers. Careful filtering and deduplication
+are essential for quality.
+
+**Tokenization:** Text is split into subword units using algorithms like: - **Byte-Pair Encoding (BPE):** Iteratively merges
+frequent character pairs - **WordPiece:** Similar to BPE, used in BERT - **SentencePiece:** Treats text as raw bytes,
+language-agnostic
+
+Typical vocabulary size: 32K-100K tokens. Rare words are split into subwords: "unhappiness" → ["un", "happiness"].
+
+**Training Scale:** Training large LLMs requires massive computational resources: - **GPT-3 (175B parameters):** ~3.14 × 10²³
+FLOPs, ~$5M in compute - **PaLM (540B parameters):** ~2.5 × 10²⁴ FLOPs - Training time: Weeks to months on thousands of GPUs/TPUs
+
+**Scaling Laws:** Empirical observations show power-law relationships: $$L(N) \propto N^{-\alpha}$$
+
+where $L$ is loss, $N$ is model size, and $\alpha \approx 0.076$. Similar laws hold for dataset size and compute. These laws guide
+decisions about how to allocate resources between model size, data, and training time.
+
+**Optimization for LLMs:**
+
+**1. Mixed Precision Training:** Use FP16 or BF16 for most computations, FP32 for critical operations: - **Memory:** 2× reduction
+- **Speed:** 2-3× faster on modern GPUs - **Stability:** Loss scaling prevents underflow
+
+**2. Gradient Accumulation:** Simulate large batch sizes on limited hardware: ``` For each mini-batch: Forward pass Backward pass
+(accumulate gradients)
+    
+Every K mini-batches: Update parameters Zero gradients ```
+
+Effective batch size = mini-batch size × K. Typical: 4M tokens per batch for large LLMs.
+
+**3. Gradient Checkpointing:** Trade computation for memory: - Don't store all activations during forward pass - Recompute them
+during backward pass as needed - Enables training larger models with limited memory
+
+**4. Model Parallelism:** Split model across multiple devices: - **Pipeline parallelism:** Different layers on different devices -
+**Tensor parallelism:** Split individual layers across devices - **Sequence parallelism:** Split sequence dimension
+
+**5. ZeRO (Zero Redundancy Optimizer):** Partition optimizer states, gradients, and parameters across devices, reducing memory per
+device while maintaining mathematical equivalence to single-device training.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A three-token sequence shows the loss and its usual summary, the perplexity. The example uses made-up conditional
+probabilities that are easy to take logarithms of.
+
+::: {#exm-sup-language-model-loss}
+#### Loss of a short sequence
+
+If a model gives $p(x_2 \mid x_1) = 0.5$ and $p(x_3 \mid x_1, x_2) = 0.25$, the loss is $-\log 0.5 - \log 0.25 \approx 2.079$, or
+$1.040$ per token. The perplexity $e^{1.040} \approx 2.83 = \sqrt{8}$ is the inverse geometric mean of the two
+probabilities.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+A model that knows nothing should be as confused as a uniform guess over the vocabulary. The exercise computes the loss
+and perplexity of that baseline.
+
+::: {#exr-sup-language-model-uniform}
+#### The uniform baseline
+
+Compute the per-token loss and perplexity of a model that predicts uniformly over a vocabulary of $50{,}000$ tokens.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+Every token gets probability $1/50{,}000$, so the per-token loss is $\log 50{,}000 \approx 10.82$ and the perplexity is
+$e^{10.82} = 50{,}000$. Perplexity measures the effective number of equally likely choices per token.
+:::
+::::
+
+## Instruction Tuning and Alignment
+
+Pre-trained LLMs predict next tokens but don't follow instructions well. Instruction tuning adapts them to be helpful assistants.
+
+**Supervised Fine-Tuning (SFT):** Train on instruction-response pairs:
+
+$$L_{\text{SFT}} = -\sum_{(x,y) \in S_{\text{SFT}}} \log p(y \mid x; \boldsymbol{\theta})$$
+
+where $x$ is an instruction ("Explain quantum computing") and $y$ is a desired response.
+
+**Dataset Construction:** - Human-written instruction-response pairs (expensive, high quality) - Distillation from stronger models
+(GPT-4 → smaller models) - Synthetic data generation - Typical size: 10K-100K examples (much smaller than pre-training)
+
+**Training:** Fine-tune pre-trained model with low learning rate ($10^{-5}$ to $10^{-6}$) for 1-3 epochs. Too much fine-tuning
+causes catastrophic forgetting of pre-training knowledge.
+
+## Reinforcement Learning from Human Feedback (RLHF)
+
+RLHF aligns LLMs with human preferences, making them helpful, harmless, and honest. This connects supervised learning with
+reinforcement learning (@sec-reinforcement-learning), using RL to optimize for human preferences.
+
+**Three-Stage Process:**
+
+**Stage 1: Supervised Fine-Tuning (SFT)** Train on high-quality demonstrations as described above. This provides a good
+initialization for RL.
+
+**Stage 2: Reward Model Training** Learn a reward model that predicts human preferences [@kamathLargeLanguageModels2024, Sec. 5.4.4.1, eq. 5.3].
+
+1. **Data Collection:** For each prompt, generate multiple responses from the SFT model. Human annotators rank responses: $y_1
+\succ y_2 \succ y_3 \succ y_4$.
+
+:::: {.statement-box}
+::: {#def-sup-reward-model}
+#### Bradley-Terry reward model
+
+2. **Reward Model:** Train a model $r_\phi(x, y)$ to predict which response is better: $$L_{\text{RM}} =
+   -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\left[\log \sigma(r_\phi(x, y_w) - r_\phi(x, y_l))\right]$$
+   
+   where $y_w$ is the preferred (winner) response and $y_l$ is the less preferred (loser) response. This is the Bradley-Terry
+   model for pairwise preferences.
+
+:::
+
+::::
+
+3. **Architecture:** Typically use the same architecture as the LLM, with a scalar output head. Initialize from the SFT model.
+
+**Stage 3: Reinforcement Learning Optimization** Use the reward model to fine-tune the policy via RL, specifically Proximal Policy
+Optimization (PPO).
+
+**Objective:** Maximize expected reward while staying close to the SFT model [@kamathLargeLanguageModels2024, eq. 5.4]:
+
+$$J_{\text{RLHF}} = \mathbb{E}_{x \sim \mathcal{D}, y \sim \pi_{\boldsymbol{\theta}}}\left[r_\phi(x, y) - \beta \log
+\frac{\pi_{\boldsymbol{\theta}}(y \mid x)}{\pi_{\text{SFT}}(y \mid x)}\right]$$
+
+The KL penalty $\beta \log \frac{\pi_{\boldsymbol{\theta}}(y \mid x)}{\pi_{\text{SFT}}(y \mid x)}$ prevents the model from drifting too far from the SFT
+initialization, which could lead to: - **Reward hacking:** Exploiting flaws in the reward model - **Mode collapse:** Generating
+repetitive or nonsensical text that scores high on the reward model - **Forgetting:** Losing capabilities learned during
+pre-training
+
+**PPO Algorithm for RLHF:**
+
+``` For each iteration: 1. Sample prompts x from dataset 2. Generate responses y ~ π_θ(·|x) 3. Compute rewards r = r_φ(x,y) - β
+KL(π_θ || π_SFT) 4. Compute advantages using GAE (see @sec-reinforcement-learning) 5. Update policy using PPO: L_PPO = E[min(ratio
+    · A, clip(ratio, 1-ε, 1+ε) · A)] where ratio = π_θ(y|x) / π_θ_old(y|x) 6. Update value function for advantage estimation ```
+
+**Why PPO?** PPO (from @sec-reinforcement-learning) is stable and sample-efficient, crucial when each forward pass through a 175B
+parameter model is expensive. The clipped objective prevents large policy updates that could destabilize training.
+
+**Practical Considerations:** - **Batch size:** 512-1024 prompts per iteration - **PPO epochs:** 1-4 updates per batch - **KL
+coefficient:** $\beta = 0.01$ to $0.1$
+- **Training time:** Days to weeks on large clusters - **Reward model quality:**
+Critical—poor reward model leads to poor policy
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example describes in words what the reward model learns from human rankings. The second, further below,
+evaluates the loss of @def-sup-reward-model for one preference pair.
+
+::: {#exm-sup-rlhf-photosynthesis}
+#### Explaining photosynthesis
+
+For prompt "Explain photosynthesis": - **SFT model:** Generates technically correct but dry explanation - **After
+RLHF:** Generates engaging, well-structured explanation that humans prefer - **Reward model:** Learned that humans prefer clear
+structure, examples, and appropriate detail level
+:::
+
+A reward model that already ranks the pair correctly still incurs a loss, which shrinks as the reward gap grows. The
+numbers below show the size of that loss for a moderate gap.
+
+::: {#exm-sup-reward-model-loss}
+#### Loss of one pair
+
+If $r_\phi(x, y_w) = 2$ and $r_\phi(x, y_l) = 0.5$, the modelled probability that $y_w$ is preferred is $\sigma(1.5)
+\approx 0.818$, and the loss of this pair is $-\log 0.818 \approx 0.201$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The Bradley-Terry loss sees only differences of rewards between two responses. The exercise derives the consequence of
+this and the gradient of the loss.
+
+::: {#exr-sup-reward-model-shift}
+#### Only differences matter
+
+Show that the loss is unchanged if $r_\phi(x, y)$ is replaced by $r_\phi(x, y) + c(x)$, and compute the derivative of
+$-\log\sigma(r_w - r_l)$ with respect to $r_w$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+The shift cancels in $r_\phi(x, y_w) - r_\phi(x, y_l)$, so the loss is unchanged; rewards are only defined up to a
+prompt-dependent constant. With $\Delta = r_w - r_l$, $\frac{d}{dr_w}[-\log\sigma(\Delta)] = -(1 - \sigma(\Delta))$, which
+pushes $r_w$ up until the pair is ranked confidently.
+:::
+::::
+
+### Direct Preference Optimization (DPO)
+
+DPO simplifies RLHF by eliminating the separate reward model and RL training, directly optimizing the policy on preference data
+[@kamathLargeLanguageModels2024, Sec. 5.5.2, eqs. 5.5-5.12].
+
+**Key Insight:** The optimal policy under the RLHF objective has a closed form:
+
+:::: {.statement-box}
+::: {#prp-sup-dpo-optimal-policy}
+#### Optimal policy of the KL-regularized objective
+
+For a fixed reward $r$ and $\beta > 0$, the policy maximizing $\mathbb{E}_{y \sim \pi(\cdot \mid x)}[r(x, y)] - \beta\,
+D_{\mathrm{KL}}(\pi(\cdot \mid x) \,\Vert\, \pi_{\text{SFT}}(\cdot \mid x))$ is
+$$\pi^*(y \mid x) = \frac{1}{Z(x)} \pi_{\text{SFT}}(y \mid x) \exp\left(\frac{r(x,y)}{\beta}\right)$$
+with $Z(x) = \sum_y \pi_{\text{SFT}}(y \mid x)\exp(r(x, y)/\beta)$.
+:::
+
+::::
+
+*Proof.* Substituting $r(x, y) = \beta\log\frac{\pi^*(y \mid x)Z(x)}{\pi_{\text{SFT}}(y \mid x)}$, the objective becomes
+$\mathbb{E}_\pi[\beta\log\frac{\pi^*}{\pi_{\text{SFT}}} - \beta\log\frac{\pi}{\pi_{\text{SFT}}}] + \beta\log Z(x) =
+-\beta\,D_{\mathrm{KL}}(\pi \,\Vert\, \pi^*) + \beta\log Z(x)$. The KL divergence is non-negative and vanishes only at $\pi =
+\pi^*$, so $\pi^*$ is the maximizer.
+
+Here $Z(x)$ is a partition function. Rearranging:
+
+$$r(x,y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{SFT}}(y \mid x)} + \beta \log Z(x)$$
+
+**DPO Objective:** Substitute this into the Bradley-Terry preference model:
+
+$$L_{\text{DPO}} = -\mathbb{E}_{(x,y_w,y_l)}\left[\log \sigma\left(\beta \log
+\frac{\pi_{\boldsymbol{\theta}}(y_w \mid x)}{\pi_{\text{SFT}}(y_w \mid x)} - \beta \log \frac{\pi_{\boldsymbol{\theta}}(y_l \mid x)}{\pi_{\text{SFT}}(y_l \mid x)}\right)\right]$$
+
+This directly optimizes the policy to prefer $y_w$ over $y_l$ without needing a reward model or RL!
+
+**Advantages over RLHF:** - **Simpler:** No reward model, no RL training loop - **Stable:** No reward hacking or mode collapse -
+**Efficient:** Single-stage training - **Memory:** Don't need to store reward model
+
+**Disadvantages:** - **Less flexible:** Cannot easily incorporate additional rewards - **Data efficiency:** Requires more
+preference data than RLHF
+
+DPO has become increasingly popular for aligning open-source models due to its simplicity and effectiveness.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Two responses and a reward that prefers the first make the closed form explicit. The example shows how $\beta$ controls
+the departure from the SFT policy.
+
+::: {#exm-sup-dpo-two-responses}
+#### Two responses
+
+With $\pi_{\text{SFT}} = (0.5, 0.5)$ and $r = (1, 0)$, $\beta = 1$ gives $\pi^* \propto (0.5e, 0.5)$, that is $(0.731,
+0.269)$. With $\beta = 0.1$, $\pi^* \propto (e^{10}, 1)$, that is about $(0.99995, 0.00005)$: a weak KL penalty lets the
+policy concentrate on the higher reward.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The partition function $Z(x)$ is intractable, and DPO works because it cancels from the preference model. The exercise
+checks the cancellation.
+
+::: {#exr-sup-dpo-partition-cancels}
+#### The partition function cancels
+
+Substitute the rearranged reward of the text into $r(x, y_w) - r(x, y_l)$ and show that $Z(x)$ drops out, giving the
+argument of $\sigma$ in $L_{\text{DPO}}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$r(x, y_w) - r(x, y_l) = \beta\log\frac{\pi^*(y_w \mid x)}{\pi_{\text{SFT}}(y_w \mid x)} + \beta\log Z(x) - \beta\log\frac{\pi^*(y_l \mid x)}{\pi_{\text{SFT}}(y_l \mid x)}
+- \beta\log Z(x)$, and the two $\log Z(x)$ terms cancel because both responses share the prompt $x$. Replacing $\pi^*$
+by the trainable $\pi_{\boldsymbol{\theta}}$ gives the argument of $\sigma$ in $L_{\text{DPO}}$.
+:::
+::::
+
+### Constitutional AI (CAI)
+
+Constitutional AI uses AI feedback instead of human feedback, making alignment more scalable [@kamathLargeLanguageModels2024, Sec. 5.5.1].
+
+**Process:**
+
+**1. Critique Phase:** Model generates responses, then critiques them based on principles: ``` Prompt: [User question] Response:
+[Model's initial response] Critique: Identify issues with response according to principle P Revision: Rewrite response to address
+issues ```
+
+**2. Supervised Learning:** Train on (prompt, revision) pairs
+
+**3. RL from AI Feedback (RLAIF):** Similar to RLHF but using AI preferences: - Generate multiple responses - AI model ranks them
+based on principles - Train reward model on AI preferences - Apply PPO as in RLHF
+
+**Advantages:** - **Scalable:** No human annotation bottleneck - **Consistent:** AI feedback more consistent than human -
+**Transparent:** Principles are explicit
+
+**Challenges:** - **Circular:** Using AI to train AI - **Principle design:** Requires careful specification - **Capability
+limits:** AI feedback limited by AI capabilities
+
+## Vision-Language Models (VLMs) {#sec-sup-vision-language-models}
+
+Vision-Language Models extend Transformers to understand both images and text, enabling tasks like image captioning, visual
+question answering, and text-to-image generation.
+
+For more on this topic, see @bishop2024deeplearning [Secs. 6.3.5, 12.4.5], @theodoridis2025ml [Sec. 19.6.5] and @mallDeepLearningScale2024 [Chs. 12, 13].
+
+### Architecture Approaches
+
+**1. Dual-Encoder Models (CLIP):**
+
+Separate encoders for images and text, trained with contrastive learning:
+
+The loss below is symmetric in the two modalities: each image must pick out its caption among all captions of the
+batch, and each caption its image.
+
+:::: {.statement-box}
+::: {#def-sup-clip-loss}
+#### Contrastive image-text loss
+
+$$L_{\text{CLIP}} = -\sum_{i=1}^N \left[\log \frac{\exp(\text{sim}(I_i, T_i)/\tau)}{\sum_{j=1}^N \exp(\text{sim}(I_i,
+T_j)/\tau)} + \log \frac{\exp(\text{sim}(I_i, T_i)/\tau)}{\sum_{j=1}^N \exp(\text{sim}(I_j, T_i)/\tau)}\right]$$
+
+where $\text{sim}(I, T) = \frac{\mathbf{f}_I(I)^\top \mathbf{f}_T(T)}{\|\mathbf{f}_I(I)\| \|\mathbf{f}_T(T)\|}$ is cosine similarity
+and $\tau$ is temperature.
+
+:::
+
+::::
+
+**Training:** Given $N$ (image, text) pairs in a batch, maximize similarity of correct pairs while minimizing similarity of
+incorrect pairs. With batch size 32K, each image is contrasted with 32K text descriptions.
+
+**Image Encoder:** Vision Transformer (ViT) or ResNet **Text Encoder:** Transformer (similar to BERT) **Embedding Dimension:**
+Typically 512 or 768
+
+**Applications:** - Zero-shot image classification: Compute similarity between image and text descriptions of classes - Image
+retrieval: Find images matching text query - Text-to-image generation: CLIP guides diffusion models (Stable Diffusion, DALL-E)
+
+**2. Unified Models (Flamingo, GPT-4V):**
+
+Single Transformer processes both modalities through cross-attention:
+
+**Architecture:** ``` Image → Vision Encoder → Visual tokens Text → Text Embeddings → Text tokens Combined → Transformer Decoder →
+Output ```
+
+**Cross-Attention:** Text tokens attend to visual tokens: $$\text{CrossAttn}(\mathbf{Q}_{\text{text}}, \mathbf{K}_{\text{visual}},
+\mathbf{V}_{\text{visual}})$$
+
+This allows the model to "look at" relevant parts of the image when generating text.
+
+**Training:** Multi-task learning on: - Image captioning - Visual question answering - Image-text matching - Interleaved
+image-text sequences
+
+**3. Diffusion-Based Models (Stable Diffusion, DALL-E):**
+
+Generate images from text using diffusion models guided by text embeddings:
+
+$$\boldsymbol{\varepsilon}_{\boldsymbol{\theta}}(\mathbf{x}_t, t, \mathbf{c}) \approx \boldsymbol{\varepsilon}$$
+
+where $\mathbf{x}_t$ is noisy image at timestep $t$, $\mathbf{c}$ is text conditioning (from CLIP or T5), and
+$\boldsymbol{\varepsilon}$ is the noise to remove.
+
+**Training:** Denoise images conditioned on captions: $$L = \mathbb{E}_{t, \mathbf{x}_0,
+\boldsymbol{\varepsilon}}\left[\|\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}_{\boldsymbol{\theta}}(\mathbf{x}_t, t, \mathbf{c})\|^2\right]$$
+
+**Inference:** Start with random noise, iteratively denoise guided by text embedding.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A batch of two pairs with temperature $\tau = 1$ gives a loss that can be checked by hand. The example evaluates the four
+softmax terms.
+
+::: {#exm-sup-clip-two-pairs}
+#### A batch of two pairs
+
+Let $\text{sim}(I_1, T_1) = 0.9$, $\text{sim}(I_2, T_2) = 0.8$, $\text{sim}(I_1, T_2) = 0.1$ and $\text{sim}(I_2, T_1) =
+0.2$, with $\tau = 1$. The terms of pair 1 are $-\log\frac{e^{0.9}}{e^{0.9} + e^{0.1}} - \log\frac{e^{0.9}}{e^{0.9} +
+e^{0.2}} \approx 0.774$, those of pair 2 are $\approx 0.841$, and $L_{\text{CLIP}} \approx 1.615$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The temperature sharpens the softmax, and in the limit the loss only checks the ranking of similarities. The exercise
+makes this precise.
+
+::: {#exr-sup-clip-temperature}
+#### Small temperature
+
+Show that $L_{\text{CLIP}} \geq 0$, and that as $\tau \to 0$ it tends to $0$ if every correct pair has strictly
+larger similarity than every other entry in its row and column.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+Each term is $-\log$ of a softmax probability in $(0, 1]$, hence non-negative. A term reads $\log(1 + \sum_{j \neq i}
+\exp((s_{ij} - s_{ii})/\tau))$; if all $s_{ij} - s_{ii} < 0$, each exponential tends to $0$ as $\tau \to 0$, and so does
+the term.
+:::
+::::
+
+### Training Techniques for Large Models
+
+**1. Efficient Attention Mechanisms:**
+
+**Flash Attention:** Reorders attention computation to minimize memory reads/writes: - Standard attention: $O(n^2)$ memory for
+attention matrix - Flash Attention: $O(n)$ memory by fusing operations - 2-4× speedup with no approximation
+
+**Multi-Query Attention (MQA):** Share keys and values across heads: - Standard: Each head has separate $\mathbf{K}, \mathbf{V}$
+-
+MQA: Single $\mathbf{K}, \mathbf{V}$ shared by all heads - Reduces KV cache size during inference - Used in PaLM, Falcon
+
+**Grouped-Query Attention (GQA):** Compromise between multi-head and multi-query: - Group heads, share $\mathbf{K}, \mathbf{V}$
+within groups - Used in LLaMA-2
+
+For more on these attention variants, see @kamathLargeLanguageModels2024 [Sec. 2.3.10.5].
+
+**2. Mixture of Experts (MoE):**
+
+Instead of using all parameters for every token, route each token to a subset of experts:
+
+$$\mathbf{y} = \sum_{i=1}^E G(x)_i \cdot \text{Expert}_i(\mathbf{x})$$
+
+where $G(x) = \text{softmax}(\text{TopK}(\mathbf{x}^\top\mathbf{W}_g))$ is a gating network that selects top-K experts.
+
+**Benefits:** - Increase model capacity without increasing computation - Each expert can specialize (e.g., one for code, one for
+math) - Used in GPT-4, Switch Transformer (1.6T parameters)
+
+**Challenges:** - Load balancing: Ensure experts used equally - Training instability: Gating network can collapse - Inference
+complexity: Requires careful engineering
+
+**3. Low-Rank Adaptation (LoRA):**
+
+Instead of updating a full weight matrix, LoRA adds a trainable update of low rank to a frozen one. The definition fixes
+the shapes [@mallDeepLearningScale2024, Ch. 12; @bishop2024deeplearning, Sec. 12.3.5].
+
+:::: {.statement-box}
+::: {#def-sup-lora}
+#### Low-rank adaptation
+
+Fine-tune large models efficiently by training low-rank updates:
+
+$$\mathbf{W} = \mathbf{W}_0 + \mathbf{B}\mathbf{A}$$
+
+where $\mathbf{W}_0$ is frozen pre-trained weight, $\mathbf{B} \in \mathbb{R}^{d \times r}$ and $\mathbf{A} \in \mathbb{R}^{r
+\times k}$ are trainable with $r \ll \min(d,k)$.
+
+:::
+
+::::
+
+**Benefits:** - Train only $r(d+k)$ parameters instead of $dk$ (e.g., 0.1% of parameters) - Multiple LoRA adapters can share base
+model - No inference latency (merge $\mathbf{BA}$ into $\mathbf{W}_0$ after training)
+
+**Typical:** $r = 8$ or $r = 16$. Apply to attention projections $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O$.
+
+**4. Quantization:**
+
+Reduce precision to decrease memory and increase speed:
+
+**Post-Training Quantization:** - **INT8:** 8-bit integers, 4× memory reduction - **INT4:** 4-bit integers, 8× memory reduction -
+**GPTQ:** Optimal quantization for generative models - **AWQ:** Activation-aware weight quantization
+
+**Quantization-Aware Training (QAT):** Simulate quantization during training for better accuracy.
+
+**Example:** LLaMA-2 70B model: - FP16: 140GB memory - INT8: 35GB memory (fits on single A100 GPU) - INT4: 17.5GB memory (fits on
+consumer GPU)
+
+**5. Efficient Fine-Tuning Methods:**
+
+**Prefix Tuning:** Prepend learnable "prefix" tokens to input: $$\mathbf{h} = \text{Transformer}([\mathbf{P}; \mathbf{x}])$$
+
+Only train prefix parameters $\mathbf{P}$, freeze Transformer.
+
+**Prompt Tuning:** Similar but simpler—just learn soft prompts in embedding space.
+
+**Adapter Layers:** Insert small trainable modules between frozen layers: ``` x → Frozen Layer → Adapter → Output ```
+
+Adapter: $\mathbf{h} \leftarrow \mathbf{h} + \text{MLP}_{\text{down-up}}(\mathbf{h})$
+
+Train only adapters (1-5% of parameters).
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+For a square projection of a large model the saving is dramatic. The example counts the trainable parameters of one
+adapted matrix.
+
+::: {#exm-sup-lora-count}
+#### Trainable parameters of LoRA
+
+For $d = k = 4096$ and $r = 8$, LoRA trains $r(d + k) = 65{,}536$ parameters instead of $dk = 16{,}777{,}216$, about
+$0.39\%$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The update $\mathbf{B}\mathbf{A}$ is low rank by construction, and the usual initialization starts training from the
+pre-trained model. The exercise checks both facts.
+
+::: {#exr-sup-lora-rank}
+#### Rank and initialization
+
+Show that $\operatorname{rank}(\mathbf{B}\mathbf{A}) \leq r$, and that if $\mathbf{B}$ is initialized to zero the adapted model
+initially equals the pre-trained one.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+The image of $\mathbf{B}\mathbf{A}$ is contained in that of $\mathbf{B} \in \mathbb{R}^{d \times r}$, which has dimension
+at most $r$. With $\mathbf{B} = 0$, $\mathbf{W} = \mathbf{W}_0 + 0 = \mathbf{W}_0$, so training starts exactly at the
+pre-trained weights and moves away only through the low-rank update.
+:::
+::::
+
+### Scaling and Emergent Abilities
+
+**Emergent Abilities:** Capabilities that appear only at sufficient scale: - **Few-shot learning:** GPT-3 can learn from examples
+in the prompt - **Chain-of-thought reasoning:** Models can solve multi-step problems by generating intermediate steps -
+**Instruction following:** Large models follow complex instructions without fine-tuning
+
+**Scaling Trends:** - **Model size:** 100M → 1B → 10B → 100B → 1T parameters - **Data:** 10B → 100B → 1T → 10T tokens -
+**Compute:** $10^{20}$ → $10^{23}$ → $10^{26}$ FLOPs
+
+**Chinchilla Scaling Laws:** For compute-optimal training: $$N_{\text{optimal}} \propto C^{0.5}, \quad D_{\text{optimal}} \propto
+C^{0.5}$$
+
+where $N$ is model size, $D$ is dataset size, $C$ is compute budget. This suggests models should be trained on ~20 tokens per
+parameter (e.g., 70B model on 1.4T tokens) [@kamathLargeLanguageModels2024, Secs. 2.4.3, 2.6.3.5].
+
+### Inference Optimization
+
+**1. KV Caching:** Store key-value pairs from previous tokens: - Without caching: Recompute all previous tokens' KV pairs - With
+caching: Store and reuse, $O(n)$ → $O(1)$ per new token - Memory: $O(n \cdot d \cdot L \cdot 2)$ for $L$ layers
+
+**2. Speculative Decoding:** Use small model to draft, large model to verify: ``` 1. Small model generates k tokens quickly 2.
+Large model verifies in parallel 3. Accept correct tokens, reject and regenerate incorrect ```
+
+Speedup: 2-3× with no quality loss.
+
+**3. Continuous Batching:** Dynamically batch requests with different lengths, maximizing GPU utilization.
+
+**4. PagedAttention (vLLM):** Manage KV cache like virtual memory: - Split KV cache into blocks - Allocate dynamically as needed -
+Share blocks across requests (for common prefixes) - 2-4× higher throughput
+
+### Training Stability and Best Practices
+
+**1. Gradient Clipping:** Essential for Transformer training: $$\mathbf{g} \leftarrow \min\left(1,
+\frac{c}{\|\mathbf{g}\|}\right) \mathbf{g}$$
+
+Typical: $c = 1.0$
+
+**2. Learning Rate Warmup:** Gradually increase learning rate: $$\eta_t = \eta_{\max} \cdot \min\left(1,
+\frac{t}{T_{\text{warmup}}}\right)$$
+
+Typical: $T_{\text{warmup}} = 2000$ steps. Prevents instability in early training when parameters are random.
+
+**3. Weight Decay:** L2 regularization (see @sec-optimization): $$\mathbf{w} \leftarrow (1 - \lambda\eta)\mathbf{w} - \eta\nabla
+L(\mathbf{w})$$
+
+Typical: $\lambda = 0.01$ to $0.1$
+
+**4. Layer Normalization:** Applied before each sub-layer (Pre-LN, more stable) or after (Post-LN, original):
+$$\text{LayerNorm}(\mathbf{x}) = \frac{\mathbf{x} - \mu}{\sqrt{\sigma^2 + \varepsilon}} \odot \boldsymbol{\gamma} +
+\boldsymbol{\beta}$$
+
+Pre-LN is now standard for training stability.
+
+**5. Initialization:** Critical for deep Transformers: - **Attention weights:** Xavier/Glorot initialization - **Output
+projection:** Scale by $1/\sqrt{2L}$ where $L$ is number of layers - **Embeddings:** Normal distribution with small variance
+
+**6. Monitoring:** - **Loss curves:** Training and validation loss - **Gradient norms:** Detect exploding/vanishing gradients -
+**Attention patterns:** Visualize what model attends to - **Perplexity:** $\exp(L_{\text{LM}})$, lower is better -
+**Downstream metrics:** Accuracy on evaluation tasks
+
+### Practical Considerations
+
+**Memory Requirements:** For a Transformer with $L$ layers, $h$ heads, dimension $d$, sequence length $n$: - **Parameters:**
+$\approx 12Ld^2$ (attention: $4d^2$, FFN: $8d^2$ per layer) - **Activations:** $O(Lbnd)$ where $b$ is batch size - **Attention:**
+$O(Lbhn^2)$ (dominates for long sequences)
+
+**Example - GPT-3 (175B parameters):** - Layers: $L = 96$
+- Dimension: $d = 12,288$
+- Heads: $h = 96$
+- Context: $n = 2,048$
+-
+Inference (batch=1): ~350GB memory (FP16) - Training (batch=1024): ~5TB memory across multiple devices
+
+**Inference Costs:** Generating 1 token from GPT-3: - FLOPs: $\approx 350 \times 10^9$ (2× forward pass parameters) - Time: ~100ms
+on A100 GPU - Cost: ~$0.0001 per token
+
+For a 500-token response: ~50 seconds, ~$0.05. This is why inference optimization is crucial for deployment.
+
+**Training Costs:** Training GPT-3 from scratch: - Compute: $3.14 \times 10^{23}$ FLOPs - Time: ~34 days on 1024 A100 GPUs - Cost:
+~$5M in cloud compute - Energy: ~1,287 MWh (equivalent to 120 US homes for a year)
+
+These costs motivate efficient training methods (LoRA, quantization) and the use of pre-trained models rather than training from
+scratch.
+
+### Connections to Other Paradigms
+
+**Transformers and Reinforcement Learning:** The connection between Transformers and RL (@sec-reinforcement-learning) is deep:
+
+1. **RLHF:** Uses PPO to align LLMs with human preferences 2. **Decision Transformers:** Frame RL as sequence modeling—predict
+actions given states and desired returns 3. **Trajectory Transformers:** Model entire trajectories for offline RL
+(@sec-advanced-rl) 4. **In-context RL:** LLMs can learn RL tasks from prompts without gradient updates
+
+**Transformers and Unsupervised Learning:** Self-attention relates to clustering (@sec-clustering): - Attention weights form a
+soft clustering of tokens - Similar tokens receive similar representations - Can be viewed as learnable similarity metric
+
+**Transformers and Optimization:** Training LLMs pushes optimization (@sec-optimization) to its limits: - Largest optimization
+problems ever solved (trillions of parameters) - Requires advanced techniques: mixed precision, gradient accumulation, distributed
+training - Connects to stochastic approximation theory from @sec-optimization
+
+The success of Transformers demonstrates that with sufficient scale, simple objectives (next token prediction) can lead to
+sophisticated capabilities. This has profound implications for how we think about intelligence and learning
+[@bishop2024deeplearning, Sec. 12.3.5; @theodoridis2025ml, Sec. 19.4].
+
+## Structured Outputs and Complex Prediction {#sec-structured-outputs}
+
+Many real-world problems require predicting structured objects—outputs with internal dependencies and combinatorial
+structure—rather than simple scalar labels. Examples include sequences (text, speech), trees (parse trees), graphs (molecular
+structures), and images (segmentation masks). This section covers methods for handling such complex prediction tasks.
+
+For more on this topic, see @bishop2024deeplearning [Secs. 5.4.4, 11.3], @shalev2014ml [Ch. 17] and @theodoridis2025ml [Secs. 15.4.3, 16.5].
+
+### Multiclass Classification
+
+Multiclass classification extends binary classification to $K > 2$ classes. While conceptually straightforward, the choice of
+approach affects both computational efficiency and predictive performance.
+
+### Reduction to Binary Classification
+
+The simplest way to handle $K$ classes is to reuse a binary classifier $K$ times. One-vs-rest does exactly that, with
+one classifier per class against all the others.
+
+**One-vs-Rest (OvR) / One-vs-All (OvA):**
+
+:::: {.statement-box}
+::: {#def-sup-one-vs-rest}
+#### One-vs-rest reduction
+
+Train $K$ binary classifiers, where classifier $k$ distinguishes class $k$ from all others:
+
+$$f_k(\mathbf{x}) = \mathbf{w}_k^\top\mathbf{x} + w_{k0}$$
+
+**Prediction:** Assign to class with highest score: $$\hat{y} = \arg\max_{k \in \{1,\ldots,K\}} f_k(\mathbf{x})$$
+
+:::
+
+::::
+
+**Advantages:** - Simple to implement - Trains $K$ classifiers (linear in $K$) - Can use any binary classifier - Parallelizable
+
+**Disadvantages:** - Class imbalance: Each classifier sees 1 positive class vs $K-1$ negative classes - Inconsistent scales:
+Scores from different classifiers not directly comparable - Ambiguous regions: Multiple classifiers may predict positive
+
+**One-vs-One (OvO):**
+
+Train $\binom{K}{2} = K(K-1)/2$ binary classifiers, one for each pair of classes:
+
+$$f_{kl}(\mathbf{x}) \text{ distinguishes class } k \text{ from class } l$$
+
+**Prediction:** Use voting—each classifier votes for one class, predict class with most votes: $$\hat{y} = \arg\max_{k} \sum_{l
+\neq k} \mathbb 1[f_{kl}(\mathbf{x}) \text{ predicts } k]$$
+
+**Advantages:** - Balanced training sets (only two classes per classifier) - Each classifier is simpler (binary problem) - Often
+more accurate than OvR
+
+**Disadvantages:** - Trains $O(K^2)$ classifiers (quadratic in $K$) - Slower training and prediction for large $K$
+- Ties possible
+in voting
+
+**Comparison:** OvR preferred for large $K$ (efficiency), OvO often more accurate for moderate $K$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The prediction of one-vs-rest is an $\arg\max$ over $K$ scores. The example evaluates it and compares the number of
+classifiers with one-vs-one.
+
+::: {#exm-sup-one-vs-rest-scores}
+#### Three scores
+
+With $K = 3$ and scores $f(\mathbf{x}) = (0.2, 1.3, -0.4)$, one-vs-rest predicts class 2, even though classifier 1 also
+gives a positive score, one of the ambiguous regions listed above. For $K = 10$, one-vs-rest trains $10$ classifiers and
+one-vs-one $45$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+One-vs-one replaces the $\arg\max$ by a vote among pairwise classifiers. The exercise runs a vote and compares the cost
+of both schemes for many classes.
+
+::: {#exr-sup-one-vs-one-vote}
+#### A vote among three classes
+
+With $K = 3$, the pairwise classifiers predict $1$ for the pair $(1, 2)$, $3$ for $(1, 3)$ and $3$ for $(2, 3)$. Which
+class does one-vs-one predict? How many classifiers do both schemes need for $K = 100$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+Class 1 gets one vote, class 2 none and class 3 two, so one-vs-one predicts class 3. For $K = 100$, one-vs-rest needs
+$100$ classifiers and one-vs-one $\binom{100}{2} = 4{,}950$.
+:::
+::::
+
+### Direct Multiclass Methods
+
+Instead of combining binary classifiers, one can model all $K$ class probabilities at once. Softmax regression does
+this with one weight vector per class and a normalization over classes.
+
+**Multinomial Logistic Regression (Softmax Regression):**
+
+:::: {.statement-box}
+::: {#def-sup-softmax-regression}
+#### Softmax regression
+
+Directly model class probabilities using softmax function:
+
+$$\mathbb P(y=k \mid \mathbf{x}) = \frac{\exp(\mathbf{w}_k^\top\mathbf{x})}{\sum_{j=1}^K \exp(\mathbf{w}_j^\top\mathbf{x})} =
+\frac{\exp(\mathbf{w}_k^\top\mathbf{x})}{Z(\mathbf{x})}$$
+
+where $Z(\mathbf{x}) = \sum_{j=1}^K \exp(\mathbf{w}_j^\top\mathbf{x})$ is the partition function.
+
+:::
+
+::::
+
+**Properties:** - Probabilities sum to 1: $\sum_{k=1}^K \mathbb P(y=k \mid \mathbf{x}) = 1$
+- Invariant to adding constant to all
+$\mathbf{w}_k$: typically set $\mathbf{w}_K = \mathbf{0}$
+- Generalizes logistic regression (which is softmax with $K=2$)
+
+**Training:** Minimize negative log-likelihood (cross-entropy loss):
+
+$$L(\mathbf{W}) = -\sum_{i=1}^n \sum_{k=1}^K \mathbb 1[y_i=k] \log \mathbb P(y=k \mid \mathbf{x}_i) = -\sum_{i=1}^n \log
+\mathbb P(y=y_i \mid \mathbf{x}_i)$$
+
+where $\mathbf{W} = [\mathbf{w}_1, \ldots, \mathbf{w}_K]$.
+
+**Gradient:** For sample $i$ with true class $y_i$:
+
+$$\frac{\partial L}{\partial \mathbf{w}_k} = \sum_{i=1}^n (\mathbb P(y=k \mid \mathbf{x}_i) - \mathbb 1[y_i=k]) \mathbf{x}_i$$
+
+Intuition: Increase weight for true class, decrease for predicted classes.
+
+**Connection to Neural Networks:** Softmax is the standard output layer for multiclass classification in neural networks (see
+@sec-neural-networks).
+
+**Multiclass SVMs:** Extend SVMs to multiclass (see @sec-margin-methods): - Crammer-Singer formulation: Single optimization
+problem - Weston-Watkins formulation: Alternative multiclass hinge loss - OvR and OvO with binary SVMs
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Three logits show how the softmax turns arbitrary real scores into probabilities. The example evaluates them and notes
+the invariance under a common shift.
+
+::: {#exm-sup-softmax-three-logits}
+#### Three logits
+
+For $\mathbf{w}_k^\top\mathbf{x} = (2, 1, 0)$, the exponentials are $(7.389, 2.718, 1)$ with sum $11.107$, so the
+probabilities are $(0.665, 0.245, 0.090)$. Adding the same constant to all three logits leaves them unchanged.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+For two classes softmax regression should be logistic regression, as the properties above state. The exercise proves
+it and derives the gradient.
+
+::: {#exr-sup-softmax-two-classes}
+#### Two classes and the gradient
+
+Show that for $K = 2$, $\mathbb P(y = 1 \mid \mathbf{x}) = \sigma((\mathbf{w}_1 - \mathbf{w}_2)^\top\mathbf{x})$. Then derive the
+gradient of $-\log \mathbb P(y = y_i \mid \mathbf{x}_i)$ with respect to $\mathbf{w}_k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+Dividing numerator and denominator by $\exp(\mathbf{w}_1^\top\mathbf{x})$ gives $1/(1 + \exp(-(\mathbf{w}_1 -
+\mathbf{w}_2)^\top\mathbf{x}))$, which is @def-sup-logistic-regression with weight $\mathbf{w}_1 - \mathbf{w}_2$. For the
+gradient, $-\log \mathbb P(y = y_i \mid \mathbf{x}_i) = -\mathbf{w}_{y_i}^\top\mathbf{x}_i + \log Z(\mathbf{x}_i)$, and
+$\nabla_{\mathbf{w}_k}\log Z(\mathbf{x}_i) = \mathbb P(y = k \mid \mathbf{x}_i)\mathbf{x}_i$, so the gradient is $(\mathbb P(y =
+k \mid \mathbf{x}_i) - \mathbb 1[y_i = k])\mathbf{x}_i$, one term of the formula in the text.
+:::
+::::
+
+### Multilabel Classification
+
+In multilabel classification, each instance can belong to multiple classes simultaneously. Predict a subset of labels $\mathcal{Y}
+\subseteq \{1, \ldots, K\}$ rather than a single label.
+
+**Examples:** - **Text categorization:** Document can have multiple topics (politics, economics, sports) - **Image tagging:**
+Image can contain multiple objects (person, car, tree) - **Gene function prediction:** Gene can have multiple biological functions
+- **Music categorization:** Song can have multiple genres (rock, blues, acoustic)
+
+**Evaluation Metrics:** Standard accuracy inadequate. Use: - **Hamming loss:** Fraction of incorrect labels - **Subset accuracy:**
+Fraction of exactly correct label sets - **F1 score:** Harmonic mean of precision and recall (micro/macro/sample averaged) -
+**Jaccard index:** $|\mathcal{Y} \cap \hat{\mathcal{Y}}| / |\mathcal{Y} \cup \hat{\mathcal{Y}}|$
+
+### Problem Transformation Methods
+
+The simplest transformation ignores the dependencies between labels and treats each label as its own binary problem.
+It is the baseline against which the other methods are measured.
+
+**Binary Relevance (BR):**
+
+:::: {.statement-box}
+::: {#def-sup-binary-relevance}
+#### Binary relevance
+
+Train $K$ independent binary classifiers, one per label:
+
+$$h_k(\mathbf{x}) \in \{0,1\} \text{ predicts presence of label } k$$
+
+**Prediction:** $\hat{\mathcal{Y}} = \{k : h_k(\mathbf{x}) = 1\}$
+
+:::
+
+::::
+
+**Advantages:** - Simple and efficient - Parallelizable - Scales to large $K$
+- Can use any binary classifier
+
+**Disadvantages:** - Ignores label correlations - Each classifier trained independently - May predict inconsistent label
+combinations
+
+**Classifier Chains (CC):**
+
+Train classifiers sequentially, using previous predictions as additional features:
+
+$$h_1(\mathbf{x})$$ $$h_2(\mathbf{x}, h_1(\mathbf{x}))$$ $$h_3(\mathbf{x}, h_1(\mathbf{x}), h_2(\mathbf{x}))$$ $$\vdots$$
+$$h_K(\mathbf{x}, h_1(\mathbf{x}), \ldots, h_{K-1}(\mathbf{x}))$$
+
+**Advantages:** - Captures label dependencies - Still efficient (linear in $K$) - Often more accurate than BR
+
+**Disadvantages:** - Order of chain matters (can try multiple orders and ensemble) - Error propagation: Mistakes in early
+classifiers affect later ones - Not parallelizable
+
+**Label Powerset (LP):**
+
+Treat each unique label combination as a single class. Transform to multiclass problem with $2^K$ possible classes (or fewer if
+not all combinations observed).
+
+**Advantages:** - Captures all label correlations - Can use any multiclass classifier
+
+**Disadvantages:** - Exponential number of classes (intractable for large $K$) - Data sparsity: Many label combinations have few
+examples - Cannot predict unseen label combinations
+
+**Pruned Problem Transformation (PPT):** Use only frequent label combinations, treat rare ones as separate classes.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The evaluation metrics of multilabel classification can disagree sharply on the same prediction. The example computes
+three of them for one instance.
+
+::: {#exm-sup-multilabel-metrics}
+#### Three metrics for one prediction
+
+With $K = 4$ labels, true set $\mathcal{Y} = \{1, 3\}$ and prediction $\hat{\mathcal{Y}} = \{1, 2\}$, labels 2 and 3
+are wrong, so the Hamming loss is $2/4 = 0.5$. The subset accuracy is $0$, and the Jaccard index is $|\{1\}|/|\{1, 2,
+3\}| = 1/3$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+Binary relevance and label powerset sit at the two extremes of how many models are trained and how many classes each
+sees. The exercise compares them for ten labels.
+
+::: {#exr-sup-binary-relevance-label-powerset}
+#### Ten labels
+
+For $K = 10$ labels, how many binary classifiers does binary relevance train, and how many classes can label powerset
+face? Which of the two can predict a label combination never seen in training?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+Binary relevance trains $10$ classifiers. Label powerset faces up to $2^{10} = 1{,}024$ classes. Only binary relevance
+can output an unseen combination, since its labels are decided separately; label powerset predicts one of the observed
+combinations.
+:::
+::::
+
+### Algorithm Adaptation Methods
+
+**ML-kNN (Multi-Label k-Nearest Neighbors):**
+
+Extend k-NN to multilabel:
+
+1. Find $k$ nearest neighbors of $\mathbf{x}$
+2. For each label, count how many neighbors have that label 3. Use Bayesian
+reasoning to compute label probabilities 4. Threshold to obtain label set
+
+**ML-DT (Multi-Label Decision Trees):**
+
+Modify decision tree splitting criteria to handle multiple labels: - Use label-based entropy or Gini index - Leaf nodes predict
+label distributions
+
+**Neural Networks for Multilabel:**
+
+Use sigmoid activation on output layer (not softmax):
+
+$$\mathbb P(y_k=1 \mid \mathbf{x}) = \sigma(\mathbf{w}_k^\top\mathbf{h})$$
+
+Train with binary cross-entropy per label:
+
+$$L = -\sum_{i=1}^n \sum_{k=1}^K [y_{ik} \log \hat{y}_{ik} + (1-y_{ik})\log(1-\hat{y}_{ik})]$$
+
+Threshold probabilities (typically 0.5) to obtain label set.
+
+### Sequence Labeling
+
+Sequence labeling assigns a label to each element in a sequence: predict label sequence $\mathbf{y} = (y_1, \ldots, y_T)$ for
+input sequence $\mathbf{x} = (\mathbf{x}_1, \ldots, \mathbf{x}_T)$ where $y_t \in \{1, \ldots, K\}$.
+
+**Applications:** - **Part-of-speech tagging:** Label each word with its grammatical role - **Named entity recognition:** Identify
+person names, locations, organizations - **Chunking:** Identify phrases in sentences - **Speech recognition:** Label audio frames
+with phonemes - **Protein secondary structure prediction:** Label amino acids with structure types
+
+**Challenge:** Labels are not independent—adjacent labels have dependencies (e.g., adjective typically precedes noun).
+
+### Hidden Markov Models (HMMs)
+
+HMMs are generative models for sequences with hidden states.
+
+The model is a joint distribution built from three ingredients, an initial distribution, transitions between hidden
+labels and emissions of observations. The definition lists them.
+
+:::: {.statement-box}
+::: {#def-sup-hidden-markov-model}
+#### Hidden Markov model
+
+**Model:** Joint distribution over observations and labels:
+
+$$p(\mathbf{y}, \mathbf{x}) = p(y_1)p(\mathbf{x}_1 \mid y_1)\prod_{t=2}^T p(y_t \mid y_{t-1})p(\mathbf{x}_t \mid y_t)$$
+
+where: - $p(y_1)$: Initial state distribution - $p(y_t \mid y_{t-1})$: Transition probabilities (Markov assumption) -
+$p(\mathbf{x}_t \mid y_t)$: Emission probabilities
+
+**Parameters:** - $\boldsymbol{\pi} = [\mathbb P(y_1=k)]_{k=1}^K$: Initial probabilities - $\mathbf{A} = [\mathbb P(y_t=j \mid y_{t-1}=i)]_{i,j=1}^K$:
+Transition matrix - $\mathbf{B}$: Emission parameters (depends on observation type)
+
+:::
+
+::::
+
+**Training:** Maximum likelihood via EM algorithm (Baum-Welch).
+
+**Inference (Viterbi Algorithm):** Find most likely label sequence:
+
+$$\mathbf{y}^* = \arg\max_{\mathbf{y}} p(\mathbf{y} \mid \mathbf{x}) = \arg\max_{\mathbf{y}} p(\mathbf{y}, \mathbf{x})$$
+
+Dynamic programming:
+
+1. **Forward pass:** $\delta_t(k) = \max_{y_1,\ldots,y_{t-1}} p(y_1, \ldots, y_{t-1}, y_t=k, \mathbf{x}_1, \ldots, \mathbf{x}_t)$
+
+   Recursion: $\delta_t(k) = p(\mathbf{x}_t \mid y_t=k) \max_j [\delta_{t-1}(j) \mathbb P(y_t=k \mid y_{t-1}=j)]$
+
+2. **Backward pass:** Backtrack to recover optimal sequence
+
+**Complexity:** $O(TK^2)$ where $T$ is sequence length, $K$ is number of states.
+
+**Limitations:** - Generative model: Models $p(\mathbf{x} \mid y)$ which may be complex - Strong independence assumptions - Difficult
+to incorporate rich features
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A two-state HMM with two observations is small enough to run the Viterbi recursion by hand. The example computes both
+steps and the backtrack.
+
+::: {#exm-sup-viterbi-two-steps}
+#### Viterbi by hand
+
+Let $\boldsymbol{\pi} = (0.6, 0.4)$, $\mathbf{A} = \begin{pmatrix} 0.7 & 0.3 \\ 0.4 & 0.6 \end{pmatrix}$ and emission
+probabilities $p(\mathbf{x}_1 \mid 1) = 0.5$, $p(\mathbf{x}_1 \mid 2) = 0.1$, $p(\mathbf{x}_2 \mid 1) = 0.1$, $p(\mathbf{x}_2 \mid 2) =
+0.6$. Then $\delta_1 = (0.3, 0.04)$, $\delta_2(1) = 0.1\max(0.21, 0.016) = 0.021$ and $\delta_2(2) = 0.6\max(0.09,
+0.024) = 0.054$. The best final state is 2, reached from state 1, so $\mathbf{y}^* = (1, 2)$ with joint probability
+$0.054$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The Viterbi algorithm avoids enumerating all label sequences. The exercise computes one term of that enumeration and
+compares the costs.
+
+::: {#exr-sup-hmm-joint-probability}
+#### One path and all paths
+
+In @exm-sup-viterbi-two-steps, compute $p(\mathbf{y} = (1, 1), \mathbf{x})$. How many label sequences would brute force
+compare for $T = 20$, $K = 10$, and how many operations does Viterbi need?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$p(\mathbf{y} = (1, 1), \mathbf{x}) = 0.6 \cdot 0.5 \cdot 0.7 \cdot 0.1 = 0.021$, smaller than the optimum $0.054$. Brute force compares $K^T = 10^{20}$
+sequences, while Viterbi needs on the order of $TK^2 = 2{,}000$ operations.
+:::
+::::
+
+### Conditional Random Fields (CRFs)
+
+CRFs are discriminative models that directly model $p(\mathbf{y} \mid \mathbf{x})$.
+
+The linear-chain CRF scores a whole label sequence by weighted feature functions of adjacent labels and the input, and
+normalizes over all sequences. The definition gives that normalization explicitly.
+
+:::: {.statement-box}
+::: {#def-sup-linear-chain-crf}
+#### Linear-chain CRF
+
+**Linear-Chain CRF:** For sequence labeling:
+
+$$p(\mathbf{y} \mid \mathbf{x}) = \frac{1}{Z(\mathbf{x})}\exp\left(\sum_{t=1}^T \sum_k \lambda_k f_k(y_t, y_{t-1}, \mathbf{x},
+t)\right)$$
+
+where: - $f_k$ are feature functions - $\lambda_k$ are learned weights - $Z(\mathbf{x}) = \sum_{\mathbf{y}} \exp(\sum_t \sum_k
+\lambda_k f_k(y_t, y_{t-1}, \mathbf{x}, t))$ is partition function
+
+:::
+
+::::
+
+**Feature Functions:** Can be arbitrary functions of labels and observations: - **Transition features:** $f(y_t, y_{t-1},
+\mathbf{x}, t) = \mathbb 1[y_{t-1}=i, y_t=j]$
+- **Emission features:** $f(y_t, y_{t-1}, \mathbf{x}, t) = \mathbb 1[y_t=k]
+\cdot x_{t,d}$
+- **Complex features:** Can incorporate word identity, capitalization, prefixes, suffixes, etc.
+
+**Advantages over HMMs:** - Discriminative: Directly models $p(\mathbf{y} \mid \mathbf{x})$
+- Flexible features: Can use overlapping,
+non-independent features - Often more accurate
+
+**Training:** Maximize conditional log-likelihood:
+
+$$\log p(S \mid \boldsymbol{\lambda}) = \sum_{i=1}^n \log p(\mathbf{y}^{(i)} \mid \mathbf{x}^{(i)}) = \sum_{i=1}^n \left[\sum_t \sum_k \lambda_k
+f_k(\mathbf{y}^{(i)}, \mathbf{x}^{(i)}) - \log Z(\mathbf{x}^{(i)})\right]$$
+
+Gradient:
+
+$$\frac{\partial \log p(S \mid \boldsymbol{\lambda})}{\partial \lambda_k} = \sum_{i=1}^n \left[\sum_t f_k(\mathbf{y}^{(i)}, \mathbf{x}^{(i)}) -
+\mathbb{E}_{p(\mathbf{y} \mid \mathbf{x}^{(i)})}[\sum_t f_k(\mathbf{y}, \mathbf{x}^{(i)})]\right]$$
+
+Expectation computed via forward-backward algorithm. Optimize with L-BFGS or SGD.
+
+**Inference:** Viterbi algorithm (same as HMMs, $O(TK^2)$).
+
+**Modern Approaches:** Neural CRFs combine RNNs/Transformers with CRF output layer: - RNN/Transformer computes features for each
+position - CRF layer models label dependencies - End-to-end training with backpropagation
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+With two positions and two labels the partition function has four terms. The example computes it and two sequence
+probabilities.
+
+::: {#exm-sup-crf-four-sequences}
+#### A CRF with four sequences
+
+Let the score of $(y_1, y_2)$ be $\mathbb 1[y_1 = y_2] + e_1(y_1) + e_2(y_2)$ with $e_1 = (1, 0)$ and $e_2 = (0,
+1)$. The scores of $(1,1), (1,2), (2,1), (2,2)$ are $2, 2, 0, 2$, so $Z(\mathbf{x}) = 3e^2 + 1 \approx 23.17$,
+$p(1, 1 \mid \mathbf{x}) = e^2/Z \approx 0.319$ and $p(2, 1 \mid \mathbf{x}) = 1/Z \approx 0.043$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The CRF is the discriminative counterpart of the HMM. The exercise shows that every HMM defines a linear-chain CRF, with
+log-probabilities as weights.
+
+::: {#exr-sup-hmm-as-crf}
+#### An HMM is a CRF
+
+Show that the conditional distribution $p(\mathbf{y} \mid \mathbf{x})$ of an HMM has the form of @def-sup-linear-chain-crf.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\log p(\mathbf{y}, \mathbf{x}) = \log p(y_1) + \sum_{t \geq 2}\log p(y_t \mid y_{t-1}) + \sum_t \log p(\mathbf{x}_t \mid y_t)$ is
+a sum of indicator features $\mathbb 1[y_{t-1} = i, y_t = j]$, $\mathbb 1[y_t = k, \mathbf{x}_t = v]$ (and
+$\mathbb 1[t = 1, y_1 = k]$) with weights the corresponding log-probabilities. Dividing $\exp$ of this sum by its
+sum over $\mathbf{y}$, which is $p(\mathbf{x})$, gives $p(\mathbf{y} \mid \mathbf{x})$ in the CRF form with $Z(\mathbf{x}) =
+p(\mathbf{x})$.
+:::
+::::
+
+### Ranking
+
+Ranking problems involve ordering items by relevance rather than assigning absolute labels. Given query $q$ and items
+$\{\mathbf{x}_1, \ldots, \mathbf{x}_m\}$, produce ranking $\pi$ such that more relevant items appear first.
+
+**Applications:** - **Information retrieval:** Rank documents by relevance to query - **Recommendation systems:** Rank products by
+user preference - **Web search:** Rank web pages - **Computational biology:** Rank genes by relevance to disease
+
+**Evaluation Metrics:** - **Mean Average Precision (MAP):** Average precision across queries - **Normalized Discounted Cumulative
+Gain (NDCG):** Weighted by position - **Mean Reciprocal Rank (MRR):** Reciprocal of rank of first relevant item
+
+### Learning to Rank Approaches
+
+**Pointwise Approach:**
+
+Treat as regression or classification for each item independently:
+
+$$\min_{f} \sum_{i=1}^n \ell(f(\mathbf{x}_i), y_i)$$
+
+where $y_i$ is relevance score (e.g., 0-4 scale).
+
+**Advantages:** - Simple: Use any regression/classification algorithm - Efficient
+
+**Disadvantages:** - Ignores relative ordering - Doesn't optimize ranking metrics - Treats all positions equally
+
+**Pairwise Approach:**
+
+Learn preference function from pairwise comparisons. For pairs where item $i$ should rank higher than $j$:
+
+$$\min_{f} \sum_{(i,j) \in \mathcal{P}} \ell(f(\mathbf{x}_i) - f(\mathbf{x}_j))$$
+
+where $\mathcal{P} = \{(i,j): y_i > y_j\}$ contains preference pairs [@burges2010ranknet, Secs. 2, 2.1].
+
+:::: {.statement-box}
+::: {#def-sup-ranknet}
+#### RankNet loss
+
+**RankNet:** Use cross-entropy loss with sigmoid:
+
+$$L = -\sum_{(i,j) \in \mathcal{P}} \log \sigma(s_i - s_j)$$
+
+where $s_i = f(\mathbf{x}_i)$ is the score and $\sigma(z) = 1/(1+e^{-z})$.
+
+**Interpretation:** $\sigma(s_i - s_j)$ is probability that item $i$ ranks higher than $j$.
+
+:::
+
+::::
+
+**Gradient:** $$\frac{\partial L}{\partial s_i} = \sum_{j:(i,j) \in \mathcal{P}} (\sigma(s_i - s_j) - 1) + \sum_{j:(j,i) \in
+\mathcal{P}} \sigma(s_i - s_j)$$ [@burges2010ranknet, Sec. 2.1, eqs. 3, 4]
+
+**RankSVM:** Use hinge loss:
+
+$$\min_{\mathbf{w}} \frac{1}{2}\|\mathbf{w}\|^2 + C\sum_{(i,j) \in \mathcal{P}} \max(0, 1 - (\mathbf{w}^\top\mathbf{x}_i -
+\mathbf{w}^\top\mathbf{x}_j))$$
+
+Similar to SVM (see @sec-margin-methods) but for pairs.
+
+**Advantages:** - Directly optimizes pairwise ordering - More aligned with ranking than pointwise
+
+**Disadvantages:** - Quadratic number of pairs - Still doesn't directly optimize ranking metrics - Treats all pairs equally (top
+vs bottom pairs weighted same)
+
+**Listwise Approach:**
+
+Directly optimize ranking metrics on entire list:
+
+$$\min_{f} \sum_{q=1}^Q \ell(\operatorname{rank}(f(\mathbf{x}_{q,1}), \ldots, f(\mathbf{x}_{q,m_q})), \mathbf{y}_q)$$
+
+where $\operatorname{rank}$ produces ordering and $\ell$ measures ranking quality (e.g., NDCG).
+
+**LambdaRank:** Modify RankNet gradients to directly optimize NDCG:
+
+$$\frac{\partial L}{\partial s_i} = \sum_{j} \lambda_{ij} |\Delta \text{NDCG}_{ij}|$$
+
+where $\lambda_{ij}$ is RankNet gradient and $|\Delta \text{NDCG}_{ij}|$ is change in NDCG from swapping items $i$ and $j$
+[@burges2010ranknet, Sec. 4.1, eq. 6].
+
+**LambdaMART:** Combine LambdaRank with gradient boosted trees (see @sec-tree-methods). State-of-the-art for many ranking tasks
+[@burges2010ranknet, Secs. 1, 7].
+
+**Advantages:** - Directly optimizes target metric - Considers entire list - Weights top positions more
+
+**Disadvantages:** - More complex - Ranking metrics often non-differentiable (need approximations) - Computationally expensive
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Three items with given scores and relevances show how the loss adds up over preference pairs. The example evaluates the
+three terms.
+
+::: {#exm-sup-ranknet-three-items}
+#### Three items
+
+Let the scores be $s = (2, 1, 0.5)$ and the relevances $y = (1, 2, 0)$, so $\mathcal{P} = \{(2, 1), (2, 3), (1, 3)\}$.
+The loss is $-\log\sigma(-1) - \log\sigma(0.5) - \log\sigma(1.5) \approx 1.313 + 0.474 + 0.201 = 1.989$; the misordered
+pair $(2, 1)$ contributes most.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The gradient formula above follows from the derivative of $\log\sigma$. The exercise derives it pair by pair and
+explains the sign of each sum.
+
+::: {#exr-sup-ranknet-gradient}
+#### The RankNet gradient
+
+Using $\frac{d}{dz}\log\sigma(z) = 1 - \sigma(z) = \sigma(-z)$, derive $\partial L/\partial s_i$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+A pair $(i, j) \in \mathcal{P}$ contributes $-\log\sigma(s_i - s_j)$, with derivative $-\sigma(s_j - s_i) = \sigma(s_i -
+s_j) - 1$ with respect to $s_i$. A pair $(j, i) \in \mathcal{P}$ contributes $-\log\sigma(s_j - s_i)$, with derivative
+$+\sigma(s_i - s_j)$. Summing gives the formula. The first sum is negative and pushes $s_i$ up, the second positive and
+pushes it down.
+:::
+::::
+
+### Structured Prediction
+
+Structured prediction is the general problem of predicting outputs with complex internal structure: $\mathbf{y} \in \mathcal{Y}$
+where $\mathcal{Y}$ has combinatorial structure (sequences, trees, graphs, etc.).
+
+**Key Challenge:** Output space $\mathcal{Y}$ is exponentially large. Cannot enumerate all possibilities.
+
+**Examples:** - **Sequences:** $\mathcal{Y} = \{1,\ldots,K\}^T$ (size $K^T$) - **Trees:** Parse trees, dependency trees -
+**Matchings:** Bipartite matching, assignment problems - **Segmentations:** Partition image into regions
+
+### Structured Prediction Framework
+
+All structured predictors in this section share one scoring rule: a linear function of a joint feature map of input and
+output, maximized over the output space. The framework is stated as a definition.
+
+:::: {.statement-box}
+::: {#def-sup-structured-scoring}
+#### Structured prediction by joint scoring
+
+**Scoring Function:** Define score for input-output pair:
+
+$$s(\mathbf{x}, \mathbf{y}; \mathbf{w}) = \mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}, \mathbf{y})$$
+
+where $\boldsymbol{\phi}(\mathbf{x}, \mathbf{y})$ is joint feature map.
+
+**Prediction:** Find highest-scoring output:
+
+$$\hat{\mathbf{y}} = \arg\max_{\mathbf{y} \in \mathcal{Y}} \mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}, \mathbf{y})$$
+
+This is the **inference problem**—must be solvable efficiently for the specific structure.
+
+:::
+
+::::
+
+**Training:** Learn weights $\mathbf{w}$ such that correct output scores highest.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Tagging a two-word sentence turns structured prediction into a choice among four label sequences. The example scores
+them with a handful of features.
+
+::: {#exm-sup-structured-tagging}
+#### Tagging "the dog"
+
+For $\mathbf{x} = (\text{the}, \text{dog})$ and tags $\{D, N\}$, let $\boldsymbol{\phi}$ count the features (the, D), (dog, N) and
+the transition D $\to$ N, with weights $2, 2, 1$ and all other weights $0$. The scores are $DN: 5$, $DD: 2$, $NN: 2$,
+$ND: 0$, so $\hat{\mathbf{y}} = DN$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The output space grows exponentially with the length of the input, which is why the inference problem must exploit
+structure. The exercise puts numbers on that growth.
+
+::: {#exr-sup-structured-output-space}
+#### Size of the output space
+
+For part-of-speech tagging with $K = 45$ tags and a sentence of $T = 20$ words, compute $|\mathcal{Y}|$ and the cost of
+Viterbi inference.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$|\mathcal{Y}| = 45^{20} \approx 1.16 \times 10^{33}$, far beyond enumeration, while Viterbi needs about $TK^2 =
+20 \cdot 2{,}025 = 40{,}500$ operations, because the score decomposes over adjacent tags.
+:::
+::::
+
+### Structured SVM
+
+Extend max-margin principle (see @sec-margin-methods) to structured outputs:
+
+The training problem asks the correct output to beat every other output by a margin that grows with the task loss. It
+is the structured analogue of @def-sup-soft-margin-svm.
+
+:::: {.statement-box}
+::: {#def-sup-structured-svm}
+#### Structured SVM
+
+$$\min_{\mathbf{w}, \boldsymbol{\xi}} \frac{1}{2}\|\mathbf{w}\|^2 + C\sum_{i=1}^n \xi_i$$ $$\text{s.t.} \quad
+\mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}_i, \mathbf{y}_i) \geq \mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}_i, \mathbf{y}) + \Delta(\mathbf{y}_i, \mathbf{y}) -
+\xi_i, \quad \forall \mathbf{y} \in \mathcal{Y}, \forall i$$
+
+where $\Delta(\mathbf{y}, \mathbf{y}')$ is task-specific loss (e.g., Hamming distance for sequences).
+
+:::
+
+::::
+
+**Interpretation:** Correct output should score higher than any incorrect output by margin proportional to loss.
+
+**Equivalent Unconstrained Form:**
+
+$$\min_{\mathbf{w}} \frac{1}{2}\|\mathbf{w}\|^2 + C\sum_{i=1}^n \max_{\mathbf{y} \in \mathcal{Y}} [\Delta(\mathbf{y}_i,
+\mathbf{y}) + \mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}_i, \mathbf{y}) - \mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}_i, \mathbf{y}_i)]$$
+
+This is structured hinge loss.
+
+**Training:** Subgradient descent. At each iteration:
+
+1. **Loss-augmented inference:** Find most violated constraint: $$\hat{\mathbf{y}}_i = \arg\max_{\mathbf{y} \in \mathcal{Y}}
+   [\Delta(\mathbf{y}_i, \mathbf{y}) + \mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}_i, \mathbf{y})]$$
+
+2. **Update weights:** $$\mathbf{w} \leftarrow \mathbf{w} - \eta[\mathbf{w} - C(\boldsymbol{\phi}(\mathbf{x}_i, \mathbf{y}_i) -
+   \boldsymbol{\phi}(\mathbf{x}_i, \hat{\mathbf{y}}_i))]$$
+
+**Key Requirement:** Both standard inference and loss-augmented inference must be tractable.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Loss-augmented inference on the tagging example shows whether the margin constraints are met. The example uses the
+Hamming loss as the task loss $\Delta$.
+
+::: {#exm-sup-structured-svm-tagging}
+#### Loss-augmented tagging
+
+In @exm-sup-structured-tagging with true output $DN$ and Hamming loss, the augmented scores are $DN: 5 + 0$, $DD: 2 +
+1$, $NN: 2 + 1$, $ND: 0 + 2$. The maximum is attained at $DN$, so no constraint is violated and the structured hinge loss
+is $5 - 5 = 0$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The structured hinge loss is useful because it bounds the task loss of the prediction from above. The exercise proves
+the bound.
+
+::: {#exr-sup-structured-hinge-bound}
+#### The hinge bounds the task loss
+
+Let $\hat{\mathbf{y}} = \arg\max_{\mathbf{y}}\mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}_i, \mathbf{y})$. Show that the structured
+hinge loss of example $i$ is at least $\Delta(\mathbf{y}_i, \hat{\mathbf{y}})$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+The maximum over $\mathbf{y}$ is at least its value at $\mathbf{y} = \hat{\mathbf{y}}$, namely $\Delta(\mathbf{y}_i,
+\hat{\mathbf{y}}) + \mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}_i, \hat{\mathbf{y}}) - \mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}_i, \mathbf{y}_i)$. The
+score difference is non-negative because $\hat{\mathbf{y}}$ maximizes the score, so the hinge is at least
+$\Delta(\mathbf{y}_i, \hat{\mathbf{y}})$.
+:::
+::::
+
+### Inference Algorithms
+
+Depend on output structure:
+
+**Sequences:** Viterbi algorithm (dynamic programming), $O(TK^2)$
+
+**Trees:** CKY algorithm for parsing, $O(n^3G)$ where $G$ is grammar size
+
+**Graphs:** - **Max-flow/min-cut:** For binary segmentation - **Belief propagation:** For graphical models - **Integer linear
+programming:** General but potentially slow
+
+**Approximate Inference:** When exact inference intractable: - Beam search - Greedy search - Sampling methods
+
+### Structured Perceptron
+
+Simpler alternative to structured SVM:
+
+**Algorithm:** ``` Initialize w = 0 For each epoch: For each training example (x_i, y_i): ŷ = argmax_{y ∈ Y} w^T φ(x_i, y) If ŷ ≠
+y_i: w ← w + φ(x_i, y_i) - φ(x_i, ŷ) ```
+
+**Advantages:** - Simple - Online learning - Convergence guarantees if data separable
+
+**Disadvantages:** - No margin - Can overfit - Sensitive to order
+
+### Conditional Random Fields (General)
+
+Probabilistic structured prediction:
+
+$$p(\mathbf{y} \mid \mathbf{x}) = \frac{1}{Z(\mathbf{x})}\exp(\mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}, \mathbf{y}))$$
+
+where $Z(\mathbf{x}) = \sum_{\mathbf{y} \in \mathcal{Y}} \exp(\mathbf{w}^\top\boldsymbol{\phi}(\mathbf{x}, \mathbf{y}))$.
+
+**Training:** Maximum likelihood (requires computing partition function).
+
+**Inference:** $\arg\max_{\mathbf{y}} p(\mathbf{y} \mid \mathbf{x})$ (same as structured SVM inference).
+
+**Advantages:** - Probabilistic predictions - Principled uncertainty quantification
+
+**Disadvantages:** - Computing partition function expensive - Training slower than structured SVM
+
+### Applications
+
+**Natural Language Processing:** - **Parsing:** Predict syntactic tree structure - **Named entity recognition:** Sequence labeling
+- **Machine translation:** Sequence-to-sequence - **Semantic role labeling:** Identify predicate-argument structure
+
+**Computer Vision:** - **Image segmentation:** Label each pixel - **Object detection:** Predict bounding boxes and labels - **Pose
+estimation:** Predict joint locations - **Scene understanding:** Parse image into objects and relationships
+
+**Computational Biology:** - **Protein structure prediction:** Predict 3D structure from sequence - **Gene finding:** Identify
+genes in DNA sequences - **Protein-protein interaction:** Predict interaction networks
+
+**Practical Considerations:**
+
+1. **Feature engineering:** Design $\boldsymbol{\phi}(\mathbf{x}, \mathbf{y})$ to capture relevant structure 2. **Inference algorithm:** Must
+be efficient for the specific structure 3. **Approximate inference:** Often necessary for complex structures 4. **Neural
+structured prediction:** Combine neural networks with structured output layers (e.g., CRF on top of RNN)
+
+Structured prediction unifies many supervised learning problems under a common framework, emphasizing the importance of exploiting
+output structure for improved predictions [@shalev2014ml, Sec. 17.3; @theodoridis2025ml, Sec. 15.4.3].
+
+## Exercises {#sec-supervised-learning-exercises}
+
+For the methods combined in these exercises, see @james2023statistical [Chs. 3, 8, 9].
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The integrative exercises below combine several sections of the chapter. The first one fits a single small data set
+with a linear model, a support vector machine and a decision stump, and compares what each method sees.
+
+::: {#exr-sup-supervised-learning-int-1}
+#### One data set, three classifiers
+
+Take the points $x = (-2, -1, 1, 2)$ with labels $y = (-1, -1, +1, +1)$.
+
+(a) Fit $y$ on $x$ by least squares with an intercept (@def-ols-solution) and check that the sign of the fit
+classifies all points correctly.
+
+(b) Find the hard-margin SVM (@def-sup-hard-margin-svm) and its margin.
+
+(c) Find the decision stump that minimizes the Gini index (@def-sup-node-impurity) and its impurity reduction.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+(a) $\bar{x} = \bar{y} = 0$, $\sum_i x_i^2 = 10$ and $\sum_i x_iy_i = 6$, so $\hat{w}_0 = 0$ and $\hat{w}_1 = 0.6$. The
+sign of $0.6x$ is the label at all four points.
+
+(b) The closest points of the two classes are $\pm 1$, so the boundary is $x = 0$. The canonical constraints $y_iwx_i
+\geq 1$ are tight at $x = \pm 1$ for $w = 1$, $w_0 = 0$, and the margin is $2/|w| = 2$. The points $\pm 2$ are not support
+vectors.
+
+(c) The root has two classes in equal numbers, $\mathrm{Gini} = 0.5$. Splitting at $x < 0$ gives two pure children with $\mathrm{Gini} = 0$,
+so $\Delta I = 0.5$, the largest possible reduction. All three methods agree on the boundary $x = 0$, from three
+different criteria.
+:::
+
+The second exercise follows one function, the logistic sigmoid, through three sections. It appears as a posterior of a
+generative model, as a two-class softmax, and as an attention weight.
+
+::: {#exr-sup-supervised-learning-int-2}
+#### Three faces of the sigmoid
+
+Consider the one-dimensional classes $\mathcal{N}(1, 1)$ (class 1) and $\mathcal{N}(-1, 1)$ (class 2) with equal
+priors.
+
+(a) Use @prp-sup-lda-logistic-posterior to write $\mathbb P(y = 1 \mid x)$ as a logistic function.
+
+(b) Show that softmax regression (@def-sup-softmax-regression) with logits $(2x, 0)$ gives the same probability.
+
+(c) A single query $q = x$ attends (@def-sup-scaled-dot-product-attention, with $d_k = 1$) to the keys $k_1 = 1$ and
+$k_2 = -1$. Show that the attention weight on $k_1$ is $\sigma(2x)$ and evaluate it at $x = 0.5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+(a) $w = (\mu_1 - \mu_2)/\sigma^2 = 2$ and $w_0 = -\frac{1}{2} + \frac{1}{2} + 0 = 0$, so $\mathbb P(y = 1 \mid x) = \sigma(2x)$.
+
+(b) $e^{2x}/(e^{2x} + e^0) = 1/(1 + e^{-2x}) = \sigma(2x)$, by @exr-sup-softmax-two-classes.
+
+(c) The scores are $qk_1 = x$ and $qk_2 = -x$, so the weight on $k_1$ is $e^x/(e^x + e^{-x}) = \sigma(2x)$. At $x = 0.5$
+it is $\sigma(1) \approx 0.731$, the LDA posterior of class 1 at that point.
+:::
+
+The third exercise is about long products of factors close to one. Such products govern the training error of boosting,
+the gradients of recurrent networks, and the memory of an LSTM cell.
+
+::: {#exr-sup-supervised-learning-int-3}
+#### Products over many steps
+
+(a) AdaBoost runs $M = 100$ rounds with edge $\gamma_m = 0.05$. Bound its training error with
+@thm-sup-adaboost-training-error.
+
+(b) A vanilla RNN has $\|\mathbf{W}_{hh}\| = 0.95$ and $\tanh$ units. Bound $\|\partial\mathbf{h}_t/\partial\mathbf{h}_{t-20}\|$
+with @prp-sup-rnn-gradient-bound.
+
+(c) In an LSTM (@def-sup-lstm) with forget gates equal to $0.99$, compute $\partial\mathbf{c}_t/\partial\mathbf{c}_{t-20}$
+along the cell path, and compare with (b).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+(a) Each factor is $\sqrt{1 - 4 \cdot 0.0025} = \sqrt{0.99}$, so the bound is $0.99^{50} \approx 0.605$: a weak edge
+needs many more rounds.
+
+(b) $\|\partial\mathbf{h}_t/\partial\mathbf{h}_{t-20}\| \leq 0.95^{20} \approx 0.358$.
+
+(c) Along the cell path $\partial\mathbf{c}_i/\partial\mathbf{c}_{i-1} = \mathbf{f}_i$, so the product is $0.99^{20}
+\approx 0.818$. The additive cell update keeps more than twice as much gradient as the vanilla RNN over the same twenty
+steps, which is the constant error carousel of the text.
+:::
+::::

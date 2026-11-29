@@ -1,0 +1,1266 @@
+---
+pagetitle: "Transactions and isolation"
+---
+
+# Transactions and isolation {#sec-transactions}
+
+When two requests change the same data at once, the result can be one that neither would produce alone. Liu's first example is a global
+counter: two threads read $x = 1$, both add one, "each thread thinks x is now 2 and persists x as 2. Instead of 3, the final result becomes
+2" [@liuSystemDesignInterview2020, Ch. 5, "Concurrency Control and Transaction"]. A database avoids such outcomes by grouping operations
+into transactions and controlling how concurrent transactions interleave. This section defines transactions, the anomalies that
+interleaving causes and the isolation levels that exclude them, and proves that two-phase locking produces schedules equivalent to running
+the transactions one at a time.
+
+For more on this topic, see @liuSystemDesignInterview2020 [Ch. 5, "Concurrency Control and Transaction"], @sqliteIsolation,
+@sqliteTransaction and @tanAcingSystemDesign2024 [Sec. 2.4.2].
+
+## Transactions, anomalies and isolation levels
+
+A transaction is the unit that the database makes atomic and isolates. Isolation is a matter of degree: the stronger levels exclude more
+anomalies and allow less concurrency.
+
+:::: {.statement-box}
+::: {#def-transaction-isolation}
+#### Transactions, schedules and isolation levels
+
+1. A **transaction** is a sequence of reads $r(x)$ and writes $w(x)$ of data items by one client, ended by a **commit** or an **abort**. A
+   database provides the **ACID** properties: **atomicity** (the writes of a transaction take effect all together or not at all),
+   **consistency** (a transaction that preserves the integrity constraints when run alone leaves the database satisfying them),
+   **isolation** (concurrent transactions affect each other only as the isolation level allows) and **durability** (the writes of a committed
+   transaction survive crashes).
+2. A **schedule** of transactions $T_1, \dots, T_k$ is an interleaving of their operations that keeps the order within each; it is **serial**
+   if the transactions do not interleave. Two operations **conflict** if they belong to different transactions, access the same item and at
+   least one is a write. Two schedules are **conflict-equivalent** if they contain the same operations and order every conflicting pair the
+   same way, and a schedule is **conflict-serialisable** if it is conflict-equivalent to a serial schedule.
+3. The **anomalies** of a schedule are: a **dirty read**, a read of a value written by a transaction that has not committed; a **lost
+   update**, two transactions reading the same item and both writing it, so that the first write is overwritten without having been read by
+   the second; a **non-repeatable read**, two reads of an item by one transaction that return different values because another transaction
+   wrote it in between; **write skew**, two transactions reading overlapping data and writing different items, each keeping a constraint
+   alone while together they break it; and a **phantom**, a query over a predicate whose result changes within a transaction because
+   another inserts or deletes a matching row.
+4. The **isolation levels** are, from weakest to strongest: **read uncommitted**, which allows dirty reads; **read committed**, which reads
+   only committed values; **snapshot isolation**, in which each transaction reads the committed state as of its start and commits only if no
+   transaction that committed since its start wrote an item it writes; and **serializable**, under which every schedule has the effect of a
+   serial one.
+5. Under **two-phase locking** (2PL) a transaction takes a shared lock on an item before reading it and an exclusive lock before writing it, a
+   lock is not granted while another transaction holds a conflicting one (any lock conflicts with an exclusive lock), and no transaction
+   acquires a lock after it has released one. Under **optimistic concurrency control** a transaction takes no locks; it records the version
+   of each item it reads and, at commit, aborts if any of those versions has changed.
+:::
+
+::::
+
+The names of the levels vary between databases, and a level is usually stated by the anomalies it rules out. SQLite, which runs the examples,
+provides "serializable" isolation between connections, implemented "by actually serializing the writes"; in its write-ahead-log (WAL) mode
+readers see a snapshot, and the only way to see uncommitted changes is a shared cache with `PRAGMA read_uncommitted`
+[@sqliteIsolation].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu's counter is a lost update. Two SQLite connections reproduce it when each reads and then writes in a separate statement.
+
+::: {#exm-tx-lost-counter}
+#### Liu's counter
+
+Each connection reads $x$, computes $x + 1$ and writes it back; with the reads interleaved, the second write overwrites the first.
+
+```{.python .run}
+import sqlite3, tempfile, os
+path = os.path.join(tempfile.mkdtemp(), "counter.db")
+a, b = (sqlite3.connect(path, isolation_level=None) for _ in range(2))
+a.execute("CREATE TABLE counter(id INTEGER PRIMARY KEY, x INT)"); a.execute("INSERT INTO counter VALUES (1, 1)")
+xa = a.execute("SELECT x FROM counter").fetchone()[0]
+xb = b.execute("SELECT x FROM counter").fetchone()[0]
+a.execute("UPDATE counter SET x = ? WHERE id = 1", (xa + 1,))
+b.execute("UPDATE counter SET x = ? WHERE id = 1", (xb + 1,))
+print("after two increments x =", a.execute("SELECT x FROM counter").fetchone()[0])
+```
+
+```{.text .run-output}
+after two increments x = 2
+```
+:::
+
+Atomicity is visible when a transaction fails halfway. Liu's file counter is the example.
+
+::: {#exm-tx-atomic}
+#### All or nothing
+
+Liu's schema keeps a `number_of_files` per folder: "if the database increases number_of_files by 1 first and the operation to add a row to the
+file table fails, number_of_files will get rolled back" [@liuSystemDesignInterview2020, Ch. 5, "Relational Database"]. The run makes the
+second statement violate a key and rolls back.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:", isolation_level=None)
+db.executescript("""CREATE TABLE folders(id INTEGER PRIMARY KEY, number_of_files INT); INSERT INTO folders VALUES (1, 0);
+                    CREATE TABLE files(name TEXT PRIMARY KEY, folder INT); INSERT INTO files VALUES ('a.txt', 1);""")
+try:
+    db.execute("BEGIN")
+    db.execute("UPDATE folders SET number_of_files = number_of_files + 1 WHERE id = 1")
+    db.execute("INSERT INTO files VALUES ('a.txt', 1)")           # duplicate name: fails
+    db.execute("COMMIT")
+except sqlite3.IntegrityError as e:
+    db.execute("ROLLBACK"); print("failed:", e)
+print("number_of_files =", db.execute("SELECT number_of_files FROM folders").fetchone()[0])
+```
+
+```{.text .run-output}
+failed: UNIQUE constraint failed: files.name
+number_of_files = 0
+```
+:::
+
+Liu's summary of ACID is informal. Item 1 sharpens it.
+
+::: {#exm-tx-liu-acid}
+#### Liu's ACID
+
+Liu lists "Atomicity: The transaction is all-or-none", "Isolation: The transaction keeps other transactions from accessing or writing to the
+same data until finished" and "Durability: Guarantees the data will not be lost" [@liuSystemDesignInterview2020, Ch. 5, "Relational
+Database"]. Isolation as described is the strongest form, achieved by locking; item 4 allows weaker ones, which is what most databases run
+by default.
+:::
+
+Conflicts are pairs of operations. Listing them is mechanical.
+
+::: {#exm-tx-conflicts}
+#### Listing conflicts
+
+In the schedule $r_1(x)\,r_2(x)\,w_1(x)\,w_2(x)$ of @exm-tx-lost-counter, the conflicting pairs are $(r_1(x), w_2(x))$, $(r_2(x), w_1(x))$ and
+$(w_1(x), w_2(x))$; the two reads do not conflict.
+
+```{.python .run}
+s = [(1, "r", "x"), (2, "r", "x"), (1, "w", "x"), (2, "w", "x")]
+pairs = [(a, b) for i, a in enumerate(s) for b in s[i + 1:] if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1])]
+print([f"{a[1]}{a[0]}({a[2]}) < {b[1]}{b[0]}({b[2]})" for a, b in pairs])
+```
+
+```{.text .run-output}
+['r1(x) < w2(x)', 'r2(x) < w1(x)', 'w1(x) < w2(x)']
+```
+:::
+
+SQLite allows a dirty read only in one configuration. The run uses it.
+
+::: {#exm-tx-dirty-read}
+#### A dirty read
+
+"The combined use of shared cache mode and the read_uncommitted pragma is the only way that one database connection can see uncommitted
+changes on a different database connection" [@sqliteIsolation]. The reader sees a balance that is then rolled back.
+
+```{.python .run}
+import sqlite3
+uri = "file:dirty?mode=memory&cache=shared"
+w, r = (sqlite3.connect(uri, uri=True, isolation_level=None) for _ in range(2))
+w.execute("CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INT)"); w.execute("INSERT INTO acct VALUES (1, 100)")
+w.execute("BEGIN"); w.execute("UPDATE acct SET bal = 0 WHERE id = 1")
+r.execute("PRAGMA read_uncommitted = 1")
+print("reader sees", r.execute("SELECT bal FROM acct").fetchone()[0], "before the writer's rollback")
+w.execute("ROLLBACK")
+print("committed value", r.execute("SELECT bal FROM acct").fetchone()[0])
+```
+
+```{.text .run-output}
+reader sees 0 before the writer's rollback
+committed value 100
+```
+:::
+
+In WAL mode a SQLite reader keeps its snapshot. Changes committed after it started are invisible to it.
+
+::: {#exm-tx-snapshot}
+#### A snapshot
+
+"When a read transaction starts, that reader continues to see an unchanging 'snapshot' of the database file as it existed at the moment in
+time when the read transaction started" [@sqliteIsolation]. Reads within the transaction are repeatable.
+
+```{.python .run}
+import sqlite3, tempfile, os
+path = os.path.join(tempfile.mkdtemp(), "wal.db")
+x, y = (sqlite3.connect(path, isolation_level=None) for _ in range(2))
+x.execute("PRAGMA journal_mode = WAL")
+x.execute("CREATE TABLE photos(id INTEGER PRIMARY KEY, likes INT)"); x.execute("INSERT INTO photos VALUES (1, 10)")
+x.execute("BEGIN"); first = x.execute("SELECT likes FROM photos").fetchone()[0]
+y.execute("UPDATE photos SET likes = 11 WHERE id = 1")
+second = x.execute("SELECT likes FROM photos").fetchone()[0]; x.execute("COMMIT")
+print(f"X reads {first} then {second} inside its transaction; after it, {x.execute('SELECT likes FROM photos').fetchone()[0]}")
+```
+
+```{.text .run-output}
+X reads 10 then 10 inside its transaction; after it, 11
+```
+:::
+
+A reader that later writes may find its snapshot out of date. SQLite then refuses the write.
+
+::: {#exm-tx-busy-snapshot}
+#### A stale snapshot cannot write
+
+If X reads, Y commits an update, and X then tries to update, "the attempt by X to escalate its transaction from a read transaction to a write
+transaction fails with an SQLITE_BUSY_SNAPSHOT error", since allowing it "would fork the history of the database file" [@sqliteIsolation].
+
+```{.python .run}
+import sqlite3, tempfile, os
+path = os.path.join(tempfile.mkdtemp(), "wal.db")
+x, y = (sqlite3.connect(path, isolation_level=None, timeout=0) for _ in range(2))
+x.execute("PRAGMA journal_mode = WAL")
+x.execute("CREATE TABLE photos(id INTEGER PRIMARY KEY, likes INT)"); x.execute("INSERT INTO photos VALUES (1, 10)")
+x.execute("BEGIN"); x.execute("SELECT likes FROM photos").fetchone()
+y.execute("UPDATE photos SET likes = 11 WHERE id = 1")
+try:
+    x.execute("UPDATE photos SET likes = 99 WHERE id = 1")
+except sqlite3.OperationalError as e:
+    print("X's write fails:", e.sqlite_errorname)
+x.execute("ROLLBACK")
+```
+
+```{.text .run-output}
+X's write fails: SQLITE_BUSY_SNAPSHOT
+```
+:::
+
+Write skew needs two items and a constraint over both. Two doctors on call are the textbook case.
+
+::: {#exm-tx-write-skew}
+#### Write skew
+
+At least one doctor must be on call. Two transactions each check that two doctors are on call and take a different doctor off; each alone is
+correct, together they leave nobody. Liu's meeting rooms are the same anomaly: two threads check that a time range is free and both book it
+[@liuSystemDesignInterview2020, Ch. 5, "Write Skew With Phantom Data"]. Under snapshot isolation both commit, since they write different
+rows; SQLite's serializable isolation rejects the second.
+
+```{.python .run}
+import sqlite3, tempfile, os
+path = os.path.join(tempfile.mkdtemp(), "oncall.db")
+a, b = (sqlite3.connect(path, isolation_level=None, timeout=0) for _ in range(2))
+a.execute("PRAGMA journal_mode = WAL")
+a.execute("CREATE TABLE doctors(name TEXT PRIMARY KEY, on_call INT)"); a.execute("INSERT INTO doctors VALUES ('ana', 1), ('ben', 1)")
+a.execute("BEGIN"); b.execute("BEGIN")
+print("both see", a.execute("SELECT SUM(on_call) FROM doctors").fetchone()[0], "and", b.execute("SELECT SUM(on_call) FROM doctors").fetchone()[0], "on call")
+a.execute("UPDATE doctors SET on_call = 0 WHERE name = 'ana'"); a.execute("COMMIT")
+try:
+    b.execute("UPDATE doctors SET on_call = 0 WHERE name = 'ben'"); b.execute("COMMIT")
+except sqlite3.OperationalError as e:
+    b.execute("ROLLBACK"); print("second transaction refused:", e.sqlite_errorname)
+print("on call now:", a.execute("SELECT name FROM doctors WHERE on_call = 1").fetchall())
+```
+
+```{.text .run-output}
+both see 2 and 2 on call
+second transaction refused: SQLITE_BUSY_SNAPSHOT
+on call now: [('ben',)]
+```
+:::
+
+A phantom concerns rows that do not exist yet. Locking existing rows cannot prevent it.
+
+::: {#exm-tx-phantom}
+#### Phantoms and materialised slots
+
+To book a room for 10:00-11:00, a transaction checks that no booking overlaps and inserts one; a concurrent transaction does the same. The
+conflict is on a row that neither read, because it did not exist. Liu's remedies are to lock a superset (the room's row), a "predicate lock
+based on queries", or to "materialize data": create a row per 30-minute block, so that booking becomes an update of existing rows
+[@liuSystemDesignInterview2020, Ch. 5, "Write Skew With Phantom Data"].
+:::
+
+Optimistic control checks a version at commit. Liu describes it with version numbers.
+
+::: {#exm-tx-optimistic}
+#### Version numbers
+
+"When the second thread comes in with v1, when the database tries to commit, it checks that v1 is outdated against the current version number
+v2 and fails the request" [@liuSystemDesignInterview2020, Ch. 5, "Optimistic Locking"]. An update guarded by `WHERE version = ?` implements
+the check in one statement.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE doc(id INTEGER PRIMARY KEY, body TEXT, version INT)"); db.execute("INSERT INTO doc VALUES (1, 'draft', 1)")
+def save(body, read_version):
+    return db.execute("UPDATE doc SET body = ?, version = version + 1 WHERE id = 1 AND version = ?", (body, read_version)).rowcount == 1
+v = db.execute("SELECT version FROM doc").fetchone()[0]          # both editors read version 1
+print("first save:", save("edit A", v), "| second save:", save("edit B", v), "|", db.execute("SELECT * FROM doc").fetchone())
+```
+
+```{.text .run-output}
+first save: True | second save: False | (1, 'edit A', 2)
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise fixes Liu's counter. The increment must be one operation of the database.
+
+::: {#exr-tx-counter-fix}
+#### Fixing the counter
+
+Eight clients, each with its own connection, increment a counter $500$ times in rounds in which every client reads before any client writes. Compare
+the final value when each increment is a `SELECT` followed by an `UPDATE` with the final value when it is `UPDATE counter SET x = x + 1`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The single statement reads and writes under the database's write lock, so no increment is lost: $4000$. In the two-statement version all eight
+clients read the same value in a round and write the same successor, so each round adds one: $500$, seven increments of eight lost.
+
+## Python
+
+Both versions, with the clients interleaved in rounds.
+
+```{.python .run}
+import sqlite3, tempfile, os
+def run(atomic):
+    path = os.path.join(tempfile.mkdtemp(), "c.db")
+    clients = [sqlite3.connect(path, isolation_level=None) for _ in range(8)]
+    clients[0].execute("PRAGMA journal_mode = WAL"); clients[0].execute("PRAGMA synchronous = OFF")
+    clients[0].execute("CREATE TABLE counter(x INT)"); clients[0].execute("INSERT INTO counter VALUES (0)")
+    for _ in range(500):
+        if atomic:
+            for c in clients:
+                c.execute("UPDATE counter SET x = x + 1")
+        else:
+            seen = [c.execute("SELECT x FROM counter").fetchone()[0] for c in clients]
+            for c, x in zip(clients, seen):
+                c.execute("UPDATE counter SET x = ?", (x + 1,))
+    return clients[0].execute("SELECT x FROM counter").fetchone()[0]
+print("read then write:", run(False), "| single UPDATE:", run(True), "| expected 4000")
+```
+
+```{.text .run-output}
+read then write: 500 | single UPDATE: 4000 | expected 4000
+```
+::::
+:::
+
+The second exercise analyses Tan's compare-and-set lock. One statement decides which editor wins.
+
+::: {#exr-tx-tan-cas}
+#### Tan's edit lock
+
+Tan locks a configuration with `UPDATE ... SET unix_locked = {current time}, edit_username = ... WHERE unix_locked = {unix_locked}`, where
+`{unix_locked}` is the value the client read [@tanAcingSystemDesign2024, Sec. 2.4.2, pp. 31-33]. Prove that of two clients that read the same
+value, at most one acquires the lock, and simulate it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each `UPDATE` is a transaction that reads and writes `unix_locked` atomically. Under serializable isolation the two run as if one after the
+other; the first finds the value it read and changes it, so the second's condition fails and it updates no row. The client learns the outcome
+from the number of rows updated. This is optimistic control with the timestamp as the version.
+
+## Python
+
+Two clients with the same read value.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE config(id INTEGER PRIMARY KEY, unix_locked INT, edit_username TEXT)"); db.execute("INSERT INTO config VALUES (1, 0, NULL)")
+seen = db.execute("SELECT unix_locked FROM config").fetchone()[0]
+for user, now in (("ana", 1700000000), ("ben", 1700000001)):
+    got = db.execute("UPDATE config SET unix_locked = ?, edit_username = ? WHERE id = 1 AND unix_locked = ?", (now, user, seen)).rowcount
+    print(user, "acquired the lock" if got else "did not acquire the lock")
+```
+
+```{.text .run-output}
+ana acquired the lock
+ben did not acquire the lock
+```
+::::
+:::
+
+The third exercise corrects Liu's description of consistency. It confuses two letters of ACID.
+
+::: {#exr-tx-liu-consistency}
+#### Atomicity or consistency?
+
+Liu defines "Consistency: The transaction doesn't leave part of the data committed if the transaction fails" [@liuSystemDesignInterview2020,
+Ch. 5, "Relational Database"]. Which property of item 1 is this, and what does consistency mean instead? Give a constraint that SQLite enforces.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Not leaving part of a failed transaction committed is atomicity. Consistency is about integrity constraints: a transaction that preserves them
+alone leaves them true. The database enforces declared constraints such as `CHECK (balance >= 0)`; other invariants are the application's
+responsibility, and isolation guarantees that concurrent transactions do not break those that each preserves alone.
+
+## Python
+
+A `CHECK` constraint rejecting an overdraft.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE acct(id INTEGER PRIMARY KEY, balance INT CHECK (balance >= 0))"); db.execute("INSERT INTO acct VALUES (1, 50)")
+try:
+    db.execute("UPDATE acct SET balance = balance - 80 WHERE id = 1")
+except sqlite3.IntegrityError as e:
+    print("rejected:", e)
+```
+
+```{.text .run-output}
+rejected: CHECK constraint failed: balance >= 0
+```
+::::
+:::
+
+The fourth exercise counts schedules. Serial ones are few among all interleavings.
+
+::: {#exr-tx-count-schedules}
+#### How many schedules?
+
+Prove that $k$ transactions with $\ell_1, \dots, \ell_k$ operations have $(\ell_1 + \dots + \ell_k)!/(\ell_1!\cdots\ell_k!)$ schedules, of which $k!$ are
+serial, and evaluate for two transactions of three operations.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A schedule is determined by which positions each transaction occupies, since the order within each is fixed: the number of ways to split
+$\sum\ell_i$ positions into labelled groups of sizes $\ell_i$ is the multinomial coefficient. A serial schedule is determined by the order of the
+transactions, $k!$ choices. For two transactions of three operations: $20$ schedules, $2$ serial.
+
+## Python
+
+Enumeration for the small case.
+
+```{.python .run}
+from itertools import permutations
+from math import factorial
+ops = ["a1", "a2", "a3", "b1", "b2", "b3"]
+valid = {p for p in permutations(ops) if [o for o in p if o[0] == "a"] == ops[:3] and [o for o in p if o[0] == "b"] == ops[3:]}
+print(len(valid), "schedules;", factorial(6) // (factorial(3)**2), "by the formula")
+```
+
+```{.text .run-output}
+20 schedules; 20 by the formula
+```
+::::
+:::
+
+The fifth exercise names the anomaly in each of four schedules. The definitions of item 3 decide.
+
+::: {#exr-tx-classify}
+#### Naming anomalies
+
+Name the anomaly: (i) $w_1(x)\,r_2(x)\,\text{abort}_1$; (ii) $r_1(x)\,w_2(x)\,\text{commit}_2\,r_1(x)$; (iii) $r_1(x)\,r_2(x)\,w_1(x)\,w_2(x)$; (iv)
+$r_1(x)\,r_1(y)\,r_2(x)\,r_2(y)\,w_1(x)\,w_2(y)$ with the constraint $x + y \geq 1$ and both writes setting a value to $0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) A dirty read: $T_2$ read a value that never committed. (ii) A non-repeatable read. (iii) A lost update. (iv) Write skew: each transaction
+writes a different item after reading both.
+
+## Python
+
+The conflicts of (iv): they go both ways between the transactions.
+
+```{.python .run}
+s = [(1, "r", "x"), (1, "r", "y"), (2, "r", "x"), (2, "r", "y"), (1, "w", "x"), (2, "w", "y")]
+edges = {(a[0], b[0]) for i, a in enumerate(s) for b in s[i + 1:] if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1])}
+print("conflict edges of (iv):", sorted(edges))
+```
+
+```{.text .run-output}
+conflict edges of (iv): [(1, 2), (2, 1)]
+```
+::::
+:::
+
+The sixth exercise proves that snapshot isolation prevents non-repeatable reads and dirty reads. It follows from where reads come from.
+
+::: {#exr-tx-si-reads}
+#### What snapshots prevent
+
+Prove from item 4 that snapshot isolation allows neither dirty reads nor non-repeatable reads.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Every read of $T$ (of an item $T$ has not written) returns the committed state at $T$'s start. A value written by an uncommitted transaction is not
+part of any committed state, so it is never read: no dirty reads. Two reads of $x$ by $T$ both return $x$'s value in the same state, so they agree:
+reads are repeatable. @exm-tx-snapshot shows it in SQLite.
+
+## Python
+
+A minimal snapshot store in which a reader sees its start state.
+
+```{.python .run}
+history = [{"x": 1}]                               # committed states
+def begin():
+    return len(history) - 1                       # snapshot index
+def read(snap, k):
+    return history[snap][k]
+t = begin(); first = read(t, "x")
+history.append({**history[-1], "x": 2})            # another transaction commits x = 2
+print("T reads", first, "then", read(t, "x"), "| latest committed", history[-1]["x"])
+```
+
+```{.text .run-output}
+T reads 1 then 1 | latest committed 2
+```
+::::
+:::
+
+The seventh exercise proves that snapshot isolation prevents lost updates. The commit rule is what does it.
+
+::: {#exr-tx-si-lost-update}
+#### No lost updates under snapshots
+
+Prove that under snapshot isolation two concurrent transactions that both write $x$ cannot both commit, so the lost update of @exm-tx-lost-counter
+is impossible.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $T_1$ and $T_2$ be concurrent, so each starts before the other commits, and suppose both write $x$. Whichever commits second, say $T_2$, finds
+that $T_1$ committed after $T_2$'s start and wrote $x$, an item $T_2$ writes, so $T_2$ is not allowed to commit. The writer that is refused retries
+from a new snapshot, in which it reads the committed increment.
+
+## Python
+
+The commit rule on the counter.
+
+```{.python .run}
+committed, log = {"x": 1}, []                       # log: (commit time, items written)
+clock = 0
+def start():
+    return {"t": clock, "reads": dict(committed), "writes": {}}
+def commit(tx):
+    global clock
+    if any(t > tx["t"] and set(items) & set(tx["writes"]) for t, items in log):
+        return False
+    clock += 1; log.append((clock, list(tx["writes"]))); committed.update(tx["writes"]); return True
+a, b = start(), start()
+a["writes"]["x"] = a["reads"]["x"] + 1; b["writes"]["x"] = b["reads"]["x"] + 1
+print("A commits:", commit(a), "| B commits:", commit(b), "| x =", committed["x"])
+```
+
+```{.text .run-output}
+A commits: True | B commits: False | x = 2
+```
+::::
+:::
+
+The eighth exercise shows that snapshot isolation allows write skew. The same commit rule lets both doctors leave.
+
+::: {#exr-tx-si-write-skew}
+#### Write skew under snapshots
+
+Using the store of @exr-tx-si-lost-update, run the two doctors of @exm-tx-write-skew under snapshot isolation and explain why both commit.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The transactions write different items, `ana` and `ben`, so the commit rule finds no common written item and accepts both; the constraint, which
+depends on both items, is broken. Snapshot isolation is therefore weaker than serializable, and SQLite's refusal in @exm-tx-write-skew comes from
+its single writer, not from the snapshot.
+
+## Python
+
+Both commits succeed.
+
+```{.python .run}
+committed, log, clock = {"ana": 1, "ben": 1}, [], 0
+def start():
+    return {"t": clock, "reads": dict(committed), "writes": {}}
+def commit(tx):
+    global clock
+    if any(t > tx["t"] and set(items) & set(tx["writes"]) for t, items in log):
+        return False
+    clock += 1; log.append((clock, list(tx["writes"]))); committed.update(tx["writes"]); return True
+a, b = start(), start()
+if sum(a["reads"].values()) >= 2: a["writes"]["ana"] = 0
+if sum(b["reads"].values()) >= 2: b["writes"]["ben"] = 0
+print("A commits:", commit(a), "| B commits:", commit(b), "| on call:", sum(committed.values()))
+```
+
+```{.text .run-output}
+A commits: True | B commits: True | on call: 0
+```
+::::
+:::
+
+The ninth exercise uses SQLite's advice for transactions that will write. Starting as a writer avoids the stale snapshot.
+
+::: {#exr-tx-begin-immediate}
+#### `BEGIN IMMEDIATE`
+
+The SQLite documentation advises that a transaction that "will eventually want to write" can "issue BEGIN IMMEDIATE ... If the BEGIN IMMEDIATE
+operation succeeds, then no subsequent operations in that transaction will ever fail with an SQLITE_BUSY error" [@sqliteIsolation]. Redo
+@exm-tx-busy-snapshot with X starting `BEGIN IMMEDIATE`, and say what happens to Y.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+X takes the write lock at once; Y's update now fails with `SQLITE_BUSY` (it would wait with a timeout), and X's update succeeds. The conflict is
+resolved at the start, before X has done work it would have to discard.
+
+## Python
+
+The reordered failure.
+
+```{.python .run}
+import sqlite3, tempfile, os
+path = os.path.join(tempfile.mkdtemp(), "wal.db")
+x, y = (sqlite3.connect(path, isolation_level=None, timeout=0) for _ in range(2))
+x.execute("PRAGMA journal_mode = WAL")
+x.execute("CREATE TABLE photos(id INTEGER PRIMARY KEY, likes INT)"); x.execute("INSERT INTO photos VALUES (1, 10)")
+x.execute("BEGIN IMMEDIATE"); x.execute("SELECT likes FROM photos").fetchone()
+try:
+    y.execute("UPDATE photos SET likes = 11 WHERE id = 1")
+except sqlite3.OperationalError as e:
+    print("Y's write fails:", e.sqlite_errorname)
+x.execute("UPDATE photos SET likes = 99 WHERE id = 1"); x.execute("COMMIT")
+print("likes =", y.execute("SELECT likes FROM photos").fetchone()[0])
+```
+
+```{.text .run-output}
+Y's write fails: SQLITE_BUSY
+likes = 99
+```
+::::
+:::
+
+The tenth exercise prices optimistic control under contention. The number of attempts is geometric.
+
+::: {#exr-tx-optimistic-retries}
+#### Retries under contention
+
+If each attempt of an optimistic transaction fails independently with probability $q$, prove that the number of attempts is
+[geometric](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-binomial-distribution) with mean $1/(1 - q)$, and simulate
+$q = 0.5$. Liu warns that with many writers "it can lead to many failures and retries" [@liuSystemDesignInterview2020, Ch. 5, "Optimistic
+Locking"].
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The attempts are independent trials that succeed with probability $1 - q$, and the number of attempts until the first success is geometric with
+parameter $1 - q$, of mean $1/(1 - q)$: $2$ attempts for $q = 0.5$, $10$ for $q = 0.9$. Under high contention, waiting for a lock wastes less work
+than repeating the transaction.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(13)
+for q in (0.5, 0.9):
+    print(f"q = {q}: mean attempts {rng.geometric(1 - q, 100_000).mean():.3f}, formula {1 / (1 - q):.1f}")
+```
+
+```{.text .run-output}
+q = 0.5: mean attempts 1.997, formula 2.0
+q = 0.9: mean attempts 9.988, formula 10.0
+```
+::::
+:::
+::::
+
+## Serialisability and two-phase locking
+
+Serializable isolation asks that a schedule have the effect of some serial one. Conflict-serialisability is a condition that can be checked
+on the schedule itself, through a graph, and two-phase locking guarantees it.
+
+:::: {.statement-box}
+::: {#prp-serializability}
+#### Precedence graphs and two-phase locking
+
+The **precedence graph** of a schedule has a vertex for each transaction and an edge $T_i \to T_j$ whenever an operation of $T_i$ precedes and
+conflicts with an operation of $T_j$.
+
+(a) A schedule is conflict-serialisable if and only if its precedence graph has no cycle, and its conflict-equivalent serial schedules are those
+that order the transactions by a topological order of the graph.
+
+(b) Every schedule in which all transactions follow two-phase locking is conflict-serialisable: ordering the transactions by the time at which each
+acquires its last lock gives an equivalent serial schedule.
+:::
+
+::::
+
+*Proof.* (a) Suppose the schedule $s$ is conflict-equivalent to a serial schedule $s'$. An edge $T_i \to T_j$ comes from a conflicting pair with the
+operation of $T_i$ first in $s$, hence first in $s'$, so $T_i$ precedes $T_j$ in $s'$. All edges therefore go forward in the order of $s'$, which
+is a topological order, and a graph with a topological order has no cycle. Conversely, suppose the graph has no cycle, so it has a topological
+order, and let $s'$ run the transactions serially in that order. $s'$ has the operations of $s$, with the order within each transaction kept. If
+$o_i$ of $T_i$ precedes a conflicting $o_j$ of $T_j$ in $s$, then $T_i \to T_j$ is an edge, so $T_i$ comes before $T_j$ in $s'$ and $o_i$ precedes
+$o_j$ in $s'$. So $s$ and $s'$ order every conflicting pair alike. The first part also shows that every equivalent serial schedule follows a
+topological order.
+
+(b) Let $\sigma_i$ be the time at which $T_i$ acquires its last lock, its **lock point**. Take an edge $T_i \to T_j$, from $o_i$ of $T_i$ on item $x$
+preceding a conflicting $o_j$ of $T_j$ on $x$. At least one of them is a write, so the lock $T_i$ holds on $x$ at $o_i$ and the lock $T_j$ holds on
+$x$ at $o_j$ conflict and are never held at the same time: the interval during which $T_i$ holds its lock ends before the interval of $T_j$'s
+begins, because it contains the time of $o_i$, which is earlier than that of $o_j$. Hence $T_i$ releases a lock before $T_j$ acquires one, and by the
+two-phase rule $T_i$ acquired all its locks before its first release:
+$$
+\sigma_i \;<\; \text{release}_i(x) \;\leq\; \text{acquire}_j(x) \;\leq\; \sigma_j.
+$$
+Every edge goes from a smaller lock point to a larger one, so ordering by lock points is a topological order; by (a) the schedule is conflict-
+serialisable, and that order gives an equivalent serial schedule. $\square$
+
+The theorem concerns operations on existing items. A phantom of @exm-tx-phantom involves a row that no transaction locked, which is why Liu's
+remedies lock a predicate, a superset or materialised rows. 2PL can also deadlock, two transactions each waiting for a lock the other holds; the
+database then aborts one, and the theorem applies to the transactions that remain.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The lost update has a cycle. No serial order explains it.
+
+::: {#exm-ser-lost-update-cycle}
+#### The lost update is not serialisable
+
+In $r_1(x)\,r_2(x)\,w_1(x)\,w_2(x)$ the pair $(r_1(x), w_2(x))$ gives $T_1 \to T_2$ and $(r_2(x), w_1(x))$ gives $T_2 \to T_1$: a cycle, so by part
+(a) the schedule is not conflict-serialisable.
+
+```{.python .run}
+def graph(s):
+    return {(a[0], b[0]) for i, a in enumerate(s) for b in s[i + 1:] if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1])}
+print(sorted(graph([(1, "r", "x"), (2, "r", "x"), (1, "w", "x"), (2, "w", "x")])))
+```
+
+```{.text .run-output}
+[(1, 2), (2, 1)]
+```
+:::
+
+Interleaving does not by itself break serialisability. Here is a schedule that is equivalent to a serial one.
+
+::: {#exm-ser-interleaved-ok}
+#### An interleaved serialisable schedule
+
+$r_1(x)\,w_1(x)\,r_2(x)\,r_1(y)\,w_2(x)\,w_1(y)$ has the edges $T_1 \to T_2$ only (on $x$), so it is equivalent to the serial schedule $T_1T_2$:
+$T_2$ touches only $x$, after $T_1$ has finished with it.
+:::
+
+The test of part (a) is a topological sort. Python's standard library has one.
+
+::: {#exm-ser-checker}
+#### A serialisability checker
+
+The run builds the precedence graph and asks `graphlib` for a topological order, which fails exactly when there is a cycle.
+
+```{.python .run}
+from graphlib import TopologicalSorter, CycleError
+def serial_order(s):
+    ts = TopologicalSorter({t: set() for t, _, _ in s})
+    for i, a in enumerate(s):
+        for b in s[i + 1:]:
+            if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1]):
+                ts.add(b[0], a[0])
+    try:
+        return list(ts.static_order())
+    except CycleError:
+        return None
+ok = [(1, "r", "x"), (1, "w", "x"), (2, "r", "x"), (1, "r", "y"), (2, "w", "x"), (1, "w", "y")]
+bad = [(1, "r", "x"), (2, "r", "x"), (1, "w", "x"), (2, "w", "x")]
+print("interleaved:", serial_order(ok), "| lost update:", serial_order(bad))
+```
+
+```{.text .run-output}
+interleaved: [1, 2] | lost update: None
+```
+:::
+
+Under 2PL the lost update cannot happen. The two transactions deadlock instead.
+
+::: {#exm-ser-2pl-deadlock}
+#### 2PL turns the lost update into a deadlock
+
+Both transactions take shared locks on $x$ to read it. To write, $T_1$ needs an exclusive lock, which waits for $T_2$'s shared lock, and $T_2$ needs
+one too, which waits for $T_1$'s: each waits for the other. The database aborts one, say $T_2$, and $T_1$ completes; $T_2$ retries and reads the new
+value.
+:::
+
+A schedule produced by 2PL shows its lock points. The serial order of part (b) follows them.
+
+::: {#exm-ser-lock-points}
+#### Lock points
+
+In $\ell_1(x)\,r_1(x)\,w_1(x)\,\ell_1(y)\,u_1(x)\,\ell_2(x)\,r_2(x)\,w_2(x)\,u_2(x)\,r_1(y)\,w_1(y)\,u_1(y)$, where $\ell$ acquires and $u$ releases
+an exclusive lock, $T_1$'s lock point is $\ell_1(y)$ and $T_2$'s is $\ell_2(x)$. $T_1$'s comes first, and the schedule is equivalent to $T_1T_2$,
+although $T_1$ finishes last.
+:::
+
+Holding all locks until commit is the common variant. It also prevents dirty reads.
+
+::: {#exm-ser-strict}
+#### Strict two-phase locking
+
+If every transaction holds its exclusive locks until it commits or aborts, no other transaction can read an item it wrote before it commits: dirty
+reads, and the cascading aborts they would cause, are impossible, and part (b) still applies since releasing at the end is a special case of two
+phases.
+:::
+
+Write skew also has a cycle. The edges come from reads and writes of different items.
+
+::: {#exm-ser-write-skew-cycle}
+#### Write skew has a cycle
+
+In the schedule of @exr-tx-classify (iv), $r_2(x)$ precedes $w_1(x)$, giving $T_2 \to T_1$, and $r_1(y)$ precedes $w_2(y)$, giving $T_1 \to T_2$: a
+cycle, so no serial order explains it, although no item was written twice.
+:::
+
+SQLite serialises writers with one lock on the database. That is two-phase locking at the coarsest scope.
+
+::: {#exm-ser-sqlite-database-lock}
+#### One lock for the database
+
+"There can only be a single writer at a time to an SQLite database" [@sqliteIsolation]: writers hold an exclusive lock on the whole database until
+they commit, Liu's "Database Lock" scope with its "extremely low throughput" for writes [@liuSystemDesignInterview2020, Ch. 5, "Scope of the Lock"].
+The equivalent serial order of writers is their commit order.
+:::
+
+A graph without edges allows every order. Transactions on disjoint items are the case.
+
+::: {#exm-ser-no-edges}
+#### Disjoint transactions
+
+If $k$ transactions touch disjoint items, the graph has no edges and each of the $k!$ serial orders is equivalent to the schedule, by part (a). Row-level
+locking exploits this: transactions on different rows never wait.
+:::
+
+A ticket booking turns a phantom into a conflict. Materialising the seats is the trick.
+
+::: {#exm-ser-seats}
+#### Seats as rows
+
+If each seat is a row with a `booked_by` column, two bookings of seat 12 both write the row, a conflict on an existing item, and 2PL or the commit rule
+of snapshot isolation orders them; Liu's ticket booking system is exactly this case [@liuSystemDesignInterview2020, Ch. 5, "Design a Ticket Booking
+System"].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies the checker of @exm-ser-checker. Three schedules over three transactions are tested.
+
+::: {#exr-ser-three}
+#### Three schedules
+
+Decide which are conflict-serialisable and give a serial order: (i) $r_1(x)\,w_2(x)\,r_3(x)\,w_1(y)\,r_2(y)$; (ii) $r_1(x)\,w_2(x)\,w_3(y)\,r_1(y)$;
+(iii) $w_1(x)\,r_2(x)\,w_2(y)\,r_3(y)\,w_3(x)\,r_1(z)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) Edges $T_1 \to T_2$ and $T_2 \to T_3$ on $x$ (the reads $r_1(x)$ and $r_3(x)$ do not conflict) and $T_1 \to T_2$ on $y$: acyclic, order
+$T_1T_2T_3$. (ii) $T_1 \to T_2$ on $x$ and
+$T_3 \to T_1$ on $y$: order $T_3T_1T_2$. (iii) $T_1 \to T_2$, $T_2 \to T_3$, $T_1 \to T_3$ and $T_2 \to T_3$ again: order $T_1T_2T_3$; $r_1(z)$ conflicts
+with nothing.
+
+## Python
+
+The checker on the three schedules.
+
+```{.python .run}
+from graphlib import TopologicalSorter, CycleError
+def serial_order(s):
+    ts = TopologicalSorter({t: set() for t, _, _ in s})
+    for i, a in enumerate(s):
+        for b in s[i + 1:]:
+            if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1]):
+                ts.add(b[0], a[0])
+    try:
+        return list(ts.static_order())
+    except CycleError:
+        return None
+for s in ([(1, "r", "x"), (2, "w", "x"), (3, "r", "x"), (1, "w", "y"), (2, "r", "y")],
+          [(1, "r", "x"), (2, "w", "x"), (3, "w", "y"), (1, "r", "y")],
+          [(1, "w", "x"), (2, "r", "x"), (2, "w", "y"), (3, "r", "y"), (3, "w", "x"), (1, "r", "z")]):
+    print(serial_order(s))
+```
+
+```{.text .run-output}
+[1, 2, 3]
+[3, 1, 2]
+[1, 2, 3]
+```
+::::
+:::
+
+The second exercise shows that 2PL is sufficient but not necessary. Some serialisable schedules break the two-phase rule.
+
+::: {#exr-ser-2pl-not-necessary}
+#### Serialisable but not two-phase
+
+Prove that $r_1(x)\,w_2(x)\,r_1(y)$ is conflict-serialisable but cannot be produced when both transactions follow 2PL.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The only conflict is $r_1(x)$ before $w_2(x)$, so the graph has the single edge $T_1 \to T_2$ and the schedule is equivalent to $T_1T_2$. Under 2PL,
+$T_2$ needs an exclusive lock on $x$ for $w_2(x)$, so $T_1$ must have released its shared lock on $x$ before then; but $T_1$ still has to lock $y$ for
+$r_1(y)$, after that release, which the two-phase rule forbids.
+
+## Python
+
+The precedence graph.
+
+```{.python .run}
+s = [(1, "r", "x"), (2, "w", "x"), (1, "r", "y")]
+print({(a[0], b[0]) for i, a in enumerate(s) for b in s[i + 1:] if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1])})
+```
+
+```{.text .run-output}
+{(1, 2)}
+```
+::::
+:::
+
+The third exercise counts the equivalent serial orders. They are the topological orders.
+
+::: {#exr-ser-count-orders}
+#### How many serial orders?
+
+Four transactions have the precedence edges $T_1 \to T_3$ and $T_2 \to T_3$ only. How many serial schedules are conflict-equivalent to the schedule?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (a), the topological orders: $T_3$ after $T_1$ and $T_2$, $T_4$ anywhere. Of the $24$ orders, those with $T_3$ last among $T_1, T_2, T_3$ are a
+third, $8$.
+
+## Python
+
+Enumeration.
+
+```{.python .run}
+from itertools import permutations
+edges = [(1, 3), (2, 3)]
+print(sum(all(p.index(a) < p.index(b) for a, b in edges) for p in permutations([1, 2, 3, 4])))
+```
+
+```{.text .run-output}
+8
+```
+::::
+:::
+
+The fourth exercise simulates a lock manager. Every committed schedule must pass the test of part (a).
+
+::: {#exr-ser-simulate-2pl}
+#### Simulating strict 2PL
+
+Generate random transactions of four operations over three items, interleave them at random under strict 2PL (a blocked transaction waits; on a
+deadlock the youngest transaction is aborted and its operations removed), and check that the committed schedule is conflict-serialisable in $500$ runs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (b) says every run passes. The simulation grants a lock when no other transaction holds a conflicting one, releases all of a transaction's locks
+when it commits, and resolves each deadlock by aborting the transaction with the largest index.
+
+## Python
+
+The lock manager and the check.
+
+```{.python .run}
+import random
+from graphlib import TopologicalSorter, CycleError
+def acyclic(s):
+    ts = TopologicalSorter({t: set() for t, _, _ in s})
+    for i, a in enumerate(s):
+        for b in s[i + 1:]:
+            if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1]):
+                ts.add(b[0], a[0])
+    try:
+        list(ts.static_order()); return True
+    except CycleError:
+        return False
+random.seed(14)
+passed, aborts = 0, 0
+for run in range(500):
+    txs = {t: [(random.choice("rw"), random.choice("xyz")) for _ in range(4)] for t in range(3)}
+    pos, locks, done, schedule = {t: 0 for t in txs}, {}, set(), []          # locks: item -> {tx: mode}
+    while len(done) < len(txs):
+        ready = []
+        for t in txs:
+            if t in done:
+                continue
+            op, item = txs[t][pos[t]]
+            held = locks.get(item, {})
+            if all(o == t or (op == "r" and m == "r") for o, m in held.items()):
+                ready.append(t)
+        if not ready:                                                       # deadlock: abort the youngest active
+            victim = max(t for t in txs if t not in done)
+            schedule = [e for e in schedule if e[0] != victim]
+            for h in locks.values():
+                h.pop(victim, None)
+            done.add(victim); aborts += 1; continue
+        t = random.choice(ready); op, item = txs[t][pos[t]]
+        h = locks.setdefault(item, {}); h[t] = "w" if op == "w" or h.get(t) == "w" else "r"
+        schedule.append((t, op, item)); pos[t] += 1
+        if pos[t] == 4:
+            done.add(t)
+            for h in locks.values():
+                h.pop(t, None)
+    passed += acyclic(schedule)
+print(f"serialisable committed schedules: {passed}/500 (deadlock aborts: {aborts})")
+```
+
+```{.text .run-output}
+serialisable committed schedules: 500/500 (deadlock aborts: 322)
+```
+::::
+:::
+
+The fifth exercise proves that strict 2PL prevents dirty reads. It is the claim of @exm-ser-strict.
+
+::: {#exr-ser-strict-no-dirty}
+#### No dirty reads under strict 2PL
+
+Prove that if every transaction holds its exclusive locks until it commits or aborts, no transaction reads a value written by an uncommitted transaction.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Suppose $T_j$ reads $x$ after $T_i$ wrote it. $T_i$ held an exclusive lock on $x$ from before the write until its commit or abort; $T_j$ needs a shared
+lock on $x$, which conflicts and is granted only after $T_i$ releases, that is after $T_i$ committed or aborted. If $T_i$ aborted, its write was undone
+before the release, so $T_j$ reads a committed value in either case.
+
+## Python
+
+The lock table refuses the reader while the writer is active.
+
+```{.python .run}
+locks = {"x": {"T1": "w"}}                         # T1 wrote x and has not committed
+def can_read(t, item):
+    return all(o == t or m == "r" for o, m in locks.get(item, {}).items())
+print("T2 may read x before T1 commits:", can_read("T2", "x"))
+locks["x"].pop("T1")                               # T1 commits and releases
+print("after T1 commits:", can_read("T2", "x"))
+```
+
+```{.text .run-output}
+T2 may read x before T1 commits: False
+after T1 commits: True
+```
+::::
+:::
+
+The sixth exercise counts the serialisable interleavings of two read-modify-write transactions. Only the serial ones are.
+
+::: {#exr-ser-random-fraction}
+#### Interleavings of two increments
+
+For two transactions that each read $x$ and then write $x$, prove that exactly the $2$ serial schedules out of $6$ are conflict-serialisable.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+There are $\binom42 = 6$ schedules. In a non-serial one the second operation belongs to the other transaction; since each transaction reads before it
+writes, the first two operations are then both reads, and both writes follow. So $r_1(x)$ precedes $w_2(x)$ and $r_2(x)$ precedes $w_1(x)$, giving
+edges both ways: a cycle. The two serial schedules have edges in one direction only.
+
+## Python
+
+All six, tested.
+
+```{.python .run}
+from itertools import combinations
+for slots in combinations(range(4), 2):
+    s, it1, it2 = [], iter([(1, "r", "x"), (1, "w", "x")]), iter([(2, "r", "x"), (2, "w", "x")])
+    s = [next(it1) if i in slots else next(it2) for i in range(4)]
+    e = {(a[0], b[0]) for i, a in enumerate(s) for b in s[i + 1:] if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1])}
+    print(" ".join(f"{o}{t}" for t, o, _ in s), "serialisable" if len(e) < 2 else "cycle")
+```
+
+```{.text .run-output}
+r1 w1 r2 w2 serialisable
+r1 r2 w1 w2 cycle
+r1 r2 w2 w1 cycle
+r2 r1 w1 w2 cycle
+r2 r1 w2 w1 cycle
+r2 w2 r1 w1 serialisable
+```
+::::
+:::
+
+The seventh exercise extracts the lock-point order. It is the order of part (b).
+
+::: {#exr-ser-lock-point-order}
+#### Ordering by lock points
+
+For the 2PL schedule of @exm-ser-lock-points, compute each transaction's lock point from the list of events and check that the lock-point order is a
+topological order of the precedence graph.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$T_1$'s last acquisition is event $4$, $T_2$'s event $6$, so the order is $T_1T_2$; the only edge is $T_1 \to T_2$ on $x$, which the order respects.
+
+## Python
+
+The events and the check.
+
+```{.python .run}
+ev = [("l", 1, "x"), ("r", 1, "x"), ("w", 1, "x"), ("l", 1, "y"), ("u", 1, "x"), ("l", 2, "x"), ("r", 2, "x"), ("w", 2, "x"),
+      ("u", 2, "x"), ("r", 1, "y"), ("w", 1, "y"), ("u", 1, "y")]
+lp = {t: max(i for i, (k, tt, _) in enumerate(ev, 1) if k == "l" and tt == t) for t in (1, 2)}
+ops = [(t, k, x) for k, t, x in ev if k in "rw"]
+edges = {(a[0], b[0]) for i, a in enumerate(ops) for b in ops[i + 1:] if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1])}
+print("lock points", lp, "| edges", edges, "| respected:", all(lp[a] < lp[b] for a, b in edges))
+```
+
+```{.text .run-output}
+lock points {1: 4, 2: 6} | edges {(1, 2)} | respected: True
+```
+::::
+:::
+
+The eighth exercise detects deadlocks with a graph. A cycle of waiting is the criterion.
+
+::: {#exr-ser-wait-for}
+#### The wait-for graph
+
+Draw an edge $T_i \to T_j$ when $T_i$ waits for a lock held by $T_j$. Prove that the transactions are deadlocked if and only if this graph has a cycle,
+when every transaction waits for at most one lock at a time and holders that are not waiting eventually proceed.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If there is a cycle, each transaction on it waits for the next, which waits too, so none of them can proceed: a deadlock. If there is no cycle, follow
+the edges from a waiting transaction; since the graph is finite and acyclic, the path ends at a transaction that does not wait, which proceeds and
+eventually commits or aborts, releasing its locks; by induction on the length of the longest path, every waiting transaction is eventually granted
+its lock. In @exm-ser-2pl-deadlock the graph is $T_1 \to T_2 \to T_1$.
+
+## Python
+
+The cycle test on the example.
+
+```{.python .run}
+from graphlib import TopologicalSorter, CycleError
+waits = {"T1": {"T2"}, "T2": {"T1"}}
+try:
+    list(TopologicalSorter(waits).static_order()); print("no deadlock")
+except CycleError as e:
+    print("deadlock, cycle:", e.args[1])
+```
+
+```{.text .run-output}
+deadlock, cycle: ['T1', 'T2', 'T1']
+```
+::::
+:::
+
+The ninth exercise prevents a double booking with a constraint. The database turns the phantom into a conflict.
+
+::: {#exr-ser-unique-booking}
+#### A unique slot
+
+Store bookings as `(room, slot)` with a `UNIQUE` constraint, where slots are Liu's $30$-minute blocks, and show that the second of two bookings for the
+same slot fails while a booking of another slot succeeds.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The unique index makes the two inserts conflict on its key: whichever transaction inserts second finds the key present and fails. The predicate
+"no overlapping booking" becomes the existence of a row, which the database can lock and check.
+
+## Python
+
+The two bookings and a third.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE bookings(room INT, slot INT, who TEXT, UNIQUE (room, slot))")
+for who, slot in (("ana", 20), ("ben", 20), ("cai", 21)):
+    try:
+        db.execute("INSERT INTO bookings VALUES (1, ?, ?)", (slot, who)); print(who, "booked slot", slot)
+    except sqlite3.IntegrityError:
+        print(who, "refused: slot", slot, "taken")
+```
+
+```{.text .run-output}
+ana booked slot 20
+ben refused: slot 20 taken
+cai booked slot 21
+```
+::::
+:::
+
+The tenth exercise proves the easy direction of part (a) on serial schedules. It shows that serial schedules pass the test.
+
+::: {#exr-ser-serial-acyclic}
+#### Serial schedules pass
+
+Prove directly that the precedence graph of a serial schedule has no cycle, and that a schedule with a cycle of length two contains two conflicting pairs
+ordered in opposite ways.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+In a serial schedule all operations of $T_i$ precede those of $T_j$ when $T_i$ runs first, so every edge goes from an earlier to a later transaction
+and a cycle would return to an earlier one, which is impossible. A cycle $T_i \to T_j \to T_i$ consists of a conflicting pair with $T_i$'s operation
+first and another with $T_j$'s first; no serial schedule orders both pairs as the schedule does.
+
+## Python
+
+Every serial schedule of three random transactions has an acyclic graph.
+
+```{.python .run}
+import random
+from itertools import permutations
+from graphlib import TopologicalSorter, CycleError
+random.seed(15)
+txs = {t: [(t, random.choice("rw"), random.choice("xy")) for _ in range(3)] for t in (1, 2, 3)}
+ok = True
+for order in permutations(txs):
+    s = [op for t in order for op in txs[t]]
+    ts = TopologicalSorter({t: set() for t in txs})
+    for i, a in enumerate(s):
+        for b in s[i + 1:]:
+            if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1]):
+                ts.add(b[0], a[0])
+    try:
+        list(ts.static_order())
+    except CycleError:
+        ok = False
+print("all 6 serial schedules acyclic:", ok)
+```
+
+```{.text .run-output}
+all 6 serial schedules acyclic: True
+```
+::::
+:::
+::::

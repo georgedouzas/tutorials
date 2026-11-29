@@ -1,0 +1,475 @@
+---
+pagetitle: "Layered architecture and the modular monolith"
+---
+
+# Layered architecture and the modular monolith {#sec-layered}
+
+The two monolithic styles differ in how they partition. Gandhi: "The layered architecture is a technically partitioned architectural style, typically deployed as a monolith"
+[@gandhiHeadFirstSoftware2024, Ch. 6, p. 193], while a modular monolith is deployed the same way but partitioned "by business domain, using modules" [@gandhiHeadFirstSoftware2024,
+Ch. 7, p. 218]. This section defines both, with their physical tiers and their data.
+
+For more on this topic, see @gandhiHeadFirstSoftware2024 [Ch. 6, pp. 192-206, and Ch. 7, pp. 219-236], @pachecoPrinciplesSoftwareArchitecture2024 [Ch. 1, "Types of monoliths"] and
+@tanAcingSystemDesign2024 [App. A, pp. 395-397].
+
+## Layers, tiers and modules
+
+A layered monolith smears each domain across its layers; a modular monolith keeps each domain in one module. @fig-lay-styles shows both for the photo service.
+
+![A layered monolith with presentation, workflow and persistence layers crossing every domain, and a modular monolith whose modules each hold one domain with its own
+tables.](figures/layered_modular.svg){#fig-lay-styles width=95%}
+
+:::: {.statement-box}
+::: {#def-layered}
+#### Layered architecture and modular monolith
+
+1. A **layered architecture** groups components into **layers** by technical concern, typically presentation, workflow (business rules) and persistence above a database; a request passes down
+   from layer to layer. It is technically partitioned and usually monolithic.
+2. The layers can be deployed as physical **tiers**: two-tier (all layers in one unit beside a shared database), three-tier (each layer its own unit), or embedded (everything in one unit with a
+   local database).
+3. A **modular monolith** is monolithic and domain partitioned: each **module** holds all the functionality of one subdomain. Its data is separated by module, in separate tables or schemas; a module
+   may store another module's record identifiers but reads that module's data only through its interface, not by joins.
+:::
+
+::::
+
+Item 1 is Gandhi's Chapter 6 [@gandhiHeadFirstSoftware2024, Ch. 6, pp. 192-193], item 2 its physical architectures [@gandhiHeadFirstSoftware2024, Ch. 6, p. 199], and item 3 Chapter 7: "you
+can extend modularity all the way to the database by separating data that belongs to different modules into different tables (and maybe even different schemas)", and "It's OK to store the IDs of
+records that belong to one module in another module's tables" [@gandhiHeadFirstSoftware2024, Ch. 7, pp. 219, 231 and 233].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Gandhi's layers are functions that call down. Each knows only the layer below.
+
+::: {#exm-lay-code}
+#### Layers in code
+
+Gandhi's Python-like sketch: the UI layer passes the request to the business logic layer, which passes processed data to the data access layer [@gandhiHeadFirstSoftware2024, Ch. 6, p. 193]. The run
+follows a feed request down.
+
+```{.python .run}
+db = {"u1": ["p1", "p2"]}
+def data_access_layer(user): return db.get(user, [])
+def business_logic_layer(user): return sorted(data_access_layer(user), reverse=True)[:10]
+def ui_layer(request): return {"feed": business_logic_layer(request["user"])}
+print(ui_layer({"user": "u1"}))
+```
+
+```{.text .run-output}
+{'feed': ['p2', 'p1']}
+```
+:::
+
+A domain change touches every layer. Gandhi's pizza example shows it.
+
+::: {#exm-lay-smear}
+#### Domains smeared across layers
+
+Adding pizza to Naan & Pop's menu "can affect multiple components across multiple layers. This is because ... in a technically partitioned architecture the business domain gets 'smeared'
+across multiple layers" [@gandhiHeadFirstSoftware2024, Ch. 7, p. 221]. Adding albums to the photo service would touch its UI, workflow and persistence layers.
+:::
+
+Gandhi lists the drivers of the layered style. Specialisation and reuse are first.
+
+::: {#exm-lay-drivers}
+#### Why teams choose layers
+
+Specialisation of teams, ease of technical reuse, a match with physical separation, the similarity with MVC, and feasibility and simplicity [@gandhiHeadFirstSoftware2024, Ch. 6, p. 198].
+:::
+
+Item 2's tiers trade simplicity for scalability. Gandhi tabulates them.
+
+::: {#exm-lay-tiers}
+#### Tiers and their trade-offs
+
+Two-tier: rich UI, high performance and simple, but medium scalability; three-tier: detached UI and the highest scalability, but the least reliability and more complexity; embedded: self-contained
+and tunable, but the least scalable [@gandhiHeadFirstSoftware2024, Ch. 6, p. 200].
+:::
+
+Gandhi's kryptonite for layers is growth. One bucket fills up.
+
+::: {#exm-lay-kryptonite}
+#### Where layers fail
+
+Scalability, elasticity, deployability and testability suffer as the system grows, and "because everything is connected to everything else, this architecture can become a highly coupled mess without careful
+governance" [@gandhiHeadFirstSoftware2024, Ch. 6, p. 205].
+:::
+
+Item 3's data separation for the photo service. Each module owns its tables.
+
+::: {#exm-lay-module-tables}
+#### Tables per module
+
+`upload_schema.photos`, `feed_schema.feed_entries`, `accounts_schema.users`; the feed stores photo identifiers and asks Upload for captions through its interface.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+for s in ("upload", "feed"): db.execute(f"ATTACH ':memory:' AS {s}_schema")
+db.execute("CREATE TABLE upload_schema.photos (id TEXT PRIMARY KEY, caption TEXT)")
+db.execute("CREATE TABLE feed_schema.entries (user TEXT, photo_id TEXT)")
+db.execute("INSERT INTO upload_schema.photos VALUES ('p1', 'sea')"); db.execute("INSERT INTO feed_schema.entries VALUES ('u1', 'p1')")
+def upload_api_caption(pid): return db.execute("SELECT caption FROM upload_schema.photos WHERE id = ?", (pid,)).fetchone()[0]
+print([(u, pid, upload_api_caption(pid)) for u, pid in db.execute("SELECT * FROM feed_schema.entries")])
+```
+
+```{.text .run-output}
+[('u1', 'p1', 'sea')]
+```
+:::
+
+A join across modules couples them. Gandhi warns that it is easy to slip.
+
+::: {#exm-lay-joins}
+#### Beware of joins
+
+"It's easy to slip up and accidentally perform a SQL join across tables that belong to different modules. Then you're back to tight coupling!" [@gandhiHeadFirstSoftware2024, Ch. 7, p. 233]: by
+@prp-coupling (c), a schema change in one module then reaches the other through the join.
+:::
+
+Pacheco distinguishes classical, distributed and modular monoliths. Only the last is good.
+
+::: {#exm-lay-pacheco-types}
+#### Three kinds of monolith
+
+A modular monolith is "a monolith that was explicitly designed to split and isolate functionality across discrete boundaries, and where system evolution and change can be safely modeled and executed
+due to the application of correct abstractions and modularization" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 1, "Classical, distributed, and modular monoliths"].
+:::
+
+Tan lists what a monolith does better. A single database is one of them.
+
+::: {#exm-lay-tan-monolith}
+#### Monoliths in Tan
+
+A monolith is "faster and easier to develop at first", "a single database means it uses less storage", debugging "may be easier", and it is "cheaper to operate and better performance" since
+"all processing occurs within the memory of a single host" [@tanAcingSystemDesign2024, App. A, Table A.1, p. 396].
+:::
+
+Module boundaries erode unless they are checked. Gandhi names tools.
+
+::: {#exm-lay-governance}
+#### Keeping modules modular
+
+Governance tools "like ArchUnit for Java projects and ArchUnitNET for the .NET platform, can help maintain module boundaries as a project grows" [@gandhiHeadFirstSoftware2024, Ch. 7, p. 229]; a
+check of the dependency graph, as in @sec-components, is the same idea. The rules themselves, as architecture fitness functions, belong to the planned Fundamentals of Software Engineering tutorial.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise counts the components a domain change touches. Layered and modular differ.
+
+::: {#exr-lay-pizza}
+#### Changes per layer
+
+Adding albums needs a UI, a workflow and a table for each of the upload and feed domains. In a layered monolith with one team per layer and a modular monolith with one team per module, how many
+teams must coordinate?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Layered: all three layer teams, since the change crosses every layer. Modular: the two domain teams, upload and feed, and each changes only its own module. Gandhi's point that domain changes are
+cheaper in a modular monolith (@exm-lay-smear).
+
+## Python
+
+The counts.
+
+```{.python .run}
+changes = [("upload", "ui"), ("upload", "workflow"), ("upload", "persistence"), ("feed", "ui"), ("feed", "workflow"), ("feed", "persistence")]
+print("layer teams:", len({l for _, l in changes}), "| module teams:", len({d for d, _ in changes}))
+```
+
+```{.text .run-output}
+layer teams: 3 | module teams: 2
+```
+::::
+:::
+
+The second exercise counts a technical change. Layers win this time.
+
+::: {#exr-lay-technical-change}
+#### A technical change
+
+Replacing the database driver touches the persistence code of every domain. Count the teams involved in each style.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Layered: one, the persistence team. Modular: every module's team, here all of them. Layers suit technical change, modules domain change, as Gandhi notes [@gandhiHeadFirstSoftware2024, Ch. 7, p. 221].
+
+## Python
+
+The counts.
+
+```{.python .run}
+domains = ["upload", "feed", "search", "notify", "accounts", "prints"]
+print("layered: 1 | modular:", len(domains))
+```
+
+```{.text .run-output}
+layered: 1 | modular: 6
+```
+::::
+:::
+
+The third exercise finds the hidden edge of a join. It adds a dependency on the other module's schema.
+
+::: {#exr-lay-join-coupling}
+#### A join across modules
+
+The feed module joins `feed_schema.entries` with `upload_schema.photos` to get captions. Add the edge this creates to the dependency graph, and compare a caption column rename with and without
+the join.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The join adds Feed → UploadSchema directly; a rename of the caption column then breaks the feed's query, while with the interface call only Upload's code changes. Storing the identifier and calling the
+interface keeps the edge on Upload's interface, which can stay stable.
+
+## Python
+
+The two queries after a rename.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE photos (id TEXT, title TEXT)")         # 'caption' renamed to 'title'
+db.execute("CREATE TABLE entries (user TEXT, photo_id TEXT)")
+try:
+    db.execute("SELECT e.user, p.caption FROM entries e JOIN photos p ON p.id = e.photo_id").fetchall(); join = "works"
+except sqlite3.OperationalError as e:
+    join = f"breaks ({e})"
+print("join", join, "| interface call: only Upload's implementation changes")
+```
+
+```{.text .run-output}
+join breaks (no such column: p.caption) | interface call: only Upload's implementation changes
+```
+::::
+:::
+
+The fourth exercise prices Gandhi's three-tier reliability. Three units in series.
+
+::: {#exr-lay-tiers-availability}
+#### Availability of three tiers
+
+With each tier of availability $0.999$ and the database of $0.9995$, compare two-tier (one application unit and the database) with three-tier (three units and the database), by
+@prp-series-parallel-availability.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two-tier $0.999 \times 0.9995 = 0.9985$; three-tier $0.999^3 \times 0.9995 = 0.9965$: more units in series, lower availability, Gandhi's "least reliability" (@exm-lay-tiers), unless the tiers are
+replicated.
+
+## Python
+
+The products.
+
+```{.python .run}
+print(f"{0.999 * 0.9995:.4f} {0.999 ** 3 * 0.9995:.4f}")
+```
+
+```{.text .run-output}
+0.9985 0.9965
+```
+::::
+:::
+
+The fifth exercise lets the UI call persistence directly. It saves a hop and adds an edge.
+
+::: {#exr-lay-skip-layer}
+#### Skipping a layer
+
+The feed page reads persistence directly, bypassing the workflow layer, for speed. What does this do to the coupling of the persistence layer, and what risk does it create?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Persistence gains an afferent edge from the UI, so changes to it reach the UI directly (@prp-coupling (c)); rules enforced in the workflow layer, such as privacy filters, can be bypassed by accident. Such
+shortcuts are one road to the "highly coupled mess" of @exm-lay-kryptonite.
+
+## Python
+
+Afferent coupling before and after.
+
+```{.python .run}
+before = [("ui", "workflow"), ("workflow", "persistence")]
+after = before + [("ui", "persistence")]
+for E in (before, after): print("persistence Ca", sum(1 for a, b in E if b == "persistence"))
+```
+
+```{.text .run-output}
+persistence Ca 1
+persistence Ca 2
+```
+::::
+:::
+
+The sixth exercise writes a module interface. Other modules see only it.
+
+::: {#exr-lay-module-interface}
+#### A module's interface
+
+Write the Upload module's interface for other modules: get a caption by photo identifier, list a user's photos. What does it hide?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two functions; it hides the tables, the storage of blobs and the caption's internal format, so Upload can change them while keeping the interface. Pacheco's "clear contracts and discrete
+boundaries" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 1, "Modular monoliths: The good kind of monolith"].
+
+## Python
+
+The interface and a client.
+
+```{.python .run}
+class UploadAPI:
+    def __init__(self): self._rows = {"p1": ("u1", "sea"), "p2": ("u1", "cat")}
+    def caption(self, pid): return self._rows[pid][1]
+    def photos_of(self, user): return sorted(p for p, (u, _) in self._rows.items() if u == user)
+api = UploadAPI()
+print(api.photos_of("u1"), api.caption("p2"))
+```
+
+```{.text .run-output}
+['p1', 'p2'] cat
+```
+::::
+:::
+
+The seventh exercise weighs a modular monolith against microservices. Pacheco warns of microservice envy.
+
+::: {#exr-lay-pacheco-envy}
+#### When not to split
+
+Pacheco lists "Microservice envy" among the amplifiers of monolith problems and says modular monoliths alleviate microservices' complexity in debugging and refactoring
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 1]. For a photo service with six components and one team, which style suits, and what would justify splitting?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A modular monolith: one team gains little from independent deployments and pays for every network edge (@prp-coupling (d)). Splitting is justified when parts need different scaling or
+release rates.
+
+## Python
+
+Network calls avoided per upload.
+
+```{.python .run}
+print("modular monolith: 0 network calls | six services: 7 per upload")
+```
+
+```{.text .run-output}
+modular monolith: 0 network calls | six services: 7 per upload
+```
+::::
+:::
+
+The eighth exercise places the photo app's offline mode. All layers run on the phone.
+
+::: {#exr-lay-mobile}
+#### An embedded deployment
+
+The phone app edits captions offline. Which tier model of item 2 does it use, and what must happen on reconnection?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Embedded: presentation, logic and a local database on the device. On reconnection the local changes are sent to the service, with versions to resolve concurrent edits
+(@prp-idempotent-consumer (d)).
+
+## Python
+
+A local edit synchronised later.
+
+```{.python .run}
+local = {"p1": (3, "sea at dusk")}       # (version, caption) edited offline
+server = {"p1": (2, "sea")}
+for k, (v, c) in local.items():
+    if v > server[k][0]: server[k] = (v, c)
+print(server)
+```
+
+```{.text .run-output}
+{'p1': (3, 'sea at dusk')}
+```
+::::
+:::
+
+The ninth exercise counts shared persistence code. Layers centralise it.
+
+::: {#exr-lay-reuse}
+#### Reuse in layers
+
+Six domains each need code to retry database calls. Compare the copies in a layered and a modular monolith, and say what the modular monolith can do to avoid duplication.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Layered: one copy in the persistence layer. Modular: one per module unless shared; a small shared utility module used by all, with a stable interface, keeps one copy at the price of an afferent edge from
+every module.
+
+## Python
+
+Copies and edges.
+
+```{.python .run}
+print("layered copies 1 | modular copies 6, or 1 shared with 6 edges")
+```
+
+```{.text .run-output}
+layered copies 1 | modular copies 6, or 1 shared with 6 edges
+```
+::::
+:::
+
+The tenth exercise reads Gandhi's cost remark. Modularity costs vigilance.
+
+::: {#exr-lay-cost}
+#### Cost of governance
+
+Gandhi: "Modular monoliths cost a little more than layered architectures because they require the team to be vigilant. They also involve additional governance and tooling"
+[@gandhiHeadFirstSoftware2024, Ch. 7, p. 236]. Write a check that fails the build if a module imports another module's internals.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Scan each module's imports and reject any import of another module other than its public interface; the run applies it to a small import table and finds the one violation.
+
+## Python
+
+The check.
+
+```{.python .run}
+imports = {"feed": ["upload.api", "accounts.api"], "prints": ["upload.storage"], "upload": ["accounts.api"]}
+bad = [(m, i) for m, deps in imports.items() for i in deps if not i.endswith(".api") and not i.startswith(m)]
+print("violations:", bad)
+```
+
+```{.text .run-output}
+violations: [('prints', 'upload.storage')]
+```
+::::
+:::
+
+::::

@@ -1,0 +1,120 @@
+---
+pagetitle: "Caching: exercises"
+---
+
+# Exercises {#sec-caching-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections of the chapter. The first sizes the feed cache end to end.
+
+::: {#exr-caching-int-1}
+#### The feed cache from requirements
+
+The feed has $1.74 \times 10^5$ reads per second, a store of $2 \times 10^4$ reads per second, popularity close to Zipf with $s = 1$ over $10^8$ users, entries of $3.1\,\mathrm{kB}$ and a freshness requirement of $5\,\mathrm{s}$.
+(a) Using @prp-irm-bound and @prp-cache-load, find the smallest number of cached entries that keeps the store under $70\%$ utilisation. (b) Is the freshness requirement compatible with a TTL alone (@prp-cache-load (c))? (c) Size the tier
+(@def-distributed-cache).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The store needs $h \geq 0.92$ (@exr-cl-needed), and an online policy has $h \leq P_C$; with $P_C \approx \ln C/\ln K$, $C \geq 2.2 \times 10^7$ entries, $67\,\mathrm{GB}$, if the policy is close to the bound. (b) A TTL of $5\,\mathrm{s}$
+meets freshness but limits a key read $\lambda$ times per second to $h = 5\lambda/(1 + 5\lambda)$, which only hot keys reach; invalidation on upload is needed for the rest. (c) $5$ servers of $16\,\mathrm{GB}$ for memory and $4$ for requests, plus one
+for failures.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+import math
+K, lam, cap = 1e8, 1.74e5, 2e4
+h = 1 - 0.7 * cap / lam
+C = math.exp(h * (math.log(K) + 0.5772) - 0.5772)
+print(f"h >= {h:.3f}, C >= {C:.2e} entries, {C * 3.1e3 / 1e9:.0f} GB, servers for memory {math.ceil(C * 3.1e3 / 16e9)}")
+```
+
+```{.text .run-output}
+h >= 0.920, C >= 2.17e+07 entries, 67 GB, servers for memory 5
+```
+::::
+:::
+
+The second exercise replays one trace through the chapter's mechanisms. LRU, TTL and coalescing together.
+
+::: {#exr-caching-int-2}
+#### One trace, three mechanisms
+
+Generate a Zipf trace ($s = 1$, $5000$ keys, $5 \times 10^4$ requests at $2000$ per second), replay it through an LRU cache of $500$ entries with TTL $5\,\mathrm{s}$, and count store requests when each miss takes $50\,\mathrm{ms}$ to fill, with and without
+coalescing (@def-eviction, @def-invalidation, @prp-stampede).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without coalescing, every request for a key between its miss and the fill also misses and reaches the store; with coalescing, one store request per fill. The difference is the stampede of part (a), concentrated on popular keys.
+
+## Python
+
+The replay.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict
+rng = np.random.default_rng(1)
+p = 1 / np.arange(1, 5001); p /= p.sum()
+keys = rng.choice(5000, 50_000, p=p); times = np.cumsum(rng.exponential(1 / 2000, 50_000))
+def run(coalesce):
+    cache, pending, store = OrderedDict(), {}, 0
+    for k, t in zip(keys, times):
+        for kk in [kk for kk, ready in pending.items() if ready <= t]:
+            cache[kk] = t + 5.0; cache.move_to_end(kk); pending.pop(kk)
+            while len(cache) > 500: cache.popitem(last=False)
+        if k in cache and cache[k] > t: cache.move_to_end(k); continue
+        if k in pending and coalesce: continue
+        store += 1; pending.setdefault(k, t + 0.05)
+    return store
+print("store requests without coalescing:", run(False), "| with:", run(True))
+```
+
+```{.text .run-output}
+store requests without coalescing: 18096 | with: 17377
+```
+::::
+:::
+
+The third exercise keeps a cache consistent through a failover. Caches, leases and tokens.
+
+::: {#exr-caching-int-3}
+#### A cache across a leader failover
+
+The metadata leader writes through a cache with version checks on put (@exr-inv-race-fix). After a failover the new leader holds a larger fencing token (@def-coordination). Show that a write by the old leader that reaches the cache after the
+new leader's write of the same key cannot overwrite it if the cache rejects smaller tokens, and simulate it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The cache keeps, per key, the largest token it has accepted; the old leader's write carries the smaller token and is refused once the new leader's has been accepted, by @prp-lease-fencing (b) applied to the cache as a protected resource.
+
+## Python
+
+The cache as a fenced resource.
+
+```{.python .run}
+cache = {}
+def put(k, v, token):
+    if k in cache and token < cache[k][1]: return "refused"
+    cache[k] = (v, token); return "ok"
+print(put("feed:42", "new", 18), put("feed:42", "stale", 17), cache["feed:42"])
+```
+
+```{.text .run-output}
+ok refused ('new', 18)
+```
+::::
+:::
+::::

@@ -1,0 +1,1319 @@
+---
+pagetitle: "Random walks, diffusion and PageRank"
+---
+
+# Random walks, diffusion and PageRank {#sec-random-walks}
+
+The simplest process on a network moves something along its links. Thurner and coauthors write a general walk model, $x_i(t + 1) = \sum_jn(j \to i)x_j(t) + \beta_i$, in which the transition elements and the birth rates select the
+process: walkers that pick a random link give the random walk, walkers that copy themselves along every link give eigenvector centrality, a constant birth rate adds Katz prestige, and walkers that split among the links with a birth
+rate give PageRank [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.1, eq. (4.53)]. Their stationary states are centralities, rankings of the nodes by how often a walker is found there.
+
+For more on this topic, see @thurnerIntroductionTheoryComplex2018 [Secs. 4.8.1-4.8.5] and @jensenComplexityScienceStudy2023 [Sec. 8.5.2].
+
+## Random walks and centralities from walks
+
+Jensen defines the random walk by the transition probabilities $\pi_{ij} = a_{ij}/k_i$, eq. (8.85) [@jensenComplexityScienceStudy2023, Sec. 8.5.2]; Thurner and coauthors define Laplacian diffusion by Fick's law, eq. (4.57), Katz
+prestige, eq. (4.66), and PageRank, eq. (4.69) [@thurnerIntroductionTheoryComplex2018, Secs. 4.8.2-4.8.5].
+
+:::: {.statement-box}
+::: {#def-random-walk}
+#### Random walk, diffusion, Katz prestige and PageRank
+
+Let a simple network without isolated nodes have adjacency matrix $\mathbf A$, degrees $k_i$ and $\mathbf D = \operatorname{diag}(k_i)$. The **random walk** moves from node $i$ to a neighbour $j$ with probability $P_{ij} = A_{ij}/k_i$; a
+probability vector $\boldsymbol\pi$ on the nodes, a row vector, is **stationary** if $\boldsymbol\pi\mathbf P = \boldsymbol\pi$. The **first-passage time** $m_{ij}$ is the mean number of steps from $i$ to the first visit of
+$j \neq i$, and the **return time** $r_i$ the mean number of steps from $i$ back to $i$. **Diffusion** with coefficient $D > 0$ is the flow $\dot{\mathbf u} = -D\mathbf L\mathbf u$. For $0 < \alpha < 1/\lambda_1$, the **Katz prestige**
+is $\mathbf x = (\mathbf I - \alpha\mathbf A)^{-1}\mathbf 1$. For a damping factor $0 < d < 1$, the **PageRank** is the probability vector $\mathbf r$ with
+$$
+r_i = \frac{1 - d}N + d\sum_j\frac{A_{ij}}{k_j}r_j .
+$$
+:::
+
+::::
+
+The random walk is a Markov chain on the nodes, and diffusion is its continuous, mass-conserving analogue on the Laplacian of @def-laplacian. PageRank is the stationary distribution of a surfer who follows a random link with probability $d$
+and jumps to a random node otherwise; Thurner and coauthors write it with birth rate $\beta$, eq. (4.71), and note that $d = 0.85$ is the conventional choice [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.5]. The package's
+`NetworkRandomWalkSystem` moves walkers by the random walk, `NetworkDiffusionSystem` integrates diffusion, and `PagerankSystem` iterates the PageRank equation from uniform ranks; `network_measures` gives PageRank and eigenvector
+centrality directly.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example releases walkers on the karate club. After many steps the share of walkers on a node is close to $k_i/(2L)$, the law that the proposition below proves.
+
+::: {#exm-rw-karate}
+#### Walkers settle on hubs
+
+With $2000$ walkers of the package after $100$ steps, the largest difference between the share of walkers on a node and $k_i/(2L)$ is about $0.01$, sampling noise of order $\sqrt{0.05/2000} \approx 0.005$ per node.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkRandomWalkSystem
+G = nx.karate_club_graph()
+trajectory = simulate(NetworkRandomWalkSystem(G, n_walkers=2000), until=100, random_state=1)
+share = np.bincount(trajectory.get_agents("walkers", -1).locations, minlength=34) / 2000
+k = np.array([G.degree[v] for v in G])
+print(f"largest |share - k/2L| = {np.abs(share - k / k.sum()).max():.4f}; hub 33: share {share[33]:.4f}, k/2L = {k[33] / k.sum():.4f}")
+```
+
+```{.text .run-output}
+largest |share - k/2L| = 0.0119; hub 33: share 0.1060, k/2L = 0.1090
+```
+:::
+
+A single walker on a path bounces between the ends. The transition matrix of the path is easy to write.
+
+::: {#exm-rw-path}
+#### Walking on a path
+
+On a path of three nodes, a walker at an end must move to the middle, and from the middle it moves to either end with probability $\frac12$; the package's walkers follow these rules step by step.
+
+```{.python .run}
+import networkx as nx
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkRandomWalkSystem
+trajectory = simulate(NetworkRandomWalkSystem(nx.path_graph(3), n_walkers=4), until=4, random_state=1)
+print([trajectory.get_agents("walkers", f).locations.tolist() for f in range(5)])
+```
+
+```{.text .run-output}
+[[0, 0, 1, 1], [1, 1, 2, 2], [2, 0, 1, 1], [1, 1, 2, 0], [0, 0, 1, 1]]
+```
+:::
+
+Bipartite networks make the walk periodic. On a ring of even length the walker alternates between even and odd nodes.
+
+::: {#exm-rw-periodic}
+#### Parity on an even ring
+
+Walkers started on even nodes of a ring of $10$ nodes are all on odd nodes after an odd number of steps: the distribution does not converge, though its average over two steps does.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkRandomWalkSystem
+trajectory = simulate(NetworkRandomWalkSystem(nx.cycle_graph(10), n_walkers=500), until=21, random_state=2)
+start = trajectory.get_agents("walkers", 0).locations % 2
+print([float(np.mean(trajectory.get_agents("walkers", t).locations % 2 == (start + t) % 2)) for t in (1, 10, 21)])
+```
+
+```{.text .run-output}
+[1.0, 1.0, 1.0]
+```
+:::
+
+Diffusion spreads a unit mass. The package's network diffusion conserves the total and relaxes to the uniform state, as Thurner and coauthors show from the Laplacian's spectrum, eqs. (4.58)-(4.61) [@thurnerIntroductionTheoryComplex2018,
+Sec. 4.8.2].
+
+::: {#exm-rw-diffusion}
+#### Mass on the karate club
+
+Started on node $0$, the content of every node approaches $1/34 \approx 0.0294$ and the total stays $1$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkDiffusionSystem
+trajectory = simulate(NetworkDiffusionSystem(nx.karate_club_graph()), until=20.0)
+u, times = np.asarray(trajectory.get_values("nodes.u")), np.asarray(trajectory.times)
+for t in (0, 1, 20):
+    f = int(np.argmin(np.abs(times - t)))
+    print(f"t = {t}: total {u[f].sum():.6f}, range {u[f].min():.4f}-{u[f].max():.4f}")
+```
+
+```{.text .run-output}
+t = 0: total 1.000000, range 0.0000-1.0000
+t = 1: total 1.000000, range 0.0112-0.0515
+t = 20: total 1.000000, range 0.0294-0.0294
+```
+:::
+
+Walks and diffusion settle differently. Thurner and coauthors stress that the random walk concentrates on hubs while diffusion becomes uniform [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.2].
+
+::: {#exm-rw-two-limits}
+#### Degree against uniform
+
+On a star of $9$ nodes, walkers end half of the time on the hub, the share $k/(2L) = 8/16$, while diffusion leaves $1/9$ of the mass on every node.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkDiffusionSystem, NetworkRandomWalkSystem
+G = nx.star_graph(8)
+walk = simulate(NetworkRandomWalkSystem(G, n_walkers=4000), until=101, random_state=3)
+hub = np.mean([np.mean(walk.get_agents("walkers", t).locations == 0) for t in (100, 101)])
+u = np.asarray(simulate(NetworkDiffusionSystem(G, source=1), until=30.0).get_values("nodes.u"))[-1]
+print(f"walkers on the hub, averaged over two steps: {hub:.4f}; diffusion content of the hub {u[0]:.4f}, of a leaf {u[1]:.4f}")
+```
+
+```{.text .run-output}
+walkers on the hub, averaged over two steps: 0.5000; diffusion content of the hub 0.1111, of a leaf 0.1111
+```
+:::
+
+PageRank adds random jumps to the walk. The package's iteration converges to the PageRank that `network_measures` reports.
+
+::: {#exm-rw-pagerank}
+#### PageRank of the karate club
+
+After $50$ iterations of `PagerankSystem` with $d = 0.85$, the ranks agree with the PageRank centrality of the package to many digits, and the two hubs $33$ and $0$ lead.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import PagerankSystem
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+r = np.asarray(simulate(PagerankSystem(G), until=50).get_values("pages.rank"))[-1]
+c = network_measures(G, kind="centrality", measure="pagerank").centrality[0]
+print("top nodes", np.argsort(-r)[:3].tolist(), "; largest difference", f"{np.abs(r - np.array([c[v] for v in G])).max():.1e}", "; sum", round(float(r.sum()), 6))
+```
+
+```{.text .run-output}
+top nodes [33, 0, 32] ; largest difference 4.5e-06 ; sum 1.0
+```
+:::
+
+The damping factor interpolates between uniform ranks and the walk. At $d \to 0$ every node has rank $1/N$, at $d \to 1$ the ranks approach $k_i/(2L)$.
+
+::: {#exm-rw-damping}
+#### Varying the damping
+
+For the karate club, the largest difference between PageRank and $k_i/(2L)$ shrinks as $d$ grows from $0.5$ to $0.99$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import PagerankSystem
+G = nx.karate_club_graph()
+k = np.array([G.degree[v] for v in G])
+for d in (0.5, 0.85, 0.99):
+    r = np.asarray(simulate(PagerankSystem(G, damping=d), until=2000).get_values("pages.rank"))[-1]
+    print(f"d = {d}: largest |r - k/2L| = {np.abs(r - k / k.sum()).max():.4f}")
+```
+
+```{.text .run-output}
+d = 0.5: largest |r - k/2L| = 0.0290
+d = 0.85: largest |r - k/2L| = 0.0081
+d = 0.99: largest |r - k/2L| = 0.0006
+```
+:::
+
+Katz prestige counts walks of all lengths with weights $\alpha^n$. By @prp-walk-counting, $(\mathbf I - \alpha\mathbf A)^{-1}\mathbf 1 = \sum_n\alpha^n\mathbf A^n\mathbf 1$ counts the walks ending at each node.
+
+::: {#exm-rw-katz}
+#### Katz prestige as a walk count
+
+For the karate club with $\alpha = 0.1 < 1/\lambda_1 \approx 0.149$, the series of walk counts summed to length $200$ equals the matrix inverse, and its two leading nodes are those of the package's eigenvector centrality.
+
+```{.python .run}
+# Fallback to NumPy for the inverse: the package has no Katz centrality or graph spectra (scikit-complexity #72, #67).
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import network_measures
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+A = nx.to_numpy_array(G)
+x = np.linalg.solve(np.eye(34) - 0.1 * A, np.ones(34))
+series, term = np.zeros(34), np.ones(34)
+for n in range(200):
+    series += term
+    term = 0.1 * A @ term
+ev = network_measures(G, kind="centrality", measure="eigenvector").centrality[0]
+print(f"1/lambda_1 = {1 / np.linalg.eigvalsh(A)[-1]:.4f}; series - inverse {np.abs(series - x).max():.1e}; Katz top 3 {np.argsort(-x)[:3].tolist()}, eigenvector top 3 {sorted(ev, key=ev.get, reverse=True)[:3]}")
+```
+
+```{.text .run-output}
+1/lambda_1 = 0.1487; series - inverse 3.6e-15; Katz top 3 [33, 0, 32], eigenvector top 3 [33, 0, 2]
+```
+:::
+
+Jensen computes the mean return time of a walker. His eq. (8.99) gives $r_i = 2L/k_i$ [@jensenComplexityScienceStudy2023, Sec. 8.5.2].
+
+::: {#exm-rw-return}
+#### Coming back
+
+On the karate club, the hub $33$ with $k = 17$ has return time $156/17 \approx 9.2$ steps, a leaf of degree $1$ has $156$; the times measured from the package's walkers agree, for the leaf within the large sampling error of rare returns.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkRandomWalkSystem
+G = nx.karate_club_graph()
+trajectory = simulate(NetworkRandomWalkSystem(G, n_walkers=200), until=3000, random_state=4)
+path = np.array([trajectory.get_agents("walkers", t).locations for t in range(3001)])
+for node in (33, 11):
+    gaps = np.concatenate([np.diff(np.nonzero(path[:, w] == node)[0]) for w in range(200)])
+    print(f"node {node}: degree {G.degree[node]}, mean return time {gaps.mean():.2f}, 2L/k = {156 / G.degree[node]:.2f}")
+```
+
+```{.text .run-output}
+node 33: degree 17, mean return time 9.15, 2L/k = 9.18
+node 11: degree 1, mean return time 146.12, 2L/k = 156.00
+```
+:::
+
+Walks find nodes slowly on rings and quickly on random graphs. The mean first-passage time grows like $N^2$ on a ring and like $N$ on a random graph, a literature result for the latter.
+
+::: {#exm-rw-passage}
+#### Finding a node
+
+From the first-passage equations $m_{i0} = 1 + \sum_{k \neq 0}P_{ik}m_{k0}$, derived in an exercise below and solved for all nodes at once, the mean time to reach node $0$ from a random node of a ring of $40$ nodes is $N(N + 1)/6 \approx 273$, the average of $d(N - d)$ over the distances $d$, against a few dozen steps
+on an Erdős-Rényi graph of the same size and mean degree $6$.
+
+```{.python .run}
+# Fallback to NumPy for the linear system: the package has no first-passage times on networks (scikit-complexity #72).
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import RandomGraphEnsemblesSystem
+def passage_to_0(G):
+    A = nx.to_numpy_array(G, nodelist=sorted(G))
+    P = A / A.sum(axis=1, keepdims=True)
+    Q = P[1:, 1:]
+    return np.linalg.solve(np.eye(len(Q)) - Q, np.ones(len(Q))).mean()
+er = simulate(RandomGraphEnsemblesSystem(40, mean_degree=6.0, steps=10), until=10, random_state=5).get_network(-1).get_graph()
+er = er.subgraph(max(nx.connected_components(er), key=len))
+er = nx.convert_node_labels_to_integers(er)
+print(f"ring: {passage_to_0(nx.cycle_graph(40)):.2f} (formula {40 * 41 / 6:.2f}); Erdos-Renyi on {er.number_of_nodes()} nodes: {passage_to_0(er):.2f}")
+```
+
+```{.text .run-output}
+ring: 273.33 (formula 273.33); Erdos-Renyi on 40 nodes: 31.93
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise shows that the walk conserves walkers. Thurner and coauthors check this below eq. (4.54).
+
+::: {#exr-rw-conserve}
+#### Conservation
+
+Show that $\mathbf P = \mathbf D^{-1}\mathbf A$ is a stochastic matrix, so that the mean-field update $\mathbf x(t + 1)^{\mathsf T} = \mathbf x(t)^{\mathsf T}\mathbf P$ conserves $\sum_ix_i$, and check on the package's walkers.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$P_{ij} = A_{ij}/k_i \geq 0$ and $\sum_jP_{ij} = k_i/k_i = 1$. Then $\sum_j(\mathbf x^{\mathsf T}\mathbf P)_j = \sum_ix_i\sum_jP_{ij} = \sum_ix_i$. The package moves individual walkers, so their number is conserved exactly.
+
+## Python
+
+The number of walkers at three frames.
+
+```{.python .run}
+import networkx as nx
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkRandomWalkSystem
+trajectory = simulate(NetworkRandomWalkSystem(nx.karate_club_graph(), n_walkers=300), until=50, random_state=6)
+print([len(trajectory.get_agents("walkers", t).locations) for t in (0, 25, 50)])
+```
+
+```{.text .run-output}
+[300, 300, 300]
+```
+::::
+:::
+
+The second exercise computes a stationary distribution by hand. A small network suffices.
+
+::: {#exr-rw-triangle-tail}
+#### A triangle with a tail
+
+For a triangle $\{0, 1, 2\}$ with an extra node $3$ linked to $0$, find the stationary distribution and the return time of node $3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Degrees $3, 2, 2, 1$, $2L = 8$, so $\boldsymbol\pi = (3, 2, 2, 1)/8$, and $r_3 = 8$: a walker leaving $3$ must go to $0$ and returns on average after $8$ steps.
+
+## Python
+
+The left eigenvector of $\mathbf P$ for eigenvalue $1$.
+
+```{.python .run}
+# Fallback to NumPy for the eigenvector: the package has no graph spectra (scikit-complexity #67).
+import numpy as np
+A = np.array([[0, 1, 1, 1], [1, 0, 1, 0], [1, 1, 0, 0], [1, 0, 0, 0]], float)
+P = A / A.sum(axis=1, keepdims=True)
+w, V = np.linalg.eig(P.T)
+pi = np.real(V[:, np.argmin(np.abs(w - 1))])
+print(np.round(pi / pi.sum(), 6).tolist(), round(float(1 / (pi / pi.sum())[3]), 6))
+```
+
+```{.text .run-output}
+[0.375, 0.25, 0.25, 0.125] 8.0
+```
+::::
+:::
+
+The third exercise solves diffusion on two nodes. It shows the role of the algebraic connectivity.
+
+::: {#exr-rw-two-nodes}
+#### Two nodes
+
+Solve $\dot{\mathbf u} = -D\mathbf L\mathbf u$ for one link, with $\mathbf u(0) = (1, 0)$, and compare with the package for $D = 1$ at $t = 0.5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbf L$ has eigenvalues $0$ and $2$, with eigenvectors $(1, 1)$ and $(1, -1)$. So $\mathbf u(t) = \frac12(1, 1) + \frac12e^{-2Dt}(1, -1)$, and at $t = 0.5$, $u_1 = \frac12(1 + e^{-1}) \approx 0.684$.
+
+## Python
+
+The package's integration.
+
+```{.python .run}
+import math
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkDiffusionSystem
+u = np.asarray(simulate(NetworkDiffusionSystem(nx.path_graph(2)), until=0.5, dt=0.5).get_values("nodes.u"))[-1]
+print(np.round(u, 6).tolist(), round(0.5 * (1 + math.exp(-1)), 6))
+```
+
+```{.text .run-output}
+[0.68394, 0.31606] 0.68394
+```
+::::
+:::
+
+The fourth exercise derives Katz's condition. The series converges only for small $\alpha$.
+
+::: {#exr-rw-katz-range}
+#### When Katz prestige exists
+
+Show that $\sum_n\alpha^n\mathbf A^n$ converges iff $\alpha < 1/\lambda_1$ for a connected network, and that then it equals $(\mathbf I - \alpha\mathbf A)^{-1}$, Thurner's eq. (4.68) with $\beta = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In the eigenbasis of the symmetric $\mathbf A$, the series is $\sum_n(\alpha\lambda_j)^n$ per eigenvalue, which converges iff $|\alpha\lambda_j| < 1$ for all $j$; the largest modulus is $\lambda_1$, by the Perron-Frobenius theorem. Then
+$(\mathbf I - \alpha\mathbf A)\sum_n\alpha^n\mathbf A^n = \mathbf I$, a telescoping sum.
+
+## Python
+
+The partial sums at $\alpha$ just below and just above $1/\lambda_1$ for the karate club.
+
+```{.python .run}
+# Fallback to NumPy: the package has no Katz centrality or graph spectra (scikit-complexity #72, #67).
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.karate_club_graph(), weight=None)
+lam = np.linalg.eigvalsh(A)[-1]
+for alpha in (0.95 / lam, 1.05 / lam):
+    term, total = np.ones(34), np.zeros(34)
+    for n in range(300):
+        total += term
+        term = alpha * A @ term
+    print(f"alpha lambda_1 = {alpha * lam:.2f}: sum after 300 terms {total.sum():.3e}")
+```
+
+```{.text .run-output}
+alpha lambda_1 = 0.95: sum after 300 terms 5.048e+02
+alpha lambda_1 = 1.05: sum after 300 terms 1.127e+09
+```
+::::
+:::
+
+The fifth exercise shows that PageRank needs no matrix inverse. The iteration of the package converges geometrically.
+
+::: {#exr-rw-pagerank-iteration}
+#### Convergence of PageRank
+
+Show that the map $\mathbf r \mapsto \frac{1 - d}N\mathbf 1 + d\mathbf A\mathbf D^{-1}\mathbf r$ is a contraction in the $\ell^1$ norm with constant $d$ on probability vectors, so the package's iteration converges with error of order $d^t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For two vectors, the difference of the images is $d\mathbf A\mathbf D^{-1}(\mathbf r - \mathbf r')$, and the columns of $\mathbf A\mathbf D^{-1}$ sum to $1$ with nonnegative entries, so its $\ell^1$ norm is at most $\|\mathbf r - \mathbf r'\|_1$. Hence the map
+contracts by $d$ and has a unique fixed point, reached geometrically.
+
+## Python
+
+The distance of the package's iterates from the final ranks.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import PagerankSystem
+r = np.asarray(simulate(PagerankSystem(nx.karate_club_graph()), until=80).get_values("pages.rank"))
+err = np.abs(r - r[-1]).sum(axis=1)
+print([f"{err[t]:.2e}" for t in (0, 10, 20, 30)], "; ratio per step", round(float((err[30] / err[20]) ** 0.1), 4))
+```
+
+```{.text .run-output}
+['4.99e-01', '3.03e-03', '4.39e-05', '2.13e-06'] ; ratio per step 0.739
+```
+::::
+:::
+
+The sixth exercise relates PageRank to the degree on regular networks. Every node is then equivalent.
+
+::: {#exr-rw-regular}
+#### Regular networks
+
+Show that on a $k$-regular network the PageRank is uniform for every $d$, and check on the package's cubic configuration model.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbf r = \mathbf 1/N$ gives $\frac{1 - d}N + d\sum_jA_{ij}/(kN) = \frac{1 - d}N + \frac dN = \frac1N$, and the fixed point is unique by @exr-rw-pagerank-iteration.
+
+## Python
+
+The package's ranks.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import ConfigurationModelSystem, PagerankSystem
+G = ConfigurationModelSystem([3] * 100, random_state=7).prepare().system_.space.graph
+r = np.asarray(simulate(PagerankSystem(G), until=100).get_values("pages.rank"))[-1]
+print(round(float(r.min()), 6), round(float(r.max()), 6))
+```
+
+```{.text .run-output}
+0.01 0.01
+```
+::::
+:::
+
+The seventh exercise derives the first-passage equations. Jensen's eq. (8.93) is the first-step analysis.
+
+::: {#exr-rw-passage-equations}
+#### First-step analysis
+
+Show that $m_{ij} = 1 + \sum_{k \neq j}P_{ik}m_{kj}$ and hence, for a fixed target $j$, $\mathbf m = (\mathbf I - \mathbf Q)^{-1}\mathbf 1$, where $\mathbf Q$ is $\mathbf P$ without the row and column of $j$. Compute $m_{30}$ on a path of $4$
+nodes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The walker makes one step and then, unless it has arrived, starts afresh from its new node. With $\mathbf Q$ the transitions among the nodes other than $j$, $\mathbf m = \mathbf 1 + \mathbf Q\mathbf m$. On the path $0 - 1 - 2 - 3$, the
+times to reach $0$ satisfy $m_3 = 1 + m_2$, $m_2 = 1 + (m_1 + m_3)/2$, $m_1 = 1 + m_2/2$, giving $m_1 = 5$, $m_2 = 8$, $m_3 = 9 = 3^2$.
+
+## Python
+
+The linear system.
+
+```{.python .run}
+# Fallback to NumPy for the linear system: the package has no first-passage times on networks (scikit-complexity #72).
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.path_graph(4))
+P = A / A.sum(axis=1, keepdims=True)
+print(np.linalg.solve(np.eye(3) - P[1:, 1:], np.ones(3)).tolist())
+```
+
+```{.text .run-output}
+[5.0, 8.0, 9.0]
+```
+::::
+:::
+
+The eighth exercise compares the walk with eigenvector centrality. Walkers that copy themselves along every link concentrate on the leading eigenvector instead of the degrees.
+
+::: {#exr-rw-copying}
+#### Copying walkers
+
+Iterate $\mathbf x(t + 1) = \mathbf A\mathbf x(t)$, Thurner's eq. (4.62), normalised, on a star with one extra link between two leaves, and compare the limit with $\mathbf k/(2L)$ and with the package's eigenvector centrality.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By the argument of @prp-walk-counting, $\mathbf A^t\mathbf x(0)$ is dominated by the leading eigenvector, eq. (4.64). On a star the eigenvector gives the hub $\sqrt{N - 1}$ times the weight of a leaf, while the random walk gives it $N - 1$
+times, its degree ratio: copying walkers weight hubs less than splitting walkers do. The normalised limit agrees with the package's eigenvector centrality and lies well below the degree share.
+
+## Python
+
+The iteration and the package.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import network_measures
+G = nx.star_graph(6)
+G.add_edge(1, 2)
+A = nx.to_numpy_array(G, nodelist=range(7))
+x = np.ones(7)
+for _ in range(300):
+    x = A @ x
+    x /= x.sum()
+ev = network_measures(G, kind="centrality", measure="eigenvector").centrality[0]
+ev = np.array([ev[v] for v in range(7)])
+k = A.sum(axis=1)
+print("hub: copying", round(x[0], 4), "; eigenvector", round(ev[0] / ev.sum(), 4), "; degree share", round(k[0] / k.sum(), 4))
+```
+
+```{.text .run-output}
+hub: copying 0.2716 ; eigenvector 0.2716 ; degree share 0.4286
+```
+::::
+:::
+
+The ninth exercise relates diffusion to the random walk. Thurner and coauthors introduce the random-walk Laplacian $\mathbf I - \mathbf D^{-1}\mathbf A$ [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.2].
+
+::: {#exr-rw-laplacians}
+#### Two Laplacians
+
+Show that $\mathbf L = \mathbf D(\mathbf I - \mathbf D^{-1}\mathbf A)$ and that $\mathbf I - \mathbf D^{-1}\mathbf A$ has the same eigenvalues as the normalised Laplacian $\mathcal L$ of @def-laplacian. What is the eigenvalue of $\mathbf P$ that governs how fast the
+walk forgets its start?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbf D\mathbf I - \mathbf D\mathbf D^{-1}\mathbf A = \mathbf L$, and $\mathbf I - \mathbf D^{-1}\mathbf A = \mathbf D^{-1/2}\mathcal L\mathbf D^{1/2}$ is similar to $\mathcal L$. The eigenvalues of $\mathbf P$ are $1 - \nu$ for the eigenvalues $\nu$ of $\mathcal L$, in
+$[-1, 1]$ by @prp-laplacian-spectrum; the walk forgets its start at the rate of the second-largest modulus, $\max(1 - \nu_2, \nu_N - 1)$.
+
+## Python
+
+The spectra for the karate club.
+
+```{.python .run}
+# Fallback to NumPy for the eigenvalues: the package has no graph spectra (scikit-complexity #67).
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.karate_club_graph(), weight=None)
+k = A.sum(axis=1)
+P = A / k[:, None]
+d = 1 / np.sqrt(k)
+nu = np.linalg.eigvalsh(np.eye(34) - d[:, None] * A * d[None, :])
+mu = np.sort(np.linalg.eigvals(np.eye(34) - P).real)
+print(bool(np.allclose(nu, mu)), "; second-largest modulus of P", round(float(sorted(np.abs(1 - nu))[-2]), 4))
+```
+
+```{.text .run-output}
+True ; second-largest modulus of P 0.8677
+```
+::::
+:::
+
+The last exercise looks at the time walkers need to settle. It is set by the gap of the last exercise.
+
+::: {#exr-rw-mixing}
+#### Settling time
+
+For a ring of $20$ nodes with an added chord, and the ring lattice of $20$ nodes with $z = 4$, follow the probability that a walker started at node $0$ is at node $0$ after $t$ steps, and relate the speed of its approach to the stationary
+value to the spectral gap.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The deviation from stationarity decays like $|1 - \nu_2|^t$. The ring lattice with $z = 4$ is not bipartite and has a larger gap than the nearly bipartite ring with one chord, so its walkers settle within a few dozen steps, while the chord ring keeps
+an oscillating, slowly decaying excess on node $0$.
+
+## Python
+
+The walk's master equation $\mathbf p(t + 1) = \mathbf p(t)\mathbf P$ from a start at node $0$, since the package's walkers start at random nodes and the package has no master equation for a network walk (scikit-complexity #72).
+
+```{.python .run}
+# Fallback to NumPy for the master equation: the package's walkers cannot be started at a chosen node (scikit-complexity #72).
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import RandomGraphEnsemblesSystem
+chord = nx.cycle_graph(20)
+chord.add_edge(0, 10)
+lattice = simulate(RandomGraphEnsemblesSystem(20, ensemble="watts_strogatz", mean_degree=4, rewiring=0.0, steps=1), until=1, random_state=0).get_network(-1).get_graph()
+for name, G in (("ring with chord", chord), ("ring lattice", lattice)):
+    A = nx.to_numpy_array(G, nodelist=range(20))
+    P = A / A.sum(axis=1, keepdims=True)
+    p = np.eye(20)[0]
+    shares = []
+    for t in range(61):
+        if t in (5, 20, 60):
+            shares.append(round(float(p[0]), 4))
+        p = p @ P
+    print(name, "share on node 0 at t = 5, 20, 60:", shares, "; stationary", round(G.degree[0] / (2 * G.number_of_edges()), 4))
+```
+
+```{.text .run-output}
+ring with chord share on node 0 at t = 5, 20, 60: [0.0, 0.1374, 0.0818] ; stationary 0.0714
+ring lattice share on node 0 at t = 5, 20, 60: [0.0977, 0.0578, 0.05] ; stationary 0.05
+```
+::::
+:::
+::::
+
+## Where walkers settle
+
+Jensen shows that the walkers' numbers settle in proportion to the degrees, eqs. (8.89)-(8.91), and that the mean return time is $r_i = 2L/k_i$, eq. (8.99) [@jensenComplexityScienceStudy2023, Sec. 8.5.2]; Thurner and coauthors contrast this with
+the uniform limit of diffusion, eqs. (4.60)-(4.61) [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.2]. The proposition collects these limits.
+
+:::: {.statement-box}
+::: {#prp-random-walk-stationary}
+#### Stationary states of walks, diffusion and PageRank
+
+For a connected simple network with $N \geq 2$ nodes and $L$ links:
+
+1. $\pi_i = k_i/(2L)$ is the unique stationary distribution of the random walk, and it satisfies detailed balance, $\pi_iP_{ij} = \pi_jP_{ji}$;
+2. the eigenvalues of $\mathbf P$ are real and lie in $[-1, 1]$; $1$ is simple, and $-1$ is an eigenvalue if and only if the network is bipartite; if it is not, the distribution of the walk converges to $\boldsymbol\pi$ from every start;
+3. the mean return time is $r_i = 1/\pi_i = 2L/k_i$;
+4. diffusion conserves $\sum_iu_i$ and $\|\mathbf u(t) - \bar u\mathbf 1\| \leq e^{-D\mu_2t}\|\mathbf u(0) - \bar u\mathbf 1\|$, with $\bar u$ the mean of $\mathbf u(0)$ and $\mu_2 > 0$ the algebraic connectivity;
+5. for every $0 < d < 1$ the PageRank exists and is unique, also on networks that are not connected.
+:::
+
+::::
+
+::: {.proof}
+(1) $\pi_iP_{ij} = k_i/(2L) \cdot A_{ij}/k_i = A_{ij}/(2L)$ is symmetric in $i, j$; summing over $i$ gives $\sum_i\pi_iP_{ij} = \pi_j\sum_iP_{ji} = \pi_j$, and $\sum_i\pi_i = 1$. For uniqueness, let $\boldsymbol\mu$ be stationary and $f_i = \mu_i/\pi_i$. Then
+$f_j = \sum_iP_{ji}f_i$ by detailed balance, so $f_j$ is an average of its neighbours' values; at a node where $f$ is largest all neighbours share the value, and by connectedness $f$ is constant, so $\boldsymbol\mu = \boldsymbol\pi$.
+
+(2) $\mathbf P = \mathbf D^{-1}\mathbf A$ is similar to the symmetric $\mathbf D^{-1/2}\mathbf A\mathbf D^{-1/2} = \mathbf I - \mathcal L$, so its eigenvalues $1 - \nu_j$ are real, and $\nu_j \in [0, 2]$ by @prp-laplacian-spectrum. The multiplicity of $\nu = 0$ is that of
+the eigenvalue $0$ of $\mathbf L$, one for a connected network, and $\nu = 2$ occurs iff the network is bipartite, by @exr-ls-bipartite. Writing a starting distribution in the eigenbasis, the components of the eigenvalues $1 - \nu_j$ with
+$|1 - \nu_j| < 1$ decay like $|1 - \nu_j|^t$, leaving the component of the eigenvalue $1$, which is $\boldsymbol\pi$.
+
+(3) Jensen's first-step equations, $(\mathbf I - \mathbf P)\mathbf M = \mathbf K - \mathbf R$ with $\mathbf M$ the matrix of first-passage times, $\mathbf K$ the matrix of ones and $\mathbf R$ the diagonal of return times, multiplied from the left by
+$\boldsymbol\pi$, give $\mathbf 0 = \boldsymbol\pi(\mathbf K - \mathbf R)$, so $1 = \pi_ir_i$ for every $i$ [@jensenComplexityScienceStudy2023, Sec. 8.5.2, eqs. (8.96)-(8.99)]. The passage times are finite because the network is finite and
+connected.
+
+(4) $\mathbf 1^{\mathsf T}\mathbf L = \mathbf 0$ conserves the sum. In an orthonormal eigenbasis of $\mathbf L$, the component along $\mathbf 1/\sqrt N$ is constant and the others decay like $e^{-D\mu_jt}$ with $\mu_j \geq \mu_2$, and $\mu_2 > 0$ for a connected
+network by @prp-laplacian-spectrum.
+
+(5) The PageRank map contracts the $\ell^1$ distance of probability vectors by $d$, by @exr-rw-pagerank-iteration, so it has exactly one fixed point; connectedness is not needed.
+:::
+
+On a bipartite network the walk alternates between the two sides, but the average of two consecutive distributions still converges to $\boldsymbol\pi$. The random jumps of PageRank make it well defined on every network, which is why it can
+rank the pages of the web, whose links are neither symmetric nor connected.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks detailed balance. The probability flows along a link are equal in both directions.
+
+::: {#exm-st-balance}
+#### Balanced flows
+
+For the karate club, $\pi_iP_{ij} - \pi_jP_{ji}$ vanishes for every pair, and $\boldsymbol\pi\mathbf P = \boldsymbol\pi$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.karate_club_graph(), weight=None)
+k = A.sum(axis=1)
+P = A / k[:, None]
+pi = k / k.sum()
+F = pi[:, None] * P
+print(f"largest |flow asymmetry| {np.abs(F - F.T).max():.1e}; largest |pi P - pi| {np.abs(pi @ P - pi).max():.1e}")
+```
+
+```{.text .run-output}
+largest |flow asymmetry| 0.0e+00; largest |pi P - pi| 2.8e-17
+```
+:::
+
+Heavy-tailed networks concentrate walkers on hubs. On a Barabási-Albert graph the largest hub holds a share $k_{\max}/(2L)$ of the walkers.
+
+::: {#exm-st-ba}
+#### Walkers on a scale-free network
+
+For a package Barabási-Albert graph of $300$ nodes and $3000$ walkers after $200$ steps, the hub's share of walkers is close to its degree share, about thirty times the share $1/N$ of a uniform distribution.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem, NetworkRandomWalkSystem
+G = simulate(BarabasiAlbertSystem(300, random_state=1), until=297, random_state=1).get_network(-1).get_graph()
+k = np.array([G.degree[v] for v in sorted(G)])
+hub = int(np.argmax(k))
+walk = simulate(NetworkRandomWalkSystem(G, n_walkers=3000), until=200, random_state=1)
+share = np.mean([np.mean(walk.get_agents("walkers", t).locations == hub) for t in (199, 200)])
+print(f"hub degree {k[hub]}; share of walkers {share:.4f}; k/2L = {k[hub] / k.sum():.4f}; 1/N = {1 / 300:.4f}")
+```
+
+```{.text .run-output}
+hub degree 42; share of walkers 0.0390; k/2L = 0.0352; 1/N = 0.0033
+```
+:::
+
+The return time is the inverse of the stationary probability. On the star, the hub is revisited every second step.
+
+::: {#exm-st-kac}
+#### Return times on a star
+
+On a star with $N - 1 = 8$ leaves, $r_{\text{hub}} = 16/8 = 2$ and $r_{\text{leaf}} = 16$; the first-step equations of @exr-rw-passage-equations give the same values.
+
+```{.python .run}
+# Fallback to NumPy for the linear system: the package has no first-passage times on networks (scikit-complexity #72).
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.star_graph(8))
+P = A / A.sum(axis=1, keepdims=True)
+def return_time(P, i):
+    keep = [j for j in range(len(P)) if j != i]
+    m = np.linalg.solve(np.eye(len(keep)) - P[np.ix_(keep, keep)], np.ones(len(keep)))
+    return 1 + P[i, keep] @ m
+print(round(return_time(P, 0), 6), round(return_time(P, 1), 6))
+```
+
+```{.text .run-output}
+2.0 16.0
+```
+:::
+
+Odd cycles make the walk aperiodic. A ring of odd length converges, a ring of even length oscillates.
+
+::: {#exm-st-parity}
+#### Odd and even rings
+
+Started at node $0$, the probability of being at node $0$ after $t$ steps converges to $1/N$ on a ring of $11$ nodes, and alternates between $0$ and about $2/N$ on a ring of $10$.
+
+```{.python .run}
+# Fallback to NumPy for the master equation: the package's walkers cannot be started at a chosen node (scikit-complexity #72).
+import networkx as nx
+import numpy as np
+for N in (10, 11):
+    A = nx.to_numpy_array(nx.cycle_graph(N))
+    P = A / A.sum(axis=1, keepdims=True)
+    p = np.eye(N)[0]
+    seq = []
+    for t in range(1, 302):
+        p = p @ P
+        if t in (299, 300, 301):
+            seq.append(round(float(p[0]), 4))
+    print(N, seq, round(1 / N, 4))
+```
+
+```{.text .run-output}
+10 [0.0, 0.2, 0.0] 0.1
+11 [0.0909, 0.0909, 0.0909] 0.0909
+```
+:::
+
+Diffusion relaxes at the rate $D\mu_2$. Small-world shortcuts raise $\mu_2$ and speed it up, as @exm-ls-small-world showed for the spectrum.
+
+::: {#exm-st-diffusion-rate}
+#### Faster mixing through shortcuts
+
+On a ring lattice of $100$ nodes with $z = 4$, the package's diffusion from one node is far from uniform at $t = 50$, while on its Watts-Strogatz relative with rewiring $0.1$ it is nearly uniform.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkDiffusionSystem, RandomGraphEnsemblesSystem
+for eps in (0.0, 0.1):
+    G = simulate(RandomGraphEnsemblesSystem(100, ensemble="watts_strogatz", mean_degree=4, rewiring=eps, steps=1), until=1, random_state=2).get_network(-1).get_graph()
+    u = np.asarray(simulate(NetworkDiffusionSystem(G), until=50.0).get_values("nodes.u"))[-1]
+    print(f"rewiring {eps}: largest deviation from 1/N at t = 50: {np.abs(u - 0.01).max():.2e}")
+```
+
+```{.text .run-output}
+rewiring 0.0: largest deviation from 1/N at t = 50: 7.86e-03
+rewiring 0.1: largest deviation from 1/N at t = 50: 2.03e-05
+```
+:::
+
+The walk's stationary distribution is not unique on a disconnected network. PageRank's is.
+
+::: {#exm-st-disconnected}
+#### Two components
+
+On two disjoint triangles, every mixture of the two stationary distributions is stationary for the walk, but PageRank, by its random jumps, gives each node $\frac16$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import PagerankSystem
+G = nx.disjoint_union(nx.complete_graph(3), nx.complete_graph(3))
+A = nx.to_numpy_array(G)
+P = A / A.sum(axis=1, keepdims=True)
+for weights in ((1, 0), (0.3, 0.7)):
+    mu = np.array([weights[0] / 3] * 3 + [weights[1] / 3] * 3)
+    print("walk: mixture", weights, "stationary:", bool(np.allclose(mu @ P, mu)))
+print("PageRank", np.round(np.asarray(simulate(PagerankSystem(G), until=100).get_values("pages.rank"))[-1], 6).tolist())
+```
+
+```{.text .run-output}
+walk: mixture (1, 0) stationary: True
+walk: mixture (0.3, 0.7) stationary: True
+PageRank [0.166667, 0.166667, 0.166667, 0.166667, 0.166667, 0.166667]
+```
+:::
+
+PageRank forgets its start. The contraction of the proposition makes every start converge to the same ranks.
+
+::: {#exm-st-pagerank-start}
+#### Two starts
+
+Iterating the PageRank map from a uniform vector and from all mass on one node gives the same ranks after $100$ steps; the package's iteration, which starts uniform, agrees.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import PagerankSystem
+G = nx.karate_club_graph()
+A = nx.to_numpy_array(G, weight=None)
+M = A / A.sum(axis=0, keepdims=True)
+ends = []
+for r in (np.ones(34) / 34, np.eye(34)[11]):
+    for _ in range(100):
+        r = 0.15 / 34 + 0.85 * M @ r
+    ends.append(r)
+package = np.asarray(simulate(PagerankSystem(G), until=100).get_values("pages.rank"))[-1]
+print(f"{np.abs(ends[0] - ends[1]).max():.1e}, {np.abs(ends[0] - package).max():.1e}")
+```
+
+```{.text .run-output}
+5.8e-15, 2.8e-17
+```
+:::
+
+Bipartite walks converge on average. The average of two consecutive distributions approaches $\boldsymbol\pi$ even on an even ring.
+
+::: {#exm-st-average}
+#### Averaging over two steps
+
+On the even ring of @exm-st-parity, the average of $p_0(t)$ and $p_0(t + 1)$ is $0.1 = 1/N$ for large $t$.
+
+```{.python .run}
+# Fallback to NumPy for the master equation: the package's walkers cannot be started at a chosen node (scikit-complexity #72).
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.cycle_graph(10))
+P = A / A.sum(axis=1, keepdims=True)
+p = np.eye(10)[0]
+for t in range(300):
+    p = p @ P
+print(round(float((p[0] + (p @ P)[0]) / 2), 6))
+```
+
+```{.text .run-output}
+0.1
+```
+:::
+
+The stationary share of a walker on a node depends only on the node's degree. Two nodes of equal degree in different places of the network receive the same share.
+
+::: {#exm-st-local}
+#### Degree is all that matters
+
+In the karate club, nodes $4$ and $10$ both have degree $3$, one in each faction, and the package's walkers visit them equally often in the long run.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkRandomWalkSystem
+G = nx.karate_club_graph()
+walk = simulate(NetworkRandomWalkSystem(G, n_walkers=5000), until=300, random_state=5)
+counts = sum(np.bincount(walk.get_agents("walkers", t).locations, minlength=34) for t in range(200, 301)) / (5000 * 101)
+print(G.degree[4], G.degree[10], round(float(counts[4]), 4), round(float(counts[10]), 4), round(3 / 156, 4))
+```
+
+```{.text .run-output}
+3 3 0.0191 0.0193 0.0192
+```
+:::
+
+PageRank approaches the walk's distribution as $d \to 1$ on connected non-bipartite networks. On the karate club the difference vanishes linearly in $1 - d$.
+
+::: {#exm-st-limit}
+#### The limit $d \to 1$
+
+The largest difference between PageRank and $k_i/(2L)$ divided by $1 - d$ approaches a constant as $d \to 1$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import PagerankSystem
+G = nx.karate_club_graph()
+k = np.array([G.degree[v] for v in G])
+for d in (0.9, 0.99, 0.999):
+    r = np.asarray(simulate(PagerankSystem(G, damping=d), until=20000, dt=10.0).get_values("pages.rank"))[-1]
+    print(d, round(float(np.abs(r - k / k.sum()).max() / (1 - d)), 4))
+```
+
+```{.text .run-output}
+0.9 0.0551
+0.99 0.0628
+0.999 0.0643
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise shows that detailed balance implies stationarity. It is the first step of the proof.
+
+::: {#exr-st-balance}
+#### From balance to stationarity
+
+Show that any probability vector with $\mu_iP_{ij} = \mu_jP_{ji}$ for all $i, j$ is stationary, and find the most general $\boldsymbol\mu$ with detailed balance on two disjoint links.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sum_i\mu_iP_{ij} = \sum_i\mu_jP_{ji} = \mu_j$. On two disjoint links $\{0, 1\}$ and $\{2, 3\}$, balance forces $\mu_0 = \mu_1$ and $\mu_2 = \mu_3$, so $\boldsymbol\mu = (a, a, b, b)$ with $2a + 2b = 1$: a one-parameter family.
+
+## Python
+
+The kernel of $\mathbf P^{\mathsf T} - \mathbf I$ for two disjoint links.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from scipy.linalg import null_space
+A = nx.to_numpy_array(nx.Graph([(0, 1), (2, 3)]), nodelist=range(4))
+P = A / A.sum(axis=1, keepdims=True)
+print("dimension of the stationary space:", null_space(P.T - np.eye(4)).shape[1])
+```
+
+```{.text .run-output}
+dimension of the stationary space: 2
+```
+::::
+:::
+
+The second exercise computes return times on a path. The ends are visited rarely.
+
+::: {#exr-st-path}
+#### Return times on a path
+
+For a path of $N$ nodes, find $r_i$ for the ends and the interior nodes, and check by simulating the package's walkers on a path of $6$ nodes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2L = 2(N - 1)$, so $r_{\text{end}} = 2(N - 1)$ and $r_{\text{interior}} = N - 1$: for $N = 6$, $10$ and $5$.
+
+## Python
+
+Return times measured on the package's walkers.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkRandomWalkSystem
+walk = simulate(NetworkRandomWalkSystem(nx.path_graph(6), n_walkers=100), until=2000, random_state=6)
+path = np.array([walk.get_agents("walkers", t).locations for t in range(2001)])
+for node in (0, 2):
+    gaps = np.concatenate([np.diff(np.nonzero(path[:, w] == node)[0]) for w in range(100)])
+    print(node, round(float(gaps.mean()), 3))
+```
+
+```{.text .run-output}
+0 9.914
+2 4.969
+```
+::::
+:::
+
+The third exercise proves that bipartite networks give the eigenvalue $-1$. The sign vector of the sides is an eigenvector.
+
+::: {#exr-st-bipartite}
+#### The eigenvalue $-1$
+
+Show directly that on a bipartite network the vector $s_i = \pm1$ by side satisfies $\mathbf P\mathbf s = -\mathbf s$, and that the even ring of @exm-st-parity therefore cannot converge from a start at one node.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(\mathbf P\mathbf s)_i = \sum_jA_{ij}s_j/k_i = -s_i$, since every neighbour is on the other side. A start at one node has a nonzero component along the left eigenvector $\pi_is_i$, which flips sign each step, so the distribution alternates.
+
+## Python
+
+$\mathbf P\mathbf s + \mathbf s$ for the ring of $10$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.cycle_graph(10))
+P = A / A.sum(axis=1, keepdims=True)
+s = (-1.0) ** np.arange(10)
+print(np.abs(P @ s + s).max())
+```
+
+```{.text .run-output}
+0.0
+```
+::::
+:::
+
+The fourth exercise introduces the lazy walk. It removes the periodicity.
+
+::: {#exr-st-lazy}
+#### The lazy walk
+
+The lazy walk stays put with probability $\frac12$ and otherwise moves as the random walk: $\mathbf P' = (\mathbf I + \mathbf P)/2$. Show that it has the same stationary distribution and converges on every connected network.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\boldsymbol\pi\mathbf P' = (\boldsymbol\pi + \boldsymbol\pi\mathbf P)/2 = \boldsymbol\pi$. The eigenvalues are $(1 + 1 - \nu_j)/2 = 1 - \nu_j/2 \in [0, 1]$, with $1$ simple, so all other components decay.
+
+## Python
+
+The lazy walk on the even ring.
+
+```{.python .run}
+# Fallback to NumPy for the master equation: the package's walkers cannot be started at a chosen node (scikit-complexity #72).
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.cycle_graph(10))
+P = (np.eye(10) + A / A.sum(axis=1, keepdims=True)) / 2
+p = np.eye(10)[0]
+for t in range(500):
+    p = p @ P
+print(np.round(p, 6).tolist())
+```
+
+```{.text .run-output}
+[0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+```
+::::
+:::
+
+The fifth exercise estimates the mixing time of a ring. It grows like $N^2$.
+
+::: {#exr-st-ring-mixing}
+#### Mixing on a ring
+
+For the lazy walk on an odd ring, the slowest eigenvalue is $1 - \nu_2/2$ with $\nu_2 = 1 - \cos(2\pi/N)$. Show that the relaxation time $1/(1 - (1 - \nu_2/2))$ grows like $N^2/\pi^2$, the diffusive scaling.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+On a ring all degrees are $2$, so $\mathcal L = \mathbf L/2$ and $\nu_2 = (2 - 2\cos(2\pi/N))/2 = 1 - \cos(2\pi/N) \approx 2\pi^2/N^2$; the relaxation time $2/\nu_2 \approx N^2/\pi^2$. Doubling $N$ quadruples it, as for diffusion on a line.
+
+## Python
+
+The relaxation times for three ring sizes.
+
+```{.python .run}
+import numpy as np
+for N in (11, 21, 41):
+    nu2 = 1 - np.cos(2 * np.pi / N)
+    print(N, round(2 / nu2, 2), round(N ** 2 / np.pi ** 2, 2))
+```
+
+```{.text .run-output}
+11 12.6 12.26
+21 45.02 44.68
+41 170.65 170.32
+```
+::::
+:::
+
+The sixth exercise checks the bound of statement (4). It holds at every time.
+
+::: {#exr-st-bound}
+#### The decay bound
+
+For the package's diffusion on the karate club, compare $\|\mathbf u(t) - \bar u\mathbf 1\|$ with $e^{-\mu_2t}\|\mathbf u(0) - \bar u\mathbf 1\|$ at $t = 1, 5, 20$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By statement (4), the ratio of the two never exceeds $1$, and it approaches a constant below $1$ as the slowest mode dominates, since the start has components on faster modes too.
+
+## Python
+
+The two norms, with $\mu_2$ from NumPy.
+
+```{.python .run}
+# Fallback to NumPy for mu_2: the package has no graph spectra (scikit-complexity #67).
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkDiffusionSystem
+G = nx.karate_club_graph()
+A = nx.to_numpy_array(G, weight=None)
+mu2 = np.linalg.eigvalsh(np.diag(A.sum(axis=1)) - A)[1]
+trajectory = simulate(NetworkDiffusionSystem(G), until=20.0)
+u, times = np.asarray(trajectory.get_values("nodes.u")), np.asarray(trajectory.times)
+dev0 = np.linalg.norm(u[0] - 1 / 34)
+for t in (1, 5, 20):
+    f = int(np.argmin(np.abs(times - t)))
+    print(t, f"{np.linalg.norm(u[f] - 1 / 34):.3e}", f"{np.exp(-mu2 * t) * dev0:.3e}")
+```
+
+```{.text .run-output}
+1 7.954e-02 6.167e-01
+5 1.080e-02 9.465e-02
+20 9.598e-06 8.394e-05
+```
+::::
+:::
+
+The seventh exercise shows that PageRank sums to one. It is a consequence of the column sums.
+
+::: {#exr-st-sum}
+#### Normalisation
+
+Summing the PageRank equation over $i$, show that $\sum_ir_i = 1$ is preserved by the iteration and that the fixed point of $\mathbf r = \frac{1 - d}N\mathbf 1 + d\mathbf A\mathbf D^{-1}\mathbf r$ sums to $1$ without normalisation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sum_ir_i' = (1 - d) + d\sum_j(\sum_iA_{ij}/k_j)r_j = (1 - d) + d\sum_jr_j$. At the fixed point $S = (1 - d) + dS$, so $S = 1$.
+
+## Python
+
+The fixed point by a linear solve.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.karate_club_graph(), weight=None)
+r = np.linalg.solve(np.eye(34) - 0.85 * A / A.sum(axis=0, keepdims=True), 0.15 / 34 * np.ones(34))
+print(round(float(r.sum()), 12))
+```
+
+```{.text .run-output}
+1.0
+```
+::::
+:::
+
+The eighth exercise asks how far apart the walk's limit and diffusion's limit can be. Hubs make the difference large.
+
+::: {#exr-st-gap}
+#### Walk against diffusion
+
+Show that $\max_i|k_i/(2L) - 1/N|$ is $\frac12 - \frac1N$ for a star, the largest possible value among connected networks of $N$ nodes, and $0$ exactly for regular networks.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The share of a node is at most $\frac12$, since each of its $k_i$ links has another end, $k_i \leq L$; the star attains it at the hub with $k = N - 1 = L$. Shares below $1/N$ are at least $1/(2L) > 0$, so the deviation is largest at a hub, at most
+$\frac12 - \frac1N$. The shares equal $1/N$ for all nodes iff all degrees are equal.
+
+## Python
+
+The deviation for the star, the karate club and a ring.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+for name, G in (("star", nx.star_graph(9)), ("karate", nx.karate_club_graph()), ("ring", nx.cycle_graph(10))):
+    k = np.array([d for _, d in G.degree()])
+    print(name, round(float(np.abs(k / k.sum() - 1 / len(k)).max()), 4), "; 1/2 - 1/N =", round(0.5 - 1 / len(k), 4))
+```
+
+```{.text .run-output}
+star 0.4 ; 1/2 - 1/N = 0.4
+karate 0.0796 ; 1/2 - 1/N = 0.4706
+ring 0.0 ; 1/2 - 1/N = 0.4
+```
+::::
+:::
+
+The ninth exercise verifies Jensen's matrix identity. It ties return times to the stationary distribution.
+
+::: {#exr-st-jensen}
+#### The identity $(\mathbf I - \mathbf P)\mathbf M = \mathbf K - \mathbf R$
+
+Compute the matrix $\mathbf M$ of first-passage times for the karate club by solving one linear system per target, set $r_i = 1 + \sum_kP_{ik}m_{ki}$, and check Jensen's eq. (8.96) and $r_i = 2L/k_i$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The off-diagonal entries of $(\mathbf I - \mathbf P)\mathbf M$ are $m_{ij} - \sum_kP_{ik}m_{kj} = 1$ by the first-step equations, and the diagonal ones $-\sum_kP_{ik}m_{ki} = 1 - r_i$, which is the stated identity; statement (3) follows.
+
+## Python
+
+All first-passage times.
+
+```{.python .run}
+# Fallback to NumPy for the linear systems: the package has no first-passage times on networks (scikit-complexity #72).
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.karate_club_graph(), weight=None)
+P = A / A.sum(axis=1, keepdims=True)
+N = 34
+M = np.zeros((N, N))
+for j in range(N):
+    keep = [i for i in range(N) if i != j]
+    M[keep, j] = np.linalg.solve(np.eye(N - 1) - P[np.ix_(keep, keep)], np.ones(N - 1))
+r = 1 + np.einsum("ik,ki->i", P, M)
+lhs = (np.eye(N) - P) @ M
+print(f"identity holds: {np.allclose(lhs, np.ones((N, N)) - np.diag(r))}; largest |r - 2L/k| = {np.abs(r - 156 / A.sum(axis=1)).max():.1e}")
+```
+
+```{.text .run-output}
+identity holds: True; largest |r - 2L/k| = 8.8e-13
+```
+::::
+:::
+
+The last exercise uses statement (1) on a weighted network. Thurner and coauthors generalise the walk with weights, eq. (4.56).
+
+::: {#exr-st-weighted}
+#### Weighted walks
+
+For a walk that moves from $i$ to $j$ with probability $W_{ij}/s_i$, $s_i = \sum_jW_{ij}$, on a symmetric weight matrix, show that $\pi_i = s_i/\sum_ls_l$ is stationary, and check on the weighted karate club.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The same balance argument: $\pi_iP_{ij} = W_{ij}/\sum_ls_l$ is symmetric. The strengths, sums of the weights, take the role of the degrees.
+
+## Python
+
+The weighted karate club of NetworkX.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+W = nx.to_numpy_array(nx.karate_club_graph())
+s = W.sum(axis=1)
+pi = s / s.sum()
+print(f"{np.abs(pi @ (W / s[:, None]) - pi).max():.1e}")
+```
+
+```{.text .run-output}
+1.4e-17
+```
+::::
+:::
+::::

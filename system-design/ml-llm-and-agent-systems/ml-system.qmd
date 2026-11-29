@@ -1,0 +1,1034 @@
+---
+pagetitle: "The ML system"
+---
+
+# The ML system {#sec-ml-system}
+
+A model is the smallest part of an ML system. Sculley and co-authors: "developing and deploying ML systems is relatively fast and cheap, but maintaining them over time
+is difficult and expensive" [@sculleyHiddenTechnicalDebt2015, Sec. 1]. This section defines the training and serving pipelines, feature stores, versioning and the
+debts particular to ML, building on the data pipelines of @def-pipeline, and proves how accuracy decays between retrainings and what skew between training and serving
+costs.
+
+For more on this topic, see @sculleyHiddenTechnicalDebt2015 [Secs. 2-8] and @kamathLargeLanguageModels2024 [Sec. 8.8, pp. 354-361].
+
+## Pipelines, features, versions and debts
+
+Training turns data into a model; serving turns requests into predictions with it. @fig-mls-pipeline shows the two pipelines and what they share.
+
+![The training pipeline computes features from logged data, trains, evaluates and registers a model; the serving pipeline computes the same features online and calls the registered model. Predictions are logged and feed the next training run.](figures/ml_pipeline.svg){#fig-mls-pipeline width=95%}
+
+:::: {.statement-box}
+::: {#def-ml-system}
+#### Training and serving pipelines, feature stores, versioning and ML technical debt
+
+1. A **training pipeline** collects labelled data, computes **features**, trains a model, evaluates it and records it in a **model registry**, a repository of trained models with
+   their versions and tags. A **serving pipeline** receives requests, computes the same features and returns the model's **predictions**.
+2. A **feature store** holds feature values computed once for both pipelines: an **offline** store of historical values for training and an **online** store of current values for
+   serving. **Train-serve skew** is any difference between the features, data or code used in training and those used in serving.
+3. **Data**, **model** and **prompt versioning** record which data, code and prompt produced each model or response, so that a deployment can be traced and rolled back.
+4. **ML technical debt** is the ongoing cost of maintaining an ML system, notably: **entanglement**, in which changing any input or setting changes the whole model's behaviour;
+   **hidden feedback loops**, in which a model's predictions influence its own future training data; **undeclared consumers** of a model's outputs; **unstable data dependencies**
+   on signals that change over time; **glue code** and **pipeline jungles** around generic packages and data preparation.
+5. **Prediction bias** is a difference between the distribution of predicted labels and that of observed labels; monitoring it detects changes in the world that make the training
+   data unrepresentative.
+:::
+
+::::
+
+Items 1 and 3 follow Kamath and co-authors: "A model registry is essentially a repository that stores all the models created through the experiment tracker", and versioning of
+models, data and prompts, since "If the data are not versioned, the model cannot be rolled back to a previous state" [@kamathLargeLanguageModels2024, Sec. 8.8.1, pp. 356-357].
+The feature store and train-serve skew of item 2 are standard names that the sources read do not define; the training and serving pipelines as separate systems are implicit in
+Sculley's Fig. 1. Item 4 is Sculley's: "We refer to this here as the CACE principle: Changing Anything Changes Everything"; undeclared consumers silently use "the output of a given
+model as an input to another system"; "some input signals are unstable, meaning that they qualitatively or quantitatively change behavior over time"; glue code is "a massive amount
+of supporting code ... written to get data into and out of general-purpose packages", and pipeline jungles "a jungle of scrapes, joins, and sampling steps"
+[@sculleyHiddenTechnicalDebt2015, Secs. 2-5]. Item 5 is Sculley's monitoring test: "it should usually be the case that the distribution of predicted labels is equal to the
+distribution of observed labels" [@sculleyHiddenTechnicalDebt2015, Sec. 7, "Monitoring and Testing"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 1 for the photo service's captioning model. Both pipelines read the same features.
+
+::: {#exm-mls-caption}
+#### The captioning pipelines
+
+Training: nightly, read the week's uploads with the captions users kept, compute image features, train, evaluate on a held-out set, register version $v_{k+1}$ if it beats $v_k$.
+Serving: on each upload, compute the same features, call the registered model, store the caption. The batch pipeline of @def-pipeline runs training; the upload path runs serving.
+:::
+
+Sculley's entanglement with a simple model. Changing one input's scale changes every weight.
+
+::: {#exm-mls-cace}
+#### Changing anything changes everything
+
+A linear model fitted on two correlated features changes both coefficients when one feature is rescaled and the model is refitted: "No inputs are ever really independent"
+[@sculleyHiddenTechnicalDebt2015, Sec. 2].
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1301)
+x1 = rng.normal(size=2000); x2 = 0.8 * x1 + 0.6 * rng.normal(size=2000); y = x1 + x2 + 0.1 * rng.normal(size=2000)
+fit = lambda X: np.round(np.linalg.lstsq(X, y, rcond=None)[0], 3)
+print(fit(np.c_[x1, x2]), fit(np.c_[x1, np.clip(x2, -1, 1)]))
+```
+
+```{.text .run-output}
+[0.998 1.005] [1.173 1.13 ]
+```
+:::
+
+Item 4's feedback loop in the photo feed. A model trained on clicks it caused learns its own bias.
+
+::: {#exm-mls-feedback}
+#### A hidden feedback loop
+
+A ranking model shows photos it scores high; users click what they see; tomorrow's training data are those clicks. Photos never shown are never clicked and look bad to the next
+model, whatever their quality. Sculley: such loops are hard to detect "if they occur gradually over time" [@sculleyHiddenTechnicalDebt2015, Sec. 4].
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1302)
+quality = rng.random(50); score = np.full(50, 0.5)
+for day in range(30):
+    shown = np.argsort(-score)[:10]
+    clicks = rng.random(10) < quality[shown]
+    score[shown] = 0.8 * score[shown] + 0.2 * clicks
+print("best photos ever shown:", int(np.isin(np.argsort(-quality)[:10], np.where(score != 0.5)[0]).sum()), "of 10")
+```
+
+```{.text .run-output}
+best photos ever shown: 7 of 10
+```
+:::
+
+Item 4's undeclared consumer. A second team reads the captions as input.
+
+::: {#exm-mls-undeclared}
+#### An undeclared consumer
+
+The search team indexes the generated captions without telling the captioning team. A caption model that becomes terser improves caption quality and silently hurts search. Sculley's
+remedy is access control on model outputs: undeclared consumers "may be difficult to detect unless the system is specifically designed to guard against this case"
+[@sculleyHiddenTechnicalDebt2015, Sec. 2].
+:::
+
+Item 2's online and offline stores for one feature. The same definition serves both.
+
+::: {#exm-mls-feature-store}
+#### One feature, two stores
+
+The feature "photos uploaded by the user in the last 7 days" is computed by a stream job into the online store for serving and by a batch job into the offline store for
+training, from one definition; computing it twice, in two languages, is the usual source of skew.
+
+```{.python .run}
+def uploads_7d(events, now): return sum(1 for t in events if now - 7 * 86400 < t <= now)
+events = [86400 * d for d in (1, 2, 2, 5, 9)]
+print(uploads_7d(events, 9 * 86400), uploads_7d(events, 9 * 86400 + 1))
+```
+
+```{.text .run-output}
+2 2
+```
+:::
+
+Item 2's skew from a time-zone difference. Training and serving disagree on the same request.
+
+::: {#exm-mls-skew}
+#### A skew bug
+
+Training computes "hour of upload" in UTC, serving in the user's local time; for a user in Athens every serving value is off by two or three hours, and the model sees inputs it was
+never trained on.
+
+```{.python .run}
+from datetime import datetime, timezone, timedelta
+t = datetime(2026, 7, 1, 21, 30, tzinfo=timezone.utc)
+print("train:", t.hour, "serve:", t.astimezone(timezone(timedelta(hours=3))).hour)
+```
+
+```{.text .run-output}
+train: 21 serve: 0
+```
+:::
+
+Item 3's versions recorded together. A model is traceable to its data and code.
+
+::: {#exm-mls-registry}
+#### A registry entry
+
+Each registered model records the data snapshot, the code commit and the evaluation scores; a deployment names a registry version, and a rollback names the previous one.
+
+```{.python .run}
+registry = {"caption-v41": {"data": "uploads@2026-11-20", "code": "a1b2c3d", "bleu": 0.312, "tag": "production"},
+            "caption-v42": {"data": "uploads@2026-11-27", "code": "d4e5f6a", "bleu": 0.318, "tag": "candidate"}}
+print(max(registry, key=lambda k: registry[k]["bleu"]), registry["caption-v41"]["tag"])
+```
+
+```{.text .run-output}
+caption-v42 production
+```
+:::
+
+Item 5 for an image classifier. The predicted share of a label drifts from the observed share.
+
+::: {#exm-mls-prediction-bias}
+#### Prediction bias as a monitor
+
+If the model predicts "pet" for $12\%$ of uploads while users tag $18\%$ as pets this month, against $15\%$ and $15\%$ at training time, the world or the model has changed; Sculley suggests
+slicing the bias "by various dimensions" for alerting [@sculleyHiddenTechnicalDebt2015, Sec. 7].
+
+```{.python .run}
+print(round(0.12 - 0.18, 2), "now vs", round(0.15 - 0.15, 2), "at training")
+```
+
+```{.text .run-output}
+-0.06 now vs 0.0 at training
+```
+:::
+
+Item 4's glue code. Wrapping the package behind one interface contains it.
+
+::: {#exm-mls-glue}
+#### Glue code around a package
+
+A captioning package called directly from twelve places makes replacing it a twelve-place change; a single `Captioner` interface makes it one. Sculley: "wrap black-box packages into
+common API's" [@sculleyHiddenTechnicalDebt2015, Sec. 5].
+
+```{.python .run}
+class Captioner:
+    def caption(self, image_bytes): raise NotImplementedError
+class StubCaptioner(Captioner):
+    def caption(self, image_bytes): return f"a photo of {len(image_bytes)} bytes"
+print(StubCaptioner().caption(b"\x89PNG..."))
+```
+
+```{.text .run-output}
+a photo of 7 bytes
+```
+:::
+
+Item 4's unstable data dependency, and Sculley's mitigation. A versioned copy is stable until replaced deliberately.
+
+::: {#exm-mls-versioned-signal}
+#### Freezing an unstable signal
+
+The caption model consumes a "topic" signal from another team's model, which retrains weekly. Sculley: "create a frozen version of this mapping and use it until such a time as an
+updated version has been fully vetted" [@sculleyHiddenTechnicalDebt2015, Sec. 3]; the cost is staleness, which the proposition below prices.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise classifies problems by item 4. Each has its own remedy.
+
+::: {#exr-mls-identify-debt}
+#### Naming the debt
+
+Classify: (i) the feed ranker trains on clicks on its own rankings; (ii) a fraud team reads caption confidences from logs; (iii) a 3000-line script joins six exports nightly; (iv) a
+feature from another team's model changes meaning after their retrain.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) hidden feedback loop; (ii) undeclared consumer; (iii) pipeline jungle; (iv) unstable data dependency. Remedies: exploration traffic or randomised slots; access control on outputs;
+redesign the data preparation as a declared pipeline (@def-pipeline); a versioned copy of the signal.
+
+## Python
+
+The classification.
+
+```{.python .run}
+print({"i": "feedback loop", "ii": "undeclared consumer", "iii": "pipeline jungle", "iv": "unstable dependency"})
+```
+
+```{.text .run-output}
+{'i': 'feedback loop', 'ii': 'undeclared consumer', 'iii': 'pipeline jungle', 'iv': 'unstable dependency'}
+```
+::::
+:::
+
+The second exercise detects skew. Log the served features and recompute them offline.
+
+::: {#exr-mls-skew-test}
+#### Testing for skew
+
+Design a test that detects train-serve skew for the captioning model, and compute how many logged requests are needed to see a skew affecting $0.5\%$ of requests at least once with
+probability $0.99$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Log the features served with each request; recompute them with the training code from the same raw inputs; compare. A skew affecting a fraction $s$ is seen in $n$ requests with probability
+$1 - (1 - s)^n \geq 0.99$, so $n \geq \log 0.01/\log 0.995 = 919$.
+
+## Python
+
+The count and a check.
+
+```{.python .run}
+import math
+print(math.ceil(math.log(0.01) / math.log(0.995)))
+```
+
+```{.text .run-output}
+919
+```
+::::
+:::
+
+The third exercise prices the training pipeline. GPU hours dominate.
+
+::: {#exr-mls-retrain-cost}
+#### Paying for retraining
+
+A nightly retrain uses $8$ GPUs for $3$ hours at $\$2.50$ per GPU-hour. What is the yearly cost, and what if retraining is weekly?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$8 \times 3 \times 2.5 = \$60$ a night, $\$21\,900$ a year; weekly, $\$3120$. Whether daily retraining pays depends on how fast accuracy decays, which the proposition below computes.
+
+## Python
+
+The costs.
+
+```{.python .run}
+night = 8 * 3 * 2.5
+print(night * 365, night * 52)
+```
+
+```{.text .run-output}
+21900.0 3120.0
+```
+::::
+:::
+
+The fourth exercise uses item 3. A rollback needs the old version and its features.
+
+::: {#exr-mls-rollback}
+#### Rolling back a model
+
+Model v42 is worse than v41 in production. What must the registry and the feature store hold for a rollback to take minutes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The registry must hold v41's weights and its feature definitions; the online feature store must still compute the features v41 expects. If v42 introduced a new feature and dropped an
+old one, v41's feature must still be served until v42 is trusted: the phased compatibility of @prp-phased-migration applied to features.
+
+## Python
+
+A compatibility check between model versions and served features.
+
+```{.python .run}
+served = {"uploads_7d", "hour_utc", "faces"}
+needs = {"v41": {"uploads_7d", "hour_utc"}, "v42": {"uploads_7d", "faces"}}
+print({v: f <= served for v, f in needs.items()})
+```
+
+```{.text .run-output}
+{'v41': True, 'v42': True}
+```
+::::
+:::
+
+The fifth exercise turns item 5 into an alert. A binomial threshold separates noise from change.
+
+::: {#exr-mls-prediction-bias-alert}
+#### An alert on prediction bias
+
+The observed share of pets is $15\%$. With $10^4$ labelled uploads a day, how large a daily difference between predicted and observed shares is a three-standard-deviation signal?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The observed share's standard deviation is $\sqrt{0.15 \times 0.85/10^4} = 0.0036$; for the difference of two such shares, about $0.005$; three of them, $1.5$ percentage points.
+
+## Python
+
+The threshold.
+
+```{.python .run}
+import math
+sd = math.sqrt(0.15 * 0.85 / 1e4)
+print(round(3 * math.sqrt(2) * sd, 4))
+```
+
+```{.text .run-output}
+0.0151
+```
+::::
+:::
+
+The sixth exercise uses Sculley's mitigation for entanglement. Separate models for separate sub-problems.
+
+::: {#exr-mls-cace-ensemble}
+#### Isolating models
+
+When does serving separate captioning models for people, pets and landscapes reduce entanglement, and what does it cost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When the sub-problems decompose naturally, a change to one model leaves the others untouched; Sculley notes isolating models "is useful in situations in which sub-problems decompose
+naturally" [@sculleyHiddenTechnicalDebt2015, Sec. 2]. The cost is three pipelines, three registries' worth of versions, and a router that can itself be wrong.
+
+## Python
+
+Models touched by a change, one model against three.
+
+```{.python .run}
+print({"single model": 1, "three models, change to pets": 1, "affected domains, single": 3, "affected domains, three": 1})
+```
+
+```{.text .run-output}
+{'single model': 1, 'three models, change to pets': 1, 'affected domains, single': 3, 'affected domains, three': 1}
+```
+::::
+:::
+
+The seventh exercise schedules the training pipeline. It is a DAG of tasks.
+
+::: {#exr-mls-pipeline-dag}
+#### The training pipeline as a DAG
+
+Tasks: extract ($20$ min), features ($40$), train ($180$), evaluate ($15$), and a data-quality check ($10$) that can run beside features after extract. What is the critical path (@prp-dag)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Extract, features, train, evaluate: $255$ minutes; the check runs in parallel and is off the critical path.
+
+## Python
+
+The longest path.
+
+```{.python .run}
+dur = {"extract": 20, "features": 40, "check": 10, "train": 180, "evaluate": 15}
+deps = {"features": ["extract"], "check": ["extract"], "train": ["features", "check"], "evaluate": ["train"]}
+finish = {}
+for t in ("extract", "features", "check", "train", "evaluate"):
+    finish[t] = dur[t] + max((finish[d] for d in deps.get(t, [])), default=0)
+print(finish["evaluate"])
+```
+
+```{.text .run-output}
+255
+```
+::::
+:::
+
+The eighth exercise prices the feature lookup. It is a cache read in the request path.
+
+::: {#exr-mls-online-store-latency}
+#### The online store on the serving path
+
+Serving a caption reads $5$ features from the online store, in parallel, each with p99 $4\,\mathrm{ms}$. What is the p99 of the lookup step (@prp-fan-out-tail)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The step waits for the slowest of $5$: each exceeds $4\,\mathrm{ms}$ with probability $0.01$, so the step exceeds it with probability $1 - 0.99^5 = 4.9\%$; its p99 is the $0.99^{1/5} = 99.8$th
+percentile of one lookup.
+
+## Python
+
+The probabilities.
+
+```{.python .run}
+print(round(1 - 0.99 ** 5, 4), round(0.99 ** (1 / 5), 4))
+```
+
+```{.text .run-output}
+0.049 0.998
+```
+::::
+:::
+
+The ninth exercise applies item 3 to prompts. A prompt is configuration that changes behaviour.
+
+::: {#exr-mls-prompt-version}
+#### Versioning prompts
+
+The assistant's prompt template is edited directly in production. What should change, according to Kamath and co-authors?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Version prompt templates and deploy them like models, with evaluation before release: "Prompt templates typically behave like probabilistic models rather than deterministic code; thus,
+the techniques used to validate them are often quite different" [@kamathLargeLanguageModels2024, Sec. 8.8.1.2, p. 357].
+
+## Python
+
+A content hash as a prompt version.
+
+```{.python .run}
+import hashlib
+prompt = "You are the photo assistant. Answer only from the user's albums."
+print(hashlib.sha256(prompt.encode()).hexdigest()[:12])
+```
+
+```{.text .run-output}
+2d61833660e2
+```
+::::
+:::
+
+The tenth exercise measures Sculley's figure in a repository. The model code is small.
+
+::: {#exr-mls-small-fraction}
+#### Where the code is
+
+The captioning repository has $1800$ lines of model code and $26\,000$ lines of data collection, features, serving, monitoring and configuration. What fraction is model code, and what does
+it suggest about where effort goes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$6.5\%$; Sculley's Fig. 1 makes the same point [@sculleyHiddenTechnicalDebt2015, Sec. 1]. Reliability work goes to the surrounding infrastructure, the subject of the rest of this
+tutorial.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+print(round(1800 / (1800 + 26000), 3))
+```
+
+```{.text .run-output}
+0.065
+```
+::::
+:::
+
+::::
+
+## Staleness and skew
+
+A model is trained on the past and served in the present. The proposition shows that average accuracy falls with the retraining period, computes it for exponential decay, and prices
+skew between training and serving.
+
+:::: {.statement-box}
+::: {#prp-freshness}
+#### Accuracy between retrainings and the cost of skew
+
+Let a model's accuracy at age $u$ since training be $a(u)$, non-increasing, and let it be retrained every $P$.
+
+(a) The time-averaged accuracy $\bar a(P) = \frac1P\int_0^Pa(u)\,du$ is non-increasing in $P$, and $a(P) \leq \bar a(P) \leq a(0)$.
+
+(b) If $a(u) = a_\infty + (a_0 - a_\infty)e^{-u/T}$ with $a_0 \geq a_\infty$ and $T > 0$, then $\bar a(P) = a_\infty + (a_0 - a_\infty)\frac TP(1 - e^{-P/T})$.
+
+(c) If retraining costs $K$ and each unit of lost accuracy per unit time costs $c$, the cost per unit time of period $P$ is $K/P + c\,(a_0 - \bar a(P))$.
+
+(d) If a fraction $s$ of served requests has features computed differently from training, and the model errs with probability $e$ on consistent requests and $e_s$ on skewed ones, its served error
+rate is $(1 - s)e + se_s$, which exceeds $e$ by $s(e_s - e)$.
+:::
+
+::::
+
+*Proof.* (a) Since $a$ is non-increasing, $a(P) \leq a(u) \leq a(0)$ on $[0, P]$, and averaging gives the bounds. For $P < P'$, $\bar a(P') = \frac P{P'}\bar a(P) + \frac1{P'}\int_P^{P'}a(u)\,du$,
+and the second integral is at most $(P' - P)a(P) \leq (P' - P)\bar a(P)$; hence $\bar a(P') \leq \bar a(P)$.
+
+(b) $\int_0^P(a_0 - a_\infty)e^{-u/T}\,du = (a_0 - a_\infty)T(1 - e^{-P/T})$; dividing by $P$ and adding $a_\infty$ gives the formula.
+
+(c) A cycle of length $P$ costs $K$ for training and $c\int_0^P(a_0 - a(u))\,du = cP(a_0 - \bar a(P))$ for lost accuracy; dividing by $P$ gives the rate.
+
+(d) By the law of total probability over the two kinds of request. $\square$
+
+Part (a) says retraining more often never lowers average accuracy; part (c) says when it is worth its cost; part (d) says that a skew affecting few requests matters only if the model is much
+worse on them, which is typical, because skewed features lie outside the training distribution.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Accuracy decaying with a three-week time constant. Weekly retraining keeps most of it.
+
+::: {#exm-frs-decay}
+#### Part (b) for the captioning model
+
+$a_0 = 0.80$, $a_\infty = 0.70$, $T = 21$ days: $\bar a = 0.785$ for weekly retraining, $0.753$ for monthly, $0.706$ for yearly.
+
+```{.python .run}
+import math
+a0, ainf, T = 0.80, 0.70, 21
+for P in (7, 30, 365): print(P, round(ainf + (a0 - ainf) * T / P * (1 - math.exp(-P / T)), 4))
+```
+
+```{.text .run-output}
+7 0.785
+30 0.7532
+365 0.7058
+```
+:::
+
+Retraining cost against lost accuracy. The total has a minimum.
+
+::: {#exm-frs-optimum}
+#### Part (c): the best period
+
+With $K = \$60$ per retrain and $c = \$2000$ per day per unit of accuracy, the cost per day is minimised near $P = 4$ days.
+
+```{.python .run}
+import math
+a0, ainf, T, K, c = 0.80, 0.70, 21, 60, 2000
+cost = lambda P: K / P + c * (a0 - (ainf + (a0 - ainf) * T / P * (1 - math.exp(-P / T))))
+best = min(range(1, 61), key=cost)
+print(best, round(cost(best), 2), round(cost(1), 2), round(cost(30), 2))
+```
+
+```{.text .run-output}
+4 32.89 64.69 95.55
+```
+:::
+
+The skew of @exm-mls-skew, priced. Few requests, large error on them.
+
+::: {#exm-frs-skew}
+#### Part (d) for the time-zone bug
+
+If $4\%$ of requests are affected and the model errs on $40\%$ of them against $12\%$ otherwise, the served error rises from $0.12$ to $0.131$.
+
+```{.python .run}
+s, e, es = 0.04, 0.12, 0.40
+print(round((1 - s) * e + s * es, 4))
+```
+
+```{.text .run-output}
+0.1312
+```
+:::
+
+Accuracy that drops at once when the world changes. The average falls with the period.
+
+::: {#exm-frs-step}
+#### Part (a) with a sudden change
+
+If $a = 0.8$ until day $10$ and $0.6$ afterwards, weekly retraining averages $0.8$, a $20$-day period $0.7$.
+
+```{.python .run}
+a = lambda u: 0.8 if u < 10 else 0.6
+avg = lambda P: sum(a(u + 0.5) for u in range(P)) / P
+print(avg(7), avg(20))
+```
+
+```{.text .run-output}
+0.8 0.7
+```
+:::
+
+Part (a) as $P \to 0$. Online learning keeps accuracy near $a(0)$ at a continuous cost.
+
+::: {#exm-frs-online}
+#### Continuous updates
+
+As $P \to 0$, $\bar a(P) \to a(0)$, the best part (a) allows; online learning approximates it, at the price of the feedback loops of @def-ml-system (4).
+:::
+
+A stub model whose accuracy decays. The simulated average matches the formula.
+
+::: {#exm-frs-simulated}
+#### Part (b) by simulation
+
+Sampling correctness each day from $a(u)$ over $50$ cycles of $14$ days gives the formula's $0.773$ within noise.
+
+```{.python .run}
+import math, numpy as np
+rng = np.random.default_rng(1303)
+a = lambda u: 0.70 + 0.10 * math.exp(-u / 21)
+hits = [rng.random(2000) < a(u) for _ in range(50) for u in range(14)]
+print(round(float(np.mean(hits)), 4), round(0.70 + 0.10 * 21 / 14 * (1 - math.exp(-14 / 21)), 4))
+```
+
+```{.text .run-output}
+0.7744 0.773
+```
+:::
+
+Sculley's frozen version of @exm-mls-versioned-signal, priced by part (a). Freezing trades stability for staleness.
+
+::: {#exm-frs-frozen}
+#### The cost of a frozen signal
+
+A frozen topic mapping ages like a model: if its usefulness decays with $T = 60$ days and it is refreshed quarterly, the average retained usefulness is $a_\infty + 0.52(a_0 - a_\infty)$ by part (b).
+
+```{.python .run}
+import math
+print(round(60 / 90 * (1 - math.exp(-90 / 60)), 3))
+```
+
+```{.text .run-output}
+0.518
+```
+:::
+
+Accuracy can be an SLI. Part (b) then sets the longest retraining period.
+
+::: {#exm-frs-budget}
+#### Part (c) with an SLO
+
+If the captioning SLO requires average accuracy at least $0.78$, part (b) allows periods up to $9$ days.
+
+```{.python .run}
+import math
+f = lambda P: 0.70 + 0.10 * 21 / P * (1 - math.exp(-P / 21))
+print(max(P for P in range(1, 100) if f(P) >= 0.78))
+```
+
+```{.text .run-output}
+9
+```
+:::
+
+Part (d)'s excess is $s(e_s - e)$. A small skew can double the error of a good model.
+
+::: {#exm-frs-skew-share}
+#### Skew dominates small errors
+
+With $e = 2\%$, a skew on $3\%$ of requests with $e_s = 70\%$ adds $2$ points: the error doubles.
+
+```{.python .run}
+print(round(0.03 * (0.70 - 0.02), 4))
+```
+
+```{.text .run-output}
+0.0204
+```
+:::
+
+Part (b)'s time constant is estimated from accuracy measured on fresh labels. A log-linear fit gives it.
+
+::: {#exm-frs-measure-decay}
+#### Estimating $T$
+
+Daily accuracy of one model over $60$ days, fitted by least squares on $\log(a(u) - a_\infty)$, recovers $T \approx 21$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1304)
+u = np.arange(60); a = 0.70 + 0.10 * np.exp(-u / 21) + rng.normal(0, 0.002, 60)
+slope = np.polyfit(u[:40], np.log(np.clip(a[:40] - 0.70, 1e-4, None)), 1)[0]
+print(round(-1 / slope, 1))
+```
+
+```{.text .run-output}
+20.4
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise sharpens part (a). Strict decay makes the average strictly decrease.
+
+::: {#exr-frs-proof-a-strict}
+#### When part (a) is strict
+
+Show that if $a$ is strictly decreasing, $\bar a$ is strictly decreasing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+In the proof of (a), $\int_P^{P'}a(u)\,du < (P' - P)a(P)$ when $a$ is strictly decreasing, and $a(P) < \bar a(P)$ because $a(u) > a(P)$ for $u < P$; both inequalities become strict.
+
+## Python
+
+A check on a strictly decreasing $a$.
+
+```{.python .run}
+import math
+avg = lambda P: (1 - math.exp(-P)) / P
+print([round(avg(P), 4) for P in (1, 2, 3)])
+```
+
+```{.text .run-output}
+[0.6321, 0.4323, 0.3167]
+```
+::::
+:::
+
+The second exercise solves part (c) approximately. For $P \ll T$ the loss is linear in $P$.
+
+::: {#exr-frs-optimal-formula}
+#### The optimal period for small $P$
+
+Show that for $P \ll T$, $a_0 - \bar a(P) \approx (a_0 - a_\infty)P/(2T)$, and that the cost of part (c) is then minimised at $P^* = \sqrt{2KT/(c(a_0 - a_\infty))}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\frac TP(1 - e^{-P/T}) = 1 - \frac P{2T} + O(P^2/T^2)$, so $a_0 - \bar a \approx (a_0 - a_\infty)P/(2T)$. The cost $K/P + c(a_0 - a_\infty)P/(2T)$ has derivative $-K/P^2 + c(a_0 - a_\infty)/(2T)$, zero at
+$P^*$.
+
+## Python
+
+The formula against the numerical optimum of @exm-frs-optimum.
+
+```{.python .run}
+import math
+K, c, T, d = 60, 2000, 21, 0.10
+print(round(math.sqrt(2 * K * T / (c * d)), 2))
+```
+
+```{.text .run-output}
+3.55
+```
+::::
+:::
+
+The third exercise compares part (d) with a budget. The excess error must fit the SLO.
+
+::: {#exr-frs-skew-detect}
+#### How large a skew is worth fixing
+
+The captioning SLO allows error $0.13$; the model's consistent error is $0.12$. What fraction $s$ of skewed requests with $e_s = 0.40$ can be tolerated?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.12 + s \times 0.28 \leq 0.13$ gives $s \leq 3.6\%$.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(round((0.13 - 0.12) / (0.40 - 0.12), 4))
+```
+
+```{.text .run-output}
+0.0357
+```
+::::
+:::
+
+The fourth exercise checks the shape of part (c)'s cost for exponential decay. It is convex-like with a single minimum.
+
+::: {#exr-frs-proof-c-convex}
+#### Part (c) has one minimum
+
+For part (b)'s $a$, show numerically that the cost of part (c) decreases then increases for the parameters of @exm-frs-optimum, and explain why a minimum exists in general when $K > 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+As $P \to 0$, $K/P \to \infty$; as $P \to \infty$, the loss term tends to $c(a_0 - a_\infty)$ and $K/P \to 0$; the cost is continuous, so it has a minimum on $(0, \infty)$ or approaches its infimum at
+infinity. Here it falls to about $P = 4$ and rises after.
+
+## Python
+
+The sign changes of the cost's differences.
+
+```{.python .run}
+import math
+cost = lambda P: 60 / P + 2000 * (0.10 - 0.10 * 21 / P * (1 - math.exp(-P / 21)))
+d = [cost(P + 1) - cost(P) for P in range(1, 30)]
+print([i + 1 for i in range(len(d) - 1) if d[i] < 0 <= d[i + 1]])
+```
+
+```{.text .run-output}
+[3]
+```
+::::
+:::
+
+The fifth exercise adds label delay. A model can only be retrained on labelled data.
+
+::: {#exr-frs-label-delay}
+#### Labels arrive late
+
+Captions are confirmed by users up to $5$ days later. If retraining uses data at least $5$ days old, the deployed model's age starts at $5$. What is $\bar a$ for weekly retraining?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The model is $5$ to $12$ days old: $\bar a = \frac17\int_5^{12}a(u)\,du$, about $0.767$ instead of $0.785$; label delay acts like a longer period.
+
+## Python
+
+The average.
+
+```{.python .run}
+import math
+a = lambda u: 0.70 + 0.10 * math.exp(-u / 21)
+print(round(sum(a(5 + (k + 0.5) / 100)  for k in range(700)) / 700, 4))
+```
+
+```{.text .run-output}
+0.767
+```
+::::
+:::
+
+The sixth exercise retrains when monitored accuracy falls below a threshold. Part (a) applies cycle by cycle.
+
+::: {#exr-frs-drift-trigger}
+#### Retraining on a trigger
+
+Retrain whenever $a(u)$ falls below $0.78$. With part (b)'s decay, how often is that, and what is the average accuracy?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$a(u) = 0.78$ at $u = 21\log(0.10/0.08) = 4.7$ days; the average over such cycles is $0.790$. A trigger adapts the period to the actual decay, as long as accuracy can be measured promptly.
+
+## Python
+
+The period and average.
+
+```{.python .run}
+import math
+P = 21 * math.log(0.10 / 0.08)
+print(round(P, 2), round(0.70 + 0.10 * 21 / P * (1 - math.exp(-P / 21)), 4))
+```
+
+```{.text .run-output}
+4.69 0.7896
+```
+::::
+:::
+
+The seventh exercise compares two retraining schedules by part (b). The newer model is not always better.
+
+::: {#exr-frs-two-models}
+#### Champion and challenger
+
+Model A has $a_0 = 0.80$, $T = 21$; model B has $a_0 = 0.82$, $T = 7$, with $a_\infty = 0.70$ for both. Which is better with monthly retraining, and with weekly?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Monthly: A $0.753$, B $0.728$; weekly: A $0.785$, B $0.776$. A wins both: B's higher start decays too fast.
+
+## Python
+
+The averages.
+
+```{.python .run}
+import math
+f = lambda a0, T, P: 0.70 + (a0 - 0.70) * T / P * (1 - math.exp(-P / T))
+for P in (30, 7): print(P, round(f(0.80, 21, P), 4), round(f(0.82, 7, P), 4))
+```
+
+```{.text .run-output}
+30 0.7532 0.7276
+7 0.785 0.7759
+```
+::::
+:::
+
+The eighth exercise generalises part (d). Each kind of skew adds its share.
+
+::: {#exr-frs-proof-d-general}
+#### Part (d) with several skews
+
+Show that with skews of kinds $j = 1, \dots, m$ affecting disjoint fractions $s_j$ with error rates $e_j$, the served error is $e + \sum_js_j(e_j - e)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Total probability over the $m + 1$ disjoint kinds of request gives $(1 - \sum_js_j)e + \sum_js_je_j$, which rearranges to the claim.
+
+## Python
+
+Two skews.
+
+```{.python .run}
+e, s, ej = 0.12, [0.02, 0.01], [0.40, 0.90]
+print(round(e + sum(a * (b - e) for a, b in zip(s, ej)), 4))
+```
+
+```{.text .run-output}
+0.1334
+```
+::::
+:::
+
+The ninth exercise combines part (a) with item 4's feedback loop. Retraining often amplifies the loop.
+
+::: {#exr-frs-feedback-freshness}
+#### Freshness and feedback
+
+Why can daily retraining on the feed's clicks make the feedback loop of @exm-mls-feedback worse, though part (a) says fresher is better?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (a) assumes the model's decay does not depend on the model; with a feedback loop, each model shapes the next one's data, so retraining faster also spreads its bias faster. Reserving a
+fraction of traffic for exploration keeps the training data partly independent of the model.
+
+## Python
+
+Expected random impressions per photo over $30$ days with one exploration slot a day among $50$ photos.
+
+```{.python .run}
+print(30 * 1 / 50)
+```
+
+```{.text .run-output}
+0.6
+```
+::::
+:::
+
+The tenth exercise prices part (d) in money. Errors have a cost per request.
+
+::: {#exr-frs-cost-of-skew}
+#### The money cost of skew
+
+Each wrong caption costs $\$0.002$ in support and churn. With $2 \times 10^7$ uploads a day and the skew of @exm-frs-skew, what does the skew cost a year?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Excess error $0.0112$; $2 \times 10^7 \times 0.0112 \times 0.002 \times 365 = \$163\,520$ a year, against an afternoon's fix.
+
+## Python
+
+The cost.
+
+```{.python .run}
+print(round(2e7 * 0.04 * (0.40 - 0.12) * 0.002 * 365))
+```
+
+```{.text .run-output}
+163520
+```
+::::
+:::
+
+::::

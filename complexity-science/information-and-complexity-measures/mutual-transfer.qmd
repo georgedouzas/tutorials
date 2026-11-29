@@ -1,0 +1,1184 @@
+---
+pagetitle: "Mutual information and transfer entropy"
+---
+
+# Mutual information and transfer entropy {#sec-mutual-transfer}
+
+Correlation coefficients see only linear dependence and have no direction. The mutual information measures any dependence between two variables, and Schreiber's transfer entropy measures how much the past of one series adds to
+the prediction of another beyond its own past [@jensenComplexityScienceStudy2023, Sec. 9.1, pp. 232-237; @datserisNonlinearDynamicsConcise2022, Secs. 7.1-7.2, pp. 105-108].
+
+:::: {.statement-box}
+::: {#def-mutual-transfer}
+#### Mutual information and transfer entropy
+
+Let $X$, $Y$, $Z$ be discrete random variables, and $(X_t)$, $(Y_t)$ jointly stationary series.
+
+1. The **mutual information** of $X$ and $Y$ is $I(X; Y) = D_{\mathrm{KL}}(p_{XY}\,\|\,p_Xp_Y) = H(X) + H(Y) - H(X, Y)$, and the **conditional mutual information** is $I(X; Y \mid Z) = H(X \mid Z) - H(X \mid Y, Z)$.
+2. The **delayed mutual information** of a series is $I(\tau) = I(X_t; X_{t+\tau})$, and its **active information storage** of history $k$ is $A = I(X_{t+1}; X_t^{(k)})$, with $X_t^{(k)} = (X_{t-k+1}, \dots, X_t)$.
+3. The **transfer entropy** from $Y$ to $X$, with history $k$ and lag $\ell$, is
+   $$
+   T_{Y \to X} = H(X_{t+1} \mid X_t^{(k)}) - H(X_{t+1} \mid X_t^{(k)}, Y_{t+1-\ell}) = I(X_{t+1}; Y_{t+1-\ell} \mid X_t^{(k)}).
+   $$
+:::
+
+::::
+
+Jensen writes the transfer entropy as the mean log-ratio of the two conditional laws, eq. 9.15, and as a conditional mutual information, eq. 9.21; the text before eq. 9.15 names it "$TE_{Y \to Y}$ from $Y$ to $X$", a misprint for
+$TE_{Y \to X}$ [@jensenComplexityScienceStudy2023, pp. 236, 240]. Gros writes $I(\sigma, \tau)$ for two channels [@grosComplexAdaptiveDynamical2015, eq. 5.47], Datseris and Parlitz $MI(x, y)$ and $TE_{y \to x}$ with delay vectors for
+both pasts [@datserisNonlinearDynamicsConcise2022, eqs. 7.1-7.2]. The package's `information(..., kind='mutual')` and `kind='transfer'` return a matrix over the series of a source, the transfer entropy from the row series to the
+column series; `history` is $k$, `lag` is $\ell$, and `symbols` turns real values into symbols, while `estimator='knn'` uses nearest neighbours instead.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is Gros's two-channel chain. The channels are correlated through an exclusive or.
+
+::: {#exm-mt-xor-chain}
+#### Two channels
+
+Gros's chain sets $\sigma_{t+1} = \sigma_t \oplus \tau_t$ and $\tau_{t+1} = \sigma_t \oplus \tau_t$, flipped with probability $\xi$; its stationary law is $p(0, 0) = (1 - \xi)^2$, $p(1, 0) = \xi^2$, $p(0, 1) = p(1, 1) = \xi(1 - \xi)$
+[@grosComplexAdaptiveDynamical2015, eqs. 5.42-5.43, pp. 163-164]. Run as a Markov source on the four pairs with $\xi = 0.1$, the package's mutual information of the channels matches the value from this law.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import MarkovSourceSystem
+xi = 0.1
+P = np.zeros((4, 4))
+for s in range(2):
+    for t in range(2):
+        x = s ^ t
+        P[2 * s + t, 2 * x + x], P[2 * s + t, 2 * x + 1 - x] = 1 - xi, xi
+pairs = np.ravel(simulate(MarkovSourceSystem(tuple(map(tuple, P))), until=50000, dt=1, random_state=1850).get_values("source.symbol")).astype(int)
+mi = float(information(np.column_stack([pairs // 2, pairs % 2]), kind="mutual").information[0, 1])
+p = np.array([[(1 - xi) ** 2, xi * (1 - xi)], [xi ** 2, xi * (1 - xi)]])
+H = lambda q: float(-(q[q > 0] * np.log2(q[q > 0])).sum())
+print(round(mi, 4), round(H(p.sum(1)) + H(p.sum(0)) - H(p), 4))
+```
+
+```{.text .run-output}
+0.2107 0.2111
+```
+:::
+
+A noisy copy shares less than a bit. The mutual information is $1 - H(\varepsilon)$.
+
+::: {#exm-mt-copy}
+#### A noisy channel
+
+For the noisy copy of @exm-en-conditional, $I(X; Y) = H(X) - H(X \mid Y) = 1 - H(0.1) \approx 0.531$ bits.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1851)
+x = rng.integers(2, size=10 ** 5)
+y = x ^ (rng.random(10 ** 5) < 0.1)
+print(round(float(information(np.column_stack([x, y]), kind="mutual").information[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.5279
+```
+:::
+
+Mutual information sees dependence that correlation misses. Datseris and Parlitz use $y = x^2$ plus noise.
+
+::: {#exm-mt-nonlinear}
+#### Beyond correlation
+
+For $x$ uniform on $[-1, 1]$ and $y = x^2 + 0.05\varepsilon$, the Pearson correlation is about $0$, but the mutual information of $8$ equally populated bins of each is well above $0$
+[@datserisNonlinearDynamicsConcise2022, p. 105].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1852)
+x = rng.uniform(-1, 1, 20000)
+y = x ** 2 + 0.05 * rng.normal(size=20000)
+print(round(float(np.corrcoef(x, y)[0, 1]), 3), round(float(information(np.column_stack([x, y]), kind="mutual", symbols="quantiles", bins=8).information[0, 1]), 3))
+```
+
+```{.text .run-output}
+-0.006 1.429
+```
+:::
+
+The delayed mutual information measures memory. For a two-state chain it decays geometrically.
+
+::: {#exm-mt-delayed}
+#### Fading memory
+
+For the chain of @exm-be-rate, whose second eigenvalue is $0.5$, $I(\tau)$ falls by a factor of roughly $3.5$ per step. The dependence of $X_{t+\tau}$ on $X_t$ shrinks by the eigenvalue $0.5$ per step, and the mutual information of a weak dependence is quadratic in it, so the factor tends to $1/0.5^2 = 4$ as $\tau$ grows.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import MarkovSourceSystem
+run = simulate(MarkovSourceSystem(((0.9, 0.1), (0.4, 0.6))), until=50000, dt=1, random_state=1853)
+I = np.ravel(information(run, kind="auto-mutual", max_delay=5).information)
+print(np.round(I, 4), np.round(I[1:4] / I[2:5], 2))
+```
+
+```{.text .run-output}
+[0.732  0.1593 0.0451 0.0139 0.0041 0.0011] [3.53 3.24 3.42]
+```
+:::
+
+The transfer entropy has a direction. In Jensen's first example $x$ drives $y$ and not the reverse.
+
+::: {#exm-mt-drive}
+#### A driven series
+
+A binary version of Jensen's eq. 9.10: $x_t$ are fair bits and $y_t = x_{t-1}$ flipped with probability $0.2$. Then $T_{X \to Y} = 1 - H(0.2) \approx 0.278$ bits and $T_{Y \to X} = 0$ [@jensenComplexityScienceStudy2023, eqs. 9.10-9.13, p. 235].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1854)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.2)
+print(np.round(information(np.column_stack([x, y]), kind="transfer").information, 4))
+```
+
+```{.text .run-output}
+[[   nan 0.2778]
+ [0.        nan]]
+```
+:::
+
+A chain of drives creates indirect dependence. Jensen's second example has $x \to y \to z$.
+
+::: {#exm-mt-indirect}
+#### An indirect influence
+
+With $y_t$ a noisy copy of $x_{t-1}$ and $z_t$ a noisy copy of $y_{t-1}$, both flipped with probability $0.1$, $x_{t-2}$ and $z_t$ share information although $x$ does not act on $z$ directly
+[@jensenComplexityScienceStudy2023, eq. 9.14, pp. 235-236]: the package's transfer entropy with lag $2$ from $x$ to $z$ is $1 - H(0.18) \approx 0.32$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1855)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(50000) < 0.1)
+print(round(float(information(np.column_stack([x, z]), kind="transfer", lag=2).information[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.3136
+```
+:::
+
+Transfer entropy works on real-valued series with nearest-neighbour estimates. A linear coupling of two autoregressions shows it.
+
+::: {#exm-mt-var}
+#### Two coupled autoregressions
+
+With $y_t = 0.6y_{t-1} + \varepsilon_t$ and $x_t = 0.5x_{t-1} + 0.4y_{t-1} + \varepsilon'_t$, the package's nearest-neighbour estimate gives a clear $T_{Y \to X}$ and a $T_{X \to Y}$ close to $0$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1856)
+x, y = np.zeros(5000), np.zeros(5000)
+for t in range(1, 5000):
+    y[t] = 0.6 * y[t - 1] + rng.normal()
+    x[t] = 0.5 * x[t - 1] + 0.4 * y[t - 1] + rng.normal()
+print(np.round(information(np.column_stack([x, y]), kind="transfer", estimator="knn", k=4).information, 3))
+```
+
+```{.text .run-output}
+[[  nan 0.013]
+ [0.126   nan]]
+```
+:::
+
+Conditioning can create dependence. The exclusive or is the standard case.
+
+::: {#exm-mt-conditional}
+#### Conditioning on the output
+
+For independent fair bits $X$, $Y$ and $Z = X \oplus Y$, $I(X; Z) = 0$ but $I(X; Z \mid Y) = 1$ bit.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy, information
+rng = np.random.default_rng(1857)
+x, y = rng.integers(2, size=(2, 50000))
+z = x ^ y
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+print(round(float(information(np.column_stack([x, z]), kind="mutual").information[0, 1]), 4), round(H(x, y) + H(z, y) - H(x, y, z) - H(y), 4))
+```
+
+```{.text .run-output}
+0.0 1.0
+```
+:::
+
+The active information storage measures how much of a series' past predicts its next value. For a Markov chain it is the excess entropy.
+
+::: {#exm-mt-storage}
+#### Stored information
+
+For the chain of @exm-be-golden the package's active storage with history $1$ is $I(X_{t+1}; X_t) = \log_23 - 4/3 \approx 0.25$, the excess entropy of @exm-cb-mi.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import MarkovSourceSystem
+run = simulate(MarkovSourceSystem(((0.0, 1.0), (0.5, 0.5))), until=20000, dt=1, random_state=1858)
+print(np.round(information(run, kind="active-storage").information, 4))
+```
+
+```{.text .run-output}
+[0.2509]
+```
+:::
+
+Local transfer entropy resolves the flow in time. Its mean is the transfer entropy, and single values can be negative.
+
+::: {#exm-mt-local}
+#### Moment by moment
+
+For the driven series of @exm-mt-drive, the package's local transfer entropy $\log_2 p(y_{t+1} \mid y_t, x_t)/p(y_{t+1} \mid y_t)$ averages to $T_{X \to Y}$; it is about $+0.68$ when $y$ copies $x$ and $-1.32$ when the copy
+is flipped.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import local_information
+rng = np.random.default_rng(1854)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.2)
+loc = local_information(np.column_stack([x, y]), kind="transfer").information[0, 1]
+print(round(float(loc.mean()), 4), np.round(np.unique(np.round(loc, 2)), 2))
+```
+
+```{.text .run-output}
+0.2778 [-1.37 -1.32 -1.31 -1.28  0.66  0.67  0.69]
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise writes the mutual information in four ways. They are Jensen's eq. 9.20.
+
+::: {#exr-mt-forms}
+#### Four forms
+
+Show $I(X; Y) = H(X) - H(X \mid Y) = H(Y) - H(Y \mid X) = H(X, Y) - H(X \mid Y) - H(Y \mid X)$ [@jensenComplexityScienceStudy2023, eq. 9.20].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Substitute $H(X \mid Y) = H(X, Y) - H(Y)$ and $H(Y \mid X) = H(X, Y) - H(X)$ into $H(X) + H(Y) - H(X, Y)$.
+
+## Python
+
+The four forms for a random joint law.
+
+```{.python .run}
+import numpy as np
+P = np.random.default_rng(1859).dirichlet(np.ones(6)).reshape(2, 3)
+H = lambda q: float(-(q[q > 0] * np.log2(q[q > 0])).sum())
+hx, hy, hxy = H(P.sum(1)), H(P.sum(0)), H(P)
+print(np.round([hx + hy - hxy, hx - (hxy - hy), hy - (hxy - hx), hxy - (hxy - hy) - (hxy - hx)], 6))
+```
+
+```{.text .run-output}
+[0.065672 0.065672 0.065672 0.065672]
+```
+::::
+:::
+
+The second exercise computes the self-information. A variable shares all its entropy with itself.
+
+::: {#exr-mt-self}
+#### Information with itself
+
+Show $I(X; X) = H(X)$, and check it with the package's mutual information matrix, whose diagonal holds the entropies.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$H(X \mid X) = 0$, so $I(X; X) = H(X)$; the diagonal of the mutual information matrix of @exm-cb-mi showed $S_1$.
+
+## Python
+
+A die.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy, information
+x = np.random.default_rng(1860).integers(6, size=20000)
+print(round(float(information(np.column_stack([x, x % 2]), kind="mutual").information[0, 0]), 4), round(float(entropy(x).entropy[0]), 4))
+```
+
+```{.text .run-output}
+2.5849 2.5849
+```
+::::
+:::
+
+The third exercise asks when Gros's two channels decouple. Maximal noise makes them independent.
+
+::: {#exr-mt-xor-half}
+#### Full noise
+
+Show that for $\xi = 1/2$ the channels of @exm-mt-xor-chain are independent fair bits, so $I = 0$ [@grosComplexAdaptiveDynamical2015, p. 165].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $\xi = 1/2$ all four entries of the stationary law are $1/4$, a product of uniform marginals.
+
+## Python
+
+The mutual information from the stationary law over a range of $\xi$.
+
+```{.python .run}
+import numpy as np
+H = lambda q: float(-(q[q > 0] * np.log2(q[q > 0])).sum())
+for xi in (0.05, 0.2, 0.35, 0.5):
+    p = np.array([[(1 - xi) ** 2, xi * (1 - xi)], [xi ** 2, xi * (1 - xi)]])
+    print(xi, round(H(p.sum(1)) + H(p.sum(0)) - H(p), 4))
+```
+
+```{.text .run-output}
+0.05 0.1665
+0.2 0.1825
+0.35 0.0601
+0.5 0.0
+```
+::::
+:::
+
+The fourth exercise derives the stationary law of Gros's chain. It is eq. 5.43.
+
+::: {#exr-mt-xor-law}
+#### The stationary law
+
+Check that the law of @exm-mt-xor-chain is stationary for the chain on the four pairs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The pairs $(0, 0)$ and $(1, 1)$ go to $\sigma \oplus \tau = 0$, so to $(0, 0)$ with probability $1 - \xi$ and $(0, 1)$ with $\xi$; the pairs $(0, 1)$ and $(1, 0)$ go to $(1, 1)$ or $(1, 0)$. Balancing gives
+$p(0, 0) = (1 - \xi)[p(0, 0) + p(1, 1)]$ and so on, solved by eq. 5.43 [@grosComplexAdaptiveDynamical2015, p. 164].
+
+## Python
+
+$\pi P = \pi$ for $\xi = 0.1$.
+
+```{.python .run}
+import numpy as np
+xi = 0.1
+P = np.zeros((4, 4))
+for s in range(2):
+    for t in range(2):
+        x = s ^ t
+        P[2 * s + t, 2 * x + x], P[2 * s + t, 2 * x + 1 - x] = 1 - xi, xi
+pi = np.array([(1 - xi) ** 2, xi * (1 - xi), xi ** 2, xi * (1 - xi)])
+print(np.round(pi @ P - pi, 12))
+```
+
+```{.text .run-output}
+[0. 0. 0. 0.]
+```
+::::
+:::
+
+The fifth exercise shows that the mutual information ignores relabelling. Only the joint law of the labels matters.
+
+::: {#exr-mt-invariance}
+#### Relabelling
+
+Show that $I(f(X); g(Y)) = I(X; Y)$ for bijections $f$, $g$, and conclude that binning by quantiles makes the estimate of @exm-mt-nonlinear invariant under increasing transformations.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Bijections permute the entries of the joint and marginal laws, and entropies do not see permutations; quantile bins depend only on ranks, which increasing maps preserve.
+
+## Python
+
+The estimate for $(x, y)$ and $(e^x, y^3)$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1852)
+x = rng.uniform(-1, 1, 20000)
+y = x ** 2 + 0.05 * rng.normal(size=20000)
+f = lambda a, b: round(float(information(np.column_stack([a, b]), kind="mutual", symbols="quantiles", bins=8).information[0, 1]), 4)
+print(f(x, y), f(np.exp(x), y ** 3))
+```
+
+```{.text .run-output}
+1.4293 1.4293
+```
+::::
+:::
+
+The sixth exercise asks why the lag matters. A delay of two steps is invisible at lag one.
+
+::: {#exr-mt-lag}
+#### The right lag
+
+Let $y_t = x_{t-2}$ exactly, for fair bits $x$. Compute $T_{X \to Y}$ with lag $1$ and with lag $2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With lag $1$ the source value $x_t$ is independent of $y_{t+1} = x_{t-1}$ and of $y_t$, so $T = 0$; with lag $2$, $x_{t-1}$ determines $y_{t+1}$, so $T = H(y_{t+1} \mid y_t) = 1$ bit. The transfer entropy only sees the delays it is given,
+as Datseris and Parlitz warn [@datserisNonlinearDynamicsConcise2022, p. 108].
+
+## Python
+
+Both lags.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+x = np.random.default_rng(1861).integers(2, size=50000)
+y = np.roll(x, 2)
+print([round(float(information(np.column_stack([x, y]), kind="transfer", lag=l).information[0, 1]), 4) for l in (1, 2)])
+```
+
+```{.text .run-output}
+[0.0, 1.0]
+```
+::::
+:::
+
+The seventh exercise tests significance with shuffled surrogates. Shuffling destroys the dependence but keeps the marginals.
+
+::: {#exr-mt-surrogates}
+#### Shuffled surrogates
+
+Datseris and Parlitz test a mutual information against shuffled copies [@datserisNonlinearDynamicsConcise2022, p. 106]. Do so for $1000$ samples of the noisy copy of @exm-mt-copy with flip probability $0.4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Shuffling $y$ keeps $H(X)$ and $H(Y)$ but makes $X$ and $Y$ independent, so the surrogate values show the bias of the estimate under independence; the observed value, about $0.024$ against the true $1 - H(0.4) \approx 0.029$, lies about $20$ standard deviations above them.
+
+## Python
+
+The observed value against $200$ surrogates.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1862)
+x = rng.integers(2, size=1000)
+y = x ^ (rng.random(1000) < 0.4)
+mi = lambda b: float(information(np.column_stack([x, b]), kind="mutual").information[0, 1])
+null = np.array([mi(rng.permutation(y)) for _ in range(200)])
+print(round(mi(y), 4), round(float(null.mean()), 4), round(float(null.std()), 4))
+```
+
+```{.text .run-output}
+0.0235 0.0008 0.0011
+```
+::::
+:::
+
+The eighth exercise identifies the transfer entropy as a conditional mutual information. It is the second form of the definition.
+
+::: {#exr-mt-cmi}
+#### Two forms of the transfer entropy
+
+Show that $H(X_{t+1} \mid X_t^{(k)}) - H(X_{t+1} \mid X_t^{(k)}, Y_{t+1-\ell}) = I(X_{t+1}; Y_{t+1-\ell} \mid X_t^{(k)})$, and that it equals Jensen's eq. 9.15, the mean log-ratio of the two conditional laws.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first equality is the definition of conditional mutual information with $Z = X_t^{(k)}$; expanding both conditional entropies as means of $-\log_2 p$ gives the mean of $\log_2 p(x_{t+1} \mid x_t^{(k)}, y)/p(x_{t+1} \mid x_t^{(k)})$.
+
+## Python
+
+Four entropies against the package for @exm-mt-drive.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy, information
+rng = np.random.default_rng(1854)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.2)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+f, p, d = y[1:], y[:-1], x[:-1]
+print(round(H(f, p) - H(p) - H(f, p, d) + H(p, d), 4), round(float(information(np.column_stack([x, y]), kind="transfer").information[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.2778 0.2778
+```
+::::
+:::
+
+The ninth exercise computes the mutual information of a logic gate. The AND gate leaks less than a bit about each input.
+
+::: {#exr-mt-and}
+#### An AND gate
+
+For fair independent bits $X$, $Y$ and $Z = X \wedge Y$, compute $I(X; Z)$ and $I((X, Y); Z)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$Z$ is a function of $(X, Y)$, so $I((X, Y); Z) = H(Z) = H(1/4) \approx 0.811$; $H(Z \mid X) = \frac12H(1/2) = 1/2$, so $I(X; Z) = 0.811 - 0.5 = 0.311$ bits.
+
+## Python
+
+The exact values.
+
+```{.python .run}
+import numpy as np
+H = lambda p: float(-p * np.log2(p) - (1 - p) * np.log2(1 - p))
+print(round(H(0.25), 4), round(H(0.25) - 0.5, 4))
+```
+
+```{.text .run-output}
+0.8113 0.3113
+```
+::::
+:::
+
+The last exercise sums local mutual information. Its mean is the mutual information.
+
+::: {#exr-mt-local-mi}
+#### Local mutual information
+
+Show that the mean of $i(x; y) = \log_2 p(x, y)/(p(x)p(y))$ is $I(X; Y)$, and find the values it takes for the noisy copy of @exm-mt-copy.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean under $p(x, y)$ is the definition. For the noisy copy $i = \log_2(2 \cdot 0.9) \approx 0.848$ when $y = x$ and $\log_2(2 \cdot 0.1) \approx -2.32$ otherwise.
+
+## Python
+
+The package's local mutual information.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import local_information
+rng = np.random.default_rng(1851)
+x = rng.integers(2, size=10 ** 5)
+y = x ^ (rng.random(10 ** 5) < 0.1)
+loc = local_information(np.column_stack([x, y]), kind="mutual").information[0, 1]
+print(round(float(loc.mean()), 4), np.round(np.unique(np.round(loc, 2)), 2))
+```
+
+```{.text .run-output}
+0.5279 [-2.32 -2.3   0.84  0.85]
+```
+::::
+:::
+::::
+
+## Properties of mutual information and transfer entropy
+
+Mutual information is a divergence, so it is non-negative; processing cannot create it; and for Gaussian variables both measures reduce to correlations and regression variances.
+
+:::: {.statement-box}
+::: {#prp-mutual-transfer}
+#### Mutual information and transfer entropy
+
+1. $I(X; Y) \geq 0$ with equality iff $X$ and $Y$ are independent; $I(X; Y) \leq \min(H(X), H(Y))$, with $I(X; Y) = H(X)$ iff $X$ is a function of $Y$.
+2. $I(X; (Y, Z)) = I(X; Y) + I(X; Z \mid Y)$, and $I(X; Z \mid Y) \geq 0$. If $X \to Y \to Z$ is a Markov chain, then $I(X; Z) \leq I(X; Y)$.
+3. $T_{Y \to X} \geq 0$, with equality iff $X_{t+1}$ and $Y_{t+1-\ell}$ are independent given $X_t^{(k)}$; and $T_{Y \to X} \leq H(X_{t+1} \mid X_t^{(k)})$.
+4. If $(X, Y)$ is Gaussian with correlation $\rho$, then $I(X; Y) = -\frac12\log_2(1 - \rho^2)$. If the series are jointly Gaussian, then $T_{Y \to X} = \frac12\log_2(\sigma_r^2/\sigma_f^2)$, where $\sigma_r^2$ and $\sigma_f^2$ are
+   the residual variances of the best linear predictions of $X_{t+1}$ from $X_t^{(k)}$ and from $(X_t^{(k)}, Y_{t+1-\ell})$.
+:::
+
+::::
+
+::: {.proof}
+(1) $I = D_{\mathrm{KL}}(p_{XY}\,\|\,p_Xp_Y) \geq 0$ with equality iff $p_{XY} = p_Xp_Y$, by @prp-maxent [@grosComplexAdaptiveDynamical2015, eqs. 5.48-5.51]. $I = H(X) - H(X \mid Y)$ and $H(X \mid Y) \geq 0$, with equality iff every conditional law of
+$X$ given $Y = y$ is a point mass, that is, $X = f(Y)$; by symmetry $I \leq H(Y)$.
+
+(2) $H(X \mid Y) - H(X \mid Y, Z) = [H(X \mid Y) - H(X)] + [H(X) - H(X \mid Y, Z)]$ gives the chain rule. $I(X; Z \mid Y) = \sum_yp(y)I(X; Z \mid Y = y)$ is a mean of mutual informations of the conditional laws, so it is $\geq 0$. Applying
+the chain rule both ways, $I(X; (Y, Z)) = I(X; Z) + I(X; Y \mid Z) = I(X; Y) + I(X; Z \mid Y)$, and the Markov property makes $I(X; Z \mid Y) = 0$, so $I(X; Z) \leq I(X; Y)$.
+
+(3) $T_{Y \to X}$ is the conditional mutual information of the definition, so (2) gives $T \geq 0$, equality iff each conditional mutual information vanishes; it is a difference of a conditional entropy and a non-negative one.
+
+(4) A Gaussian vector with covariance $\Sigma$ in $n$ dimensions has differential entropy $\frac12\log_2((2\pi e)^n\det\Sigma)$, so $I = \frac12\log_2(\sigma_X^2\sigma_Y^2/\det\Sigma) = -\frac12\log_2(1 - \rho^2)$; mutual information of densities is
+the limit of that of finer and finer bins, in which the $-\log_2\varepsilon$ terms of @exm-en-binning cancel. A Gaussian conditional law has the variance of the residual of the best linear prediction, so
+$H(X_{t+1} \mid \cdot) = \frac12\log_2(2\pi e\sigma^2) + \text{const}$, and the difference of the two is $\frac12\log_2(\sigma_r^2/\sigma_f^2)$.
+:::
+
+Statement (4) is the equivalence of transfer entropy and Granger causality for Gaussian processes, which Jensen cites from the literature [@jensenComplexityScienceStudy2023, p. 236]: Granger's test asks whether the past of $Y$ lowers the
+variance of the prediction error of $X$, eq. 9.8, and the transfer entropy is half the log of the ratio. Statement (2) is the data processing inequality; it is why Jensen's indirect influence in @exm-mt-indirect is weaker than either
+direct link.
+
+![Transfer entropy between fair bits $x_t$ and a copy $y_t$ of $x_{t-1}$ flipped with probability $\varepsilon$, estimated from $3 \cdot 10^4$ steps, against $1 - H(\varepsilon)$. The flow runs from $x$ to $y$ only, and vanishes when the copy is pure noise.](figures/transfer_flip.svg){#fig-transfer-flip width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks the Gaussian formula. The package's Gaussian estimate is the closed form.
+
+::: {#exm-pm-gauss}
+#### Correlated Gaussians
+
+For $\rho = 0.8$, $I = -\frac12\log_2(0.36) \approx 0.737$ bits; the package's two-variable total correlation, the mutual information, with `estimator='gaussian'` and with `estimator='knn'` both come close; `kind='mutual'` itself takes no estimator (scikit-complexity #120).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+c = np.random.default_rng(1863).multivariate_normal([0, 0], [[1, 0.8], [0.8, 1]], size=5000)
+print(round(float(information(c, kind="total-correlation", estimator="gaussian").information), 4), round(float(information(c, kind="total-correlation", estimator="knn").information), 4), round(float(-0.5 * np.log2(0.36)), 4))
+```
+
+```{.text .run-output}
+0.7249 0.7146 0.737
+```
+:::
+
+Transfer entropy equals Granger's log-variance ratio for linear Gaussian series. The coupled autoregressions of @exm-mt-var show it.
+
+::: {#exm-pm-granger}
+#### Transfer entropy is Granger causality
+
+For @exm-mt-var, half the log-ratio of the residual variances of the regressions of $x_{t+1}$ on $x_t$ and on $(x_t, y_t)$ is close to the package's nearest-neighbour $T_{Y \to X}$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1856)
+x, y = np.zeros(5000), np.zeros(5000)
+for t in range(1, 5000):
+    y[t] = 0.6 * y[t - 1] + rng.normal()
+    x[t] = 0.5 * x[t - 1] + 0.4 * y[t - 1] + rng.normal()
+res = lambda A: float(np.var(x[1:] - A @ np.linalg.lstsq(A, x[1:], rcond=None)[0]))
+r, f = res(np.column_stack([x[:-1], np.ones(4999)])), res(np.column_stack([x[:-1], y[:-1], np.ones(4999)]))
+print(round(0.5 * float(np.log2(r / f)), 4), round(float(information(np.column_stack([x, y]), kind="transfer", estimator="knn", k=4).information[1, 0]), 4))
+```
+
+```{.text .run-output}
+0.1373 0.1264
+```
+:::
+
+Processing loses information. Two noisy channels in a row pass less than one.
+
+::: {#exm-pm-processing}
+#### Data processing
+
+A fair bit passed through two channels that flip with probabilities $0.1$ and $0.1$ arrives flipped with probability $0.18$: $I(X; Y) = 1 - H(0.1) \approx 0.531$ but $I(X; Z) = 1 - H(0.18) \approx 0.320$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1864)
+x = rng.integers(2, size=10 ** 5)
+y = x ^ (rng.random(10 ** 5) < 0.1)
+z = y ^ (rng.random(10 ** 5) < 0.1)
+print(np.round(information(np.column_stack([x, y, z]), kind="mutual").information, 4))
+```
+
+```{.text .run-output}
+[[1.     0.5337 0.3197]
+ [0.5337 1.     0.5263]
+ [0.3197 0.5263 1.    ]]
+```
+:::
+
+A function of a variable carries all its own entropy. The mutual information then equals the smaller entropy.
+
+::: {#exm-pm-function}
+#### A function of a die
+
+For a fair die $X$ and its parity $Y = X \bmod 2$, $I(X; Y) = H(Y) = 1$ bit, below $H(X) = \log_26$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+x = np.random.default_rng(1865).integers(6, size=50000)
+print(np.round(information(np.column_stack([x, x % 2]), kind="mutual").information, 4))
+```
+
+```{.text .run-output}
+[[2.5848 0.9999]
+ [0.9999 0.9999]]
+```
+:::
+
+Transfer entropy is not causation. A common driver with different delays creates transfer entropy between two series that do not interact.
+
+::: {#exm-pm-common}
+#### A common driver
+
+If $z$ drives $x$ with delay $1$ and $y$ with delay $2$, then $x_t$ and $y_{t+1}$ are noisy copies of $z_{t-1}$, and $T_{X \to Y}$ is positive although $x$ never acts on $y$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1866)
+z = rng.integers(2, size=50000)
+x = np.roll(z, 1) ^ (rng.random(50000) < 0.1)
+y = np.roll(z, 2) ^ (rng.random(50000) < 0.1)
+print(round(float(information(np.column_stack([x, y]), kind="transfer").information[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.3183
+```
+:::
+
+Conditional mutual information is never negative. Random joint laws of three variables confirm it.
+
+::: {#exm-pm-cmi}
+#### Non-negative conditioning
+
+Over $1000$ random joint laws of three bits, the smallest $I(X; Z \mid Y)$ is non-negative.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1867)
+H = lambda q: float(-(q[q > 0] * np.log2(q[q > 0])).sum())
+vals = []
+for _ in range(1000):
+    P = rng.dirichlet(np.ones(8)).reshape(2, 2, 2)
+    vals.append(H(P.sum(2)) + H(P.sum(0)) - H(P) - H(P.sum((0, 2))))
+print(round(min(vals), 6) >= 0)
+```
+
+```{.text .run-output}
+True
+```
+:::
+
+Independent series have no transfer entropy. The plug-in estimate shows a small positive bias.
+
+::: {#exm-pm-independent}
+#### No flow
+
+For two independent fair bit series of length $5 \cdot 10^4$, both transfer entropies are of order $10^{-5}$, the bias of the plug-in estimate, the level of the reverse flow in @fig-transfer-flip.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+x, y = np.random.default_rng(1868).integers(2, size=(2, 50000))
+print(np.round(information(np.column_stack([x, y]), kind="transfer").information, 5))
+```
+
+```{.text .run-output}
+[[   nan 6.e-05]
+ [3.e-05    nan]]
+```
+:::
+
+A Gaussian channel has a closed-form mutual information. Signal to noise ratio sets it.
+
+::: {#exm-pm-channel}
+#### A Gaussian channel
+
+For $Y = X + N$ with independent Gaussians of variances $1$ and $0.25$, $\rho^2 = 1/1.25$ and $I = \frac12\log_2(1 + 4) \approx 1.161$ bits, Shannon's capacity formula, a literature result.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1869)
+x = rng.normal(size=20000)
+y = x + 0.5 * rng.normal(size=20000)
+print(round(float(information(np.column_stack([x, y]), kind="total-correlation", estimator="gaussian").information), 4), round(float(0.5 * np.log2(5)), 4))
+```
+
+```{.text .run-output}
+1.1661 1.161
+```
+:::
+
+A copy adds nothing beyond the target's own past. Identical series have no transfer entropy.
+
+::: {#exm-pm-copy}
+#### A perfect copy
+
+If $y_t = x_t$ for the chain of @exm-be-rate, then $x_t$ adds nothing to $y_t$ in predicting $y_{t+1}$, and $T_{X \to Y} = 0$, while the mutual information is $H(X)$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import MarkovSourceSystem
+x = np.ravel(simulate(MarkovSourceSystem(((0.9, 0.1), (0.4, 0.6))), until=20000, dt=1, random_state=1870).get_values("source.symbol"))
+xy = np.column_stack([x, x])
+print(round(float(information(xy, kind="transfer").information[0, 1]), 6), round(float(information(xy, kind="mutual").information[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.0 0.7216
+```
+:::
+
+The bound of statement (3) is reached when the source determines the target. A delayed copy of fair bits transfers a full bit.
+
+::: {#exm-pm-bound}
+#### Reaching the bound
+
+For $y_{t+1} = x_t$ with fair bits, $H(Y_{t+1} \mid Y_t) = 1$ and $T_{X \to Y} = 1$ bit, the bound of statement (3).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+x = np.random.default_rng(1871).integers(2, size=50000)
+print(round(float(information(np.column_stack([x, np.roll(x, 1)]), kind="transfer").information[0, 1]), 4))
+```
+
+```{.text .run-output}
+1.0
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the entropy of a Gaussian. It is the formula the proof used.
+
+::: {#exr-pm-gauss-entropy}
+#### Entropy of a Gaussian
+
+Show that $N(0, \sigma^2)$ has differential entropy $\frac12\ln(2\pi e\sigma^2)$ nats.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$-\ln p(x) = \frac12\ln(2\pi\sigma^2) + x^2/(2\sigma^2)$, whose mean is $\frac12\ln(2\pi\sigma^2) + \frac12$.
+
+## Python
+
+SciPy's entropy for $\sigma = 2$.
+
+```{.python .run}
+import numpy as np
+from scipy.stats import norm
+print(round(float(norm(scale=2).entropy()), 6), round(float(0.5 * np.log(2 * np.pi * np.e * 4)), 6))
+```
+
+```{.text .run-output}
+2.112086 2.112086
+```
+::::
+:::
+
+The second exercise derives the Gaussian mutual information. It uses the determinant.
+
+::: {#exr-pm-gauss-mi}
+#### Determinant form
+
+Show that for a bivariate Gaussian $\det\Sigma = \sigma_X^2\sigma_Y^2(1 - \rho^2)$, and hence $I = -\frac12\log_2(1 - \rho^2)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\det\begin{pmatrix}\sigma_X^2 & \rho\sigma_X\sigma_Y\\ \rho\sigma_X\sigma_Y & \sigma_Y^2\end{pmatrix} = \sigma_X^2\sigma_Y^2 - \rho^2\sigma_X^2\sigma_Y^2$; then $h(X) + h(Y) - h(X, Y) = \frac12\log_2(\sigma_X^2\sigma_Y^2/\det\Sigma)$.
+
+## Python
+
+Symbolically.
+
+```{.python .run}
+import sympy as sp
+sx, sy, r = sp.symbols("sigma_x sigma_y rho", positive=True)
+print(sp.factor(sp.Matrix([[sx ** 2, r * sx * sy], [r * sx * sy, sy ** 2]]).det()))
+```
+
+```{.text .run-output}
+-sigma_x**2*sigma_y**2*(rho - 1)*(rho + 1)
+```
+::::
+:::
+
+The third exercise shows that uncorrelated does not mean independent, except for Gaussians. The square of a symmetric variable is the counterexample.
+
+::: {#exr-pm-uncorrelated}
+#### Uncorrelated but dependent
+
+Show that for $X$ symmetric about $0$ and $Y = X^2$, $\mathrm{Cov}(X, Y) = 0$ while $I(X; Y) > 0$, and that for jointly Gaussian variables $\rho = 0$ implies $I = 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathrm{Cov}(X, X^2) = E[X^3] = 0$ by symmetry, but $Y$ is a function of $X$, so $I = H(Y) > 0$ for a non-constant $Y$; statement (4) gives $I = 0$ at $\rho = 0$ for Gaussians. Jensen makes the first point for $C_{XY}$
+[@jensenComplexityScienceStudy2023, p. 233].
+
+## Python
+
+$X$ uniform on $\{-1, 0, 1\}$: $Y$ takes $0$ and $1$, $I = H(1/3)$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+x = np.random.default_rng(1872).integers(-1, 2, size=30000)
+print(round(float(np.cov(x, x ** 2)[0, 1]), 4), round(float(information(np.column_stack([x, x ** 2]), kind="mutual").information[0, 1]), 4))
+```
+
+```{.text .run-output}
+-0.0022 0.9172
+```
+::::
+:::
+
+The fourth exercise proves the chain rule. It is statement (2).
+
+::: {#exr-pm-chain}
+#### The chain rule
+
+Verify $I(X; (Y, Z)) = I(X; Y) + I(X; Z \mid Y)$ numerically for a random joint law of three bits.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The proof of statement (2) splits $H(X) - H(X \mid Y, Z)$ at $H(X \mid Y)$.
+
+## Python
+
+Both sides.
+
+```{.python .run}
+import numpy as np
+P = np.random.default_rng(1873).dirichlet(np.ones(8)).reshape(2, 2, 2)
+H = lambda q: float(-(q[q > 0] * np.log2(q[q > 0])).sum())
+lhs = H(P.sum((1, 2))) + H(P.sum(0)) - H(P)
+rhs = H(P.sum((1, 2))) + H(P.sum((0, 2))) - H(P.sum(2)) + H(P.sum(2)) + H(P.sum(0)) - H(P) - H(P.sum((0, 2)))
+print(round(lhs, 8), round(rhs, 8))
+```
+
+```{.text .run-output}
+0.28230987 0.28230987
+```
+::::
+:::
+
+The fifth exercise computes the mutual information of the binary symmetric channel in series. It is the data processing example in closed form.
+
+::: {#exr-pm-cascade}
+#### Channels in series
+
+Show that two binary symmetric channels with flip probabilities $a$ and $b$ make one with $c = a(1 - b) + b(1 - a)$, and that $1 - H(c) \leq 1 - H(a)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The output is flipped iff exactly one channel flips; $c$ lies between $a$ and $1 - a$ for $a \leq 1/2$, so $H(c) \geq H(a)$.
+
+## Python
+
+$a = b = 0.1$.
+
+```{.python .run}
+import numpy as np
+H = lambda p: float(-p * np.log2(p) - (1 - p) * np.log2(1 - p))
+c = 0.1 * 0.9 * 2
+print(round(c, 2), round(1 - H(c), 4), round(1 - H(0.1), 4))
+```
+
+```{.text .run-output}
+0.18 0.3199 0.531
+```
+::::
+:::
+
+The sixth exercise asks for the transfer entropy of Jensen's first example in general. It is $1 - H(\varepsilon)$.
+
+::: {#exr-pm-drive}
+#### The driven series in general
+
+Show that for @exm-mt-drive with flip probability $\varepsilon$, $T_{X \to Y} = 1 - H(\varepsilon)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$y_t$ is independent of $y_{t+1}$, so $H(Y_{t+1} \mid Y_t) = 1$, and given $x_t$, $y_{t+1}$ is uncertain only through the flip, $H(\varepsilon)$.
+
+## Python
+
+Three values of $\varepsilon$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1874)
+H = lambda p: float(-p * np.log2(p) - (1 - p) * np.log2(1 - p))
+x = rng.integers(2, size=50000)
+for e in (0.05, 0.2, 0.4):
+    y = np.roll(x, 1) ^ (rng.random(50000) < e)
+    print(e, round(float(information(np.column_stack([x, y]), kind="transfer").information[0, 1]), 4), round(1 - H(e), 4))
+```
+
+```{.text .run-output}
+0.05 0.7162 0.7136
+0.2 0.2795 0.2781
+0.4 0.029 0.029
+```
+::::
+:::
+
+The seventh exercise shows the transfer entropy cannot exceed the target's uncertainty. It is the bound of statement (3).
+
+::: {#exr-pm-bound}
+#### A ceiling
+
+For the chain of @exm-be-rate as target and any source, show $T \leq 0.569$ bits.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With history $1$, $T \leq H(X_{t+1} \mid X_t) = h \approx 0.569$, the rate of @exm-be-rate.
+
+## Python
+
+A source that knows the next value, $x_{t+1}$ itself, reaches the ceiling.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import MarkovSourceSystem
+x = np.ravel(simulate(MarkovSourceSystem(((0.9, 0.1), (0.4, 0.6))), until=20000, dt=1, random_state=1875).get_values("source.symbol"))
+print(round(float(information(np.column_stack([np.roll(x, -1), x]), kind="transfer").information[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.5737
+```
+::::
+:::
+
+The eighth exercise shows the transfer entropy depends on the history length. More history can remove apparent transfer.
+
+::: {#exr-pm-history}
+#### Enough history
+
+For the common driver of @exm-pm-common, explain why a longer history of $y$ does not remove $T_{X \to Y}$, while for a target of order $2$ it can matter.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The past of $y$ holds $z_{t-2}, z_{t-3}, \dots$, independent of $z_{t-1}$, so it cannot replace $x_t$; the spurious flow stays. For an order-$2$ target with history $1$, the source can carry the missing memory, which history $2$
+removes, so the history must cover the target's memory.
+
+## Python
+
+The common driver with histories $1$ and $3$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1866)
+z = rng.integers(2, size=50000)
+x = np.roll(z, 1) ^ (rng.random(50000) < 0.1)
+y = np.roll(z, 2) ^ (rng.random(50000) < 0.1)
+print([round(float(information(np.column_stack([x, y]), kind="transfer", history=h).information[0, 1]), 4) for h in (1, 3)])
+```
+
+```{.text .run-output}
+[0.3183, 0.3184]
+```
+::::
+:::
+
+The ninth exercise relates mutual information to excess entropy. Past and future share it.
+
+::: {#exr-pm-excess}
+#### Past, future and storage
+
+Show that for a Markov chain the active storage of any history equals the excess entropy, and that for the even process of @exm-be-even it grows with the history.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$A_k = H(X_{t+1}) - H(X_{t+1} \mid X_t^{(k)}) = S_1 - h_{k+1}$, which for a Markov chain is $S_1 - h = E$ (@prp-block-entropy); for the even process $h_{k+1}$ decreases with $k$, so $A_k$ grows towards $S_1 - h \approx 0.25$.
+
+## Python
+
+The even process with histories $1$ to $5$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import HiddenMarkovSourceSystem
+even = HiddenMarkovSourceSystem(((0.5, 0.5, 0.0), (0.0, 0.0, 1.0), (0.5, 0.5, 0.0)), ((0.0, 1.0), (1.0, 0.0), (1.0, 0.0)))
+y = np.ravel(simulate(even, until=50000, dt=1, random_state=1876).get_values("source.symbol"))
+print([round(float(information(y, kind="active-storage", history=k).information[0]), 4) for k in (1, 2, 3, 4, 5)])
+```
+
+```{.text .run-output}
+[0.0447, 0.1253, 0.1453, 0.1873, 0.1989]
+```
+::::
+:::
+
+The last exercise shows that recoding the source does not change the transfer entropy. Only the information it carries matters.
+
+::: {#exr-pm-recode}
+#### Recoding the source
+
+Show that $T_{f(Y) \to X} = T_{Y \to X}$ for a bijection $f$, and check it for @exm-mt-drive with the source recoded as $1 - x$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Conditional entropies given $f(Y)$ and given $Y$ are equal, since conditioning on a bijective image is conditioning on the same events.
+
+## Python
+
+Both sources.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(1854)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.2)
+print([round(float(information(np.column_stack([s, y]), kind="transfer").information[0, 1]), 4) for s in (x, 1 - x)])
+```
+
+```{.text .run-output}
+[0.2778, 0.2778]
+```
+::::
+:::
+::::

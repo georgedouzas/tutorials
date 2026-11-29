@@ -1,0 +1,178 @@
+---
+pagetitle: "The web stack: exercises"
+---
+
+# Exercises {#sec-the-web-stack-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections of the chapter. The first follows one feed page of the photo
+service from a distant user to the origin and back.
+
+::: {#exr-the-web-stack-int-1}
+#### One feed page, end to end
+
+A user in Europe opens the app with the name cached. The origin is at $\mathrm{RTT} = 120\,\mathrm{ms}$ and takes
+$t_{\mathrm{srv}} = 40\,\mathrm{ms}$; an edge server is at $\mathrm{RTT} = 15\,\mathrm{ms}$ and keeps a persistent
+connection to the origin. (a) Give the time to the first byte of the feed page, which is private and always goes to the
+origin, on a new TLS 1.3 connection directly and through the edge (@prp-net-round-trips, @exr-rtt-intermediary-proof).
+(b) The page's thumbnails have versioned URLs with $\Delta = 1$ day; a thumbnail is requested $0.01$ times per second at
+this edge. Give its hit ratio (@prp-cdn-ttl-hit-ratio) and the mean time for a thumbnail on the open connection, a hit
+costing $15\,\mathrm{ms}$ and a miss $135\,\mathrm{ms}$. (c) While the user reads the first page, two friends post. Which
+items does the second page repeat under offset pagination, and under keyset pagination (@prp-api-keyset-pagination)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Directly, $3 \times 120 + 40 = 400\,\mathrm{ms}$; through the edge, $3 \times 15 + 120 + 40 = 205\,\mathrm{ms}$: the
+edge halves the first byte's time even though it cannot cache the page.
+
+(b) $\lambda\Delta = 0.01 \times 86\,400 = 864$, so $h = 864/865 = 0.99884$, and the mean is $15 + (1 - h) \times 120 =
+15.14\,\mathrm{ms}$.
+
+(c) With offsets and a newest-first feed, the two new posts push the last two items of page 1 onto page 2, which shows them
+again. With a keyset cursor (the key of the last item of page 1), page 2 starts below it and repeats nothing; the two new
+posts are above the first cursor and are fetched separately, as in @exr-page-feed-design.
+
+## Python
+
+The three parts.
+
+```{.python .run}
+rtt_o, rtt_e, t_srv = 120, 15, 40
+print(f"(a) direct {3 * rtt_o + t_srv} ms, through the edge {3 * rtt_e + rtt_o + t_srv} ms")
+x = 0.01 * 86400
+h = x / (1 + x)
+print(f"(b) h = {h:.5f}, mean thumbnail time {15 + (1 - h) * 120:.2f} ms")
+feed = list(range(30, 0, -1)); page1 = feed[:10]
+feed = [32, 31] + feed
+offset_page2 = feed[10:20]
+keyset_page2 = [p for p in feed if p < page1[-1]][:10]
+print("(c) offset repeats", sorted(set(page1) & set(offset_page2), reverse=True),
+      "| keyset repeats", sorted(set(page1) & set(keyset_page2)))
+```
+
+```{.text .run-output}
+(a) direct 400 ms, through the edge 205 ms
+(b) h = 0.99884, mean thumbnail time 15.14 ms
+(c) offset repeats [22, 21] | keyset repeats []
+```
+::::
+:::
+
+The second integrative exercise designs the delivery of notifications. It combines real-time delivery, connection
+servers, load balancing and reconnection.
+
+::: {#exr-the-web-stack-int-2}
+#### Notifications for the photo service
+
+A third of the $10^8$ daily users are connected at the peak, and each receives $20$ notifications a day. (a) Compare the
+requests or messages per second of long polling with $\theta = 30\,\mathrm{s}$ and of WebSockets with heartbeats every
+$30\,\mathrm{s}$ (@prp-rt-polling). (b) With $10^6$ connections per server and three zones that survive the loss of one,
+how many connection servers are needed (@exr-poll-push-servers)? (c) Connections are assigned to the $51$ servers at random.
+Use @prp-lb-random-assignment and the normal approximation to estimate how far the busiest server's count lies above the
+mean. (d) One server fails and its clients reconnect after a delay uniform on $[0, 10\,\mathrm{s}]$, spread over the other
+$50$. How many TLS handshakes per second does each receive?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Connected users receive $3.33 \times 10^7 \times 20/86\,400 = 7716$ notifications per second. Long polling makes at
+most $7716 + 3.33 \times 10^7/30 = 1.12 \times 10^6$ requests per second, each a full HTTP exchange; WebSockets send $7716$
+messages and $1.11 \times 10^6$ heartbeats per second, each a frame of a few bytes.
+
+(b) $34$ servers carry the connections; with a spare zone, $3 \times 17 = 51$.
+
+(c) Each server's count is $\operatorname{Bin}(3.33 \times 10^7, 1/51)$, with mean $6.5 \times 10^5$ and standard
+deviation $800$. The largest of $51$ roughly normal counts lies typically two to three standard deviations above the mean;
+the seeded run gives about $2200$ connections, $0.3\%$ above the mean, far below the limit of $10^6$.
+
+(d) $6.5 \times 10^5$ clients reconnect over $10\,\mathrm{s}$, $6.5 \times 10^4$ per second, $1300$ per second for each
+of the $50$ servers.
+
+## Python
+
+The four parts, with a seeded simulation for (c).
+
+```{.python .run}
+import numpy as np
+from math import ceil, sqrt
+connected = 1e8 / 3
+events = connected * 20 / 86400
+print(f"(a) events {events:,.0f}/s; long polling <= {events + connected / 30:,.0f} requests/s; "
+      f"WebSocket {events:,.0f} messages + {connected / 30:,.0f} heartbeats/s")
+servers = ceil(connected / 1e6)
+print(f"(b) {servers} servers, {3 * ceil(servers / 2)} with a spare zone")
+n, m = 51, int(connected)
+mean, sd = m / n, sqrt(m / n * (1 - 1 / n))
+rng = np.random.default_rng(2)
+counts = rng.multinomial(m, [1 / n] * n)
+print(f"(c) mean {mean:,.0f}, sd {sd:.0f}; simulated busiest {counts.max() - mean:,.0f} above the mean "
+      f"({(counts.max() - mean) / sd:.1f} sd)")
+print(f"(d) {mean / 10:,.0f} reconnections/s in all, {mean / 10 / 50:,.0f} per server")
+```
+
+```{.text .run-output}
+(a) events 7,716/s; long polling <= 1,118,827 requests/s; WebSocket 7,716 messages + 1,111,111 heartbeats/s
+(b) 34 servers, 51 with a spare zone
+(c) mean 653,595, sd 800; simulated busiest 2,193 above the mean (2.7 sd)
+(d) 65,359 reconnections/s in all, 1,307 per server
+```
+::::
+:::
+
+The third integrative exercise authorises a third-party printing service. It combines the OAuth grant, idempotent orders
+and the lifetime of tokens.
+
+::: {#exr-the-web-stack-int-3}
+#### A printing partner
+
+(a) In the flow of @fig-oauth-code-flow, the browser is at $\mathrm{RTT} = 50\,\mathrm{ms}$ from the print app and $30\,
+\mathrm{ms}$ from the authorisation server, and the print app's server at $20\,\mathrm{ms}$ from the photo service; all
+connections are open. Count the network time from the user's click to the print app's first page of photos, excluding the
+time the user spends on the login and consent page (@def-oauth-authorization-code). (b) Print orders are `POST /orders`,
+and the phone app retries on a timeout up to three times. Make the orders safe and size the key store for $10^4$ orders a
+day kept for a day (@def-web-api, @exr-api-idempotency-key-proof). (c) Revoked authorisations must stop working within
+$5$ minutes. Choose the access token's lifetime and give the renewal rate for $10^5$ users active two hours a day
+(@exr-auth-token-lifetime).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Each exchange of the front channel is a round trip of the browser: `GET /print` and its redirect ($50$), `GET
+/authorize` and the login page ($30$), the consent and its redirect ($30$), and the callback and the final page ($50$).
+Inside the last one the print app exchanges the code ($20$) and fetches the photos ($20$). The network time is $2 \times
+50 + 2 \times 30 + 2 \times 20 = 200\,\mathrm{ms}$.
+
+(b) The app generates a key per order and sends it with every attempt; the server records the outcome of the first
+request with each key, so the retries create one order. The store holds $10^4$ entries of about $84$ bytes, under
+$1\,\mathrm{MB}$.
+
+(c) The revocation delay is at most the lifetime, so $\ell \leq 5\,\mathrm{min}$; with $\ell = 5\,\mathrm{min}$, each active
+user renews $24$ times a day, $2.4 \times 10^6$ renewals a day, $28$ per second on average.
+
+## Python
+
+The three parts.
+
+```{.python .run}
+rtt_browser_app, rtt_browser_as, rtt_app_api = 50, 30, 20
+print(f"(a) {2 * rtt_browser_app + 2 * rtt_browser_as + 2 * rtt_app_api} ms of network time")
+print(f"(b) key store {1e4 * 84 / 1e6:.2f} MB")
+renewals = 1e5 * 2 * 60 / 5
+print(f"(c) lifetime 5 min: {renewals:,.0f} renewals/day, {renewals / 86400:.1f}/s")
+```
+
+```{.text .run-output}
+(a) 200 ms of network time
+(b) key store 0.84 MB
+(c) lifetime 5 min: 2,400,000 renewals/day, 27.8/s
+```
+::::
+:::
+::::

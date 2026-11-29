@@ -1,0 +1,1062 @@
+---
+pagetitle: "Partitioning"
+---
+
+# Partitioning {#sec-partitioning}
+
+Replication copies all the data to each replica; partitioning gives each node a part. Xu calls the parts shards: "each shard shares the same schema, though the
+actual data on each shard is unique to the shard", and "the most important factor to consider when implementing a sharding strategy is the choice of the sharding
+key" [@SystemDesignInterview2021, Ch. 1, "Database scaling"]. The partition of a key can be computed from a range table, from a hash modulo the number of nodes, or
+from positions on a ring; the choice decides which queries touch one node, how evenly the load spreads and how much data moves when nodes come and go. This section
+defines the schemes and proves how many keys consistent hashing moves and how evenly it spreads them.
+
+For more on this topic, see @karger1997consistent [Secs. 4.1-4.2], @decandia2007dynamo [Secs. 4.2 and 6.2], @SystemDesignInterview2021 [Chs. 1 and 5],
+@sinhaSystemDesignGuide2024 [Chs. 3 and 5], @liuSystemDesignInterview2020 [Ch. 5, "Sharding Strategies"] and @chang2006bigtable [Sec. 5].
+
+## Range, hash and consistent-hash partitioning
+
+A partitioning scheme is a function from keys to nodes. The ring of consistent hashing, with each node at several positions, is drawn in @fig-pt-ring.
+
+![A hash ring with four nodes, each at three positions (virtual nodes): every key belongs to the first position clockwise from it, and the arcs are coloured by
+the node that owns them.](figures/ring.svg){#fig-pt-ring width=60%}
+
+:::: {.statement-box}
+::: {#def-partitioning}
+#### Partitioning schemes
+
+1. A **partitioning** (sharding) of a key space assigns each key to one **partition** (shard), and each partition to a node; the attribute that determines the
+   partition is the **partition key**.
+2. **Range partitioning** splits the sorted key space into contiguous ranges, one per partition, recorded in a table of boundaries; a range that grows too large
+   is split.
+3. **Hash partitioning** assigns a key with hash $h(x)$ to partition $h(x) \bmod n$, or to the partition whose interval of hash values contains $h(x)$.
+4. **Consistent hashing** places each node at one or more positions on a ring, the interval $[0, 1)$ read modulo $1$, and assigns a key to the node of the first
+   position at or clockwise after $h(x)$. The positions of one physical node are its **virtual nodes**. A node's **share** is the total length of the arcs it owns.
+5. **Rebalancing** moves keys when nodes join or leave. A **hotspot** is a partition that receives a disproportionate share of requests, and a **hot key** is a
+   single key that does.
+:::
+
+::::
+
+Dynamo's ring is item 4: "the output range of a hash function is treated as a fixed circular space or 'ring'", each node is "assigned a random value within this space
+which represents its 'position' on the ring", and a key goes to the node found by "walking the ring clockwise to find the first node with a position larger than the
+item's position" [@decandia2007dynamo, Sec. 4.2, p. 209].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's example shards users by their identifier. It is item 3 with $n = 4$.
+
+::: {#exm-pt-xu-userid}
+#### Sharding by user
+
+"User data is allocated to a database server based on user IDs ... user_id % 4 is used as the hash function. If the result equals to 0, shard 0 is used to store and fetch
+data" [@SystemDesignInterview2021, Ch. 1, "Database scaling"]. The photo service's metadata, $36.5\,\mathrm{TB}$ for five years of photos, would need at least $37$ shards of
+$1\,\mathrm{TB}$.
+:::
+
+Liu shows what a change of $n$ does to a modulus. One key moves twice.
+
+::: {#exm-pt-liu-key100}
+#### Key $100$
+
+"If I have a key 100 with 10 servers, it will go to server 0; if I have 11 servers, it will go to server 1; if I have 12 servers it will go to server 4. The rebalancing will be
+a disaster" [@liuSystemDesignInterview2020, Ch. 5, "Consistent Hashing"].
+
+```{.python .run}
+print({n: 100 % n for n in (10, 11, 12)})
+```
+
+```{.text .run-output}
+{10: 0, 11: 1, 12: 4}
+```
+:::
+
+Xu removes one of four servers. Most keys change server.
+
+::: {#exm-pt-xu-rehash}
+#### The rehashing problem
+
+With "serverIndex = hash(key) % N", when "server 1 goes offline, the size of the server pool becomes 3", and "most keys are redistributed, not just the ones originally stored in
+the offline server" [@SystemDesignInterview2021, Ch. 5, "The rehashing problem"]. The run hashes $10^4$ keys and counts the moves from $4$ to $3$ servers.
+
+```{.python .run}
+import hashlib
+h = lambda k: int.from_bytes(hashlib.md5(k.encode()).digest()[:8], "big")
+keys = [f"key{i}" for i in range(10_000)]
+moved = sum(h(k) % 4 != h(k) % 3 for k in keys)
+print(f"moved {moved / len(keys):.3f} of the keys")
+```
+
+```{.text .run-output}
+moved 0.751 of the keys
+```
+:::
+
+Bigtable partitions by row ranges. Tablets split as they grow.
+
+::: {#exm-pt-bigtable}
+#### Tablets
+
+"The row range for a table is dynamically partitioned. Each row range is called a tablet, which is the unit of distribution and load balancing"; "as a table grows, it is
+automatically split into multiple tablets, each approximately 100-200 MB in size by default" [@chang2006bigtable, Secs. 2 and 5, pp. 2 and 4]. Range partitioning keeps
+nearby rows together: "reads of short row ranges are efficient".
+:::
+
+Ranges by time put all new writes in one partition. Liu's tweets show it.
+
+::: {#exm-pt-liu-tweets}
+#### Partitioning tweets by time
+
+If tweets are partitioned by timestamp, "for the tweet write query, it will go into one of the 2 shards based on the current time for all the users; this could lead to a
+hotspot"; partitioning by user and timestamp spreads writes, but "get_all_tweets" must "fetch from all the shards" [@liuSystemDesignInterview2020, Ch. 5, "Range Key"].
+:::
+
+Dynamo hashes keys with MD5. The ring is $2^{128}$ positions long.
+
+::: {#exm-pt-dynamo-md5}
+#### Dynamo's ring
+
+Dynamo "applies a MD5 hash on the key to generate a 128-bit identifier, which is used to determine the storage nodes that are responsible for serving the key"
+[@decandia2007dynamo, Sec. 4.1, p. 209]; dividing the identifier by $2^{128}$ gives a point of item 4's interval $[0, 1)$.
+:::
+
+Virtual nodes give a node several arcs. Xu names them by suffix.
+
+::: {#exm-pt-virtual-nodes}
+#### Virtual nodes
+
+"Instead of using s0, we have s0_0, s0_1, and s0_2 to represent server 0 on the ring", and "as the number of virtual nodes increases, the distribution of keys becomes more balanced"
+[@SystemDesignInterview2021, Ch. 5, "Virtual nodes"]. @fig-pt-ring draws four nodes with three virtual nodes each.
+:::
+
+Dynamo's third strategy fixes the partitions and moves only their owners. It separates partitioning from placement.
+
+::: {#exm-pt-dynamo-strategy3}
+#### Fixed partitions
+
+Strategy 3 "divides the hash space into Q equally sized partitions", each node holding $Q/S$ of them, and "when a node joins the system it 'steals' tokens from nodes in the system";
+since "partition ranges are fixed, they can be stored in separate files, meaning a partition can be relocated as a unit by simply transferring the file"
+[@decandia2007dynamo, Sec. 6.2, p. 216].
+:::
+
+Hashing does not cool a hot key. Xu's celebrities are the case.
+
+::: {#exm-pt-celebrity}
+#### The celebrity problem
+
+"Excessive access to a specific shard could cause server overload. Imagine data for Katy Perry, Justin Bieber, and Lady Gaga all end up on the same shard"; "we may need to allocate a
+shard for each celebrity. Each shard might even require further partition" [@SystemDesignInterview2021, Ch. 1, "Database scaling"]. Liu: "if a key is super hot targeting a shard,
+that shard will still be hot" [@liuSystemDesignInterview2020, Ch. 5, "Consistent Hashing"].
+:::
+
+With one position per node, a failure loads one neighbour. Sinha warns of a chain reaction.
+
+::: {#exm-pt-sinha-cascade}
+#### A cascade
+
+"When one server goes down, the next server (walking in a clockwise direction) will have to bear the load of the failed server as well. That may be too much for the server ... which can
+create a chain reaction that causes all the servers to go down"; with extra points per server, "the requests will be almost evenly distributed among the surviving servers, not just one"
+[@sinhaSystemDesignGuide2024, Ch. 3, "Consistent hashing"].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise implements item 4 with a sorted list. Lookup is a binary search.
+
+::: {#exr-pt-ring-impl}
+#### A ring in code
+
+Implement a ring with `bisect`: positions from SHA-256 of `"node#i"`, lookup of the owner of a key, and the preference list of the first $N$ distinct physical nodes. Show the
+preference list of one key for $4$ nodes with $8$ virtual nodes each.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Sort the positions; the owner of $h(x)$ is the position at index `bisect_left(positions, h(x))`, wrapping to $0$ at the end; the preference list walks on from there, skipping nodes
+already listed. Lookup costs $O(\log(nv))$.
+
+## Python
+
+The ring.
+
+```{.python .run}
+import bisect, hashlib
+H = lambda s: int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big") / 2**64
+class Ring:
+    def __init__(self, nodes, v):
+        self.points = sorted((H(f"{n}#{i}"), n) for n in nodes for i in range(v))
+        self.pos = [p for p, _ in self.points]
+    def owner(self, key):
+        return self.points[bisect.bisect_left(self.pos, H(key)) % len(self.points)][1]
+    def preference(self, key, N):
+        i, out = bisect.bisect_left(self.pos, H(key)), []
+        while len(out) < N:
+            n = self.points[i % len(self.points)][1]
+            if n not in out: out.append(n)
+            i += 1
+        return out
+ring = Ring(["A", "B", "C", "D"], 8)
+print("owner of photo:42 ->", ring.owner("photo:42"), "| preference list", ring.preference("photo:42", 3))
+```
+
+```{.text .run-output}
+owner of photo:42 -> B | preference list ['B', 'C', 'A']
+```
+::::
+:::
+
+The second exercise finds the keys a new node takes. Xu describes the range.
+
+::: {#exr-pt-affected}
+#### Affected keys
+
+"The affected range starts from s4 (newly added node) and moves anticlockwise around the ring until a server is found (s3). Thus, keys located between s3 and s4 need to be redistributed to
+s4" [@SystemDesignInterview2021, Ch. 5, "Find affected keys"]. Prove that these are exactly the keys whose owner changes when one position is added.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A key's owner is the first position at or after it. Adding a position $s_4$ changes the first position after $x$ exactly when $s_4$ lies between $x$ and the old first position, that is when
+$x$ lies in the arc from the previous position $s_3$ to $s_4$; those keys now go to $s_4$, and no other key changes owner.
+
+## Python
+
+The changed keys after adding one position, compared with the arc.
+
+```{.python .run}
+import bisect, random
+random.seed(20)
+pos = sorted(random.random() for _ in range(5)); keys = [random.random() for _ in range(10_000)]
+own = lambda P, x: P[bisect.bisect_left(P, x) % len(P)]
+new = 0.5; P2 = sorted(pos + [new]); prev = max([p for p in pos if p < new], default=pos[-1])
+changed = {x for x in keys if own(pos, x) != own(P2, x)}
+in_arc = {x for x in keys if prev < x <= new}
+print("changed keys == keys in the arc (prev, new]:", changed == in_arc, "|", len(changed))
+```
+
+```{.text .run-output}
+changed keys == keys in the arc (prev, new]: True | 2298
+```
+::::
+:::
+
+The third exercise splits a hot key. Writes spread, reads fan out.
+
+::: {#exr-pt-hot-split}
+#### Splitting a hot key
+
+A celebrity's like counter receives $10^5$ writes per second, and a node handles $2 \times 10^4$. Split the key into $k$ sub-keys `likes:42#j`, each written by a random $j$, and read the sum.
+Find the smallest $k$, and the read cost.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each sub-key receives $10^5/k$ writes on average, so $k \geq 5$, and more to absorb fluctuations and the chance that two sub-keys share a node. A read must fetch all $k$ sub-keys, a
+scatter-gather of $k$; Liu's "shard further" option carries the same cost: "you may still need to scatter-gather all sub-shards" [@liuSystemDesignInterview2020, Ch. 5, "Outlier Keys"].
+
+## Python
+
+The load per sub-key for $k = 8$, simulated over one second.
+
+```{.python .run}
+import numpy as np
+k = 8
+counts = np.bincount(np.random.default_rng(21).integers(0, k, 10**5), minlength=k)
+print(f"k = {k}: writes per sub-key min {counts.min()}, max {counts.max()} (capacity 20000); a read fetches {k} sub-keys")
+```
+
+```{.text .run-output}
+k = 8: writes per sub-key min 12408, max 12713 (capacity 20000); a read fetches 8 sub-keys
+```
+::::
+:::
+
+The fourth exercise counts the shards Liu's queries touch. The partition key decides.
+
+::: {#exr-pt-liu-queries}
+#### Shards per query
+
+With $S$ shards, count the shards touched by `tweet`, `get_tweets_for_user` over one hour and `get_all_tweets` over one hour, under Liu's option 1 (range by hour) and option 2 (range by
+user, then time).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Option 1: every write of the current hour goes to one shard (a hotspot); both reads touch one or two shards. Option 2: writes spread over all shards; a user's tweets touch one shard; all
+tweets of the hour touch all $S$. Liu recommends option 2 if `get_all_tweets` is rare.
+
+## Python
+
+The counts for $S = 16$ with random users.
+
+```{.python .run}
+S = 16
+opt1 = {"tweet (shards receiving writes this hour)": 1, "get_tweets_for_user": 1, "get_all_tweets": 1}
+opt2 = {"tweet (shards receiving writes this hour)": S, "get_tweets_for_user": 1, "get_all_tweets": S}
+for q in opt1:
+    print(f"{q:42s} option 1: {opt1[q]:2d}  option 2: {opt2[q]:2d}")
+```
+
+```{.text .run-output}
+tweet (shards receiving writes this hour)  option 1:  1  option 2: 16
+get_tweets_for_user                        option 1:  1  option 2:  1
+get_all_tweets                             option 1:  1  option 2: 16
+```
+::::
+:::
+
+The fifth exercise counts tablets. Range partitions are sized, not numbered.
+
+::: {#exr-pt-tablets}
+#### How many tablets?
+
+Five years of photo metadata, $36.5\,\mathrm{TB}$, are range-partitioned into tablets that split at $200\,\mathrm{MB}$. Bound the number of tablets, and the tablets per server for $1000$ servers.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A tablet splits into two halves at $200\,\mathrm{MB}$, so tablets lie between about $100$ and $200\,\mathrm{MB}$: between $1.8 \times 10^5$ and $3.7 \times 10^5$ tablets, $180$ to $370$ per
+server, within Bigtable's "ten to a thousand tablets per tablet server" [@chang2006bigtable, Sec. 5, p. 4].
+
+## Python
+
+The bounds.
+
+```{.python .run}
+D = 36.5e12
+print(f"tablets between {D / 200e6:.2e} and {D / 100e6:.2e}; per server {D / 200e6 / 1000:.0f} to {D / 100e6 / 1000:.0f}")
+```
+
+```{.text .run-output}
+tablets between 1.82e+05 and 3.65e+05; per server 182 to 365
+```
+::::
+:::
+
+The sixth exercise gives a large node more virtual nodes. Shares follow the counts.
+
+::: {#exr-pt-capacity}
+#### Heterogeneous nodes
+
+Dynamo notes that "the number of virtual nodes that a node is responsible can decided based on its capacity" [@decandia2007dynamo, Sec. 4.2, p. 209]. With positions uniform and node $i$
+holding $v_i$ of the $m = \sum v_i$ positions, prove that its expected share is $v_i/m$, and check for capacities $1, 1, 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The $m$ arcs ending at the $m$ positions are exchangeable and sum to $1$, so each has mean $1/m$; node $i$'s share is the sum of $v_i$ of them, with mean $v_i/m$ by linearity of
+[expectation](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-expectation).
+
+## Python
+
+Mean shares over random rings with $v = (32, 32, 64)$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(22)
+v = [32, 32, 64]; owners = np.repeat(np.arange(3), v); shares = np.zeros(3)
+for _ in range(2000):
+    p = rng.random(sum(v)); order = np.argsort(p); ps = p[order]
+    arcs = np.diff(np.concatenate([[ps[-1] - 1], ps]))                # arc ending at each position
+    shares += np.bincount(owners[order], weights=arcs, minlength=3)
+print("mean shares", np.round(shares / 2000, 3), "| expected", [x / sum(v) for x in v])
+```
+
+```{.text .run-output}
+mean shares [0.25  0.249 0.501] | expected [0.25, 0.25, 0.5]
+```
+::::
+:::
+
+The seventh exercise measures how far a failed node's load spreads. With $v$ virtual nodes it reaches many successors.
+
+::: {#exr-pt-failure-spread}
+#### Where a failed node's keys go
+
+On a ring of $n = 20$ nodes with $v$ virtual nodes each, count the distinct nodes that take over a failed node's arcs, for $v = 1, 4, 16, 64$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each of the failed node's arcs passes to the owner of the next position clockwise, a node chosen almost uniformly among the other $19$; with $v$ arcs the number of distinct heirs is about
+$19(1 - (18/19)^v)$: $1$, $3.6$, $11$ and $18.7$. With $v = 1$ one neighbour takes everything, Sinha's cascade.
+
+## Python
+
+The counts on random rings.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(23)
+n = 20
+for v in (1, 4, 16, 64):
+    res = []
+    for _ in range(200):
+        own = np.repeat(np.arange(n), v)[np.argsort(rng.random(n * v))]
+        nxt = np.roll(own, -1)
+        heirs = set(nxt[own == 0]) - {0}
+        res.append(len(heirs))
+    print(f"v = {v:2d}: mean distinct heirs {np.mean(res):.1f} (estimate {19 * (1 - (18 / 19)**v):.1f})")
+```
+
+```{.text .run-output}
+v =  1: mean distinct heirs 1.0 (estimate 1.0)
+v =  4: mean distinct heirs 3.6 (estimate 3.7)
+v = 16: mean distinct heirs 10.9 (estimate 11.0)
+v = 64: mean distinct heirs 18.4 (estimate 18.4)
+```
+::::
+:::
+
+The eighth exercise reconciles Xu and Liu on hot keys. One talks about keys, the other about one key.
+
+::: {#exr-pt-hot-claims}
+#### Does consistent hashing help with hot keys?
+
+Xu lists among the benefits of consistent hashing that it can "mitigate hotspot key problem" for the celebrities [@SystemDesignInterview2021, Ch. 5, "Wrap up"]; Liu says that consistent
+hashing does not solve "a key ... super hot targeting a shard" [@liuSystemDesignInterview2020, Ch. 5]. Which is right?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both, about different things. Even partitioning makes it unlikely that *several* celebrities land on one node, so it mitigates hotspots made of many hot keys. A *single* key is always on one
+node (and its replicas), whatever the scheme, so its load is not spread; only splitting the key (@exr-pt-hot-split) or caching does that.
+
+## Python
+
+Three hot keys on $16$ nodes: the chance that two share a node, and the load of the one hottest key, which is always on one node.
+
+```{.python .run}
+n = 16
+print(f"P(some two of three hot keys share a node) = {1 - (15 / 16) * (14 / 16):.3f}; a single hot key's load is on 1 node always")
+```
+
+```{.text .run-output}
+P(some two of three hot keys share a node) = 0.180; a single hot key's load is on 1 node always
+```
+::::
+:::
+
+The ninth exercise redoes Sinha's modulo example. Removing a node changes the modulus.
+
+::: {#exr-pt-sinha-mod}
+#### Sinha's key
+
+Sinha writes that if node 2 of four is removed, "the new server to process a request will be node 1 because 10%3 equals 1" [@sinhaSystemDesignGuide2024, Ch. 5, "Boosting scalability"]. With
+hash $10$, where was the key before, and what fraction of keys keep their node when four nodes become three?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Before: $10 \bmod 4 = 2$, node 2, the removed one; after: node 1. A key keeps its node when $x \bmod 4 = x \bmod 3$, which happens for $x \bmod 12 \in \{0, 1, 2\}$: a quarter of the keys.
+Removing one node moves three quarters, not the quarter it held.
+
+## Python
+
+The count over one period of $12$.
+
+```{.python .run}
+print(10 % 4, 10 % 3, "| keep:", [x for x in range(12) if x % 4 == x % 3])
+```
+
+```{.text .run-output}
+2 1 | keep: [0, 1, 2]
+```
+::::
+:::
+
+The tenth exercise compares Dynamo's strategies by the membership each node stores. Strategy 1 grows with the ring.
+
+::: {#exr-pt-membership}
+#### Membership state
+
+Under strategy 1 each node stores the token positions of all nodes, $S \cdot T$ entries; under strategy 3, the owner of each of $Q$ partitions. Compare for $S = 30$, $T = 100$ and $Q = 120$, and
+explain Dynamo's report that strategy 3 "reduces the size of membership information maintained at each node by three orders of magnitude" [@decandia2007dynamo, Sec. 6.2, p. 216].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$3000$ token positions against $120$ owners: a factor $25$ here. The factor grows with $T$, since strategy 1 needs many tokens per node to balance load while strategy 3's balance comes from
+equal partitions, so for equal balance strategy 1 needs far more tokens; Dynamo's three orders of magnitude are measured at equal load-balancing efficiency.
+
+## Python
+
+The two sizes.
+
+```{.python .run}
+S, T, Q = 30, 100, 120
+print(f"strategy 1: {S * T} entries, strategy 3: {Q} entries, ratio {S * T / Q:.0f}")
+```
+
+```{.text .run-output}
+strategy 1: 3000 entries, strategy 3: 120 entries, ratio 25
+```
+::::
+:::
+::::
+
+## How consistent hashing moves and spreads keys
+
+Two numbers decide whether a partitioning scheme scales: the fraction of keys that move when a node joins, and how far the busiest node's share exceeds the mean. The theorem computes both for
+random positions; Karger et al. prove the balance of a family with $\Theta(\log C)$ points per bucket with high probability [@karger1997consistent, Thm. 4.1], and the parts below give the exact
+first and second moments.
+
+:::: {.statement-box}
+::: {#thm-consistent-hashing}
+#### Consistent hashing
+
+Let $n$ nodes each have $v$ positions on the ring, the $m = nv$ positions independent and uniform on $[0, 1)$, and let $K$ keys hash to independent uniform points.
+
+(a) (**Modular hashing**) If $h(x)$ is uniform on $\{0, \dots, M - 1\}$ and $n(n + 1)$ divides $M$, then $h(x) \bmod n = h(x) \bmod (n + 1)$ with probability $1/(n + 1)$: going from $n$ to $n + 1$
+partitions moves a fraction $n/(n + 1)$ of the keys.
+
+(b) Each node's share has mean $1/n$, so a node owns $K/n$ keys on average. When a new node with $v$ independent uniform positions joins, only keys whose owner becomes the new node move, and their
+expected number is $K/(n + 1)$.
+
+(c) With $v = 1$, the probability that some node's share exceeds $c\ln n/n$ is at most $n^{1 - c(n-1)/n}$.
+
+(d) A node's share $S$ has variance $\operatorname{Var}S = \dfrac{n - 1}{n^2(nv + 1)}$, so its standard deviation relative to its mean is $\sqrt{(n - 1)/(nv + 1)} < 1/\sqrt v$.
+:::
+
+::::
+
+*Proof.* We first describe the arcs. Label the $m$ arcs by the position that ends them (the position owns the arc from its predecessor to itself). Fix one position; it is uniform, and the arc ending
+at it exceeds $s$ exactly when none of the other $m - 1$ positions falls in the arc of length $s$ before it, so $\mathbb P(G > s) = (1 - s)^{m-1}$ for $0 \leq s \leq 1$. Hence
+$\mathbb EG = \int_0^1(1 - s)^{m-1}\,ds = 1/m$ and $\mathbb EG^2 = \int_0^1 2s(1 - s)^{m-1}\,ds = 2/(m(m + 1))$. The positions are independent and identically distributed, so the $m$ arcs are exchangeable:
+every arc has this law and every pair of distinct arcs has the same covariance.
+
+(a) Write $x = qn(n + 1) + r$ with $0 \leq r < n(n + 1)$; the residues of $x$ modulo $n$ and $n + 1$ are those of $r$. Since $n$ and $n + 1$ are coprime, the map $r \mapsto (r \bmod n, r \bmod (n+1))$ is a
+bijection from $\{0, \dots, n(n+1) - 1\}$ onto pairs of residues (the Chinese remainder theorem). The pairs with equal entries are $(u, u)$ with $0 \leq u < n$, and $r = u$ is the residue mapped to each. So
+exactly $n$ of the $n(n + 1)$ residues of each period have equal residues, a fraction $1/(n + 1)$ when $h$ is uniform over whole periods.
+
+(b) A node's share is the sum of the $v$ arcs ending at its positions, with mean $v/m = 1/n$. Given the positions, each key lies in the node's arcs with probability equal to the share, so the expected
+number of keys is $K\,\mathbb ES = K/n$. When a node joins, a key's owner changes only if the first position after it is now one of the new node's, and then the key moves to the new node; keys never move
+between old nodes. The moved keys are thus those the new node owns, and on a ring of $n + 1$ nodes its expected share is $1/(n + 1)$, giving $K/(n + 1)$.
+
+(c) With $v = 1$ a node's share is one arc, and $\mathbb P(G > x) = (1 - x)^{n-1} \leq e^{-x(n-1)}$. By the union bound of the [rules of probability](../../fundamentals-of-mathematics-for-physicists/probability/probability-spaces.qmd#prp-probability-rules)
+over the $n$ arcs, the probability that some arc exceeds $x = c\ln n/n$ is at most $n e^{-c\ln n\,(n-1)/n} = n^{1 - c(n-1)/n}$.
+
+(d) One arc has $\operatorname{Var}G = \frac{2}{m(m+1)} - \frac1{m^2} = \frac{m - 1}{m^2(m + 1)}$. The $m$ arcs sum to $1$, so $0 = \operatorname{Var}\sum G_i = m\operatorname{Var}G + m(m - 1)\gamma$, where
+$\gamma$ is the common covariance, and $\gamma = -\frac{1}{m^2(m + 1)}$. A share is a sum of $v$ distinct arcs, so
+$$
+\operatorname{Var}S = v\operatorname{Var}G + v(v - 1)\gamma = \frac{v(m - 1) - v(v - 1)}{m^2(m + 1)} = \frac{v(m - v)}{m^2(m + 1)},
+$$
+and with $m = nv$ this is $\frac{(n - 1)}{n^2(nv + 1)}$. Dividing the standard deviation by the mean $1/n$ gives $\sqrt{(n - 1)/(nv + 1)}$, which is below $\sqrt{n/(nv)} = 1/\sqrt v$. $\square$
+
+Part (c) is an upper bound on the largest share with one position per node; the largest share is in fact of order $\ln n/n$, about $\ln n$ times the mean, which is why single positions balance poorly.
+Part (d) is the remedy: the imbalance falls like $1/\sqrt v$, and @fig-thc-vnodes compares it with simulated rings.
+
+![Standard deviation of a node's share relative to the mean share, against the number of virtual nodes per node, for $20$ nodes: the formula of the theorem (line) and simulated rings
+(points).](figures/vnode_balance.svg){#fig-thc-vnodes width=65%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) on Xu's numbers. Four to five partitions moves four fifths.
+
+::: {#exm-thc-mod}
+#### Modular hashing from four to five
+
+Part (a) with $n = 4$: a fraction $1/5$ of keys stays, $4/5$ moves; the run checks it on $10^5$ hashed keys.
+
+```{.python .run}
+import hashlib
+h = lambda k: int.from_bytes(hashlib.md5(k.encode()).digest()[:8], "big")
+keys = [f"k{i}" for i in range(10**5)]
+print(f"fraction moved from 4 to 5: {sum(h(k) % 4 != h(k) % 5 for k in keys) / len(keys):.4f} (theory {4 / 5})")
+```
+
+```{.text .run-output}
+fraction moved from 4 to 5: 0.8030 (theory 0.8)
+```
+:::
+
+Part (b) on the same keys. A fifth node takes about a fifth.
+
+::: {#exm-thc-join}
+#### Consistent hashing from four to five
+
+With $v = 64$ the new node takes a share near $1/5$ (part (d) puts one ring's share within about $11\%$ of it), all from the old nodes and none moving between them.
+
+```{.python .run}
+import bisect, hashlib
+H = lambda s: int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big") / 2**64
+def owners(nodes, keys, v=64):
+    pts = sorted((H(f"{n}#{i}"), n) for n in nodes for i in range(v)); pos = [p for p, _ in pts]
+    return [pts[bisect.bisect_left(pos, H(k)) % len(pts)][1] for k in keys]
+keys = [f"k{i}" for i in range(10**5)]
+a, b = owners("ABCD", keys), owners("ABCDE", keys)
+moved = [(x, y) for x, y in zip(a, b) if x != y]
+print(f"moved {len(moved) / len(keys):.4f} (theory {1 / 5}); all to the new node: {all(y == 'E' for _, y in moved)}")
+```
+
+```{.text .run-output}
+moved 0.1731 (theory 0.2); all to the new node: True
+```
+:::
+
+Xu's remark about the "k/n keys" is part (b). It is an average.
+
+::: {#exm-thc-xu-kn}
+#### "Only $k/n$ keys"
+
+Xu quotes that with consistent hashing "only k/n keys need to be remapped on average, where k is the number of keys, and n is the number of slots" [@SystemDesignInterview2021, Ch. 5]. Part (b) gives
+$K/(n + 1)$ for a join to $n + 1$ nodes, the same to first order, and only in expectation: with $v = 1$ the new node's arc, and so the number of moved keys, varies widely.
+:::
+
+Part (c) predicts a large maximum share with one position per node. Simulation shows it near $\ln n$ times the mean.
+
+::: {#exm-thc-max}
+#### The largest arc
+
+For $n = 1000$ and $v = 1$, the largest share averages about $7.5$ times the mean $1/n$, against $\ln 1000 = 6.9$; part (c) with $c = 2$ bounds the probability of exceeding $13.8/n$ by about $10^{-3}$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(24)
+n = 1000
+mx = []
+for _ in range(200):
+    p = np.sort(rng.random(n)); mx.append(np.diff(np.concatenate([[p[-1] - 1], p])).max())
+print(f"mean of largest share x n: {np.mean(mx) * n:.2f}; ln n = {np.log(n):.2f}; bound at c = 2: {n**(1 - 2 * (n - 1) / n):.1e}")
+```
+
+```{.text .run-output}
+mean of largest share x n: 7.56; ln n = 6.91; bound at c = 2: 1.0e-03
+```
+:::
+
+Part (d) gives the effect of virtual nodes. One hundred give about ten percent.
+
+::: {#exm-thc-sd}
+#### Virtual nodes and balance
+
+For $n = 20$, the relative standard deviation is $\sqrt{19/(20v + 1)}$: $0.97$ for $v = 1$, $0.31$ for $v = 10$, $0.097$ for $v = 100$ and $0.031$ for $v = 1000$.
+
+```{.python .run}
+for v in (1, 10, 100, 1000):
+    print(f"v = {v:4d}: relative sd {(19 / (20 * v + 1))**0.5:.3f}")
+```
+
+```{.text .run-output}
+v =    1: relative sd 0.951
+v =   10: relative sd 0.307
+v =  100: relative sd 0.097
+v = 1000: relative sd 0.031
+```
+:::
+
+Xu quotes a measurement of the spread. Part (d) predicts it.
+
+::: {#exm-thc-xu-measurement}
+#### Xu's five and ten percent
+
+"With one or two hundred virtual nodes, the standard deviation is between 5% (200 virtual nodes) and 10% (100 virtual nodes) of the mean" [@SystemDesignInterview2021, Ch. 5]. Part (d) gives
+$1/\sqrt{100} = 10\%$ and $1/\sqrt{200} = 7.1\%$ for many nodes: the first figure matches, the second is lower than random positions give.
+:::
+
+Karger's construction uses logarithmically many points per bucket. Its balance is part (d) with $v$ of order $\log C$.
+
+::: {#exm-thc-karger}
+#### Karger's points per bucket
+
+"Assuming that the number of buckets in the range is always less than C, we will need $\kappa\log(C)$ points for each bucket", and the family is balanced: each bucket "is with high probability responsible
+for no more than $O(1/|\mathcal V|)$ fraction of the interval" [@karger1997consistent, Sec. 4.2 and Thm. 4.1]. Part (d) quantifies the same effect by its variance.
+:::
+
+Dynamo measured imbalance in production. It falls with load.
+
+::: {#exm-thc-dynamo}
+#### Imbalance in Dynamo
+
+A node was counted out of balance if its load deviated from the average by more than $15\%$; "during low loads the imbalance ratio is as high as 20% and during high loads it is close to 10%", explained
+by the fact that "under high loads, a large number of popular keys are accessed" [@decandia2007dynamo, Sec. 6.2, p. 215]. Part (d) concerns shares of the key space; request imbalance adds the skew of key
+popularity.
+:::
+
+A node that leaves hands its arcs to its successors. Only its keys move.
+
+::: {#exm-thc-leave}
+#### A node leaves
+
+When a node leaves, each of its arcs joins the arc of the next position clockwise, so exactly its keys move, $K/n$ on average by part (b), and with $v$ positions they spread over several nodes
+(@exr-pt-failure-spread).
+:::
+
+The photo service can size $v$ from part (d). Five percent needs about four hundred.
+
+::: {#exm-thc-photo}
+#### Sizing the photo ring
+
+For $64$ metadata nodes and a relative standard deviation of $5\%$, part (d) needs $\sqrt{63/(64v + 1)} \leq 0.05$, that is $v \geq 394$: about $25\,000$ positions on the ring, a table of under
+$1\,\mathrm{MB}$ that every client can hold.
+
+```{.python .run}
+import math
+v = math.ceil((63 / 0.05**2 - 1) / 64)
+print(f"v = {v}, positions {64 * v}, relative sd {math.sqrt(63 / (64 * v + 1)):.4f}")
+```
+
+```{.text .run-output}
+v = 394, positions 25216, relative sd 0.0500
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the arc law of the proof. The tail of one arc is a power.
+
+::: {#exr-thc-arc-law}
+#### The law of an arc
+
+Simulate $m = 10$ uniform positions and check $\mathbb P(G > s) = (1 - s)^{m-1}$, $\mathbb EG = 1/m$ and $\mathbb EG^2 = 2/(m(m + 1))$ for the arc ending at the first position.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The arc ending at a fixed position exceeds $s$ when the other $m - 1$ positions avoid an interval of length $s$, each independently with probability $1 - s$. The integrals of the proof give the moments.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(25)
+m, T = 10, 200_000
+p = rng.random((T, m)); x = p[:, 0:1]
+G = ((x - p[:, 1:]) % 1.0).min(axis=1)                  # distance back to the previous position
+print(f"P(G > 0.2) {np.mean(G > 0.2):.4f} vs {0.8**9:.4f}; EG {G.mean():.4f} vs {1 / m}; EG^2 {np.mean(G**2):.5f} vs {2 / (m * (m + 1)):.5f}")
+```
+
+```{.text .run-output}
+P(G > 0.2) 0.1347 vs 0.1342; EG 0.1003 vs 0.1; EG^2 0.01826 vs 0.01818
+```
+::::
+:::
+
+The second exercise adds $k$ nodes at once. The moved fraction generalises part (b).
+
+::: {#exr-thc-k-join}
+#### Several nodes join
+
+Prove that when $k$ nodes join a ring of $n$, with all positions uniform, the expected number of moved keys is $Kk/(n + k)$, and compare with modular hashing from $n$ to $n + k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+As in part (b), a key moves only to a new node, so the moved keys are those the $k$ new nodes own on the ring of $n + k$ nodes, each with expected share $1/(n + k)$; by linearity, $Kk/(n + k)$. Modular
+hashing keeps a key only when the two residues agree: a fraction $1/(n + 1)$ for $k = 1$ by part (a), but half the keys for $k = n$, since $h \bmod n = h \bmod 2n$ exactly when $h \bmod 2n < n$.
+Doubling is the one change that modular hashing handles as well as consistent hashing; every other change moves far more.
+
+## Python
+
+Doubling from $8$ to $16$ nodes, and adding one node to $8$.
+
+```{.python .run}
+import hashlib
+h = lambda k: int.from_bytes(hashlib.md5(k.encode()).digest()[:8], "big")
+keys = [f"k{i}" for i in range(10**5)]
+print(f"modular 8 -> 16 moves {sum(h(k) % 8 != h(k) % 16 for k in keys) / len(keys):.3f} (consistent {8 / 16:.3f}); "
+      f"8 -> 9 moves {sum(h(k) % 8 != h(k) % 9 for k in keys) / len(keys):.3f} (consistent {1 / 9:.3f})")
+```
+
+```{.text .run-output}
+modular 8 -> 16 moves 0.499 (consistent 0.500); 8 -> 9 moves 0.889 (consistent 0.111)
+```
+::::
+:::
+
+The third exercise checks part (a) when $M$ is not a multiple. Hash spaces are powers of two.
+
+::: {#exr-thc-mod-powers}
+#### A power-of-two hash space
+
+For $M = 2^{32}$ and $n = 10$, compute the exact fraction of $h \in \{0, \dots, M - 1\}$ with $h \bmod 10 = h \bmod 11$, and compare with $1/11$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Count the full periods of $110$ in $[0, M)$, each contributing $10$, and the partial period at the end separately. The fraction differs from $1/11$ by less than $110/M$, which is negligible.
+
+## Python
+
+The exact count.
+
+```{.python .run}
+M, n = 2**32, 10
+full, rest = divmod(M, n * (n + 1))
+count = full * n + sum(1 for r in range(rest) if r % n == r % (n + 1))
+print(f"exact {count / M:.10f}, 1/11 = {1 / 11:.10f}")
+```
+
+```{.text .run-output}
+exact 0.0909090927, 1/11 = 0.0909090909
+```
+::::
+:::
+
+The fourth exercise proves monotonicity. Karger lists it as the first property.
+
+::: {#exr-thc-monotone}
+#### Monotonicity
+
+Karger et al. call a ranged hash function monotone if, when buckets are added, "an item may move from an old bucket to a new bucket, but not from one old bucket to another" [@karger1997consistent,
+Sec. 4.1]. Prove that item 4's assignment is monotone.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Adding positions can only shorten the walk from a key to the first position clockwise. If the first position after $x$ is still an old one, it is the same old position as before, since no old position
+was removed; otherwise it is new. So a key's owner is unchanged or new.
+
+## Python
+
+The check over random additions.
+
+```{.python .run}
+import bisect, random
+random.seed(26)
+own = lambda P, x: P[bisect.bisect_left([p for p, _ in P], x) % len(P)][1]
+ok = True
+for _ in range(200):
+    old = sorted((random.random(), "old%d" % i) for i in range(10)); new = sorted(old + [(random.random(), "new")])
+    for x in (random.random() for _ in range(100)):
+        a, b = own(old, x), own(new, x)
+        ok &= a == b or b == "new"
+print("monotone in all trials:", ok)
+```
+
+```{.text .run-output}
+monotone in all trials: True
+```
+::::
+:::
+
+The fifth exercise chooses $v$ for a target. It inverts part (d).
+
+::: {#exr-thc-choose-v}
+#### Choosing $v$
+
+Solve part (d) for the smallest $v$ giving a relative standard deviation of at most $\sigma$ with $n$ nodes, and evaluate for $\sigma = 0.1, 0.05, 0.01$ and $n = 10, 100$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(n - 1)/(nv + 1) \leq \sigma^2$ gives $v \geq ((n - 1)/\sigma^2 - 1)/n$, close to $1/\sigma^2$ for large $n$: about $100$, $400$ and $10^4$.
+
+## Python
+
+The table.
+
+```{.python .run}
+import math
+for n in (10, 100):
+    print(f"n = {n}: " + ", ".join(f"sigma {s}: v = {math.ceil(((n - 1) / s**2 - 1) / n)}" for s in (0.1, 0.05, 0.01)))
+```
+
+```{.text .run-output}
+n = 10: sigma 0.1: v = 90, sigma 0.05: v = 360, sigma 0.01: v = 9000
+n = 100: sigma 0.1: v = 99, sigma 0.05: v = 396, sigma 0.01: v = 9900
+```
+::::
+:::
+
+The sixth exercise relates the share to the busiest node. A normal approximation is a guide.
+
+::: {#exr-thc-max-load}
+#### The busiest node
+
+For $n = 100$ nodes, simulate the largest share relative to the mean for $v = 1, 10, 100$, and compare with $1 + 2.5\,\sigma_v$, where $\sigma_v$ is part (d)'s relative standard deviation (a rough
+normal estimate of the maximum of $100$ shares).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $v = 1$ the largest share is several times the mean (part (c)); with $v = 100$ it is about $1.25$ times, close to the normal guide, since a share is then a sum of many small arcs.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(27)
+n = 100
+for v in (1, 10, 100):
+    mx = []
+    for _ in range(100):
+        p = rng.random(n * v); order = np.argsort(p); ps = p[order]
+        arcs = np.diff(np.concatenate([[ps[-1] - 1], ps]))
+        mx.append(np.bincount(np.arange(n * v)[order] % n, weights=arcs, minlength=n).max() * n)
+    print(f"v = {v:3d}: largest share / mean {np.mean(mx):.2f}, guide {1 + 2.5 * np.sqrt((n - 1) / (n * v + 1)):.2f}")
+```
+
+```{.text .run-output}
+v =   1: largest share / mean 5.11, guide 3.48
+v =  10: largest share / mean 1.96, guide 1.79
+v = 100: largest share / mean 1.27, guide 1.25
+```
+::::
+:::
+
+The seventh exercise checks part (d)'s covariance. Arcs compete for a fixed total.
+
+::: {#exr-thc-cov}
+#### Negative covariance
+
+Explain why two distinct arcs have negative covariance, and check $\gamma = -1/(m^2(m + 1))$ by simulation for $m = 5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The arcs sum to $1$, so a long arc leaves less for the others. The proof derives $\gamma$ from $\operatorname{Var}\sum G_i = 0$: $-1/150 = -0.00667$ for $m = 5$.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(28)
+p = rng.random((200_000, 5))
+def arc(i):                                            # arc ending at position i: distance back to the previous position
+    d = (p[:, i:i + 1] - p) % 1.0; d[:, i] = 1.0
+    return d.min(axis=1)
+print(f"cov of the arcs ending at positions 0 and 1: {np.cov(arc(0), arc(1))[0, 1]:.5f}, formula {-1 / (25 * 6):.5f}")
+```
+
+```{.text .run-output}
+cov of the arcs ending at positions 0 and 1: -0.00674, formula -0.00667
+```
+::::
+:::
+
+The eighth exercise compares the bound of part (c) with simulation. The bound is loose by a constant.
+
+::: {#exr-thc-bound-c}
+#### How tight is part (c)?
+
+For $n = 100$ and $c = 1.5, 2, 3$, compare $n^{1 - c(n-1)/n}$ with the simulated probability that the largest arc exceeds $c\ln n/n$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The union bound counts every arc separately, and $(1 - x)^{n-1} \leq e^{-x(n-1)}$ adds a little; the simulated probabilities lie below the bound, within a small factor of it, so the bound captures the right
+scale $c \ln n/n$.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(29)
+n, T = 100, 50_000
+p = np.sort(rng.random((T, n)), axis=1)
+mx = np.max(np.diff(np.concatenate([p[:, -1:] - 1, p], axis=1), axis=1), axis=1)
+for c in (1.5, 2, 3):
+    print(f"c = {c}: simulated {np.mean(mx > c * np.log(n) / n):.5f}, bound {n**(1 - c * (n - 1) / n):.5f}")
+```
+
+```{.text .run-output}
+c = 1.5: simulated 0.08128, bound 0.10715
+c = 2: simulated 0.00732, bound 0.01096
+c = 3: simulated 0.00004, bound 0.00011
+```
+::::
+:::
+
+The ninth exercise counts what a removal moves under modular hashing. It is Xu's rehashing problem in numbers.
+
+::: {#exr-thc-xu-remove}
+#### Removing one of four
+
+Prove that going from $4$ to $3$ partitions under modular hashing moves a fraction $3/4$ of the keys, and compare with consistent hashing, where removing one of four nodes moves $1/4$ in expectation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Part (a) with $n = 3$ says the residues modulo $3$ and $4$ agree with probability $1/4$, so $3/4$ of the keys move. With consistent hashing only the removed node's keys move, $K/4$ on average by part (b)
+(@exm-thc-leave).
+
+## Python
+
+The count over one period.
+
+```{.python .run}
+print("agree mod 3 and 4 for", sum(x % 3 == x % 4 for x in range(12)), "of 12 residues")
+```
+
+```{.text .run-output}
+agree mod 3 and 4 for 3 of 12 residues
+```
+::::
+:::
+
+The tenth exercise measures key counts rather than shares. Finite $K$ adds binomial noise.
+
+::: {#exr-thc-key-noise}
+#### Keys, not arcs
+
+Given a node's share $S$, its number of keys is binomial with parameters $K$ and $S$. Prove that the relative variance of the key count is part (d)'s plus approximately $n/K$, and evaluate for $n = 64$,
+$v = 400$ and $K = 3.65 \times 10^{10}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By the law of total variance, $\operatorname{Var}X = \mathbb E\operatorname{Var}(X \mid S) + \operatorname{Var}\mathbb E(X \mid S) = \mathbb E[KS(1 - S)] + K^2\operatorname{Var}S$. Dividing by $(K/n)^2$
+gives $n^2\operatorname{Var}S$ plus about $n/K$ (from $\mathbb E[KS] = K/n$). For the photo service $n/K = 1.8 \times 10^{-9}$, negligible against $(0.05)^2$: the imbalance comes from the ring, not from the
+keys.
+
+## Python
+
+The two terms.
+
+```{.python .run}
+n, v, K = 64, 400, 3.65e10
+print(f"ring term {(n - 1) / (n * v + 1):.2e}, key term {n / K:.2e}")
+```
+
+```{.text .run-output}
+ring term 2.46e-03, key term 1.75e-09
+```
+::::
+:::
+::::

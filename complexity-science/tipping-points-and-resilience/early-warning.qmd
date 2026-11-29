@@ -1,0 +1,1278 @@
+---
+pagetitle: "Critical slowing down and early-warning signals"
+---
+
+# Critical slowing down and early-warning signals {#sec-early-warning}
+
+A tipping that follows a slow change of the surroundings is often preceded by a slower and larger response to the noise, Gros's critical slowing down of @prp-cusp. Jensen describes the idea as using "the increase in the fluctuations and
+the ever slower return to the average as precursors" [@jensenComplexityScienceStudy2023, Sec. 13.1, p. 388], and adds the caution that "the intrinsic dynamics of some classes of complex systems may cause abrupt tipping points which are
+not foreshadowed by slowing down" [@jensenComplexityScienceStudy2023, Sec. 13.1, p. 388]. The section defines the linearised fluctuations, the rolling indicators that read them from a time series and Jensen's indicator for an
+intrinsic instability, and proves how variance and autocorrelation grow as the recovery rate falls.
+
+For more on this topic, see @jensenComplexityScienceStudy2023 [Ch. 13] and @datserisNonlinearDynamicsConcise2022 [Sec. 12.3, Further Reading].
+
+## Fluctuations and their indicators
+
+The definition starts from Jensen's random walk with a restoring term, his eq. (13.1), and its continuous counterpart, the noise of item 2 of @def-tipping linearised at a stable fixed point. It then names the statistics that are computed
+in sliding windows of a series, and Jensen's projection on an unstable direction for transitions that come from within.
+
+:::: {.statement-box}
+::: {#def-early-warning}
+#### Restoring random walks and early-warning indicators
+
+Let $\chi_t$ be independent standard normal variables and $W_t$ a Wiener process.
+
+1. The **restoring random walk** with rate $\eta$ and noise $\sigma > 0$ is $x_{t + 1} = x_t - \eta x_t + \sigma\chi_t$. The **Ornstein-Uhlenbeck process** with **recovery rate** $\lambda > 0$ is $dx = -\lambda x\,dt + \sigma\,dW_t$; near a stable
+   fixed point $x^*$ of $dx = f(x)\,dt + \sigma\,dW_t$, the deviation $x - x^*$ follows it to first order with $\lambda = -f'(x^*)$.
+2. **Critical slowing down** is the decrease of the recovery rate $\lambda(\mu)$ of a stable state to $0$ as a parameter $\mu$ approaches a bifurcation value.
+3. For a series $x_1, \dots, x_n$ and a **window** of $w$ samples, the **rolling variance**, **lag-one autocorrelation** and **skewness** at $k \geq w$ are those statistics of $x_{k - w + 1}, \dots, x_k$, optionally after the least-squares
+   line through the window is subtracted (**detrending**). The **trend** of an indicator is its Kendall rank correlation $\tau_K$ with time, the fraction of concordant minus discordant pairs of samples; an **early-warning signal** is a
+   positive trend of the variance and the autocorrelation.
+4. For a fixed point $\mathbf x^*$ of a flow whose Jacobian has a largest eigenvalue $\lambda_{\max} > 0$ with unit eigenvector $\mathbf e_{\max}$, and a deviation $\boldsymbol\delta(t) = \mathbf x(t) - \mathbf x^*$, Jensen's **warning signal** over a
+   horizon $\Delta t$ is $Q(t) = \lvert e^{\lambda_{\max}\Delta t}\,\boldsymbol\delta(t)\cdot\mathbf e_{\max}\rvert$.
+:::
+
+::::
+
+Item 1 is Jensen's eq. (13.1), with the noise of a population as "the net effect of the sum of many individual effectively stochastic changes", and his analysis through the Ornstein-Uhlenbeck process
+[@jensenComplexityScienceStudy2023, Sec. 13.1, pp. 387-388]; with $\eta(t)$ falling linearly to $0$, his eq. (13.2), the walk becomes "an ordinary random walker". Item 2 is Gros's critical slowing down
+[@grosComplexAdaptiveDynamical2015, Sec. 2.3.1, p. 64]. Item 3 is the list of indicators of Dakos and coauthors that Datseris and Parlitz cite, "a timeseries-based approach that can identify tipping points based on the slowing down of
+dynamics", with their caution that such indicators "have found only limited success in practical applications" [@datserisNonlinearDynamicsConcise2022, Sec. 12.3, Further Reading, p. 207]. Item 4 is Jensen's eq. (13.20)
+[@jensenComplexityScienceStudy2023, Sec. 13.2, p. 394], built on the coupled populations (13.3)-(13.4) whose stability matrix (13.9) has the eigenvalues $-\eta$ and $\beta$, eq. (13.10) [@jensenComplexityScienceStudy2023, Sec. 13.2,
+pp. 389-392].
+
+The package's `rolling(source, kind, window, detrend)` returns the rolling `'variance'`, `'autocorrelation'` or `'skewness'` of every series of a trajectory or array as `statistic`, and its Kendall $\tau_K$ as `trend`;
+`early_warning(source, window, detrend)` returns all three with their trends, together with the reddening, the ratio of the power of the lowest frequencies to that of the highest, which rises as fluctuations slow down. Jensen's walk of
+item 1 is a `DynamicalSystem` with a noise amplitude, stepped by `EulerMaruyamaSolver(dt=1.0)`, whose unit step is exactly eq. (13.1). `WeakeningOrnsteinUhlenbeckSystem(n, k, ell, D)` runs $n$ independent particles with
+$dx = -kx/(1 + x^2/\ell^2)\,dt + \sqrt{2D}\,dW_t$, an Ornstein-Uhlenbeck ensemble with $\lambda = k$ and $\sigma^2 = 2D$ when $\ell$ is far larger than the states. `IntrinsicInstabilitySystem()` runs Jensen's eqs. (13.3)-(13.4), with the
+populations `populations.x` and `populations.y`, and `passage(series, kind='return-times')` measures the times between returns to a level.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 1 in continuous time. The first example runs $2000$ independent particles with $\lambda = 0.5$ and $\sigma^2 = 0.04$ from the origin.
+
+::: {#exm-ew-ou-variance}
+#### The spread of an Ornstein-Uhlenbeck ensemble
+
+After $40$ time units the ensemble variance is close to $\sigma^2/(2\lambda) = 0.04$, the stationary value derived below.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+def ou(k, D, until=40.0, n=2000, dt=1.0, seed=1):
+    """An Ornstein-Uhlenbeck ensemble: the package's weakening force with a range far beyond the states."""
+    tr = simulate(WeakeningOrnsteinUhlenbeckSystem(n, k=k, ell=1e4, D=D), until=until, dt=dt, random_state=seed)
+    return np.asarray(tr.get_values("particles.x"))
+X = ou(0.5, 0.02)
+print(round(float(X[-1].var()), 4), 0.02 / 0.5)
+```
+
+```{.text .run-output}
+0.0381 0.04
+```
+:::
+
+Jensen lowers the restoring rate of eq. (13.1) linearly to zero. The second example runs his walk with $\eta_0 = 0.1$, $\sigma = 0.01$ and $\eta$ reaching $0$ at $t = 4000$.
+
+::: {#exm-ew-jensen-walk}
+#### Jensen's weakening restoring force
+
+The variance of the walk over its first $1000$ steps is close to $\sigma^2/(\eta_0(2 - \eta_0)) = 5.3\cdot10^{-4}$, and over steps $3000$ to $3900$ it is several times larger: "the amplitude of fluctuations away from the average
+$\langle x(t)\rangle = 0$, and the associated return times, increase as the restoring force decreases" [@jensenComplexityScienceStudy2023, Sec. 13.1, p. 388].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import EulerMaruyamaSolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def jensen(eta, sigma=0.01, until=1000.0, T=None, seed=1):
+    """Jensen's eq. (13.1), x(t + 1) = x(t) - eta(t) x(t) + sigma chi(t): Euler-Maruyama with unit steps, eta(t) = eta (1 - t/T)."""
+    rate = (lambda s: -eta * s.target.x) if T is None else (lambda s: -eta * (1 - s.t / T) * s.target.x)
+    ds = DynamicalSystem(states={"x": 0.0}, equations={"x": rate}, noises={"x": sigma}, element="walk")
+    tr = simulate(ds, until=until, dt=1.0, solver=EulerMaruyamaSolver(dt=1.0), random_state=seed)
+    return np.asarray(tr.get_values("walk.x"))
+x = jensen(0.1, T=4000.0, until=3900.0)
+print(f"{x[:1000].var():.1e} {0.01 ** 2 / (0.1 * 1.9):.1e} {x[3000:].var():.1e}")
+```
+
+```{.text .run-output}
+5.5e-04 5.3e-04 2.0e-03
+```
+:::
+
+The ramped fold of @exm-tp-bifurcation-induced, now with noise, tips past its fold. The third example computes the indicators on the series before the jump.
+
+::: {#exm-ew-ramp-indicators}
+#### Indicators before a fold
+
+The jump comes at $\phi \approx 0.41$; over the samples before it, the rolling variance and autocorrelation of windows of $200$ samples have clearly positive Kendall trends, while the skewness has none, @fig-early-warning.
+
+![A ramped fold with noise, whose state jumps from the lower to the upper branch at the red line, above its rolling variance and lag-one autocorrelation over the samples before the jump. Both indicators rise as the control approaches the
+fold.](figures/early_warning.svg){#fig-early-warning width=80%}
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=0.001, sigma=0.02), until=1500.0, dt=1.0, random_state=1)
+x = np.asarray(tr.get_values("system.x")); tip = int(np.argmax(x > 0)); pre = x[:tip - 50]
+ew = early_warning(pre, window=200)
+print(round(-1 + 0.001 * tip, 3), {k: round(float(getattr(ew, f"{k}_trend")[0]), 2) for k in ("variance", "autocorrelation", "skewness")})
+```
+
+```{.text .run-output}
+0.409 {'variance': 0.77, 'autocorrelation': 0.64, 'skewness': 0.08}
+```
+:::
+
+The trend summarises a rising curve. The fourth example prints the detrended rolling variance at five points of the series of @exm-ew-ramp-indicators.
+
+::: {#exm-ew-rolling-variance}
+#### The rolling variance rises
+
+The variance of the last windows is several times that of the first, as the recovery rate of the lower branch falls.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import rolling
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=0.001, sigma=0.02), until=1500.0, dt=1.0, random_state=1)
+x = np.asarray(tr.get_values("system.x")); tip = int(np.argmax(x > 0)); pre = x[:tip - 50]
+v = np.asarray(rolling(pre, kind="variance", window=200, detrend=True).statistic)[0]
+v = v[~np.isnan(v)]; print([f"{v[k]:.1e}" for k in np.linspace(0, len(v) - 1, 5).astype(int)])
+```
+
+```{.text .run-output}
+['5.6e-05', '5.9e-05', '6.1e-05', '1.1e-04', '2.5e-04']
+```
+:::
+
+The lower branch moves as $\phi$ rises, so a window holds a drift as well as fluctuations. The fifth example compares the trends with and without detrending.
+
+::: {#exm-ew-detrend}
+#### Why detrend
+
+Without detrending, all trends are larger, the skewness trend included: the drift of the mean inflates them, a signal of the moving fixed point rather than of slowing down.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=0.001, sigma=0.02), until=1500.0, dt=1.0, random_state=1)
+x = np.asarray(tr.get_values("system.x")); tip = int(np.argmax(x > 0)); pre = x[:tip - 50]
+for d in (True, False):
+    ew = early_warning(pre, window=200, detrend=d)
+    print(d, {k: round(float(getattr(ew, f"{k}_trend")[0]), 2) for k in ("variance", "autocorrelation", "skewness")})
+```
+
+```{.text .run-output}
+True {'variance': 0.77, 'autocorrelation': 0.64, 'skewness': 0.08}
+False {'variance': 0.96, 'autocorrelation': 0.81, 'skewness': 0.35}
+```
+:::
+
+Jensen linearises his coupled populations at $(\bar X, 0)$. The sixth example asks `stability` for the eigenvalues of his eq. (13.9).
+
+::: {#exm-ew-jensen-stability}
+#### Jensen's stability matrix
+
+With $\eta = 0.1$ and $\alpha = \beta = 0.01$, the eigenvalues are $-\eta = -0.1$ and $\beta = 0.01$, a saddle, his eq. (13.10) [@jensenComplexityScienceStudy2023, Sec. 13.2, p. 392].
+
+```{.python .run}
+import numpy as np
+from sage.all__sagemath_symbolics import exp
+from skcomplex.core.analysis import stability
+from skcomplex.systems.general.dynamics import DynamicalSystem
+eta, alpha, beta = 0.1, 0.01, 0.01
+pop = DynamicalSystem(states={"x": 1.0, "y": 0.0}, element="pop", equations={
+    "x": lambda s: (s.target.x - eta * (s.target.x - 1.0)) * exp(-alpha * s.target.y) - s.target.x, "y": lambda s: beta * s.target.y})
+r = stability(pop, points=[{"pop.x": 1.0, "pop.y": 0.0}]); print(r.classifications, np.round(np.real(r.eigenvalues[0]), 4).tolist())
+```
+
+```{.text .run-output}
+['saddle'] [-0.1, 0.01]
+```
+:::
+
+Jensen's coupled populations change regime with fixed parameters. The seventh example runs the package's version of his eqs. (13.3)-(13.4).
+
+::: {#exm-ew-intrinsic}
+#### An intrinsic transition
+
+The resident population fluctuates near $\bar X = 1$ while the invader is absent; once a mutation seeds the invader, it grows by the factor $1 + \beta$ per step and the resident declines to $0$, "although no parameter has changed", as the
+package's documentation puts it.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import IntrinsicInstabilitySystem
+tr = simulate(IntrinsicInstabilitySystem(), until=3000.0, dt=1.0, random_state=1)
+X, Y = (np.asarray(tr.get_values(f"populations.{v}")) for v in "xy")
+print(int(np.argmax(Y > 0)), [round(float(X[t]), 3) for t in (0, 1000, 1500, 2000, 2500)], f"{Y[2000]:.2f}")
+```
+
+```{.text .run-output}
+927 [1.1, 0.987, 0.982, 0.337, 0.0] 19.38
+```
+:::
+
+Item 4 projects the deviation from $(\bar X, 0)$ on the unstable eigenvector $\mathbf v_2 = (-1, (\eta + \beta)/(\alpha\bar X))$. The eighth example computes $Q(t)$ along the run of @exm-ew-intrinsic, with $\Delta t = 10$.
+
+::: {#exm-ew-Q}
+#### Jensen's warning signal
+
+Before the invader appears $Q$ stays below $10^{-3}$; after it appears, $Q$ grows thirtyfold within $400$ steps, while $\lvert\boldsymbol\delta\rvert$ only fluctuates at a few hundredths and the resident is still close to $1$, far ahead of its
+decline: "Q(t) remains very small, even when $\lvert\delta n(t)\rvert$ fluctuates significantly" [@jensenComplexityScienceStudy2023, Sec. 13.2, p. 394].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import IntrinsicInstabilitySystem
+tr = simulate(IntrinsicInstabilitySystem(), until=3000.0, dt=1.0, random_state=1)
+X, Y = (np.asarray(tr.get_values(f"populations.{v}")) for v in "xy")
+e = np.array([-1.0, (0.1 + 0.01) / 0.01]); e /= np.linalg.norm(e)
+d = np.c_[X - 1.0, Y]; Q = np.abs(np.exp(0.01 * 10) * d @ e); first = int(np.argmax(Y > 0))
+for t in (first - 200, first + 200, first + 400):
+    print(t, f"|delta| {np.linalg.norm(d[t]):.3f}", f"Q {Q[t]:.4f}", f"x {X[t]:.3f}")
+```
+
+```{.text .run-output}
+727 |delta| 0.008 Q 0.0008 x 1.008
+1127 |delta| 0.033 Q 0.0099 x 1.031
+1327 |delta| 0.026 Q 0.0247 x 0.984
+```
+:::
+
+Jensen also reads the return times to the average. The ninth example compares the mean time between crossings of $0$ for two fixed restoring rates of his walk.
+
+::: {#exm-ew-return-times}
+#### Longer returns
+
+With $\eta = 0.1$ the walk returns to $0$ every few steps on average, and with $\eta = 0.01$ markedly less often, Jensen's "ever slower return to the average".
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import passage
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import EulerMaruyamaSolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def jensen(eta, sigma=0.01, until=1000.0, T=None, seed=1):
+    """Jensen's eq. (13.1), x(t + 1) = x(t) - eta(t) x(t) + sigma chi(t): Euler-Maruyama with unit steps, eta(t) = eta (1 - t/T)."""
+    rate = (lambda s: -eta * s.target.x) if T is None else (lambda s: -eta * (1 - s.t / T) * s.target.x)
+    ds = DynamicalSystem(states={"x": 0.0}, equations={"x": rate}, noises={"x": sigma}, element="walk")
+    tr = simulate(ds, until=until, dt=1.0, solver=EulerMaruyamaSolver(dt=1.0), random_state=seed)
+    return np.asarray(tr.get_values("walk.x"))
+for eta in (0.1, 0.01):
+    x = jensen(eta, until=4000.0, seed=2)
+    print(eta, round(float(np.mean(passage(x, kind="return-times").return_times)), 2))
+```
+
+```{.text .run-output}
+0.1 7.43
+0.01 24.27
+```
+:::
+
+An indicator should not rise without a cause. The tenth example computes the trends for a walk with a fixed restoring rate.
+
+::: {#exm-ew-no-trend}
+#### No ramp, no warning
+
+For Jensen's walk with constant $\eta = 0.1$, the variance and autocorrelation trends are far from $1$; they are not exactly $0$ either, since the windows overlap and the rolling statistics are correlated.
+
+```{.python .run}
+import numpy as np
+from skcomplex.systems.physics.climate import early_warning
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import EulerMaruyamaSolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def jensen(eta, sigma=0.01, until=1000.0, T=None, seed=1):
+    """Jensen's eq. (13.1), x(t + 1) = x(t) - eta(t) x(t) + sigma chi(t): Euler-Maruyama with unit steps, eta(t) = eta (1 - t/T)."""
+    rate = (lambda s: -eta * s.target.x) if T is None else (lambda s: -eta * (1 - s.t / T) * s.target.x)
+    ds = DynamicalSystem(states={"x": 0.0}, equations={"x": rate}, noises={"x": sigma}, element="walk")
+    tr = simulate(ds, until=until, dt=1.0, solver=EulerMaruyamaSolver(dt=1.0), random_state=seed)
+    return np.asarray(tr.get_values("walk.x"))
+ew = early_warning(jensen(0.1, until=1500.0, seed=3), window=200)
+print({k: round(float(getattr(ew, f"{k}_trend")[0]), 2) for k in ("variance", "autocorrelation")})
+```
+
+```{.text .run-output}
+{'variance': 0.15, 'autocorrelation': 0.13}
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves the last statement of item 1. Taylor's theorem leaves an Ornstein-Uhlenbeck process.
+
+::: {#exr-ew-linearise}
+#### Linearising the noise
+
+Show that $y = x - x^*$ obeys $dy = (-\lambda y + O(y^2))\,dt + \sigma\,dW_t$ with $\lambda = -f'(x^*)$, and check the stationary variance $\sigma^2/(2\lambda)$ for the cusp at $\mu_1 = 0$, $\mu_2 = 1$, where $x^* = -1$ and $\lambda = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$f(x^* + y) = f(x^*) + f'(x^*)y + O(y^2) = -\lambda y + O(y^2)$, since $f(x^*) = 0$, and the noise term is unchanged. With $\sigma = 0.05$ the fluctuations are of size $0.025$, small enough for the $O(y^2)$ term to matter little, and the
+variance is close to $\sigma^2/(2\lambda) = 6.25\cdot10^{-4}$, the value of @exm-ew-ou-variance. $\square$
+
+## Python
+
+The variance of the package's fold at a fixed $\phi = 0$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=1.0, sigma=0.05, phi0=0.0, phi1=1e-9), until=4000.0, dt=1.0, random_state=1)
+print(f"{np.asarray(tr.get_values('system.x'))[100:].var():.2e}", f"{0.05 ** 2 / 4:.2e}")
+```
+
+```{.text .run-output}
+6.41e-04 6.25e-04
+```
+::::
+:::
+
+The second exercise checks that the package's trend is the rank correlation of item 3. SciPy computes the same number.
+
+::: {#exr-ew-kendall}
+#### Kendall's trend
+
+Compute Kendall's $\tau_K$ of the rolling variance of @exm-ew-ramp-indicators against time with `scipy.stats.kendalltau` and compare with the package's trend.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\tau_K = (C - D)/\binom n2$ for $C$ concordant and $D$ discordant pairs of $(t_i, v_i)$, which SciPy's default, with ties corrected, reproduces; the two numbers agree.
+
+## Python
+
+Both values.
+
+```{.python .run}
+import numpy as np
+from scipy.stats import kendalltau
+from skcomplex.core.analysis import rolling
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=0.001, sigma=0.02), until=1500.0, dt=1.0, random_state=1)
+x = np.asarray(tr.get_values("system.x")); tip = int(np.argmax(x > 0)); pre = x[:tip - 50]
+r = rolling(pre, kind="variance", window=200, detrend=True); v = np.asarray(r.statistic)[0]; ok = ~np.isnan(v)
+print(round(float(r.trend[0]), 4), round(float(kendalltau(np.arange(len(v))[ok], v[ok]).statistic), 4))
+```
+
+```{.text .run-output}
+0.7724 0.7724
+```
+::::
+:::
+
+The third exercise varies the window of @exm-ew-ramp-indicators. Small windows are noisy, large ones see less of the approach.
+
+::: {#exr-ew-window}
+#### The size of the window
+
+Compare the variance and autocorrelation trends for windows of $50$, $200$ and $500$ samples.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A short window estimates each statistic from few samples, so the curve is noisy and its rank correlation with time is weaker; a long window smooths but covers fewer independent stretches of the approach. The trends stay positive for all
+three and grow with the window here, so the warning is robust to this choice, a property to check whenever indicators are used.
+
+## Python
+
+The trends.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=0.001, sigma=0.02), until=1500.0, dt=1.0, random_state=1)
+x = np.asarray(tr.get_values("system.x")); tip = int(np.argmax(x > 0)); pre = x[:tip - 50]
+for w in (50, 200, 500):
+    ew = early_warning(pre, window=w)
+    print(w, round(float(ew.variance_trend[0]), 2), round(float(ew.autocorrelation_trend[0]), 2))
+```
+
+```{.text .run-output}
+50 0.64 0.32
+200 0.77 0.64
+500 0.9 0.89
+```
+::::
+:::
+
+The fourth exercise counts how often a stationary series shows a strong trend by chance. The rolling windows make chance trends large.
+
+::: {#exr-ew-false-alarms}
+#### False alarms
+
+Compute the variance trend of $200$ independent stationary Ornstein-Uhlenbeck series of $400$ samples with windows of $100$, and report the share with $\tau_K > 0.5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Overlapping windows share most of their samples, so the rolling variance wanders slowly and its rank correlation with time is often large in either direction; about one series in twelve exceeds $0.5$, and as many fall below $-0.5$. A trend is therefore evidence only when
+compared with such a null distribution, part of the "limited success in practical applications" that Datseris and Parlitz report [@datserisNonlinearDynamicsConcise2022, Sec. 12.3, Further Reading, p. 207].
+
+## Python
+
+The share of strong chance trends.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import rolling
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+def ou(k, D, until=40.0, n=2000, dt=1.0, seed=1):
+    """An Ornstein-Uhlenbeck ensemble: the package's weakening force with a range far beyond the states."""
+    tr = simulate(WeakeningOrnsteinUhlenbeckSystem(n, k=k, ell=1e4, D=D), until=until, dt=dt, random_state=seed)
+    return np.asarray(tr.get_values("particles.x"))
+X = ou(0.5, 0.02, until=400.0, n=200, seed=4)
+tau = np.asarray(rolling(X, kind="variance", window=100).trend)
+print(len(tau), round(float((tau > 0.5).mean()), 2), round(float((tau < -0.5).mean()), 2))
+```
+
+```{.text .run-output}
+200 0.08 0.07
+```
+::::
+:::
+
+The fifth exercise explains the reddening of `early_warning`. Slow fluctuations put their power at low frequencies.
+
+::: {#exr-ew-reddening}
+#### Reddening
+
+Show that the spectrum of $x_{t + 1} = \rho x_t + \sigma\chi_t$, $\lvert\rho\rvert < 1$, is $S(\omega) = \sigma^2/(1 - 2\rho\cos\omega + \rho^2)$, so that $S(0)/S(\pi) = ((1 + \rho)/(1 - \rho))^2$ grows without bound as $\rho \to 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The stationary solution is $x_t = \sum_{k \geq 0}\rho^k\sigma\chi_{t - k}$, a filter with transfer function $\sum_k\rho^ke^{-ik\omega} = 1/(1 - \rho e^{-i\omega})$ applied to white noise of spectrum $\sigma^2$, so $S(\omega) = \sigma^2/\lvert1 - \rho e^{-i\omega}\rvert^2 =
+\sigma^2/(1 - 2\rho\cos\omega + \rho^2)$. At $\omega = 0$ and $\pi$ the denominators are $(1 - \rho)^2$ and $(1 + \rho)^2$. $\square$
+
+## Python
+
+The ratio for three values of $\rho$, and the reddening trend of @exm-ew-ramp-indicators.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=0.001, sigma=0.02), until=1500.0, dt=1.0, random_state=1)
+x = np.asarray(tr.get_values("system.x")); tip = int(np.argmax(x > 0)); pre = x[:tip - 50]
+print([round(((1 + r) / (1 - r)) ** 2, 1) for r in (0.5, 0.9, 0.99)], round(float(early_warning(pre, window=200).reddening_trend[0]), 2))
+```
+
+```{.text .run-output}
+[9.0, 361.0, 39601.0] 0.59
+```
+::::
+:::
+
+The sixth exercise quantifies @exm-ew-detrend. A linear drift adds a fixed amount to the variance of a window.
+
+::: {#exr-ew-drift-variance}
+#### A drift inflates the variance
+
+Show that a window of $w$ samples of $at + \xi_t$ with white noise $\xi_t$ of variance $v$ has expected sample variance close to $v + a^2(w^2 - 1)/12$, and check it with `rolling`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The sample variance of $at_k$ over $w$ consecutive integers is $a^2(w^2 - 1)/12$, the variance of a discrete uniform distribution, and the noise adds $v$ up to a factor $w/(w - 1)$ and a cross term of mean zero. Detrending removes the
+first part.
+
+## Python
+
+The rolling variance with and without detrending for $a = 0.01$, $v = 1$, $w = 100$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import rolling
+x = 0.01 * np.arange(5000) + np.random.default_rng(5).standard_normal(5000)
+for d in (False, True):
+    print(d, round(float(np.nanmean(np.asarray(rolling(x, kind="variance", window=100, detrend=d).statistic))), 3))
+print(round(1 + 0.01 ** 2 * (100 ** 2 - 1) / 12, 3))
+```
+
+```{.text .run-output}
+False 1.088
+True 0.991
+1.083
+```
+::::
+:::
+
+The seventh exercise checks Jensen's eigenvector (13.10) on the matrix of @exm-ew-jensen-stability. It points into the invader's axis.
+
+::: {#exr-ew-eigenvector}
+#### Jensen's unstable direction
+
+Verify that $\mathbf v_2 = (-1, (\eta + \beta)/(\alpha\bar X))$ is an eigenvector of $\mathbf M = \begin{pmatrix} -\eta & -\alpha\bar X \\ 0 & \beta \end{pmatrix}$ with eigenvalue $\beta$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf M\mathbf v_2 = (\eta - \alpha\bar X(\eta + \beta)/(\alpha\bar X), \beta(\eta + \beta)/(\alpha\bar X)) = (-\beta, \beta(\eta + \beta)/(\alpha\bar X)) = \beta\mathbf v_2$. $\square$
+
+## Python
+
+The check with the package's Jacobian at the fixed point.
+
+```{.python .run}
+import numpy as np
+from sage.all__sagemath_symbolics import exp
+from skcomplex.core.analysis import stability
+from skcomplex.systems.general.dynamics import DynamicalSystem
+eta, alpha, beta = 0.1, 0.01, 0.01
+pop = DynamicalSystem(states={"x": 1.0, "y": 0.0}, element="pop", equations={
+    "x": lambda s: (s.target.x - eta * (s.target.x - 1.0)) * exp(-alpha * s.target.y) - s.target.x, "y": lambda s: beta * s.target.y})
+J = stability(pop, points=[{"pop.x": 1.0, "pop.y": 0.0}]).jacobian
+M = np.array([[float(J[i, j].subs(x_pop=1.0, y_pop=0.0)) for j in range(2)] for i in range(2)])
+v = np.array([-1.0, (eta + beta) / alpha]); print(np.round(M, 4).tolist(), (np.round(M @ v - beta * v, 12) + 0.0).tolist())
+```
+
+```{.text .run-output}
+[[-0.1, -0.01], [0.0, 0.01]] [0.0, 0.0]
+```
+::::
+:::
+
+The eighth exercise tests Jensen's caution on his own model. The resident's fluctuations do not announce the invader.
+
+::: {#exr-ew-intrinsic-variance}
+#### No slowing down before an intrinsic transition
+
+Compute the rolling variance trend of the resident population of @exm-ew-intrinsic over the steps before the invader appears, and compare the variance there with that just before the decline.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Before the mutation the resident is a stationary restoring walk, so any trend of its variance is chance, here negative, $-0.38$; after it, the resident's variance does not grow before its fall either, and is in fact slightly smaller, since
+the transition is driven by the invader, not by a weakening restoring force. Jensen: such tipping points are "not foreshadowed by slowing down or a distinct increase in fluctuations" [@jensenComplexityScienceStudy2023, Sec. 13.1, p. 388].
+
+## Python
+
+The trend and the two variances.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import rolling
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import IntrinsicInstabilitySystem
+tr = simulate(IntrinsicInstabilitySystem(), until=3000.0, dt=1.0, random_state=1)
+X, Y = (np.asarray(tr.get_values(f"populations.{v}")) for v in "xy")
+first = int(np.argmax(Y > 0))
+print(first, round(float(rolling(X[:first], kind="variance", window=200).trend[0]), 2), f"{X[first - 300:first].var():.1e}", f"{X[first + 200:first + 500].var():.1e}")
+```
+
+```{.text .run-output}
+927 -0.38 4.8e-04 3.4e-04
+```
+::::
+:::
+
+The ninth exercise asks which way fluctuations lean near the lower fold of the cusp. The potential is flatter on the side of the fold.
+
+::: {#exr-ew-skewness}
+#### The sign of the skewness
+
+Show that near the lower fixed point $x^* < 0$ of the cusp the drift is $-\lambda y - 3x^*y^2 + O(y^3)$, and explain why the fluctuations are skewed upwards; check the sign at $\phi = 0.35$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$f(x^* + y) = (\mu_2 - 3x^{*2})y - 3x^*y^2 - y^3$, and $-3x^* > 0$, so the restoring drift is weaker for $y > 0$ than for $y < 0$: excursions towards the fold last longer and reach further, and the distribution has a positive skewness, which
+grows as the fold approaches and $\lambda$ falls.
+
+## Python
+
+The skewness of a long run at a fixed $\phi = 0.35$.
+
+```{.python .run}
+import numpy as np
+from scipy.stats import skew
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=1.0, sigma=0.03, phi0=0.35, phi1=0.35 + 1e-9), until=4000.0, dt=1.0, random_state=6)
+x = np.asarray(tr.get_values("system.x")); print(bool((x < 0).all()), round(float(skew(x[100:])), 2))
+```
+
+```{.text .run-output}
+True 0.2
+```
+::::
+:::
+
+The tenth exercise relates the return times of @exm-ew-return-times to the recovery rate. A slower restoring force keeps the walk longer on one side.
+
+::: {#exr-ew-return-passage}
+#### Return times and recovery
+
+Why does the mean return time grow as $\eta$ falls, and why does it not grow like $1/\eta$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Over a time of order $1/\eta$ the walk forgets its side, so long excursions get longer as $\eta$ falls; but most crossings of $0$ come from the noise of single steps, which returns the walk across $0$ quickly whatever $\eta$, so the mean of all
+return times grows much more slowly than $1/\eta$. The share of long returns grows instead.
+
+## Python
+
+The share of returns longer than $20$ steps.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import passage
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import EulerMaruyamaSolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def jensen(eta, sigma=0.01, until=1000.0, T=None, seed=1):
+    """Jensen's eq. (13.1), x(t + 1) = x(t) - eta(t) x(t) + sigma chi(t): Euler-Maruyama with unit steps, eta(t) = eta (1 - t/T)."""
+    rate = (lambda s: -eta * s.target.x) if T is None else (lambda s: -eta * (1 - s.t / T) * s.target.x)
+    ds = DynamicalSystem(states={"x": 0.0}, equations={"x": rate}, noises={"x": sigma}, element="walk")
+    tr = simulate(ds, until=until, dt=1.0, solver=EulerMaruyamaSolver(dt=1.0), random_state=seed)
+    return np.asarray(tr.get_values("walk.x"))
+for eta in (0.1, 0.01):
+    r = np.asarray(passage(jensen(eta, until=4000.0, seed=2), kind="return-times").return_times)
+    print(eta, round(float((r > 20).mean()), 3))
+```
+
+```{.text .run-output}
+0.1 0.095
+0.01 0.194
+```
+::::
+:::
+
+::::
+
+## Variance and autocorrelation near a tipping point
+
+The proposition computes the stationary variance and autocorrelation of the restoring walk and of the Ornstein-Uhlenbeck process, relates the two by sampling, and combines the result with @prp-cusp. It is the reason the indicators of
+@def-early-warning rise before a fold.
+
+:::: {.statement-box}
+::: {#prp-csd}
+#### Critical slowing down
+
+1. For $0 < \eta < 2$ the restoring random walk has a unique stationary distribution, the normal distribution with mean $0$ and variance $\sigma^2/(\eta(2 - \eta))$, and its lag-$k$ autocorrelation is $(1 - \eta)^k$.
+2. The Ornstein-Uhlenbeck process has the stationary normal distribution with variance $\sigma^2/(2\lambda)$ and autocorrelation $e^{-\lambda\lvert s\rvert}$ at lag $s$. Sampled at spacing $\Delta$, it is the restoring random walk with
+   $1 - \eta = e^{-\lambda\Delta}$ and noise variance $\sigma^2(1 - e^{-2\lambda\Delta})/(2\lambda)$.
+3. So as $\lambda \to 0$ the stationary variance grows like $1/\lambda$ and the lag-$\Delta$ autocorrelation tends to $1$. For the linearised fluctuations at the lower fixed point of the cusp, @prp-cusp (3) gives the variance
+   $\sigma^2/(4\sqrt{3s(\mu_{1c} - \mu_1)})(1 + O((\mu_{1c} - \mu_1)^{1/2}))$, which grows like $(\mu_{1c} - \mu_1)^{-1/2}$.
+:::
+
+::::
+
+::: {.proof}
+(1) Write $\rho = 1 - \eta$, so $\lvert\rho\rvert < 1$. Iterating, $x_t = \rho^tx_0 + \sigma\sum_{k = 0}^{t - 1}\rho^k\chi_{t - 1 - k}$, a normal variable for normal $x_0$, whose first term vanishes as $t \to \infty$ and whose variance tends to
+$\sigma^2\sum_k\rho^{2k} = \sigma^2/(1 - \rho^2) = \sigma^2/(\eta(2 - \eta))$. A normal $x_0$ with that variance gives $x_1$ the same law, $\operatorname{Var}x_1 = \rho^2V + \sigma^2 = V$, so it is stationary, and it is unique since the law
+of $x_t$ converges to it from any start. In the stationary state $\operatorname{Cov}(x_{t + k}, x_t) = \rho^k\operatorname{Var}x_t$, since the later noise is independent of $x_t$.
+
+(2) The solution is $x(t + s) = e^{-\lambda s}x(t) + \sigma\int_t^{t + s}e^{-\lambda(t + s - u)}dW_u$, and by the Itô isometry the integral is normal with mean $0$ and variance $\sigma^2\int_0^se^{-2\lambda v}dv = \sigma^2(1 - e^{-2\lambda s})/(2\lambda)$,
+independent of $x(t)$. With $s = \Delta$ this is the walk with $\rho = e^{-\lambda\Delta}$ and the stated noise variance, whose stationary variance by (1) is $\sigma^2(1 - e^{-2\lambda\Delta})/(2\lambda)/(1 - e^{-2\lambda\Delta}) = \sigma^2/(2\lambda)$, and
+whose lag-one autocorrelation is $e^{-\lambda\Delta}$; any lag $s$ is a spacing.
+
+(3) The first statement is read off (2). For the cusp, insert $\lambda = 2\sqrt{3s(\mu_{1c} - \mu_1)}(1 + O((\mu_{1c} - \mu_1)^{1/2}))$ into $\sigma^2/(2\lambda)$.
+:::
+
+Part (3) is the mechanism behind Jensen's suggestion "to use the increase in the fluctuations and the ever slower return to the average as precursors" [@jensenComplexityScienceStudy2023, Sec. 13.1, p. 388], and it marks its limits: the
+linearisation holds only while the fluctuations are small compared with the distance to the unstable fixed point, which shrinks like $(\mu_{1c} - \mu_1)^{1/2}$ too.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (1) for Jensen's walk at a fixed $\eta = 0.1$. The first example compares a long run with the formulas.
+
+::: {#exm-cs-walk-moments}
+#### The moments of Jensen's walk
+
+The variance is close to $\sigma^2/(\eta(2 - \eta)) = 5.26\cdot10^{-4}$ and the lag-one autocorrelation close to $1 - \eta = 0.9$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import EulerMaruyamaSolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def jensen(eta, sigma=0.01, until=1000.0, T=None, seed=1):
+    """Jensen's eq. (13.1), x(t + 1) = x(t) - eta(t) x(t) + sigma chi(t): Euler-Maruyama with unit steps, eta(t) = eta (1 - t/T)."""
+    rate = (lambda s: -eta * s.target.x) if T is None else (lambda s: -eta * (1 - s.t / T) * s.target.x)
+    ds = DynamicalSystem(states={"x": 0.0}, equations={"x": rate}, noises={"x": sigma}, element="walk")
+    tr = simulate(ds, until=until, dt=1.0, solver=EulerMaruyamaSolver(dt=1.0), random_state=seed)
+    return np.asarray(tr.get_values("walk.x"))
+x = jensen(0.1, until=20000.0, seed=4)[200:]
+print(f"{x.var():.3e} {0.01 ** 2 / (0.1 * 1.9):.3e}", round(float(np.corrcoef(x[1:], x[:-1])[0, 1]), 3))
+```
+
+```{.text .run-output}
+5.281e-04 5.263e-04 0.901
+```
+:::
+
+Part (2) predicts $\sigma^2/(2\lambda)$. The second example halves $\lambda$ twice in the Ornstein-Uhlenbeck ensemble.
+
+::: {#exm-cs-variance-lambda}
+#### Variance against the recovery rate
+
+For $\lambda = 1$, $0.5$ and $0.25$ with $\sigma^2 = 0.04$, the ensemble variances are close to $0.02$, $0.04$ and $0.08$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+def ou(k, D, until=40.0, n=2000, dt=1.0, seed=1):
+    """An Ornstein-Uhlenbeck ensemble: the package's weakening force with a range far beyond the states."""
+    tr = simulate(WeakeningOrnsteinUhlenbeckSystem(n, k=k, ell=1e4, D=D), until=until, dt=dt, random_state=seed)
+    return np.asarray(tr.get_values("particles.x"))
+for k in (1.0, 0.5, 0.25):
+    print(k, round(float(ou(k, 0.02, until=40.0)[-1].var()), 4), round(0.02 / k, 4))
+```
+
+```{.text .run-output}
+1.0 0.019 0.02
+0.5 0.0381 0.04
+0.25 0.0771 0.08
+```
+:::
+
+Part (2) predicts $e^{-\lambda\Delta}$ at lag $\Delta$. The third example measures the lag-one correlation across the ensemble.
+
+::: {#exm-cs-autocorrelation-lambda}
+#### Autocorrelation against the recovery rate
+
+For $\lambda = 1$, $0.5$ and $0.25$ the correlation between the states at $t = 39$ and $t = 40$ is close to $0.368$, $0.607$ and $0.779$, approaching $1$ as $\lambda$ falls.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+def ou(k, D, until=40.0, n=2000, dt=1.0, seed=1):
+    """An Ornstein-Uhlenbeck ensemble: the package's weakening force with a range far beyond the states."""
+    tr = simulate(WeakeningOrnsteinUhlenbeckSystem(n, k=k, ell=1e4, D=D), until=until, dt=dt, random_state=seed)
+    return np.asarray(tr.get_values("particles.x"))
+for k in (1.0, 0.5, 0.25):
+    X = ou(k, 0.02, until=40.0); print(k, round(float(np.corrcoef(X[-1], X[-2])[0, 1]), 3), round(float(np.exp(-k)), 3))
+```
+
+```{.text .run-output}
+1.0 0.348 0.368
+0.5 0.602 0.607
+0.25 0.78 0.779
+```
+:::
+
+Part (3) predicts that the variance doubles when the distance to the fold is quartered. The fourth example runs the package's fold at two fixed distances below $\phi_c$.
+
+::: {#exm-cs-fold-scaling}
+#### The square-root law of the variance
+
+At distances $0.1$ and $0.025$, the variance ratio is close to $\sqrt{0.1/0.025} = 2$; the linearised values of part (3) are also printed.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+c, s = 2 / (3 * np.sqrt(3)), 1 / np.sqrt(3); out = []
+for d in (0.1, 0.025):
+    tr = simulate(RampedStochasticFoldSystem(rate=1.0, sigma=0.01, phi0=c - d, phi1=c - d + 1e-9), until=6000.0, dt=1.0, random_state=7)
+    lam = 3 * float(np.sort(np.roots([-1, 0, 1, c - d]).real)[0]) ** 2 - 1
+    out.append(float(np.asarray(tr.get_values("system.x"))[200:].var())); print(d, f"{out[-1]:.2e}", f"{0.01 ** 2 / (2 * lam):.2e}")
+print(round(out[1] / out[0], 2))
+```
+
+```{.text .run-output}
+0.1 5.36e-05 5.34e-05
+0.025 1.13e-04 1.13e-04
+2.1
+```
+:::
+
+Part (2) gives the noise of the sampled walk. The fifth example measures $x(t + 1) - e^{-\lambda}x(t)$ across the ensemble.
+
+::: {#exm-cs-sampling}
+#### Sampling turns the process into a walk
+
+For $\lambda = 0.5$ and $\sigma^2 = 0.04$ its variance is close to $0.04(1 - e^{-1})/1 = 0.0253$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+def ou(k, D, until=40.0, n=2000, dt=1.0, seed=1):
+    """An Ornstein-Uhlenbeck ensemble: the package's weakening force with a range far beyond the states."""
+    tr = simulate(WeakeningOrnsteinUhlenbeckSystem(n, k=k, ell=1e4, D=D), until=until, dt=dt, random_state=seed)
+    return np.asarray(tr.get_values("particles.x"))
+X = ou(0.5, 0.02, until=40.0); r = X[-1] - np.exp(-0.5) * X[-2]
+print(round(float(r.var()), 4), round(0.04 * (1 - np.exp(-1.0)) / 1.0, 4))
+```
+
+```{.text .run-output}
+0.0244 0.0253
+```
+:::
+
+Part (2) says that the stationary law is normal. The sixth example checks the skewness and kurtosis of the ensemble.
+
+::: {#exm-cs-normal}
+#### A normal stationary law
+
+The skewness is close to $0$ and the kurtosis close to $3$, the values of a normal law.
+
+```{.python .run}
+import numpy as np
+from scipy.stats import kurtosis, skew
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+def ou(k, D, until=40.0, n=2000, dt=1.0, seed=1):
+    """An Ornstein-Uhlenbeck ensemble: the package's weakening force with a range far beyond the states."""
+    tr = simulate(WeakeningOrnsteinUhlenbeckSystem(n, k=k, ell=1e4, D=D), until=until, dt=dt, random_state=seed)
+    return np.asarray(tr.get_values("particles.x"))
+x = ou(0.5, 0.02, until=40.0, n=5000)[-1]
+print(round(float(skew(x)), 2), round(float(kurtosis(x, fisher=False)), 2))
+```
+
+```{.text .run-output}
+-0.0 3.01
+```
+:::
+
+Part (2) also gives the variance from a fixed start, $\sigma^2(1 - e^{-2\lambda t})/(2\lambda)$. The seventh example checks it at three times.
+
+::: {#exm-cs-relaxation-variance}
+#### Approaching the stationary variance
+
+From $x = 0$ with $\lambda = 0.5$ the variance at $t = 1$, $2$ and $4$ is close to $0.025$, $0.035$ and $0.039$, a little below at early times, where the package's time step matters most.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+def ou(k, D, until=40.0, n=2000, dt=1.0, seed=1):
+    """An Ornstein-Uhlenbeck ensemble: the package's weakening force with a range far beyond the states."""
+    tr = simulate(WeakeningOrnsteinUhlenbeckSystem(n, k=k, ell=1e4, D=D), until=until, dt=dt, random_state=seed)
+    return np.asarray(tr.get_values("particles.x"))
+X = ou(0.5, 0.02, until=4.0)
+print([round(float(X[t].var()), 4) for t in (1, 2, 4)], [round(float(0.04 * (1 - np.exp(-t))), 4) for t in (1, 2, 4)])
+```
+
+```{.text .run-output}
+[0.0239, 0.0322, 0.0392] [0.0253, 0.0346, 0.0393]
+```
+:::
+
+Part (3) predicts the variance along the ramp of @exm-ew-ramp-indicators from the distance to the fold. The eighth example compares windows of $200$ samples with it.
+
+::: {#exm-cs-ramp-prediction}
+#### The ramp against the linear prediction
+
+Far from the fold the measured variance is close to $\sigma^2/(2\lambda(\phi))$; close to the fold it exceeds the prediction, as the fluctuations reach the nonlinear part of the potential.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=0.001, sigma=0.02), until=1500.0, dt=1.0, random_state=1)
+x = np.asarray(tr.get_values("system.x")); tip = int(np.argmax(x > 0)); pre = x[:tip - 50]
+for t in (300, 800, 1200, tip - 60):
+    w = pre[t - 200:t] - np.polyval(np.polyfit(np.arange(200), pre[t - 200:t], 1), np.arange(200))
+    phi = -1 + 0.001 * (t - 100); lam = 3 * float(np.sort(np.roots([-1, 0, 1, phi]).real)[0]) ** 2 - 1
+    print(t, f"{w.var():.2e}", f"{0.02 ** 2 / (2 * lam):.2e}")
+```
+
+```{.text .run-output}
+300 5.65e-05 5.15e-05
+800 6.74e-05 7.14e-05
+1200 1.25e-04 1.19e-04
+1349 2.28e-04 1.80e-04
+```
+:::
+
+Part (1) also covers $1 < \eta < 2$, where $1 - \eta$ is negative. The ninth example tabulates the autocorrelations.
+
+::: {#exm-cs-oscillating-walk}
+#### A walk that overshoots
+
+For $\eta = 1.5$ the autocorrelations $(-0.5)^k$ alternate in sign: the restoring step overshoots the mean, and slowing down appears only as $\eta \to 0$.
+
+```{.python .run}
+import numpy as np
+print([round((1 - 1.5) ** k, 4) for k in range(1, 6)], round(1 / (1.5 * 0.5), 4))
+```
+
+```{.text .run-output}
+[-0.5, 0.25, -0.125, 0.0625, -0.0312] 1.3333
+```
+:::
+
+The package's leading element of a cascade, defined in the next section, is a ramped fold too. The tenth example computes its indicators before it tips.
+
+::: {#exm-cs-leader}
+#### Warnings in a cascade's leader
+
+The leader of `LeadingFollowingCascadeSystem` tips as its control passes $2/(3\sqrt3)$; before that, the variance and autocorrelation trends of its state are positive, as part (3) predicts for any slow approach to a fold.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import LeadingFollowingCascadeSystem, early_warning
+tr = simulate(LeadingFollowingCascadeSystem("fold"), until=500.0, dt=0.5, random_state=1)
+x = np.asarray(tr.get_values("leader.x")); tip = int(np.argmax(x > 0))
+ew = early_warning(x[:tip - 20], window=200)
+print(round(float(np.asarray(tr.times)[tip]), 1), round(float(ew.variance_trend[0]), 2), round(float(ew.autocorrelation_trend[0]), 2))
+```
+
+```{.text .run-output}
+358.0 0.9 0.88
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise rederives the variance in part (1) from a balance. Stationarity fixes it in one line.
+
+::: {#exr-cs-walk-variance}
+#### The stationary variance of the walk
+
+Show that a stationary variance $V$ of the restoring walk satisfies $V = (1 - \eta)^2V + \sigma^2$, and evaluate it for $\eta = 0.1$, $\sigma = 0.01$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$x_{t + 1} = (1 - \eta)x_t + \sigma\chi_t$ with $\chi_t$ independent of $x_t$, so $\operatorname{Var}x_{t + 1} = (1 - \eta)^2\operatorname{Var}x_t + \sigma^2$, and stationarity sets both variances to $V$. Then $V = \sigma^2/(1 - (1 - \eta)^2) =
+\sigma^2/(\eta(2 - \eta))$. $\square$
+
+## Python
+
+The value.
+
+```{.python .run}
+print(f"{0.01 ** 2 / (1 - 0.9 ** 2):.4e}")
+```
+
+```{.text .run-output}
+5.2632e-04
+```
+::::
+:::
+
+The second exercise checks the Itô isometry step of part (2). The ensemble gives the variance of the noise integral.
+
+::: {#exr-cs-ito}
+#### The variance of an increment
+
+Show that $\sigma^2\int_0^\Delta e^{-2\lambda v}\,dv = \sigma^2(1 - e^{-2\lambda\Delta})/(2\lambda)$ and that it tends to $\sigma^2\Delta$ as $\lambda \to 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The integral is $[-e^{-2\lambda v}/(2\lambda)]_0^\Delta$. As $\lambda \to 0$, $1 - e^{-2\lambda\Delta} = 2\lambda\Delta + O(\lambda^2)$, so the limit is $\sigma^2\Delta$, the variance of a Wiener increment. $\square$
+
+## Python
+
+The formula for small $\lambda$.
+
+```{.python .run}
+import numpy as np
+print([round(float(0.04 * (1 - np.exp(-2 * l)) / (2 * l)), 5) for l in (1.0, 0.1, 0.001)], 0.04)
+```
+
+```{.text .run-output}
+[0.01729, 0.03625, 0.03996] 0.04
+```
+::::
+:::
+
+The third exercise checks that the two descriptions of part (2) agree. The sampled walk has the variance of the process.
+
+::: {#exr-cs-consistency}
+#### Consistent variances
+
+Verify that the walk with $1 - \eta = e^{-\lambda\Delta}$ and noise variance $\sigma^2(1 - e^{-2\lambda\Delta})/(2\lambda)$ has stationary variance $\sigma^2/(2\lambda)$ by part (1).
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\eta(2 - \eta) = 1 - (1 - \eta)^2 = 1 - e^{-2\lambda\Delta}$, so part (1) gives $\sigma^2(1 - e^{-2\lambda\Delta})/(2\lambda)/(1 - e^{-2\lambda\Delta}) = \sigma^2/(2\lambda)$. $\square$
+
+## Python
+
+Both expressions for $\lambda = 0.5$, $\Delta = 1$, $\sigma^2 = 0.04$.
+
+```{.python .run}
+import numpy as np
+l, D, s2 = 0.5, 1.0, 0.04; rho = np.exp(-l * D); q = s2 * (1 - np.exp(-2 * l * D)) / (2 * l)
+print(round(q / (1 - rho ** 2), 6), s2 / (2 * l))
+```
+
+```{.text .run-output}
+0.04 0.04
+```
+::::
+:::
+
+The fourth exercise evaluates the formula of part (3) at the distances of @exm-cs-fold-scaling. The leading term is close.
+
+::: {#exr-cs-fold-variance}
+#### The variance at the fold
+
+Evaluate $\sigma^2/(4\sqrt{3s\,d})$ for $\sigma = 0.01$, $s = 1/\sqrt3$ and $d = 0.1$, $0.025$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $3s = \sqrt3$ the values are $10^{-4}/(4\sqrt{\sqrt3\,d})$, that is $6.0\cdot10^{-5}$ and $1.2\cdot10^{-4}$, close to the exact linearised values of @exm-cs-fold-scaling; their ratio is exactly $2$.
+
+## Python
+
+The values.
+
+```{.python .run}
+import numpy as np
+print([f"{0.01 ** 2 / (4 * np.sqrt(np.sqrt(3) * d)):.2e}" for d in (0.1, 0.025)])
+```
+
+```{.text .run-output}
+['6.01e-05', '1.20e-04']
+```
+::::
+:::
+
+The fifth exercise reads part (2) as a time scale. The correlation time is the inverse recovery rate.
+
+::: {#exr-cs-correlation-time}
+#### The correlation time diverges
+
+Show that $\int_0^\infty e^{-\lambda s}ds = 1/\lambda$, and give its growth near the fold of the cusp.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The integral is $1/\lambda$, the time over which the process remembers its state; by @prp-cusp (3) it grows like $(2\sqrt{3s(\mu_{1c} - \mu_1)})^{-1}$, so it doubles when the distance to the fold is quartered.
+
+## Python
+
+The time at four distances.
+
+```{.python .run}
+import numpy as np
+s = 1 / np.sqrt(3)
+print([round(float(1 / (2 * np.sqrt(3 * s * d))), 2) for d in (0.1, 0.025, 0.00625, 0.0015625)])
+```
+
+```{.text .run-output}
+[1.2, 2.4, 4.81, 9.61]
+```
+::::
+:::
+
+The sixth exercise sets $\eta = 0$, where part (1) fails. Jensen's walk becomes an ordinary random walk.
+
+::: {#exr-cs-random-walk}
+#### No restoring force
+
+Show that for $\eta = 0$ the variance from $x_0 = 0$ is $t\sigma^2$, without a stationary limit, and check it with the package's ensemble at a negligible $k = 10^{-6}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$x_t = \sigma\sum_{k < t}\chi_k$ has variance $t\sigma^2$, which grows without bound; in continuous time $\operatorname{Var}x(t) = 2Dt$ for $\sigma^2 = 2D$. $\square$
+
+## Python
+
+The ensemble variance at $t = 40$ with $D = 0.02$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+def ou(k, D, until=40.0, n=2000, dt=1.0, seed=1):
+    """An Ornstein-Uhlenbeck ensemble: the package's weakening force with a range far beyond the states."""
+    tr = simulate(WeakeningOrnsteinUhlenbeckSystem(n, k=k, ell=1e4, D=D), until=until, dt=dt, random_state=seed)
+    return np.asarray(tr.get_values("particles.x"))
+print(round(float(ou(1e-6, 0.02, until=40.0)[-1].var()), 3), 2 * 0.02 * 40)
+```
+
+```{.text .run-output}
+1.669 1.6
+```
+::::
+:::
+
+The seventh exercise explains why the trend of item 3 of @def-early-warning uses ranks. A monotone change of scale leaves it unchanged.
+
+::: {#exr-cs-monotone}
+#### Ranks ignore the scale
+
+Show that $\tau_K$ of $(t_i, g(v_i))$ equals that of $(t_i, v_i)$ for strictly increasing $g$, and check it with the logarithm of the rolling variance of @exm-ew-rolling-variance.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A pair is concordant when $t_i - t_j$ and $v_i - v_j$ have the same sign, and a strictly increasing $g$ preserves the sign of $v_i - v_j$. $\square$
+
+## Python
+
+Both trends.
+
+```{.python .run}
+import numpy as np
+from scipy.stats import kendalltau
+from skcomplex.core.analysis import rolling
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+tr = simulate(RampedStochasticFoldSystem(rate=0.001, sigma=0.02), until=1500.0, dt=1.0, random_state=1)
+x = np.asarray(tr.get_values("system.x")); tip = int(np.argmax(x > 0)); pre = x[:tip - 50]
+v = np.asarray(rolling(pre, kind="variance", window=200, detrend=True).statistic)[0]; ok = ~np.isnan(v); t = np.arange(len(v))[ok]
+print(round(float(kendalltau(t, v[ok]).statistic), 6), round(float(kendalltau(t, np.log(v[ok])).statistic), 6))
+```
+
+```{.text .run-output}
+0.772387 0.772387
+```
+::::
+:::
+
+The eighth exercise compares two noise amplitudes at the same distance from the fold. Part (2) separates the two indicators.
+
+::: {#exr-cs-noise-size}
+#### The autocorrelation ignores the noise level
+
+At a fixed $\phi = 0.2$, compare the variance and the lag-one autocorrelation of the package's fold for $\sigma = 0.01$ and $0.02$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (2) the autocorrelation $e^{-\lambda}$ depends only on $\lambda$, while the variance scales as $\sigma^2$; the run shows the same autocorrelation and a variance four times larger, so the autocorrelation is the indicator that does not need
+the noise level.
+
+## Python
+
+Both indicators.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+for sigma in (0.01, 0.02):
+    x = np.asarray(simulate(RampedStochasticFoldSystem(rate=1.0, sigma=sigma, phi0=0.2, phi1=0.2 + 1e-9), until=6000.0, dt=1.0, random_state=8).get_values("system.x"))[200:]
+    print(sigma, f"{x.var():.2e}", round(float(np.corrcoef(x[1:], x[:-1])[0, 1]), 3))
+```
+
+```{.text .run-output}
+0.01 3.87e-05 0.274
+0.02 1.55e-04 0.275
+```
+::::
+:::
+
+The ninth exercise inverts part (2). The autocorrelation gives the recovery rate.
+
+::: {#exr-cs-estimate-lambda}
+#### Reading the recovery rate from a series
+
+Estimate $\lambda$ from the lag-one autocorrelation $\hat\rho$ of a series of the package's fold at $\phi = 0.2$, as $\hat\lambda = -\ln\hat\rho$, and compare with $-f'(x^*)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (2), $\rho = e^{-\lambda\Delta}$ with $\Delta = 1$, so $\hat\lambda = -\ln\hat\rho$. At $\phi = 0.2$ the lower fixed point is $x^* = -0.879$ and $\lambda = 3x^{*2} - 1 = 1.32$; the estimate, $1.29$, is close.
+
+## Python
+
+The estimate and the exact rate.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+x = np.asarray(simulate(RampedStochasticFoldSystem(rate=1.0, sigma=0.01, phi0=0.2, phi1=0.2 + 1e-9), until=6000.0, dt=1.0, random_state=8).get_values("system.x"))[200:]
+r = np.corrcoef(x[1:], x[:-1])[0, 1]; xs = float(np.sort(np.roots([-1, 0, 1, 0.2]).real)[0])
+print(round(float(-np.log(r)), 2), round(3 * xs ** 2 - 1, 2))
+```
+
+```{.text .run-output}
+1.29 1.32
+```
+::::
+:::
+
+The tenth exercise applies the indicators to the noise-induced tipping of @exm-tp-noise-induced. There is no parameter drift to slow anything down.
+
+::: {#exr-cs-noise-tipping}
+#### Tipping without slowing down
+
+For the package's fold at a fixed $\phi = 0.2$ with $\sigma = 0.2$, compute the variance and autocorrelation trends of the series before the first jump.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The recovery rate is constant, so part (3) predicts no trend; yet the trends come out positive, $0.39$ and $0.56$, chance trends of the size that @exr-ew-false-alarms showed to be common in short series with overlapping windows. The jump is a
+rare large excursion, not the end of a slowing down, one of the cases where, in Datseris and Parlitz's words, systems "that undergo tipping do not actually show any slowing down" [@datserisNonlinearDynamicsConcise2022, Sec. 12.3, Further
+Reading, p. 207]; here the indicators would have given a warning for the wrong reason.
+
+## Python
+
+The trends before the jump.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.climate import RampedStochasticFoldSystem, early_warning
+x = np.asarray(simulate(RampedStochasticFoldSystem(rate=1.0, sigma=0.2, phi0=0.2, phi1=0.2 + 1e-9), until=2000.0, dt=1.0, random_state=3).get_values("system.x"))
+k = int(np.argmax(x > 0)); ew = early_warning(x[:k - 2], window=40)
+print(k, round(float(ew.variance_trend[0]), 2), round(float(ew.autocorrelation_trend[0]), 2))
+```
+
+```{.text .run-output}
+163 0.39 0.56
+```
+::::
+:::
+
+::::

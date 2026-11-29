@@ -1,0 +1,1025 @@
+---
+pagetitle: "Safe change"
+---
+
+# Safe change {#sec-safe-change}
+
+Most incidents follow a change. The SRE book: "A new binary, configuration changes, or a change to the underlying infrastructure stack can result in changes to request profiles ... that
+can trigger a cascading failure", and "During a cascading failure, it's usually wise to check for recent changes and consider reverting them" [@beyer2016site, Ch. 22, "New Rollouts"].
+This section treats canaries, feature flags, rollbacks, zero-downtime changes, testing in production and chaos testing as reliability mechanisms, and proves how much a staged rollout
+exposes and how likely a canary or a chaos experiment is to find a fault. Continuous integration and delivery pipelines and release engineering are left to the planned Fundamentals of
+Software Engineering tutorial.
+
+For more on this topic, see @gilbertSoftwareArchitecturePatterns2024 [Ch. 11, "Focusing on risk mitigation", "Achieving zero-downtime deployments" and "Regional canary deployments"],
+@pachecoPrinciplesSoftwareArchitecture2024 [Ch. 7, "Strategies for testing in production" and "Chaos Testing"] and @tanAcingSystemDesign2024 [Sec. 1.4.5, "Gradual rollouts and rollbacks",
+pp. 11-12; Sec. 3.7.1, p. 72].
+
+## Canaries, flags, rollbacks and chaos
+
+Each mechanism limits the blast radius of a change or finds a fault before users do.
+
+:::: {.statement-box}
+::: {#def-safe-change}
+#### Deployment and release, staged rollouts, flags, rollbacks, testing in production and chaos testing
+
+1. A **deployment** puts a version of the code into an environment; a **release** makes a feature available to users. Decoupling the two lets code be deployed dark and released later.
+2. A **staged rollout** deploys a version to increasing fractions $f_1 < f_2 < \dots < f_m = 1$ of hosts or users, watching its metrics at each stage; the first stage is the **canary**. In a
+   **blue-green** deployment two production environments exist, one serving live traffic and the other receiving the new version, and traffic is switched between them.
+3. A **rollback** returns to the previous version; **failing forward** deploys a fix instead.
+4. A **feature flag** is a condition in the code, controlled at run time, that decides whether a feature is active and for whom; a **kill switch** is a flag that turns a feature off.
+5. A **zero-downtime change** is a sequence of deployments, each compatible with its neighbours, that changes an interface or a data format without interrupting service.
+6. **Testing in production** exercises a version on real traffic with a contained blast radius: on beta users, on a dark pool, or by mirroring live requests to the new version and comparing
+   and discarding its responses. **Chaos testing** injects failures, such as killed instances, added latency or lost packets, to test a hypothesis about how the system responds.
+:::
+
+::::
+
+Item 1 is Gilbert's: "A deployment is just the act of deploying a change into an environment ... the act of releasing is nothing more than flipping a switch to enable it for a set of
+users" [@gilbertSoftwareArchitecturePatterns2024, Ch. 11, "Decoupling deployment from release"]. Item 2 combines Tan's gradual rollout, "We may deploy the build to a certain percentage
+of hosts, monitor it and then increase the percentage ... 1%, 5%, 10%, 25%, 50%, 75%, and then finally 100%" [@tanAcingSystemDesign2024, Sec. 1.4.5, p. 11], Gilbert's canary, "rolling out
+a change to a subset of users, before rolling it out to all the users" [@gilbertSoftwareArchitecturePatterns2024, Ch. 11, "Regional canary deployments"], and Pacheco's Live/Dark pools,
+"2 clusters in production but only one actively serving most or all traffic" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7, "Strategies for testing in production"]. Item 3's failing
+forward is Gilbert's: "The time needed to roll back the change is likely no different than the time to roll forward with the fix" [@gilbertSoftwareArchitecturePatterns2024, Ch. 11, "Fail
+forward fast"]. Item 4: "A feature flag is just conditional logic that we add to the code to control when a feature is available and to whom" [@gilbertSoftwareArchitecturePatterns2024,
+Ch. 11, "Feature flags"]; "kill switch" is a standard name not used in the sources read. Item 5 is Gilbert's robustness-principle sequences [@gilbertSoftwareArchitecturePatterns2024, Ch. 11,
+"Achieving zero-downtime deployments"], whose compatibility @prp-phased-migration made exact. Item 6 is Pacheco's: "testing in production is all about finding ways to safely discover issues
+in production", with beta users, "Live auditing / compare and discard results", and chaos testing done "scientifically. You create a hypothesis of how the system could fail, then you test
+this hypothesis with experiments" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7, "Strategies for testing in production" and "Chaos Testing"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 2's fractions in Tan's and Gilbert's versions. Both start small and grow geometrically at first.
+
+::: {#exm-saf-stages}
+#### Two rollout schedules
+
+Tan: $1, 5, 10, 25, 50, 75, 100\%$ of hosts; Gilbert: $1, 10, 30, 70, 100\%$ of users [@gilbertSoftwareArchitecturePatterns2024, Ch. 11]. For the feed's $40$ hosts, Tan's first stage is
+under one host, so it starts with one host, $2.5\%$.
+
+```{.python .run}
+import math
+for f in (0.01, 0.05, 0.10, 0.25, 0.5, 0.75, 1): print(f, max(1, math.ceil(40 * f)), "hosts")
+```
+
+```{.text .run-output}
+0.01 1 hosts
+0.05 2 hosts
+0.1 4 hosts
+0.25 10 hosts
+0.5 20 hosts
+0.75 30 hosts
+1 40 hosts
+```
+:::
+
+Tan lists the signals that should stop a rollout. Each is a metric of @sec-observability.
+
+::: {#exm-saf-rollback-signals}
+#### When to roll back
+
+Roll back on "Bugs that slipped through testing. Crashes. Increased latency or timeouts. Memory leaks. Increased resource consumption ... Increased user churn"
+[@tanAcingSystemDesign2024, Sec. 1.4.5, p. 11]: the golden signals of @def-observability (4), compared between the canary and the rest.
+:::
+
+Item 4 for the feed's new ranking. The flag decides per user.
+
+::: {#exm-saf-flag}
+#### A flag for the new ranking
+
+A flag evaluated per request: enabled for beta users and for a fraction of others chosen by a hash of the user ID, so that each user sees one ranking consistently.
+
+```{.python .run}
+import hashlib
+def bucket(user): return int(hashlib.sha256(user.encode()).hexdigest()[:8], 16) / 16**8
+def new_ranking(user, fraction, beta=frozenset({"u7"})): return user in beta or bucket(user) < fraction
+users = [f"u{i}" for i in range(10000)]
+print(sum(new_ranking(u, 0.05) for u in users))
+```
+
+```{.text .run-output}
+523
+```
+:::
+
+Item 5 in Gilbert's three deployments. Each step can be rolled back alone.
+
+::: {#exm-saf-field-rename}
+#### A zero-downtime rename
+
+"1. The first deployment changes the backend to send the field with both the old and new field names. 2. The second deployment changes the frontend to use the new field name. 3. The third
+deployment changes the backend to stop sending the old field name" [@gilbertSoftwareArchitecturePatterns2024, Ch. 11, "Achieving zero-downtime deployments"]: the read-both, write-both
+schedule of @prp-phased-migration (a).
+:::
+
+Item 6's mirroring for a database change. The old store stays the source of truth.
+
+::: {#exm-saf-compare-discard}
+#### Compare and discard
+
+Pacheco's dual read: "if Postgres never responds, return the MySQL result. If the Postgres response has errors, just return the MySQL result. If both return, compare them ... If no errors
+and they are 100% identical, great, return the Postgres response; else return MySQL" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7].
+
+```{.python .run}
+def serve(old, new):
+    if new is None or new.get("error"): return old, "old"
+    return (new, "new") if new == old else (old, "old, mismatch logged")
+print(serve({"id": 1, "v": 2}, {"id": 1, "v": 2})[1], "|", serve({"id": 1, "v": 2}, {"id": 1, "v": 3})[1], "|", serve({"id": 1}, None)[1])
+```
+
+```{.text .run-output}
+new | old, mismatch logged | old
+```
+:::
+
+Item 6's chaos testing as Pacheco sets it up. Each failure mode gets an expected behaviour.
+
+::: {#exm-saf-chaos-hypotheses}
+#### Chaos hypotheses for a profile service
+
+Pacheco's three: "What if one of the Profile database nodes is down? ... What if Kafka is down? ... What if the Image service is down?", with expectations "The Profile service will switch to
+a database node in another AZ and retry ... will write the data to its DB instead of Kafka and retry later ... will return a generic image" [@pachecoPrinciplesSoftwareArchitecture2024,
+Ch. 7, "Chaos Testing"].
+:::
+
+Netflix's tools inject failures at growing scales. Each tests a different failure domain.
+
+::: {#exm-saf-simian}
+#### Failure injection at three scales
+
+"Chaos Monkey: Able to terminate EC2 instances ... Chaos Gorilla: Able to cut off whole Availability Zones. Chaos Kong: Able to cut off an entire Region. Latency Monkey: Injects latency into
+network calls" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7, "Netflix Simian Army"]: the host, zone and region domains of @def-slo (1).
+:::
+
+Item 2's two environments make rollback a routing change. The price is double capacity during the change.
+
+::: {#exm-saf-blue-green}
+#### A blue-green switch
+
+Blue serves; green gets the new version and is tested in production with no live users; traffic switches to green; blue is kept until green is trusted. Pacheco: "you can deploy new software
+on the dark cluster and perform chaos testing there. ZERO live users will be impacted" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7].
+:::
+
+Item 2's stages written down. The analysis compares the canary with the baseline.
+
+::: {#exm-saf-canary-config}
+#### A canary as configuration
+
+An illustrative rollout configuration:
+
+```{.yaml .illustrative}
+rollout:
+  service: feed
+  steps:
+    - setWeight: 1
+    - analysis: {metric: error_ratio, maxIncrease: 0.0005, window: 15m}
+    - setWeight: 10
+    - analysis: {metric: p99_latency_ms, maxIncrease: 20, window: 30m}
+    - setWeight: 50
+    - pause: {duration: 1h}
+    - setWeight: 100
+  onFailure: rollback
+```
+
+:::
+
+Mobile apps break item 3. Their releases rely on flags instead.
+
+::: {#exm-saf-mobile}
+#### Changes that cannot be rolled back
+
+Tan: for mobile apps "There is no way to quickly roll back a deployment", so "Many user experiences are coded into the same build, but each individual user will only be exposed to a subset"
+[@tanAcingSystemDesign2024, Sec. 1.4.5, p. 12]: the kill switch of item 4 is the rollback.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise designs stages for the feed. Each stage's length must give the canary enough requests.
+
+::: {#exr-saf-schedule}
+#### Designing a schedule
+
+Design stages for the feed with at least $10^5$ requests at the first stage and at most $6$ hours in all.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $1\%$ the canary receives $58$ requests a second, so $30$ minutes give $10^5$; then $10\%$ for $30$ minutes, $50\%$ for an hour, and $100\%$: two hours to full, well within six.
+
+## Python
+
+Requests per stage.
+
+```{.python .run}
+rate = 5e8 / 86400
+for f, minutes in ((0.01, 30), (0.10, 30), (0.5, 60)): print(f, round(f * rate * minutes * 60))
+```
+
+```{.text .run-output}
+0.01 104167
+0.1 1041667
+0.5 10416667
+```
+::::
+:::
+
+The second exercise counts flag combinations. Each flag doubles the configurations.
+
+::: {#exr-saf-flag-debt}
+#### The cost of flags
+
+With $12$ independent flags, how many configurations exist, and what does Gilbert recommend?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2^{12} = 4096$, far more than can be tested. Gilbert: a feature flag "increases the complexity of the code. It increases the magnitude of the testing effort. If not well designed, a feature flag can
+do more harm than good" [@gilbertSoftwareArchitecturePatterns2024, Ch. 11, "Feature flags"]; flags should be few and removed after release.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(2 ** 12)
+```
+
+```{.text .run-output}
+4096
+```
+::::
+:::
+
+The third exercise chooses item 3's response. The faster path wins.
+
+::: {#exr-saf-rollback-or-forward}
+#### Roll back or fail forward
+
+A change to the feed's cache keys raises errors to $2\%$. Rolling back takes $15$ minutes; a fix is ready in $5$ minutes and deploys in $10$. A flag can disable the new keys in $1$ minute. Compare
+the budget spent by each (@prp-error-budget (a)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Rollback: $15$ minutes at $2\%$; fail forward: $15$; flag: $1$. With $1 - A^* = 0.001$ over $30$ days, $0.02 \times 15/43\,200/0.001 = 0.7\%$ against $0.05\%$ for the flag: decoupling the
+change from the deployment made the cheap response possible.
+
+## Python
+
+The fractions.
+
+```{.python .run}
+for name, m in (("rollback", 15), ("forward", 15), ("flag", 1)): print(name, round(0.02 * m / (0.001 * 43200), 5))
+```
+
+```{.text .run-output}
+rollback 0.00694
+forward 0.00694
+flag 0.00046
+```
+::::
+:::
+
+The fourth exercise prices compare and discard. Every mirrored request is served twice.
+
+::: {#exr-saf-mirror-load}
+#### The cost of mirroring
+
+Mirroring all feed traffic to a new database doubles the read load. What does mirroring $5\%$ cost, and what can it miss?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5\%$ more reads; it may miss rare request types, which appear about $5\%$ as often in the mirror as in production. Pacheco notes the pattern's drawbacks, including that "both solutions"
+must be kept running [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7].
+
+## Python
+
+Expected mirrored requests of a type seen $100$ times a day.
+
+```{.python .run}
+print(100 * 0.05)
+```
+
+```{.text .run-output}
+5.0
+```
+::::
+:::
+
+The fifth exercise isolates a canary. A bad canary must not take down its neighbours.
+
+::: {#exr-saf-canary-isolation}
+#### Where the canary runs
+
+Why should a canary not share a cluster with the old version, according to Gilbert, and where can it run instead?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+"We should not deploy a canary into the same cluster that is running the previous version of the code. The level of risk may seem low, but the consequences are significant if a mistake takes
+down the entire cluster" [@gilbertSoftwareArchitecturePatterns2024, Ch. 11, "Regional canary deployments"]; a separate cell, pool or region is its own failure domain.
+
+## Python
+
+Blast radius of a crashing canary, shared and isolated, in hosts.
+
+```{.python .run}
+print({"shared cluster": 40, "own pool": 1})
+```
+
+```{.text .run-output}
+{'shared cluster': 40, 'own pool': 1}
+```
+::::
+:::
+
+The sixth exercise bounds an experiment's damage. The bound is a budget spend.
+
+::: {#exr-saf-chaos-scope}
+#### Containing a chaos experiment
+
+A latency injection on $1\%$ of feed traffic for $30$ minutes makes those requests miss the $300\,\mathrm{ms}$ threshold. How much of the $99\%$ latency budget does it spend, and how is it stopped
+if it goes wrong?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.01 \times 30/(0.01 \times 43\,200) = 0.07\%$ of the month's latency budget. A kill switch on the injection, and an automatic stop if the feed's burn rate rises, bound it further;
+Pacheco: "Guardrails are necessary to perform chaos engineering in a controlled fashion" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7].
+
+## Python
+
+The fraction.
+
+```{.python .run}
+print(round(0.01 * 30 / (0.01 * 43200), 5))
+```
+
+```{.text .run-output}
+0.00069
+```
+::::
+:::
+
+The seventh exercise writes item 5's sequence for a column. Each deployment is compatible with its neighbours.
+
+::: {#exr-saf-schema}
+#### A schema change as deployments
+
+The feed's `posts` table renames `body` to `text`. Give the deployments and check that each pair of neighbours can read each other's writes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Add `text` and write both, reading `body`; backfill; read `text`, write both; write only `text`; drop `body`. Each consecutive pair satisfies @prp-phased-migration's compatibility, as
+@exr-mig-schema-phases checked.
+
+## Python
+
+Compatibility of neighbours.
+
+```{.python .run}
+phases = [({"body"}, {"body"}), ({"body"}, {"body", "text"}), ({"text"}, {"body", "text"}), ({"text"}, {"text"})]
+print(all(a[0] & b[1] and b[0] & a[1] for a, b in zip(phases, phases[1:])))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The eighth exercise tabulates failure modes. Pacheco prepares experiments with one.
+
+::: {#exr-saf-resiliency-matrix}
+#### A resiliency matrix
+
+Write a resiliency matrix for the feed: dependencies as rows, failure (down, slow, wrong data) as columns, and the expected behaviour in each cell.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Accounts down: cached names; slow: timeout and cache; wrong: validation fails, error logged. Search down: feed without the panel; slow: timeout; wrong: hidden panel. Notify down: no counts;
+slow: async, no effect; wrong: counts capped. Pacheco: "Use a Resiliency Matrix to prepare for chaos experiments" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7].
+
+## Python
+
+The matrix.
+
+```{.python .run}
+m = {"accounts": ("cached names", "timeout + cache", "reject + log"), "search": ("no panel", "timeout", "hide panel"),
+     "notify": ("no counts", "no effect", "cap counts")}
+for dep, row in m.items(): print(dep, row)
+```
+
+```{.text .run-output}
+accounts ('cached names', 'timeout + cache', 'reject + log')
+search ('no panel', 'timeout', 'hide panel')
+notify ('no counts', 'no effect', 'cap counts')
+```
+::::
+:::
+
+The ninth exercise uses beta users. They accept risk in exchange for early access.
+
+::: {#exr-saf-beta-users}
+#### Beta users as the first canary
+
+The photo service has $2 \times 10^4$ internal and beta users among $10^7$. What fraction of traffic is that, and why is it a good first stage?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.2\%$, if they are as active as others; they have agreed to bugs, so the blast radius falls on users who expect it. Pacheco: "Consider your beta users as one of your first canaries"
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7, "Beta users"].
+
+## Python
+
+The fraction.
+
+```{.python .run}
+print(2e4 / 1e7)
+```
+
+```{.text .run-output}
+0.002
+```
+::::
+:::
+
+The tenth exercise applies item 2 to configuration. A bad value can be worse than a bad binary.
+
+::: {#exr-saf-config-change}
+#### Configuration is a change
+
+A global configuration push sets the feed's timeout to $25\,\mathrm{ms}$ instead of $250$. What happens, and how should configuration be rolled out?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+About $39\%$ of Search calls time out at once everywhere, and the feed degrades globally: a configuration push has the blast radius of everything that reads it. It should be staged like code, with a
+canary, metrics and automatic rollback; the SRE book counts "configuration changes" among the triggers of cascading failures [@beyer2016site, Ch. 22, "New Rollouts"].
+
+## Python
+
+The fraction of Search calls timing out at $25\,\mathrm{ms}$, for latency lognormal with median $20\,\mathrm{ms}$ and $\sigma = 0.8$.
+
+```{.python .run}
+import math
+print(round(0.5 * math.erfc(math.log(25 / 20) / 0.8 / math.sqrt(2)), 3))
+```
+
+```{.text .run-output}
+0.39
+```
+::::
+:::
+
+::::
+
+## Exposure, detection and discovery
+
+A rollout is a bet that a change is good, hedged by exposing it gradually. The proposition prices the hedge: how many failures a bad change causes before it is stopped, how many requests a
+canary needs to notice it, how many chaos experiments find a latent fault, and why hashing users keeps stages nested.
+
+:::: {.statement-box}
+::: {#prp-rollout}
+#### Exposure of a staged rollout, canary detection and chaos discovery
+
+Let requests arrive at rate $\lambda$, and let a bad version fail each request it serves with probability $\delta$ more than the old one.
+
+(a) If the version is served to the fraction $f_i$ of requests for a time $T_i$ in stage $i$, and is rolled back at the end of stage $j$, its expected excess failures are $\delta\lambda\sum_{i \leq
+j}f_iT_i$, against $\delta\lambda\sum_{i \leq j}T_i$ had it served all requests for the same time. They spend the fraction $\delta\sum_{i \leq j}f_iT_i/((1 - A^*)\Delta)$ of an error budget.
+
+(b) If the old version never fails and the new one fails each canary request independently with probability $\delta$, the canary sees at least one failure in $n$ requests with probability $1 - (1 -
+\delta)^n$, which is at least $1 - \beta$ if and only if $n \geq \log\beta/\log(1 - \delta)$; this threshold is at most $\log(1/\beta)/\delta$.
+
+(c) If a latent failure mode shows itself in each chaos experiment independently with probability $p$, it is found within $k$ experiments with probability $1 - (1 - p)^k$.
+
+(d) If each user $u$ has a value $h(u) \in [0, 1)$ and a stage with fraction $f$ serves the new version to the users with $h(u) < f$, then the users of each stage include those of every earlier stage,
+and each user is served one version throughout a stage. If $h(u)$ is uniform and independent across $U$ users, a stage exposes $fU$ users on average.
+:::
+
+::::
+
+*Proof.* (a) In stage $i$ the version serves requests at rate $f_i\lambda$ for $T_i$, each failing with excess probability $\delta$; by linearity of expectation the excess failures are $\delta\lambda
+f_iT_i$, summed over the stages before the rollback. The budget fraction follows by dividing by $(1 - A^*)N = (1 - A^*)\lambda\Delta$, as in @prp-error-budget (a).
+
+(b) The canary's requests all succeed with probability $(1 - \delta)^n$ by independence. $1 - (1 - \delta)^n \geq 1 - \beta$ is $n\log(1 - \delta) \leq \log\beta$, that is $n \geq
+\log\beta/\log(1 - \delta)$, both logarithms being negative. Since $\log(1 - \delta) \leq -\delta$, $\log\beta/\log(1 - \delta) \leq \log\beta/(-\delta) = \log(1/\beta)/\delta$.
+
+(c) The mode stays hidden in all $k$ experiments with probability $(1 - p)^k$.
+
+(d) If $f < f'$ then $h(u) < f$ implies $h(u) < f'$. Within a stage the rule is fixed, so the user's version is too. The number exposed is $\sum_u\mathbf 1\{h(u) < f\}$, with mean $U\,\mathbb P(h(u) <
+f) = fU$. $\square$
+
+Part (a) is the arithmetic of item 2: a $1\%$ canary caught after its first stage costs a hundredth of the same mistake deployed everywhere. Part (b) sets the canary's size: catching a change that
+fails one request in a thousand with $99\%$ confidence needs about $4600$ requests. Part (d) is why rollouts hash user identifiers rather than drawing at random per request.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A bad change that fails $2\\%$ more requests, caught in the second stage. The canary limits the damage.
+
+::: {#exm-rol-exposure}
+#### Part (a) for the feed
+
+Stages $1\%$ for $30$ minutes, $10\%$ for $30$ minutes, caught at the end of the second: excess failures $0.02 \times 5787 \times (0.01 + 0.10) \times 1800 = 2.3 \times 10^4$, $0.15\%$ of the month's
+$99.9\%$ budget, against $4.2 \times 10^5$ for the same hour at $100\%$.
+
+```{.python .run}
+lam = 5e8 / 86400
+staged = 0.02 * lam * (0.01 + 0.10) * 1800; full = 0.02 * lam * 3600
+print(f"{staged:.2e} {staged / 1.5e7:.4f} {full:.2e}")
+```
+
+```{.text .run-output}
+2.29e+04 0.0015 4.17e+05
+```
+:::
+
+Canary sizes for three defect rates. Rare defects need large canaries.
+
+::: {#exm-rol-canary-size}
+#### Part (b): how many canary requests
+
+For $1 - \beta = 99\%$: $\delta = 1\%$ needs $459$ requests, $\delta = 0.1\%$ needs $4603$, $\delta = 0.01\%$ needs $46\,050$, close to $\log(100)/\delta$.
+
+```{.python .run}
+import math
+for d in (0.01, 0.001, 0.0001): print(d, math.ceil(math.log(0.01) / math.log(1 - d)), round(math.log(100) / d))
+```
+
+```{.text .run-output}
+0.01 459 461
+0.001 4603 4605
+0.0001 46050 46052
+```
+:::
+
+A failure mode that shows in one experiment in twenty. Thirty experiments find it four times in five.
+
+::: {#exm-rol-chaos}
+#### Part (c) for a rare failure mode
+
+$p = 0.05$: $1 - 0.95^{30} = 0.785$; $90$ experiments give $0.99$.
+
+```{.python .run}
+for k in (30, 90): print(k, round(1 - 0.95 ** k, 3))
+```
+
+```{.text .run-output}
+30 0.785
+90 0.99
+```
+:::
+
+Hashing users gives nested stages. A user in the canary stays in every later stage.
+
+::: {#exm-rol-nested}
+#### Part (d) with the flag of @exm-saf-flag
+
+With the hash of @exm-saf-flag, the users at $1\%$ are all among those at $10\%$; $128$ of $10^4$ are exposed at $1\%$, against an expected $100$.
+
+```{.python .run}
+import hashlib
+def bucket(user): return int(hashlib.sha256(user.encode()).hexdigest()[:8], 16) / 16**8
+users = [f"u{i}" for i in range(10000)]
+s1 = {u for u in users if bucket(u) < 0.01}; s10 = {u for u in users if bucket(u) < 0.10}
+print(len(s1), len(s10), s1 <= s10)
+```
+
+```{.text .run-output}
+128 1047 True
+```
+:::
+
+Drawing the version at random per request breaks part (d). Users then see both versions.
+
+::: {#exm-rol-per-request}
+#### Why not per request
+
+At a $10\%$ stage with per-request draws, a user making $20$ requests sees both versions with probability $1 - 0.9^{20} - 0.1^{20} = 0.88$: inconsistent pages and a blast radius of
+almost every active user.
+
+```{.python .run}
+print(round(1 - 0.9 ** 20 - 0.1 ** 20, 3))
+```
+
+```{.text .run-output}
+0.878
+```
+:::
+
+When the old version also fails, the canary must beat noise. Part (b)'s bound becomes a comparison.
+
+::: {#exm-rol-baseline-noise}
+#### Part (b) with a baseline
+
+If the old version fails $0.1\%$ and the new $0.2\%$, $10^4$ canary requests show $\operatorname{Bin}(10^4, 0.002)$ failures against an expected $10$; flagging at $k = 16$ detects with probability
+$0.84$ and falsely flags a good version with probability $0.049$ (@prp-monitoring (c)).
+
+```{.python .run}
+def tail(n, k, e):                       # P(Bin(n, e) >= k), summing the probabilities from k up
+    pmf = (1 - e) ** n; total = 0.0
+    for i in range(n + 1):
+        if i >= k: total += pmf
+        pmf *= (n - i) / (i + 1) * e / (1 - e)
+    return total
+print(round(tail(10**4, 16, 0.002), 3), round(tail(10**4, 16, 0.001), 3))
+```
+
+```{.text .run-output}
+0.844 0.049
+```
+:::
+
+Tan's seven stages, each an hour. A defect found at the third stage costs a sixth of an hour at full traffic.
+
+::: {#exm-rol-tan-schedule}
+#### Part (a) for Tan's schedule
+
+$\sum_{i \leq 3}f_i = 0.01 + 0.05 + 0.10 = 0.16$ hours of full-traffic exposure if caught after the third hour.
+
+```{.python .run}
+print(round(0.01 + 0.05 + 0.10, 2))
+```
+
+```{.text .run-output}
+0.16
+```
+:::
+
+Gilbert uses a whole region as the canary. Part (a)'s fraction is the region's share of users.
+
+::: {#exm-rol-region-canary}
+#### A region as a canary
+
+With three regions of equal traffic, a regional canary has $f_1 = 1/3$; it is isolated, but part (a) charges it a third of full exposure, so Gilbert's continuous smoke tests and anomaly detection
+must catch faults quickly [@gilbertSoftwareArchitecturePatterns2024, Ch. 11, "Accept canary deployment"].
+:::
+
+Part (a) can gate a rollout on the remaining budget. A team with little budget left takes smaller stages.
+
+::: {#exm-rol-budget-gate}
+#### A budget gate
+
+A defect with $\delta = 5\%$ caught after a first stage of $30$ minutes spends $0.03\%$ of the month's $99.9\%$ budget at $f_1 = 1\%$ and $0.35\%$ at $f_1 = 10\%$; the same defect at
+$100\%$ for $30$ minutes would spend $3.5\%$. A team with $2\%$ of its budget left can afford the first two but not the third.
+
+```{.python .run}
+for f in (0.01, 0.10, 1): print(f, round(0.05 * f * 1800 / (0.001 * 30 * 86400), 4))
+```
+
+```{.text .run-output}
+0.01 0.0003
+0.1 0.0035
+1 0.0347
+```
+:::
+
+Weekly chaos experiments find frequent modes quickly and rare ones slowly. The expected wait is $1/p$ experiments.
+
+::: {#exm-rol-chaos-schedule}
+#### Part (c) for a weekly game day
+
+A mode with $p = 0.2$ is found in $5$ weeks on average; one with $p = 0.01$ in about two years. Varying the injections raises the $p$ of each mode.
+
+```{.python .run}
+for p in (0.2, 0.01): print(p, 1 / p, "weeks")
+```
+
+```{.text .run-output}
+0.2 5.0 weeks
+0.01 100.0 weeks
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise trades exposure against detection. A smaller first stage needs longer to collect requests.
+
+::: {#exr-rol-optimal-first}
+#### How small a first stage
+
+To see $n = 4603$ canary requests (part (b), $\delta = 0.1\%$), how long must a first stage of $1\%$ and of $0.1\%$ last, and what are their exposures in full-traffic seconds (part (a))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $1\%$: $4603/57.9 = 80\,\mathrm{s}$, exposure $0.8$ full-traffic seconds; at $0.1\%$: $800\,\mathrm{s}$, still $0.8$. The exposure needed to see $n$ requests is $n/\lambda$ whatever $f$: a smaller
+stage only takes longer.
+
+## Python
+
+The times.
+
+```{.python .run}
+lam, n = 5e8 / 86400, 4603
+for f in (0.01, 0.001): T = n / (f * lam); print(f, round(T), round(f * T, 2))
+```
+
+```{.text .run-output}
+0.01 80 0.8
+0.001 795 0.8
+```
+::::
+:::
+
+The second exercise checks the bound $\\log(1/\\beta)/\\delta$. It is close for small $\\delta$.
+
+::: {#exr-rol-proof-b-bound}
+#### Part (b)'s approximation
+
+Show that $\log\beta/\log(1 - \delta) \geq \log(1/\beta)(1 - \delta)/\delta$, so the bound of part (b) is within a factor $1 - \delta$ of the exact threshold.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $0 < \delta < 1$, $-\log(1 - \delta) = \sum_{k \geq 1}\delta^k/k \leq \delta/(1 - \delta)$, the geometric series dominating. Hence $\log\beta/\log(1 - \delta) = \log(1/\beta)/(-\log(1 - \delta))
+\geq \log(1/\beta)(1 - \delta)/\delta$.
+
+## Python
+
+Both bounds.
+
+```{.python .run}
+import math
+b = 0.01
+for d in (0.1, 0.01): print(d, round(math.log(1 / b) * (1 - d) / d, 2), round(math.log(b) / math.log(1 - d), 2), round(math.log(1 / b) / d, 2))
+```
+
+```{.text .run-output}
+0.1 41.45 43.71 46.05
+0.01 455.91 458.21 460.52
+```
+::::
+:::
+
+The third exercise checks part (b) with random failures. The detection rate matches.
+
+::: {#exr-rol-sim-canary}
+#### Part (b) by simulation
+
+Simulate $10^4$ canaries of $n = 1000$ requests for $\delta = 0.003$ and compare the detection rate with $1 - 0.997^{1000}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both are about $0.95$.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1229)
+print(round((rng.binomial(1000, 0.003, 10**4) > 0).mean(), 3), round(1 - 0.997 ** 1000, 3))
+```
+
+```{.text .run-output}
+0.949 0.95
+```
+::::
+:::
+
+The fourth exercise replaces stages by a ramp. The exposure becomes an integral.
+
+::: {#exr-rol-proof-a-continuous}
+#### Part (a) with a continuous ramp
+
+If the fraction grows linearly from $0$ to $1$ over $T$ and a defect is caught at time $\tau \leq T$, show the expected excess failures are $\delta\lambda\tau^2/(2T)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+At time $t$ the version serves $\lambda t/T$ requests per unit time, so the excess failures are $\int_0^\tau\delta\lambda t/T\,dt = \delta\lambda\tau^2/(2T)$, the limit of part (a)'s sum over fine
+stages.
+
+## Python
+
+The integral and a fine staged sum.
+
+```{.python .run}
+d, lam, T, tau = 0.02, 5787, 7200, 1800
+stages = 10000; dt = T / stages
+s = sum(d * lam * (i * dt / T) * dt for i in range(int(tau / dt)))
+print(round(d * lam * tau**2 / (2 * T)), round(s))
+```
+
+```{.text .run-output}
+26042 26031
+```
+::::
+:::
+
+The fifth exercise breaks part (d)'s uniformity. Hashing a correlated value skews the canary.
+
+::: {#exr-rol-hash-quality}
+#### A bad hash
+
+If the rollout hashes the user's sign-up date instead of the user ID, what goes wrong?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+All users who signed up on the same day fall together: the canary is a cohort, perhaps all new users, who may behave unlike the rest, and its size jumps in steps. Part (d)'s mean $fU$ needs
+$h(u)$ uniform and independent across users.
+
+## Python
+
+Fraction exposed when $h$ takes only $30$ values.
+
+```{.python .run}
+import random
+random.seed(1230)
+h = [random.randrange(30) / 30 for _ in range(10000)]
+print([round(sum(x < f for x in h) / 1e4, 3) for f in (0.01, 0.05, 0.10)])
+```
+
+```{.text .run-output}
+[0.034, 0.068, 0.1]
+```
+::::
+:::
+
+The sixth exercise inverts part (c). A target confidence gives the number of experiments.
+
+::: {#exr-rol-chaos-count}
+#### How many experiments
+
+How many experiments find, with probability $0.95$, a mode that shows with probability $0.02$ per experiment?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1 - 0.98^k \geq 0.95$ gives $k \geq \log 0.05/\log 0.98 = 148.3$: $149$ experiments.
+
+## Python
+
+The count.
+
+```{.python .run}
+import math
+print(math.ceil(math.log(0.05) / math.log(0.98)))
+```
+
+```{.text .run-output}
+149
+```
+::::
+:::
+
+The seventh exercise applies part (a) to a release with two changes. Small batches separate them.
+
+::: {#exr-rol-two-defects}
+#### Two defects in one release
+
+A release bundles two changes, one fine and one failing $1\%$ more requests. Released together, the canary finds a problem but not which change; Gilbert's answer is the batch size. What is it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Deploy one change at a time: "The smallest possible batch size is a single change. If we deploy a single change and the system breaks, then the cause should be fairly obvious"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 11, "Decoupling deployment from release"]. Part (a)'s exposure is the same; diagnosis is faster, so the stages can be shorter.
+
+## Python
+
+Exposure is unchanged by splitting.
+
+```{.python .run}
+print(0.01 * 5787 * 0.01 * 1800)
+```
+
+```{.text .run-output}
+1041.66
+```
+::::
+:::
+
+The eighth exercise adds a flag to a rollout. The flag ends exposure at detection.
+
+::: {#exr-rol-kill-switch}
+#### Part (a) with a kill switch
+
+With detection $\tau_d$ after a defect's exposure begins at full traffic, compare a rollback taking $15$ minutes with a kill switch taking $1$, for $\delta = 2\%$, $\tau_d = 5$ minutes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Exposure lasts $\tau_d + 15 = 20$ against $\tau_d + 1 = 6$ minutes: $1.4 \times 10^5$ against $4.2 \times 10^4$ excess failures.
+
+## Python
+
+The counts.
+
+```{.python .run}
+lam = 5787
+for m in (20, 6): print(m, round(0.02 * lam * m * 60))
+```
+
+```{.text .run-output}
+20 138888
+6 41666
+```
+::::
+:::
+
+The ninth exercise checks that users never switch back. Nested stages make the rollout monotone.
+
+::: {#exr-rol-proof-d-sticky}
+#### Part (d) across stages
+
+Show that under part (d), a user served the new version at some stage is served it at every later stage, and say what a rollback does.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $h(u) < f_i$ and $f_i < f_{i'}$ for a later stage $i'$, then $h(u) < f_{i'}$. A rollback sets the fraction to $0$, which no $h(u)$ is below, so every user returns to the old version together.
+
+## Python
+
+A check over the stages of @exm-saf-stages.
+
+```{.python .run}
+import random
+random.seed(1231)
+h = [random.random() for _ in range(10000)]
+stages = [0.01, 0.05, 0.10, 0.25, 0.5, 0.75, 1]
+print(all(all((x < a) <= (x < b) for a, b in zip(stages, stages[1:])) for x in h))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The tenth exercise combines the parts. It sets stages, a canary size and an abort rule.
+
+::: {#exr-rol-plan}
+#### A rollout plan for the feed's ranking
+
+Plan the rollout of the new ranking: stages, the canary's size for $\delta = 0.1\%$ at $99\%$ (part (b)), user hashing (part (d)) and the abort rule (@prp-monitoring (c)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Beta users, then $1\%$ by user hash for $30$ minutes ($10^5$ requests, far above the $4603$ needed), then $10\%$, $50\%$, $100\%$; abort and flip the kill switch if the canary's error count exceeds
+the baseline's by a threshold chosen for a false-abort rate below $1\%$.
+
+## Python
+
+The canary's margin.
+
+```{.python .run}
+print(round(1e5 / 4603, 1), "times the minimum")
+```
+
+```{.text .run-output}
+21.7 times the minimum
+```
+::::
+:::
+
+::::

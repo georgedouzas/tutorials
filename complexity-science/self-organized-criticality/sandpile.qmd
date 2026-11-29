@@ -1,0 +1,1381 @@
+---
+pagetitle: "The sandpile"
+---
+
+# The sandpile {#sec-sandpile}
+
+Gros defines the sandpile of Bak, Tang and Wiesenfeld on an $L \times L$ lattice: every cell holds a number of grains, a cell with more than $K = 3$ grains topples and sends one grain to each of its four neighbours, and grains that leave the
+lattice are lost [@grosComplexAdaptiveDynamical2015, Sec. 6.4, eq. (6.20)]. Grains are added one at a time and every avalanche is completed before the next grain falls, the separation of time scales that Jensen calls macro and micro
+dynamics [@jensenComplexityScienceStudy2023, Sec. 12.1.1]. Charbonneau's sandpile is a one-dimensional relative with a continuous height and a threshold on the slope [@charbonneauNaturalComplexityModeling2017, Sec. 5.1].
+
+For more on this topic, see @grosComplexAdaptiveDynamical2015 [Sec. 6.4], @jensenComplexityScienceStudy2023 [Sec. 12.1.1], @charbonneauNaturalComplexityModeling2017 [Ch. 5] and @downeyThinkComplexity2018 [Ch. 8].
+
+## The Bak-Tang-Wiesenfeld sandpile
+
+Gros writes the toppling with the toppling matrix $\Delta_{ij}$, $4$ on the diagonal and $-1$ for nearest neighbours, eq. (6.20), and notes that it conserves the grains except at the boundary [@grosComplexAdaptiveDynamical2015, Sec. 6.4];
+Downey implements the same rule and the drive [@downeyThinkComplexity2018, Ch. 8, "Sand Piles"].
+
+:::: {.statement-box}
+::: {#def-sandpile}
+#### Sandpile, toppling and avalanche
+
+Let $V$ be the $N = L^2$ sites of an $L \times L$ square lattice and $\Delta$ the $N \times N$ **toppling matrix**, $\Delta_{ii} = 4$ and $\Delta_{ij} = -1$ for nearest neighbours $i, j$, and $0$ otherwise. A **configuration** is a vector
+$\mathbf z \in \mathbb Z_{\geq 0}^V$; it is **stable** if $z_i \leq 3$ for all $i$. A site with $z_i \geq 4$ is **unstable** and **topples**: $\mathbf z \leftarrow \mathbf z - \Delta\mathbf e_i$, so it loses $4$ grains and every neighbour in $V$
+gains one, while the grains sent across the boundary are lost. **Stabilisation** topples unstable sites until none is left. The **drive** adds one grain at a site, $\mathbf z \leftarrow \mathbf z + \mathbf e_i$, and the **avalanche** it starts is
+the stabilisation that follows; its **size** $s$ is the number of topplings, its **area** the number of distinct sites that topple, and its **duration** the number of parallel updates in which all unstable sites topple at once.
+:::
+
+::::
+
+The grains move only at topplings, conserving their number inside the lattice; the boundary is the only sink. The package's `SandpileSystem(shape)` drops one grain at a random site per step, completes the avalanche within the step,
+and records it as an event with its size, duration and area; its heights are the state `pile.height`, which `initial_state` can set. In the examples, toppling by hand is written out where the algorithm is the lesson.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example follows Gros's avalanche on a $5 \times 5$ lattice, Fig. 6.8, a grain added to a central site with three grains [@grosComplexAdaptiveDynamical2015, Sec. 6.4].
+
+::: {#exm-sp-gros}
+#### A small avalanche
+
+The parallel update topples $1$, $2$ and $2$ sites in three steps, $5$ topplings in all, and touches $13$ sites, the size that Gros counts; the final heights are those of his last panel.
+
+```{.python .run}
+import numpy as np
+def topple_parallel(z):
+    z, size, steps, touched = z.copy(), 0, 0, np.zeros(z.shape, bool)
+    while (z >= 4).any():
+        u = (z >= 4).astype(int)
+        size, steps = size + int(u.sum()), steps + 1
+        gain = np.zeros_like(z)
+        gain[1:, :] += u[:-1, :]
+        gain[:-1, :] += u[1:, :]
+        gain[:, 1:] += u[:, :-1]
+        gain[:, :-1] += u[:, 1:]
+        touched |= (u > 0) | (gain > 0)
+        z = z - 4 * u + gain
+    return z, size, steps, int(touched.sum())
+z = np.array([[3, 0, 3, 2, 3], [1, 2, 3, 1, 0], [2, 3, 3, 1, 3], [3, 1, 0, 2, 0], [0, 2, 1, 3, 1]])
+z[2, 2] += 1
+final, size, steps, touched = topple_parallel(z)
+print("topplings", size, "; duration", steps, "; sites touched", touched)
+print(final)
+```
+
+```{.text .run-output}
+topplings 5 ; duration 3 ; sites touched 13
+[[3 2 0 3 3]
+ [2 0 2 2 0]
+ [3 1 2 2 3]
+ [3 2 1 2 0]
+ [0 2 1 3 1]]
+```
+:::
+
+The driven pile settles in a stationary state. Its mean height stops growing once grains leave at the boundary as fast as they are added.
+
+::: {#exm-sp-stationary}
+#### The stationary height
+
+On a $20 \times 20$ lattice the package's mean height levels off near $2.1$, close to the value $2.125$ known for large lattices, a literature result.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+tr = simulate(SandpileSystem((20, 20), random_state=1), until=20000, random_state=1)
+h = np.asarray(tr.get_values("pile.height"))
+times = np.asarray(tr.times)
+print([(int(times[f]), round(float(h[f].mean()), 3)) for f in (0, 10, 50, 100, 200)])
+```
+
+```{.text .run-output}
+[(0, 1.587), (1000, 2.11), (5000, 2.067), (10000, 2.065), (20000, 2.062)]
+```
+:::
+
+From an empty lattice the pile first only loads. Every grain stays until the first avalanche reaches the boundary.
+
+::: {#exm-sp-loading}
+#### Loading from empty
+
+Started from an empty $20 \times 20$ lattice, the mean height grows by $1/400$ per drop at first, then the growth slows as avalanches start to reach the boundary.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+tr = simulate(SandpileSystem((20, 20), random_state=2), until=2000, initial_state={"pile.height": np.zeros(400)}, random_state=2)
+h = np.asarray(tr.get_values("pile.height"))
+times = np.asarray(tr.times)
+for f in (0, 1, 5, 10, 20):
+    print(int(times[f]), round(float(h[f].mean()), 4), round(float(times[f] / 400), 4))
+```
+
+```{.text .run-output}
+0 0.0 0.0
+100 0.25 0.25
+500 1.2425 1.25
+1000 2.07 2.5
+2000 2.045 5.0
+```
+:::
+
+The grains are conserved except at the boundary. The change of the total between two frames is the number of drops minus the grains lost.
+
+::: {#exm-sp-balance}
+#### Grains in and out
+
+In the stationary state the total number of grains fluctuates around a constant, so the grains lost equal the drops on average.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+tr = simulate(SandpileSystem((20, 20), random_state=1), until=20000, random_state=1)
+total = np.asarray(tr.get_values("pile.height")).sum(axis=1)
+times = np.asarray(tr.times)
+late = times >= 5000
+lost = (times[late][-1] - times[late][0]) - (total[late][-1] - total[late][0])
+print(f"drops {int(times[late][-1] - times[late][0])}, grains lost {int(lost)}, total grains {int(total[late].min())}-{int(total[late].max())}")
+```
+
+```{.text .run-output}
+drops 15000, grains lost 15002, total grains 797-845
+```
+:::
+
+Most drops cause no toppling, a few cause huge avalanches. The size distribution is heavy-tailed.
+
+::: {#exm-sp-sizes}
+#### Many small, few large
+
+In the $15\,000$ drops after the transient on a $20 \times 20$ lattice, the package records about $6000$ avalanches, the other drops toppling nothing; half of the avalanches have at most about ten topplings, while the largest has several hundred.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+tr = simulate(SandpileSystem((20, 20), random_state=1), until=20000, random_state=1)
+s = np.array([e.size for e in tr.events if e.time > 5000])
+print(f"avalanches {len(s)} in 15000 drops; median size {np.median(s):.0f}; mean {s.mean():.1f}; largest {s.max()}")
+```
+
+```{.text .run-output}
+avalanches 6219 in 15000 drops; median size 11; mean 41.2; largest 704
+```
+:::
+
+Downey starts a $20 \times 20$ pile at level $10$ everywhere and reports $332$ time steps and $53\,336$ topplings to equilibrium [@downeyThinkComplexity2018, Ch. 8, "Sand Piles"].
+
+::: {#exm-sp-downey}
+#### Relaxing a full pile
+
+The parallel update needs $331$ toppling steps and $53\,336$ topplings; Downey's count of $332$ time steps includes the final step in which nothing topples.
+
+```{.python .run}
+import numpy as np
+z = np.full((20, 20), 10)
+size, steps = 0, 0
+while (z >= 4).any():
+    u = (z >= 4).astype(int)
+    size, steps = size + int(u.sum()), steps + 1
+    z -= 4 * u
+    z[1:, :] += u[:-1, :]
+    z[:-1, :] += u[1:, :]
+    z[:, 1:] += u[:, :-1]
+    z[:, :-1] += u[:, 1:]
+print(steps, size, int(z.max()))
+```
+
+```{.text .run-output}
+331 53336 3
+```
+:::
+
+Size, area and duration are different measures of the same avalanche. A site can topple several times, so the size is at least the area.
+
+::: {#exm-sp-measures}
+#### Size, area and duration
+
+For the package's avalanches, the area never exceeds the size, and large avalanches have sizes several times their areas.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+ev = [e for e in simulate(SandpileSystem((20, 20), random_state=1), until=20000, random_state=1).events if e.time > 5000]
+s, a, d = (np.array([getattr(e, k) for e in ev]) for k in ("size", "area", "duration"))
+big = s > 500
+print(bool((a <= s).all()), "; for sizes above 500: mean size/area", round(float((s[big] / a[big]).mean()), 2), "; mean duration", round(float(d[big].mean()), 1))
+```
+
+```{.text .run-output}
+True ; for sizes above 500: mean size/area 1.97 ; mean duration 66.6
+```
+:::
+
+The boundary is where the pile loses grains. A corner site sends two grains out of the lattice when it topples, an edge site one.
+
+::: {#exm-sp-corner}
+#### Losing grains at the corner
+
+On a $3 \times 3$ lattice with all heights $3$, a grain at the corner starts an avalanche in which every site topples, and the grains lost equal the grains in minus the change of the total.
+
+```{.python .run}
+import numpy as np
+z = np.full((3, 3), 3)
+z[0, 0] += 1
+before = int(z.sum())
+counts = np.zeros((3, 3), int)
+while (z >= 4).any():
+    i, j = map(int, np.argwhere(z >= 4)[0])
+    counts[i, j] += 1
+    z[i, j] -= 4
+    for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+        if 0 <= a < 3 and 0 <= b < 3:
+            z[a, b] += 1
+print("topplings per site\n", counts, "\nfinal\n", z, "\ngrains lost", before - int(z.sum()))
+```
+
+```{.text .run-output}
+topplings per site
+ [[1 1 1]
+ [1 1 1]
+ [1 1 1]] 
+final
+ [[2 2 1]
+ [2 3 2]
+ [1 2 1]] 
+grains lost 12
+```
+:::
+
+The Zhang sandpile carries a continuous energy and redistributes all of it when a site exceeds the threshold. Jensen uses it to introduce the class of sandpile models [@jensenComplexityScienceStudy2023, Sec. 12.1.1, eqs. (12.1)-(12.2)].
+
+::: {#exm-sp-zhang}
+#### A continuous sandpile
+
+The package's Zhang sandpile on a $20 \times 20$ lattice also produces avalanches of many sizes; the largest is many times the median.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import ZhangSandpileSystem
+tr = simulate(ZhangSandpileSystem((20, 20), random_state=3), until=20000, random_state=3)
+s = np.array([e.size for e in tr.events if e.time > 5000])
+print(f"avalanches {len(s)}; median {np.median(s):.0f}; largest {s.max()}")
+```
+
+```{.text .run-output}
+avalanches 9044; median 14; largest 762
+```
+:::
+
+The Manna sandpile topples at two grains and sends them to random neighbours. Its stochastic rule gives a different universality class, a literature result, but the same phenomenology.
+
+::: {#exm-sp-manna}
+#### A stochastic sandpile
+
+The package's Manna sandpile on a $20 \times 20$ lattice records avalanches of sizes from one to thousands.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import MannaSandpileSystem
+tr = simulate(MannaSandpileSystem((20, 20), random_state=4), until=8000, random_state=4)
+s = np.array([e.size for e in tr.events if e.time > 2000])
+print(f"avalanches {len(s)}; median {np.median(s):.0f}; largest {s.max()}")
+```
+
+```{.text .run-output}
+avalanches 4092; median 10; largest 1078
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the conservation of grains. It is a property of the toppling matrix.
+
+::: {#exr-sp-conservation}
+#### Row sums of the toppling matrix
+
+Show that $\sum_j\Delta_{ij} = 0$ for interior sites, $1$ for edge sites and $2$ for corners, and that a toppling at $i$ removes $\sum_j\Delta_{ij}$ grains from the lattice.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\Delta_{ii} = 4$ and there is one $-1$ per neighbour inside the lattice: four for interior sites, three for edges, two for corners. A toppling changes the total by $-\mathbf 1^{\mathsf T}\Delta\mathbf e_i = -\sum_j\Delta_{ji}$, and $\Delta$ is
+symmetric.
+
+## Python
+
+The row sums for $L = 4$.
+
+```{.python .run}
+import numpy as np
+L = 4
+D = 4 * np.eye(L * L)
+for i in range(L):
+    for j in range(L):
+        for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if 0 <= a < L and 0 <= b < L:
+                D[i * L + j, a * L + b] = -1
+print(D.sum(axis=1).reshape(L, L).astype(int))
+```
+
+```{.text .run-output}
+[[2 1 1 2]
+ [1 0 0 1]
+ [1 0 0 1]
+ [2 1 1 2]]
+```
+::::
+:::
+
+The second exercise counts stable configurations. Every site has four possible heights.
+
+::: {#exr-sp-count}
+#### Stable configurations
+
+How many stable configurations has an $L \times L$ lattice, and what is the largest number of grains a stable configuration can hold? What happens when a grain is added to the configuration with all heights $3$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$4^N$ configurations, at most $3N$ grains. Adding a grain to the full configuration makes every site topple at least once, since each site eventually receives a grain from a neighbour that toppled; on a $5 \times 5$ lattice the run counts the
+topplings.
+
+## Python
+
+The full $5 \times 5$ configuration with a central grain.
+
+```{.python .run}
+import numpy as np
+z = np.full((5, 5), 3)
+z[2, 2] += 1
+counts = np.zeros((5, 5), int)
+while (z >= 4).any():
+    u = (z >= 4).astype(int)
+    counts += u
+    z -= 4 * u
+    z[1:, :] += u[:-1, :]
+    z[:-1, :] += u[1:, :]
+    z[:, 1:] += u[:, :-1]
+    z[:, :-1] += u[:, 1:]
+print(4 ** 25, 3 * 25, "; topplings\n", counts)
+```
+
+```{.text .run-output}
+1125899906842624 75 ; topplings
+ [[1 1 1 1 1]
+ [1 2 2 2 1]
+ [1 2 3 2 1]
+ [1 2 2 2 1]
+ [1 1 1 1 1]]
+```
+::::
+:::
+
+The third exercise asks why the threshold can be shifted. Gros notes that a shift of $K$ shifts all heights [@grosComplexAdaptiveDynamical2015, Sec. 6.4].
+
+::: {#exr-sp-threshold}
+#### Shifting the threshold
+
+Show that the sandpile with threshold $K$ and heights $z_i$ behaves exactly like the one with threshold $3$ and heights $z_i - K + 3$, as long as the heights stay at least $K - 3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The rule depends on $z_i$ only through the comparison $z_i > K$, and toppling subtracts the same matrix in both descriptions, so the map $z \mapsto z - K + 3$ intertwines the two dynamics; it keeps the heights nonnegative only if
+$z_i \geq K - 3$, which the stable states after a long drive satisfy for $K \leq 3$ up to the initial transient.
+
+## Python
+
+The same avalanche with threshold $3$ and with threshold $5$ on shifted heights.
+
+```{.python .run}
+import numpy as np
+def run(z, K):
+    z, n = z.copy(), 0
+    while (z > K).any():
+        u = (z > K).astype(int)
+        n += int(u.sum())
+        z -= 4 * u
+        z[1:, :] += u[:-1, :]
+        z[:-1, :] += u[1:, :]
+        z[:, 1:] += u[:, :-1]
+        z[:, :-1] += u[:, 1:]
+    return z, n
+z = np.random.default_rng(1001).integers(0, 4, (6, 6))
+z[3, 3] = 4
+a, na = run(z, 3)
+b, nb = run(z + 2, 5)
+print(na, nb, bool((a + 2 == b).all()))
+```
+
+```{.text .run-output}
+4 4 True
+```
+::::
+:::
+
+The fourth exercise relates the drive to the time scales. Jensen's macro time counts drops, his micro time parallel updates [@jensenComplexityScienceStudy2023, Sec. 12.1.1].
+
+::: {#exr-sp-time-scales}
+#### Two clocks
+
+In the package's run of @exm-sp-sizes, compare the number of drops with the total number of parallel updates and of topplings. Why is it essential that an avalanche ends before the next grain falls?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The topplings far outnumber the drops; if grains kept falling during an avalanche, the drive would feed it and large avalanches would merge into continuous activity, destroying the separation of drive and relaxation on which the critical
+state rests.
+
+## Python
+
+The three counts.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+ev = [e for e in simulate(SandpileSystem((20, 20), random_state=1), until=20000, random_state=1).events if e.time > 5000]
+print("drops 15000; parallel updates", sum(e.duration for e in ev), "; topplings", sum(e.size for e in ev))
+```
+
+```{.text .run-output}
+drops 15000; parallel updates 76816 ; topplings 256208
+```
+::::
+:::
+
+The fifth exercise shows a one-dimensional sandpile. It has no interesting avalanches.
+
+::: {#exr-sp-one-d}
+#### A sandpile on a line
+
+On a line of $L$ sites with threshold $1$, a site with $2$ grains sends one to each neighbour. Run a drop on the all-ones state and describe the result. Why has the one-dimensional pile no heavy-tailed avalanches?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A grain added to the all-ones state at site $i$ makes it topple; the neighbours become $2$ and topple in turn, and the activity spreads to both ends. The run ends with a single empty site and two grains lost. The stationary states of this
+pile are the all-ones state and the states with one empty site, a literature result, and the avalanche from each is fixed by the drop site and the hole: the sizes are set by $L$, with no heavy tail.
+
+## Python
+
+The line of $10$ sites with a grain at site $3$.
+
+```{.python .run}
+import numpy as np
+z = np.ones(10, int)
+z[3] += 1
+before, n = int(z.sum()), 0
+while (z >= 2).any():
+    i = int(np.nonzero(z >= 2)[0][0])
+    z[i] -= 2
+    n += 1
+    if i > 0:
+        z[i - 1] += 1
+    if i < 9:
+        z[i + 1] += 1
+print(z.tolist(), "topplings", n, "grains lost", before - int(z.sum()))
+```
+
+```{.text .run-output}
+[1, 1, 1, 1, 1, 1, 0, 1, 1, 1] topplings 28 grains lost 2
+```
+::::
+:::
+
+The sixth exercise computes the grains lost per toppling at the boundary. Large avalanches reach the boundary.
+
+::: {#exr-sp-boundary-share}
+#### Boundary topplings
+
+In the stationary state, the mean number of grains lost per drop is $1$. Show that this equals the mean number of boundary topplings weighted by the grains each loses, and estimate the share of topplings that occur at the boundary
+for a $20 \times 20$ lattice by the hand computation on $150$ stationary configurations of the package.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each toppling at an edge loses one grain and at a corner two; in the stationary state the losses balance the drops, one grain each on average, and the estimate from $150$ drops is close to $1$ given the heavy tail of the sizes. The boundary
+share of topplings is small, a few percent: most topplings happen inside.
+
+## Python
+
+Topplings by site for drops on stationary configurations of the package.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+L = 20
+tr = simulate(SandpileSystem((L, L), random_state=5), until=20000, random_state=5)
+configs = np.asarray(tr.get_values("pile.height"))[50:]
+rng = np.random.default_rng(1005)
+counts = np.zeros((L, L))
+for z in configs:
+    z = z.reshape(L, L).astype(int)
+    z[rng.integers(L), rng.integers(L)] += 1
+    while (z >= 4).any():
+        u = (z >= 4).astype(int)
+        counts += u
+        z -= 4 * u
+        z[1:, :] += u[:-1, :]
+        z[:-1, :] += u[1:, :]
+        z[:, 1:] += u[:, :-1]
+        z[:, :-1] += u[:, 1:]
+edge = np.zeros((L, L), bool)
+edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
+loss = np.ones((L, L))
+loss[[0, 0, -1, -1], [0, -1, 0, -1]] = 2
+print(f"boundary share of topplings {counts[edge].sum() / counts.sum():.3f}; grains lost per drop {(counts * loss)[edge].sum() / len(configs):.3f}")
+```
+
+```{.text .run-output}
+boundary share of topplings 0.059; grains lost per drop 0.868
+```
+::::
+:::
+
+The seventh exercise looks at the transient length. The pile must fill before the first large avalanche.
+
+::: {#exr-sp-transient}
+#### How long to fill
+
+Starting from an empty $L \times L$ lattice, estimate the number of drops before the stationary state, from the stationary mean height $\approx 2.1$, and compare with @exm-sp-loading for $L = 20$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The pile must accumulate about $2.1N$ grains, and until avalanches reach the boundary it keeps every grain; so at least about $2.1 \times 400 = 840$ drops, in practice somewhat more since losses begin before the plateau.
+
+## Python
+
+The first frame at which the mean height exceeds $2.05$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+tr = simulate(SandpileSystem((20, 20), random_state=2), until=4000, initial_state={"pile.height": np.zeros(400)}, random_state=2)
+h = np.asarray(tr.get_values("pile.height")).mean(axis=1)
+times = np.asarray(tr.times)
+print(int(times[np.argmax(h > 2.05)]))
+```
+
+```{.text .run-output}
+900
+```
+::::
+:::
+
+The eighth exercise asks for the largest possible avalanche from a stable configuration. It bounds the sizes.
+
+::: {#exr-sp-bound}
+#### A bound on sizes
+
+Show that adding one grain to a stable configuration can make a site topple at most a bounded number of times, using the bound of the next proposition that the toppling vector satisfies $\mathbf n \leq \Delta^{-1}\mathbf z$ with $\mathbf z$ the configuration
+after the drop.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The heights after the drop are at most $3$ except one $4$, so $\mathbf n \leq \Delta^{-1}(3\cdot\mathbf 1 + \mathbf e_i)$ entrywise, a finite bound that grows with $L$. It is crude: for the full $5 \times 5$ configuration it allows $8$ topplings
+at the centre, which topples $3$ times in @exr-sp-count.
+
+## Python
+
+The bound and the topplings of @exr-sp-count at the centre of a $5 \times 5$ lattice.
+
+```{.python .run}
+import numpy as np
+L = 5
+D = 4 * np.eye(L * L)
+for i in range(L):
+    for j in range(L):
+        for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if 0 <= a < L and 0 <= b < L:
+                D[i * L + j, a * L + b] = -1
+z = np.full(25, 3.0)
+z[12] += 1
+print(np.floor(np.linalg.solve(D, z)).reshape(5, 5).astype(int))
+```
+
+```{.text .run-output}
+[[2 4 4 4 2]
+ [4 6 7 6 4]
+ [4 7 8 7 4]
+ [4 6 7 6 4]
+ [2 4 4 4 2]]
+```
+::::
+:::
+
+The ninth exercise relates the sandpile heights to a slope. Jensen derives the rule from the slope of a one-dimensional pile [@jensenComplexityScienceStudy2023, Sec. 12.1.1].
+
+::: {#exr-sp-slope}
+#### Heights as slopes
+
+For a one-dimensional pile with heights $h(r)$ and slope $z(r) = h(r) - h(r + 1)$, show that moving one grain from $r$ to $r + 1$ changes the slopes by $+1$, $-2$, $+1$ at $r - 1$, $r$, $r + 1$, and that adding a grain at $r$ raises $z(r)$
+by one.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$h(r) \to h(r) - 1$ and $h(r + 1) \to h(r + 1) + 1$ change $z(r - 1) = h(r - 1) - h(r)$ by $+1$, $z(r) = h(r) - h(r + 1)$ by $-2$, and $z(r + 1) = h(r + 1) - h(r + 2)$ by $+1$, the one-dimensional toppling matrix. Adding to $h(r)$ raises
+$z(r)$ by one and lowers $z(r - 1)$ by one, which the model ignores, a simplification Jensen points out.
+
+## Python
+
+The slope changes for a random pile.
+
+```{.python .run}
+import numpy as np
+h = np.array([9, 8, 6, 5, 3, 1, 0])
+z0 = h[:-1] - h[1:]
+h2 = h.copy()
+h2[3] -= 1
+h2[4] += 1
+print((h2[:-1] - h2[1:]) - z0)
+```
+
+```{.text .run-output}
+[ 0  0  1 -2  1  0]
+```
+::::
+:::
+
+The last exercise compares sandpiles of different sizes. The mean height approaches its limit as the boundary matters less.
+
+::: {#exr-sp-sizes-L}
+#### Mean height and lattice size
+
+Measure the package's stationary mean height for $L = 8$, $16$ and $32$, and explain why it approaches $2.125$ from below.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Sites near the boundary lose grains and stay lower on average; the share of such sites falls like $1/L$, so the mean height rises towards the bulk value with $L$.
+
+## Python
+
+Time averages over the stationary part of each run.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+for L, steps in ((8, 4000), (16, 12000), (32, 30000)):
+    h = np.asarray(simulate(SandpileSystem((L, L), random_state=6), until=steps, random_state=6).get_values("pile.height"))
+    print(L, round(float(h[len(h) // 2:].mean()), 4))
+```
+
+```{.text .run-output}
+8 1.9978
+16 2.0464
+32 2.0831
+```
+::::
+:::
+::::
+
+## The abelian property and the mean avalanche
+
+Gros stresses that the sandpile is deterministic once a grain is added and that its avalanches are features of the critical state, not of hidden randomness [@grosComplexAdaptiveDynamical2015, Sec. 6.4]. The order in which unstable sites
+topple does not even matter: the sandpile is abelian, a property discovered by Dhar, and its toppling matrix then gives the mean size of an avalanche exactly, literature results that the proposition proves.
+
+:::: {.statement-box}
+::: {#prp-abelian}
+#### The abelian sandpile and Dhar's formula
+
+For the sandpile of @def-sandpile on an $L \times L$ lattice with open boundary:
+
+1. $\Delta$ is invertible and $\Delta^{-1}$ has nonnegative entries; stabilisation of any configuration $\mathbf z$ ends after finitely many topplings, and the vector $\mathbf n$ of toppling counts satisfies $\mathbf n \leq \Delta^{-1}\mathbf z$ entrywise;
+2. the final stable configuration and the toppling counts $\mathbf n$ do not depend on the order in which unstable sites are toppled;
+3. if the driven pile, with drops at uniformly random sites, is in a stationary state, the mean size of an avalanche per drop is
+$$
+\langle s\rangle = \frac1N\sum_{i, j}(\Delta^{-1})_{ij} .
+$$
+:::
+
+::::
+
+::: {.proof}
+(1) $\Delta = 4\mathbf I - \mathbf A$ with $\mathbf A$ the adjacency matrix of the lattice. The largest eigenvalue of $\mathbf A$ is below $4$, since every row of $\mathbf A$ sums to at most $4$ and the rows of boundary sites to less, on a connected lattice,
+by the argument of @prp-laplacian-spectrum. So $\Delta^{-1} = \frac14\sum_{m \geq 0}(\mathbf A/4)^m$ converges and has nonnegative entries. During stabilisation only unstable sites topple, so all heights stay nonnegative:
+$\mathbf z - \Delta\mathbf n \geq \mathbf 0$ after any number of topplings. Multiplying by $\Delta^{-1} \geq 0$ gives $\mathbf n \leq \Delta^{-1}\mathbf z$, so the total number of topplings is bounded and stabilisation ends.
+
+(2) Let $x_1, x_2, \dots, x_a$ and $y_1, \dots, y_b$ be two complete stabilising sequences of $\mathbf z$, with toppling vectors $\mathbf n_A$ and $\mathbf n_B$. We show by induction that the first $k$ topplings of $A$ are contained in $B$: let
+$\mathbf n_A^{(k)}$ count the first $k$ topplings of $A$ and suppose $\mathbf n_A^{(k - 1)} \leq \mathbf n_B$. Site $x = x_k$ is unstable after the first $k - 1$ topplings of $A$. If $n_A^{(k - 1)}(x) = n_B(x)$, the height of $x$ at the end of $B$ is
+$z_x - 4n_B(x) + \sum_{y \sim x}n_B(y) \geq z_x - 4n_A^{(k - 1)}(x) + \sum_{y \sim x}n_A^{(k - 1)}(y) \geq 4$, contradicting the stability of the end of $B$. So $n_A^{(k - 1)}(x) < n_B(x)$ and $\mathbf n_A^{(k)} \leq \mathbf n_B$. Hence
+$\mathbf n_A \leq \mathbf n_B$, and by symmetry $\mathbf n_A = \mathbf n_B$; the final configuration $\mathbf z - \Delta\mathbf n$ is then the same.
+
+(3) A drop at $i$ followed by stabilisation changes the configuration by $\mathbf e_i - \Delta\mathbf n$. In a stationary state the expected change is $\mathbf 0$, and the drop site is uniform and independent of the configuration, so
+$\frac1N\mathbf 1 - \Delta\,\mathbb E[\mathbf n] = \mathbf 0$ and $\mathbb E[\mathbf n] = \frac1N\Delta^{-1}\mathbf 1$. The size is $s = \mathbf 1^{\mathsf T}\mathbf n$, so $\langle s\rangle = \frac1N\mathbf 1^{\mathsf T}\Delta^{-1}\mathbf 1$.
+:::
+
+Dhar proved more, a literature result: for a drop at a fixed site $i$, the expected number of topplings at $j$ is $(\Delta^{-1})_{ij}$, the Green function of the lattice. Since $(\Delta^{-1})_{ij}$ behaves like the electrostatic potential of a
+charge at $i$ in a grounded square, $\langle s\rangle$ grows like $L^2$: large lattices have large avalanches on average, although most drops topple little.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks Dhar's formula on the package. A $10 \times 10$ lattice is small enough to invert $\Delta$.
+
+::: {#exm-ab-dhar}
+#### The mean avalanche on $10 \times 10$
+
+The package's mean number of topplings per drop after the transient is close to $\frac1N\sum_{ij}(\Delta^{-1})_{ij} \approx 5.01$.
+
+```{.python .run}
+# Fallback to NumPy for the inverse of the toppling matrix: the package has no lattice Green functions (scikit-complexity #76).
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+def toppling_matrix(L):
+    D = 4 * np.eye(L * L)
+    for i in range(L):
+        for j in range(L):
+            for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+                if 0 <= a < L and 0 <= b < L:
+                    D[i * L + j, a * L + b] = -1
+    return D
+L = 10
+ev = simulate(SandpileSystem((L, L), random_state=1), until=20000, random_state=1).events
+s = sum(e.size for e in ev if e.time > 5000) / 15000
+print(f"package {s:.3f}; Dhar {np.linalg.inv(toppling_matrix(L)).sum() / L ** 2:.3f}")
+```
+
+```{.text .run-output}
+package 5.032; Dhar 5.010
+```
+:::
+
+The order of topplings does not matter. Toppling the unstable sites one at a time in random order gives the same result as the parallel update.
+
+::: {#exm-ab-order}
+#### Three orders, one result
+
+For Downey's pile of level $10$ on $20 \times 20$, sequential toppling in two random orders gives the same final configuration and the same $53\,336$ topplings as the parallel update of @exm-sp-downey.
+
+```{.python .run}
+import numpy as np
+def sequential(z, rng):
+    z, n = z.copy(), 0
+    stack = [tuple(x) for x in np.argwhere(z >= 4)]
+    while stack:
+        k = int(rng.integers(len(stack)))
+        stack[k], stack[-1] = stack[-1], stack[k]
+        i, j = stack.pop()
+        if z[i, j] < 4:
+            continue
+        z[i, j] -= 4
+        n += 1
+        if z[i, j] >= 4:
+            stack.append((i, j))
+        for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if 0 <= a < z.shape[0] and 0 <= b < z.shape[1]:
+                z[a, b] += 1
+                if z[a, b] >= 4:
+                    stack.append((a, b))
+    return z, n
+z0 = np.full((20, 20), 10)
+results = [sequential(z0, np.random.default_rng(seed)) for seed in (1006, 1007)]
+print([r[1] for r in results], bool((results[0][0] == results[1][0]).all()))
+```
+
+```{.text .run-output}
+[53336, 53336] True
+```
+:::
+
+Dhar's formula grows like $L^2$. The ratio $\langle s\rangle/L^2$ approaches a constant.
+
+::: {#exm-ab-scaling}
+#### Growth with the lattice
+
+For $L = 8$ to $64$, $\langle s\rangle = \frac1N\sum_{ij}(\Delta^{-1})_{ij}$, the second column, divided by $L^2$, the third, decreases slowly towards a constant a little below $0.04$.
+
+```{.python .run}
+# Fallback to SciPy for the sparse solve: the package has no lattice Green functions (scikit-complexity #76).
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as sla
+for L in (8, 16, 32, 64):
+    T = sp.diags([2 * np.ones(L), -np.ones(L - 1), -np.ones(L - 1)], [0, 1, -1])
+    D = sp.kron(T, sp.eye(L)) + sp.kron(sp.eye(L), T)
+    x = sla.spsolve(D.tocsc(), np.ones(L * L))
+    print(L, round(float(x.sum() / L ** 2), 3), round(float(x.sum() / L ** 4), 4))
+```
+
+```{.text .run-output}
+8 3.462 0.0541
+16 11.338 0.0443
+32 40.58 0.0396
+64 153.043 0.0374
+```
+:::
+
+The bound of statement (1) controls the toppling counts. For the full pile it is a large overestimate.
+
+::: {#exm-ab-bound}
+#### Bound and actual counts
+
+For Downey's level-$10$ pile on $20 \times 20$, the bound $\Delta^{-1}\mathbf z$ allows at the centre about a quarter more topplings than actually happen: for this nearly uniform pile the bound is fairly tight.
+
+```{.python .run}
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as sla
+L = 20
+T = sp.diags([2 * np.ones(L), -np.ones(L - 1), -np.ones(L - 1)], [0, 1, -1])
+D = (sp.kron(T, sp.eye(L)) + sp.kron(sp.eye(L), T)).tocsc()
+bound = sla.spsolve(D, np.full(L * L, 10.0)).reshape(L, L)
+z, counts = np.full((L, L), 10), np.zeros((L, L), int)
+while (z >= 4).any():
+    u = (z >= 4).astype(int)
+    counts += u
+    z -= 4 * u
+    z[1:, :] += u[:-1, :]
+    z[:-1, :] += u[1:, :]
+    z[:, 1:] += u[:, :-1]
+    z[:, :-1] += u[:, 1:]
+print(f"centre: bound {bound[10, 10]:.1f}, actual {counts[10, 10]}; total bound {bound.sum():.0f}, actual {counts.sum()}")
+```
+
+```{.text .run-output}
+centre: bound 323.1, actual 253; total bound 67848, actual 53336
+```
+:::
+
+Dhar's per-site formula can be checked on stationary configurations. Drops at a fixed site of configurations taken from a package run topple $j$ on average $(\Delta^{-1})_{ij}$ times.
+
+::: {#exm-ab-green}
+#### Topplings around a fixed drop
+
+For drops at the centre of a $10 \times 10$ lattice on $190$ configurations of the package's stationary pile, the mean topplings at the centre and at a corner are close to $(\Delta^{-1})_{ii}$ and $(\Delta^{-1})_{ij}$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+L = 10
+configs = np.asarray(simulate(SandpileSystem((L, L), random_state=7), until=20000, random_state=7).get_values("pile.height"))[11:]
+D = 4 * np.eye(L * L)
+for i in range(L):
+    for j in range(L):
+        for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if 0 <= a < L and 0 <= b < L:
+                D[i * L + j, a * L + b] = -1
+G = np.linalg.inv(D)
+counts = np.zeros((L, L))
+for z in configs:
+    z = z.reshape(L, L).astype(int)
+    z[5, 5] += 1
+    while (z >= 4).any():
+        u = (z >= 4).astype(int)
+        counts += u
+        z -= 4 * u
+        z[1:, :] += u[:-1, :]
+        z[:-1, :] += u[1:, :]
+        z[:, 1:] += u[:, :-1]
+        z[:, :-1] += u[:, 1:]
+counts /= len(configs)
+print(f"centre: {counts[5, 5]:.3f} vs {G[55, 55]:.3f}; corner: {counts[0, 0]:.3f} vs {G[55, 0]:.3f}")
+```
+
+```{.text .run-output}
+centre: 0.542 vs 0.538; corner: 0.000 vs 0.007
+```
+:::
+
+The abelian property makes drops commute. Adding grains at two sites and stabilising gives the same result in either order.
+
+::: {#exm-ab-commute}
+#### Drops commute
+
+For a stationary configuration of the package and two drop sites, adding at $a$ then $b$, each followed by stabilisation, equals adding at $b$ then $a$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+def stabilise(z):
+    z = z.copy()
+    while (z >= 4).any():
+        u = (z >= 4).astype(int)
+        z -= 4 * u
+        z[1:, :] += u[:-1, :]
+        z[:-1, :] += u[1:, :]
+        z[:, 1:] += u[:, :-1]
+        z[:, :-1] += u[:, 1:]
+    return z
+z = np.asarray(simulate(SandpileSystem((10, 10), random_state=8), until=5000, random_state=8).get_values("pile.height"))[-1].reshape(10, 10).astype(int)
+def add(z, site):
+    z = z.copy()
+    z[site] += 1
+    return stabilise(z)
+print(bool((add(add(z, (2, 3)), (7, 7)) == add(add(z, (7, 7)), (2, 3))).all()))
+```
+
+```{.text .run-output}
+True
+```
+:::
+
+The mean size counts topplings, not area. Large avalanches revisit sites.
+
+::: {#exm-ab-area}
+#### Topplings and area
+
+In the run of @exm-ab-dhar the mean area per drop is below the mean size of Dhar's formula, since sites inside large avalanches topple several times.
+
+```{.python .run}
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+ev = [e for e in simulate(SandpileSystem((10, 10), random_state=1), until=20000, random_state=1).events if e.time > 5000]
+print(round(sum(e.size for e in ev) / 15000, 3), round(sum(e.area for e in ev) / 15000, 3))
+```
+
+```{.text .run-output}
+5.032 4.767
+```
+:::
+
+Drops at the boundary topple less. The Green function is small near the edge.
+
+::: {#exm-ab-edge}
+#### Where drops matter
+
+The expected avalanche size of a drop at a site, $\sum_j(\Delta^{-1})_{ij}$, is largest at the centre of a $10 \times 10$ lattice and smallest at a corner.
+
+```{.python .run}
+import numpy as np
+L = 10
+D = 4 * np.eye(L * L)
+for i in range(L):
+    for j in range(L):
+        for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if 0 <= a < L and 0 <= b < L:
+                D[i * L + j, a * L + b] = -1
+row = np.linalg.inv(D).sum(axis=1).reshape(L, L)
+print(round(float(row[4, 4]), 3), round(float(row[0, 0]), 3), round(float(row.mean()), 3))
+```
+
+```{.text .run-output}
+8.733 1.342 5.01
+```
+:::
+
+The formula holds for any connected lattice with an open boundary. A one-dimensional line is the simplest case.
+
+::: {#exm-ab-line}
+#### A line
+
+On a line of $L$ sites with threshold $1$ and open ends, $\Delta$ is tridiagonal with $2$ on the diagonal, and $\frac1L\sum_{ij}(\Delta^{-1})_{ij} = (L + 1)(L + 2)/12$, which grows like $L^2$.
+
+```{.python .run}
+import numpy as np
+for L in (5, 10, 20):
+    D = 2 * np.eye(L) - np.eye(L, k=1) - np.eye(L, k=-1)
+    print(L, round(float(np.linalg.inv(D).sum() / L), 4), (L + 1) * (L + 2) / 12)
+```
+
+```{.text .run-output}
+5 3.5 3.5
+10 11.0 11.0
+20 38.5 38.5
+```
+:::
+
+Downey's pile shows that a full pile relaxes in the same number of topplings however it is updated. This number, $53\,336$, is $\mathbf 1^{\mathsf T}\mathbf n$ for the unique toppling vector of statement (2).
+
+::: {#exm-ab-downey}
+#### A unique count
+
+The parallel update of @exm-sp-downey and the random sequential orders of @exm-ab-order find the same count, as statement (2) requires: the count is a property of the initial configuration, not of the algorithm.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves that $\Delta^{-1}$ is nonnegative directly. It is the Neumann series of the proof.
+
+::: {#exr-ab-neumann}
+#### The Neumann series
+
+For $L = 4$, sum $\frac14\sum_{m < M}(\mathbf A/4)^m$ for $M = 50, 200$ and compare with $\Delta^{-1}$. Why does the series converge more slowly for large $L$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The error after $M$ terms is of order $(\lambda_1/4)^M$, with $\lambda_1$ the largest eigenvalue of $\mathbf A$, $4\cos(\pi/(L + 1))$ for the grounded square, which approaches $4$ as $L$ grows; the convergence becomes slow, as the random walk of
+a grain needs of order $L^2$ steps to leave the lattice.
+
+## Python
+
+The partial sums for $L = 4$.
+
+```{.python .run}
+import numpy as np
+L = 4
+D = 4 * np.eye(L * L)
+for i in range(L):
+    for j in range(L):
+        for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if 0 <= a < L and 0 <= b < L:
+                D[i * L + j, a * L + b] = -1
+A = 4 * np.eye(L * L) - D
+G = np.linalg.inv(D)
+for M in (50, 200):
+    S = sum(np.linalg.matrix_power(A / 4, m) for m in range(M)) / 4
+    print(M, f"{np.abs(S - G).max():.1e}", bool((G >= 0).all()))
+```
+
+```{.text .run-output}
+50 4.7e-06 True
+200 3.9e-16 True
+```
+::::
+:::
+
+The second exercise computes the toppling vector from the final state. The relation $\mathbf z' = \mathbf z - \Delta\mathbf n$ inverts.
+
+::: {#exr-ab-invert}
+#### Recovering the topplings
+
+Show that $\mathbf n = \Delta^{-1}(\mathbf z - \mathbf z')$ for an initial configuration $\mathbf z$ and its stabilisation $\mathbf z'$, and check on the avalanche of @exm-sp-gros.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every toppling at $i$ subtracts $\Delta\mathbf e_i$, so $\mathbf z' = \mathbf z - \Delta\mathbf n$, and $\Delta$ is invertible.
+
+## Python
+
+The topplings of Gros's avalanche.
+
+```{.python .run}
+import numpy as np
+L = 5
+D = 4 * np.eye(L * L)
+for i in range(L):
+    for j in range(L):
+        for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if 0 <= a < L and 0 <= b < L:
+                D[i * L + j, a * L + b] = -1
+z = np.array([[3, 0, 3, 2, 3], [1, 2, 3, 1, 0], [2, 3, 4, 1, 3], [3, 1, 0, 2, 0], [0, 2, 1, 3, 1]])
+zf = np.array([[3, 2, 0, 3, 3], [2, 0, 2, 2, 0], [3, 1, 2, 2, 3], [3, 2, 1, 2, 0], [0, 2, 1, 3, 1]])
+print(np.rint(np.linalg.solve(D, (z - zf).ravel())).astype(int).reshape(5, 5))
+```
+
+```{.text .run-output}
+[[0 0 1 0 0]
+ [0 1 1 0 0]
+ [0 1 1 0 0]
+ [0 0 0 0 0]
+ [0 0 0 0 0]]
+```
+::::
+:::
+
+The third exercise derives the line formula of @exm-ab-line. The inverse of the one-dimensional Laplacian is explicit.
+
+::: {#exr-ab-line-formula}
+#### The line Green function
+
+For the tridiagonal $\Delta$ of size $L$, show that $(\Delta^{-1})_{ij} = \min(i, j)(L + 1 - \max(i, j))/(L + 1)$ for $i, j = 1, \dots, L$, and deduce $\frac1L\sum_{ij}(\Delta^{-1})_{ij} = (L + 1)(L + 2)/12$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For fixed $j$ the function $g_i = \min(i, j)(L + 1 - \max(i, j))/(L + 1)$ is linear in $i$ on each side of $j$, vanishes at $i = 0$ and $L + 1$, and has a kink of $-1$ at $i = j$, so $2g_i - g_{i - 1} - g_{i + 1} = \delta_{ij}$. The row sums
+$\sum_jg_{ij} = i(L + 1 - i)/2$ add up to $L(L + 1)(L + 2)/12$.
+
+## Python
+
+SymPy's sum.
+
+```{.python .run}
+import sympy as sp
+i, L = sp.symbols("i L", positive=True, integer=True)
+print(sp.factor(sp.summation(i * (L + 1 - i) / 2, (i, 1, L)) / L))
+```
+
+```{.text .run-output}
+(L + 1)*(L + 2)/12
+```
+::::
+:::
+
+The fourth exercise counts the recurrent configurations of a small lattice. Dhar showed that their number is $\det\Delta$, a literature result.
+
+::: {#exr-ab-recurrent}
+#### Recurrent configurations
+
+For the $2 \times 2$ lattice, compute $\det\Delta$, and count the stable configurations that the driven pile visits in a long package run recorded at every drop.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $2 \times 2$ every site has two neighbours, $\Delta = 4\mathbf I - \mathbf A$ with eigenvalues $4 - 2$, $4$, $4$, $4 + 2$, so $\det\Delta = 2 \cdot 4 \cdot 4 \cdot 6 = 192$ of the $256$ stable configurations are recurrent; the others, such as all
+heights $0$, are visited only in the transient.
+
+## Python
+
+The configurations of the package's run, one per frame.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+D = 4 * np.eye(4) - np.array([[0, 1, 1, 0], [1, 0, 0, 1], [1, 0, 0, 1], [0, 1, 1, 0]])
+tr = simulate(SandpileSystem((2, 2), random_state=9), until=20000, dt=1.0, random_state=9)
+seen = {tuple(h.astype(int)) for h in np.asarray(tr.get_values("pile.height"))[20:]}
+print(round(float(np.linalg.det(D))), len(seen))
+```
+
+```{.text .run-output}
+192 192
+```
+::::
+:::
+
+The fifth exercise shows that the abelian property fails without the threshold rule. A site that topples while stable could go negative.
+
+::: {#exr-ab-necessary}
+#### Why only unstable sites topple
+
+Where in the proof of statement (2) is it used that only unstable sites topple? Give an example in which toppling a stable site changes the result.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In the induction, the site $x_k$ is unstable when $A$ topples it, which bounds its height below by $4$. Toppling a site with $z < 4$ would make it negative, and the bound $\mathbf n \leq \Delta^{-1}\mathbf z$ of (1) would fail. For example,
+toppling a stable site of a single-site lattice with $z = 1$ gives $z = -3$, which no sequence of legal topplings reaches.
+
+## Python
+
+The height after the illegal toppling of a single site with one grain.
+
+```{.python .run}
+print(1 - 4)
+```
+
+```{.text .run-output}
+-3
+```
+::::
+:::
+
+The sixth exercise estimates the mean size for a $50 \times 50$ lattice. The formula avoids a long simulation.
+
+::: {#exr-ab-fifty}
+#### A large lattice
+
+Compute $\langle s\rangle$ for $L = 50$ from Dhar's formula, and compare with the package's mean over drops after a long transient on a $50 \times 50$ lattice.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The sparse solve gives $\langle s\rangle \approx 95$, about $0.04L^2$, as in @exm-ab-scaling. The package's mean over a finite run fluctuates around it, since the size distribution is broad and a few large avalanches dominate the mean.
+
+## Python
+
+The formula and the package.
+
+```{.python .run}
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as sla
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+L = 50
+T = sp.diags([2 * np.ones(L), -np.ones(L - 1), -np.ones(L - 1)], [0, 1, -1])
+x = sla.spsolve((sp.kron(T, sp.eye(L)) + sp.kron(sp.eye(L), T)).tocsc(), np.ones(L * L))
+ev = simulate(SandpileSystem((L, L), random_state=10), until=40000, random_state=10).events
+print(f"Dhar {x.sum() / L ** 2:.1f}; package {sum(e.size for e in ev if e.time > 15000) / 25000:.1f}")
+```
+
+```{.text .run-output}
+Dhar 95.0; package 94.5
+```
+::::
+:::
+
+The seventh exercise interprets the Green function. A grain dropped at $i$ performs, in effect, a random walk until it leaves.
+
+::: {#exr-ab-walk}
+#### Grains as random walkers
+
+Show that $4(\Delta^{-1})_{ij}$ is the expected number of visits to $j$ of a simple random walk started at $i$ that is killed when it steps off the lattice, and check by simulation on a $5 \times 5$ lattice.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The walk moves to each of the four neighbours with probability $\frac14$, so its transition matrix on the lattice is $\mathbf A/4$, substochastic at the boundary, and the expected visits are $\sum_m(\mathbf A/4)^m = (\mathbf I - \mathbf A/4)^{-1} = 4\Delta^{-1}$.
+
+## Python
+
+Killed walks from the centre.
+
+```{.python .run}
+import numpy as np
+L = 5
+D = 4 * np.eye(L * L)
+for i in range(L):
+    for j in range(L):
+        for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if 0 <= a < L and 0 <= b < L:
+                D[i * L + j, a * L + b] = -1
+rng = np.random.default_rng(1011)
+visits = np.zeros((L, L))
+for _ in range(20000):
+    x, y = 2, 2
+    while 0 <= x < L and 0 <= y < L:
+        visits[x, y] += 1
+        dx, dy = ((1, 0), (-1, 0), (0, 1), (0, -1))[rng.integers(4)]
+        x, y = x + dx, y + dy
+print(round(float(visits[2, 2] / 20000), 3), round(float(4 * np.linalg.inv(D)[12, 12]), 3))
+```
+
+```{.text .run-output}
+1.773 1.769
+```
+::::
+:::
+
+The eighth exercise shows that a configuration with a forbidden pattern is not recurrent. Two adjacent empty sites cannot occur in a recurrent configuration, a literature result.
+
+::: {#exr-ab-forbidden}
+#### A forbidden pattern
+
+Check in a long package run on a $10 \times 10$ lattice that no stationary configuration has two neighbouring sites of height $0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When a site topples, its neighbours receive grains; for two neighbours both at $0$, the later of the two last topplings would have given the other a grain after its own last toppling. Dhar's burning test makes this precise; the run checks it.
+
+## Python
+
+All frames after the transient.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+h = np.asarray(simulate(SandpileSystem((10, 10), random_state=11), until=20000, random_state=11).get_values("pile.height"))[20:].reshape(-1, 10, 10)
+pairs = ((h[:, 1:, :] == 0) & (h[:, :-1, :] == 0)).sum() + ((h[:, :, 1:] == 0) & (h[:, :, :-1] == 0)).sum()
+print(len(h), int(pairs))
+```
+
+```{.text .run-output}
+181 0
+```
+::::
+:::
+
+The ninth exercise asks for the variance of the stationary total. It shows that the pile fluctuates by many grains.
+
+::: {#exr-ab-total}
+#### Fluctuations of the total
+
+From the package's frames of @exm-sp-balance, compute the standard deviation of the total number of grains in the stationary state, and compare with the mean avalanche size.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The total rises by one per drop and falls in jumps when avalanches reach the boundary; its fluctuations are of the order of the large avalanches, which carry many grains out at once, far more than the mean loss of one grain per drop.
+
+## Python
+
+The standard deviation of the total.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+total = np.asarray(simulate(SandpileSystem((20, 20), random_state=1), until=20000, random_state=1).get_values("pile.height")).sum(axis=1)[50:]
+print(round(float(total.std()), 2), round(float(total.mean()), 1))
+```
+
+```{.text .run-output}
+9.29 824.8
+```
+::::
+:::
+
+The last exercise proves statement (3) in the parallel form of the drive. It holds whichever drop rule has a stationary state.
+
+::: {#exr-ab-other-drive}
+#### Other drives
+
+If grains are dropped with a site distribution $\boldsymbol\mu$ instead of uniformly, show that $\langle s\rangle = \mathbf 1^{\mathsf T}\Delta^{-1}\boldsymbol\mu$ in a stationary state, and evaluate it for drops always at the centre of a $10 \times 10$ lattice.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The same balance gives $\boldsymbol\mu - \Delta\mathbb E[\mathbf n] = \mathbf 0$. For drops at the centre, $\langle s\rangle = \sum_j(\Delta^{-1})_{cj}$, the centre value of @exm-ab-edge.
+
+## Python
+
+The centre row sum.
+
+```{.python .run}
+import numpy as np
+L = 10
+D = 4 * np.eye(L * L)
+for i in range(L):
+    for j in range(L):
+        for a, b in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if 0 <= a < L and 0 <= b < L:
+                D[i * L + j, a * L + b] = -1
+print(round(float(np.linalg.inv(D)[55].sum()), 3))
+```
+
+```{.text .run-output}
+8.733
+```
+::::
+:::
+::::

@@ -1,0 +1,1273 @@
+---
+pagetitle: "Agents, rules and schedules"
+---
+
+# Agents, rules and schedules {#sec-abm-rules}
+
+An agent-based model is specified by three things: what each agent knows and holds, what it does with that, and in which order the agents act. The last item, the schedule, is easily overlooked and can change the results, because
+agents acting in turn see a world that the earlier agents have already changed [@downeyThinkComplexity2018, Ch. 9; @jensenComplexityScienceStudy2023, Sec. 3.5, pp. 64-69].
+
+:::: {.statement-box}
+::: {#def-abm}
+#### Agent-based model and schedule
+
+An **agent-based model** consists of a finite set of **agents** $i = 1, \dots, N$ with **states** $s_i$ in a set $S$, possibly an **environment** state $e$, and an **update rule** that maps the state of an agent and the states it
+can observe, its neighbours or the environment, to a new state, possibly at random. A **schedule** fixes the order of updates:
+
+1. **synchronous**: in every step all agents update at once from the states of the previous step;
+2. **random sequential**: in every step every agent updates once, in a uniformly random order, each seeing the updates already made;
+3. **random asynchronous**: in every tick one agent, or one pair, chosen uniformly at random, updates.
+
+An **observable** is a function of the configuration $(s_1, \dots, s_N, e)$, such as a density, a mean or a distribution of states.
+:::
+
+::::
+
+Random sequential updating is Downey's schedule for Sugarscape, "agents move one at a time in a random order" [@downeyThinkComplexity2018, Ch. 9], and Mesa's random activation; Jensen's stochastic Schelling model updates
+asynchronously [@jensenComplexityScienceStudy2023, Sec. 11.2]. With random asynchronous updates and a finite set of configurations, the model is a Markov chain in the sense of @def-markov-chain. The first models below are
+money-exchange models: the package's `BoltzmannWealthSystem(N)` starts every agent with one unit, and every step, in random order, every agent with money gives one unit to a random other agent; its agents are the group `traders`
+with the state `wealth`.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example runs the package's exchange model. Money is conserved while it spreads unequally.
+
+::: {#exm-ab-boltzmann}
+#### Giving away money
+
+For $100$ agents with one unit each, after $200$ steps the total is still $100$, the largest fortune is several units, and nearly half of the agents have nothing.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.econophysics import BoltzmannWealthSystem
+tr = simulate(BoltzmannWealthSystem(100), until=200, random_state=1201)
+w = np.asarray(tr.get_agents("traders", -1).values["wealth"])
+print(int(w.sum()), int(w.max()), round(float((w == 0).mean()), 2))
+```
+
+```{.text .run-output}
+100 6 0.46
+```
+:::
+
+An observable summarises a configuration. The Gini coefficient measures inequality.
+
+::: {#exm-ab-gini}
+#### The Gini coefficient
+
+The Gini coefficient $G = \sum_{i, j}\lvert w_i - w_j\rvert/(2N^2\bar w)$ is $0$ at the start and rises to about $0.63$ within a hundred steps.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.econophysics import BoltzmannWealthSystem
+def gini(w):
+    w = np.asarray(w, float)
+    return float(np.abs(w[:, None] - w[None, :]).sum() / (2 * len(w) ** 2 * w.mean()))
+tr = simulate(BoltzmannWealthSystem(100), until=300, random_state=1201)
+print([round(gini(tr.get_agents("traders", f).values["wealth"]), 3) for f in (0, 10, 100, 300)])
+```
+
+```{.text .run-output}
+[0.0, 0.546, 0.645, 0.626]
+```
+:::
+
+The random asynchronous schedule is easy to write out. One random pair trades per tick.
+
+::: {#exm-ab-async}
+#### One pair per tick
+
+Written out with the asynchronous schedule, $100$ agents and $100$ units after $4 \times 10^5$ ticks have the same kind of distribution: many poor, few rich, mean $1$.
+
+```{.python .run}
+# The package's exchange model has a random sequential schedule only (scikit-complexity #115), so the asynchronous version is written out.
+import numpy as np
+rng = np.random.default_rng(1202)
+N = 100
+w = np.ones(N, int)
+for _ in range(400000):
+    i, j = rng.integers(N), rng.integers(N - 1)
+    j += j >= i
+    if w[i] > 0:
+        w[i] -= 1
+        w[j] += 1
+print(int(w.sum()), round(float((w == 0).mean()), 2), int(w.max()))
+```
+
+```{.text .run-output}
+100 0.51 12
+```
+:::
+
+The schedule can change outcomes. In a synchronous version every agent with money gives at once.
+
+::: {#exm-ab-sync}
+#### Synchronous giving
+
+With the synchronous schedule, every agent with money gives one unit to a random agent at the same moment; total money is again conserved, and the share of agents with nothing settles lower, near $0.41$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1203)
+N = 100
+w = np.ones(N, int)
+zeros = []
+for t in range(2000):
+    givers = np.flatnonzero(w > 0)
+    to = rng.integers(N - 1, size=len(givers))
+    to = to + (to >= givers)
+    w[givers] -= 1
+    np.add.at(w, to, 1)
+    if t > 1000:
+        zeros.append((w == 0).mean())
+print(int(w.sum()), round(float(np.mean(zeros)), 3))
+```
+
+```{.text .run-output}
+100 0.411
+```
+:::
+
+Observables can be averaged over time. The package records the number of agents in every frame.
+
+::: {#exm-ab-count}
+#### Observables over time
+
+The package's `traders.count` stays at $100$ in every frame: no agent is born or dies in this model.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.econophysics import BoltzmannWealthSystem
+c = np.asarray(simulate(BoltzmannWealthSystem(100), until=50, random_state=1201).get_values("traders.count")).ravel()
+print(set(c.astype(int).tolist()))
+```
+
+```{.text .run-output}
+{100}
+```
+:::
+
+Heterogeneity enters through the agents' attributes. The kinetic exchange model lets agents save a share of their wealth.
+
+::: {#exm-ab-saving}
+#### Saving agents
+
+In the package's kinetic model without saving the variance of wealth settles near $1$, that of an exponential law with mean $1$; with saving $0.5$ it is much smaller.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.econophysics import KineticWealthExchangeSystem
+for lam in (0.0, 0.5):
+    v = np.asarray(simulate(KineticWealthExchangeSystem(500, saving=lam), until=100, random_state=1204).get_values("variance")).ravel()
+    print(lam, round(float(v[-20:].mean()), 3))
+```
+
+```{.text .run-output}
+0.0 1.023
+0.5 0.246
+```
+:::
+
+Agents can be placed in space. The wolf-sheep world has sheep eating grass and wolves eating sheep on a grid.
+
+::: {#exm-ab-wolf-sheep}
+#### A world of wolves and sheep
+
+In the package's wolf-sheep model on a $20 \times 20$ grid, the numbers of sheep and wolves boom and crash within $300$ steps; in this run the wolves die out.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import WolfSheepSystem
+tr = simulate(WolfSheepSystem(20, 20, random_state=1205), until=300, random_state=1205)
+s, w = (np.asarray(tr.get_values(n)).ravel() for n in ("sheep.count", "wolves.count"))
+print(int(s.min()), int(s.max()), int(w.min()), int(w.max()))
+```
+
+```{.text .run-output}
+2 100 0 59
+```
+:::
+
+Randomness enters through the seed. Two seeds give different histories with similar statistics.
+
+::: {#exm-ab-seeds}
+#### Seeds and statistics
+
+Two runs of the exchange model with different seeds end with different agents rich, but with similar shares of agents with nothing.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.econophysics import BoltzmannWealthSystem
+for seed in (1206, 1207):
+    w = np.asarray(simulate(BoltzmannWealthSystem(200), until=300, random_state=seed).get_agents("traders", -1).values["wealth"])
+    print(seed, int(np.argmax(w)), round(float((w == 0).mean()), 3))
+```
+
+```{.text .run-output}
+1206 193 0.445
+1207 32 0.47
+```
+:::
+
+Rules can depend on the environment. Sugarscape's foragers harvest a landscape that grows back.
+
+::: {#exm-ab-environment}
+#### Agents and an environment
+
+In the package's Sugarscape the population of foragers falls from $400$ towards the carrying capacity of the landscape within $30$ steps.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.markets import SugarscapeSystem
+p = np.asarray(simulate(SugarscapeSystem(random_state=1208), until=30, random_state=1208).get_values("population")).ravel()
+print([int(p[t]) for t in (0, 10, 20, 30)])
+```
+
+```{.text .run-output}
+[400, 319, 275, 241]
+```
+:::
+
+The same rule can be written for a mean-field population. Replacing the random partner by the average gives a deterministic model.
+
+::: {#exm-ab-deterministic}
+#### A deterministic shadow
+
+If every agent gave its unit to "the average agent", wealth would stay equal at $1$: the inequality of @exm-ab-boltzmann comes entirely from the randomness of the partners, which a mean-field description of averages misses.
+
+```{.python .run}
+import numpy as np
+w = np.ones(100)
+for _ in range(100):
+    w = w - (w > 0) + (w > 0).sum() / len(w)
+print(round(float(w.min()), 6), round(float(w.max()), 6))
+```
+
+```{.text .run-output}
+1.0 1.0
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the conservation of money. It holds for every schedule.
+
+::: {#exr-ab-conservation}
+#### Conservation
+
+Show that every schedule of @def-abm conserves the total money of the exchange model, and check on a package run that the total stays at $N$ in every frame.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each gift moves one unit from one agent to another, so every update, and therefore every composition of updates, leaves the total unchanged.
+
+## Python
+
+The totals of all frames.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.econophysics import BoltzmannWealthSystem
+tr = simulate(BoltzmannWealthSystem(50), until=40, random_state=1209)
+print(set(int(np.sum(tr.get_agents("traders", f).values["wealth"])) for f in range(len(tr.times))))
+```
+
+```{.text .run-output}
+{50}
+```
+::::
+:::
+
+The second exercise counts the configurations of money. It is a stars-and-bars count.
+
+::: {#exr-ab-count}
+#### Counting configurations
+
+Show that $M$ indistinguishable units among $N$ agents form $\binom{M + N - 1}{N - 1}$ configurations, and evaluate for $M = N = 4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A configuration is a row of $M$ stars and $N - 1$ bars, the bars separating the agents' shares, so the count is the number of positions of the bars: $\binom{7}{3} = 35$ for $M = N = 4$.
+
+## Python
+
+A brute-force count.
+
+```{.python .run}
+import itertools
+from math import comb
+print(sum(1 for w in itertools.product(range(5), repeat=4) if sum(w) == 4), comb(7, 3))
+```
+
+```{.text .run-output}
+35 35
+```
+::::
+:::
+
+The third exercise asks when a schedule matters. Independent updates commute.
+
+::: {#exr-ab-commute}
+#### When the order does not matter
+
+Show that if every agent's update depends only on its own state, synchronous and sequential schedules give the same result, and give a rule of the exchange model for which they differ.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Updates that read only their own state commute, so the order is irrelevant. In the exchange model an agent with one unit that first receives a unit and then gives one ends with one, but under the synchronous schedule its
+decision to give uses its old wealth: an agent with $0$ that receives a unit cannot give it in the same step, while sequentially it can if it acts after receiving.
+
+## Python
+
+Two agents, the first with one unit, giving to each other: sequential order lets the unit go back and forth in one step, synchronous does not.
+
+```{.python .run}
+w_seq = [1, 0]
+for i in (0, 1):
+    if w_seq[i] > 0:
+        w_seq[i] -= 1
+        w_seq[1 - i] += 1
+w = [1, 0]
+givers = [i for i in (0, 1) if w[i] > 0]
+w_syn = w[:]
+for i in givers:
+    w_syn[i] -= 1
+    w_syn[1 - i] += 1
+print(w_seq, w_syn)
+```
+
+```{.text .run-output}
+[1, 0] [0, 1]
+```
+::::
+:::
+
+The fourth exercise computes the mean wealth. It is fixed by conservation.
+
+::: {#exr-ab-mean}
+#### The mean
+
+Show that $\bar w = M/N$ at all times, and that the Gini coefficient does not depend on the units of money.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The total is $M$. Scaling all $w_i$ by $c > 0$ scales the numerator and the denominator of $G$ by $c$.
+
+## Python
+
+The Gini coefficient of a sample and of the same sample in cents.
+
+```{.python .run}
+import numpy as np
+w = np.random.default_rng(1210).exponential(size=300)
+g = lambda w: float(np.abs(w[:, None] - w[None, :]).sum() / (2 * len(w) ** 2 * w.mean()))
+print(round(g(w), 6), round(g(100 * w), 6))
+```
+
+```{.text .run-output}
+0.471589 0.471589
+```
+::::
+:::
+
+The fifth exercise computes the Gini coefficient of an exponential law. It is $1/2$.
+
+::: {#exr-ab-gini-exp}
+#### Gini of an exponential law
+
+Show that for independent exponential $W, W'$ with mean $m$, $\mathbb E\lvert W - W'\rvert = m$, so $G = 1/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$W - W'$ has the Laplace law with scale $m$, so $\mathbb E\lvert W - W'\rvert = m$, and $G = \mathbb E\lvert W - W'\rvert/(2m) = 1/2$. The package's exchange model ends higher, near $0.63$, @exm-ab-gini, because its wealth is a whole number of units with mean $1$, a discrete law treated in the next proposition.
+
+## Python
+
+A large sample.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1211)
+a, b = rng.exponential(size=(2, 10 ** 6))
+print(round(float(np.abs(a - b).mean()), 3))
+```
+
+```{.text .run-output}
+0.999
+```
+::::
+:::
+
+The sixth exercise writes the asynchronous exchange model as a Markov chain. Its transition probabilities are symmetric.
+
+::: {#exr-ab-chain}
+#### A symmetric chain
+
+Show that in the random asynchronous exchange model the probability of a move from configuration $w$ to $w'$, differing by one unit moved from $i$ to $j$, is $1/(N(N - 1))$, the same as for the reverse move.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The move needs the ordered pair $(i, j)$, chosen with probability $1/(N(N - 1))$, and $w_i \geq 1$, which holds since $w$ has the unit at $i$; the reverse needs $(j, i)$ and $w'_j \geq 1$, which holds since $w'$ has the unit
+at $j$.
+
+## Python
+
+The transition matrix of $N = 3$, $M = 2$ and its symmetry.
+
+```{.python .run}
+import itertools
+import numpy as np
+N, M = 3, 2
+states = [w for w in itertools.product(range(M + 1), repeat=N) if sum(w) == M]
+idx = {w: k for k, w in enumerate(states)}
+P = np.zeros((len(states), len(states)))
+for w in states:
+    for i, j in itertools.permutations(range(N), 2):
+        v = list(w)
+        if v[i] > 0:
+            v[i] -= 1
+            v[j] += 1
+        P[idx[w], idx[tuple(v)]] += 1 / (N * (N - 1))
+print(len(states), bool(np.allclose(P, P.T)), bool(np.allclose(P.sum(axis=1), 1)))
+```
+
+```{.text .run-output}
+6 True True
+```
+::::
+:::
+
+The seventh exercise looks for absorbing states. The exchange model has none.
+
+::: {#exr-ab-absorbing}
+#### No absorbing state
+
+Show that from every configuration of the exchange model every other configuration with the same total can be reached.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Any configuration can be moved to the one with all money at agent $1$ by moving units one at a time, and back to any other configuration by the reverse moves, which have positive probability by @exr-ab-chain.
+
+## Python
+
+The number of communicating classes of the chain of @exr-ab-chain, computed from the reachability graph.
+
+```{.python .run}
+import itertools
+import networkx as nx
+N, M = 3, 3
+states = [w for w in itertools.product(range(M + 1), repeat=N) if sum(w) == M]
+G = nx.DiGraph()
+for w in states:
+    for i, j in itertools.permutations(range(N), 2):
+        if w[i] > 0:
+            v = list(w)
+            v[i] -= 1
+            v[j] += 1
+            G.add_edge(w, tuple(v))
+print(len(states), nx.number_strongly_connected_components(G))
+```
+
+```{.text .run-output}
+10 1
+```
+::::
+:::
+
+The eighth exercise compares the two schedules on the share of agents with nothing. They are close but need not agree exactly.
+
+::: {#exr-ab-zero-share}
+#### The poor under two schedules
+
+Compare the share of agents with nothing in the package's random sequential model with that of the asynchronous model, $N = 100$, $M = 100$, after long runs, and with the prediction $1/2$ of the next proposition for large $N$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both give shares near one half; the sequential schedule correlates the gifts within a step, so its stationary law is not exactly the uniform law on configurations, and its share of agents with nothing can differ by a few per cent.
+
+## Python
+
+Time averages over the second half of both runs.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.econophysics import BoltzmannWealthSystem
+tr = simulate(BoltzmannWealthSystem(100), until=600, random_state=1212)
+seq = np.mean([(np.asarray(tr.get_agents("traders", f).values["wealth"]) == 0).mean() for f in range(300, 601)])
+rng = np.random.default_rng(1213)
+w = np.ones(100, int)
+z = []
+for t in range(600000):
+    i, j = rng.integers(100), rng.integers(100 - 1)
+    j += j >= i
+    if w[i] > 0:
+        w[i] -= 1
+        w[j] += 1
+    if t > 300000 and t % 1000 == 0:
+        z.append((w == 0).mean())
+print(round(float(seq), 3), round(float(np.mean(z)), 3))
+```
+
+```{.text .run-output}
+0.46 0.5
+```
+::::
+:::
+
+The ninth exercise asks how long the exchange model takes to forget its start. The Gini coefficient tracks it.
+
+::: {#exr-ab-relaxation}
+#### Relaxation
+
+From @exm-ab-gini, estimate after how many steps the Gini coefficient of the package's model reaches $90\%$ of its final value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each step moves up to $N$ units, so every agent trades about once per step, and the Gini coefficient is near its stationary value after only a few steps, two in this run.
+
+## Python
+
+The first frame at which the Gini coefficient exceeds $90\%$ of its mean over the last hundred frames.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.econophysics import BoltzmannWealthSystem
+g = lambda w: float(np.abs(w[:, None] - w[None, :]).sum() / (2 * len(w) ** 2 * w.mean()))
+tr = simulate(BoltzmannWealthSystem(100), until=300, random_state=1201)
+G = np.array([g(np.asarray(tr.get_agents("traders", f).values["wealth"], float)) for f in range(301)])
+print(int(np.argmax(G > 0.9 * G[-100:].mean())), round(float(G[-100:].mean()), 3))
+```
+
+```{.text .run-output}
+2 0.616
+```
+::::
+:::
+
+The last exercise writes a deterministic schedule for the same rule. Cyclic order is another common choice.
+
+::: {#exr-ab-cyclic}
+#### Cyclic order
+
+Run the exchange model with agents acting in the fixed order $1, \dots, N$ every step, and compare the final share of agents with nothing with the random sequential schedule.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The share of agents with nothing is similar, but wealth correlates with the position in the order: in this run the first tenth of the order holds $1.33$ units on average and the last tenth $0.74$, an artefact of the schedule, since
+within a step a unit given early can be passed on again by its receiver, while a unit given late stays until the next step.
+
+## Python
+
+The share with nothing and the mean wealth of the first and last tenth of the order.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1214)
+N = 100
+w = np.ones(N, int)
+acc = np.zeros(N)
+for t in range(3000):
+    for i in range(N):
+        if w[i] > 0:
+            j = rng.integers(N - 1)
+            j += j >= i
+            w[i] -= 1
+            w[j] += 1
+    if t > 1000:
+        acc += w
+acc /= 1999
+print(round(float((w == 0).mean()), 2), round(float(acc[:10].mean()), 3), round(float(acc[-10:].mean()), 3))
+```
+
+```{.text .run-output}
+0.51 1.332 0.741
+```
+::::
+:::
+::::
+
+## Random exchange and the Boltzmann-Gibbs law
+
+Random exchange of money between random pairs is the simplest agent-based model with a solvable stationary state. Its law is that of energy in a gas, the Boltzmann-Gibbs distribution, for a reason that has nothing to do with physics:
+the chain is symmetric.
+
+:::: {.statement-box}
+::: {#prp-boltzmann-exchange}
+#### Random exchange gives the Boltzmann-Gibbs law
+
+Let $N \geq 2$ agents share $M \geq 1$ units, and in every tick let an ordered pair $(i, j)$, $i \neq j$, be chosen uniformly; if $w_i \geq 1$, one unit moves from $i$ to $j$.
+
+1. The total $M$ is conserved, and the process is an irreducible Markov chain on the $\binom{M + N - 1}{N - 1}$ configurations with $\sum_iw_i = M$, and it is aperiodic.
+2. Its transition matrix is symmetric, so the uniform distribution on configurations is stationary, and by @thm-markov-convergence the configuration converges in law to it.
+3. In the stationary state $P(w_1 = k) = \binom{M - k + N - 2}{N - 2}\big/\binom{M + N - 1}{N - 1}$, $k = 0, \dots, M$.
+4. As $N, M \to \infty$ with $M/N \to m$, $P(w_1 = k) \to \frac1{1 + m}\big(\frac m{1 + m}\big)^k$, a geometric law, the discrete Boltzmann-Gibbs distribution with mean $m$; in particular the share of agents with nothing tends to
+   $1/(1 + m)$.
+:::
+
+::::
+
+::: {.proof}
+(1) Conservation is @exr-ab-conservation and irreducibility @exr-ab-absorbing. If some configuration has an agent with nothing, choosing that agent as giver leaves the configuration unchanged, a self-loop, and an irreducible chain
+with a self-loop is aperiodic. Since $N \geq 2$ and $M \geq 1$, the configuration with all money at one agent has $N - 1$ agents with nothing.
+
+(2) @exr-ab-chain shows $P(w \to w') = P(w' \to w)$ for $w \neq w'$. Then for the uniform $\pi$, $\sum_w\pi(w)P(w \to w') = \pi\sum_wP(w' \to w) = \pi$, since the rows of $P$ sum to $1$.
+
+(3) Fixing $w_1 = k$ leaves $M - k$ units among $N - 1$ agents, $\binom{M - k + N - 2}{N - 2}$ configurations by @exr-ab-count.
+
+(4) The ratio $P(w_1 = k + 1)/P(w_1 = k) = \frac{M - k}{M - k + N - 2} \to \frac m{m + 1}$ for fixed $k$, and $P(w_1 = 0) = \binom{M + N - 2}{N - 2}/\binom{M + N - 1}{N - 1} = \frac{N - 1}{M + N - 1} \to \frac1{1 + m}$.
+:::
+
+The geometric law is the discrete form of the exponential law $e^{-w/m}/m$ that Dragulescu and Yakovenko proposed for money, a literature result, and the same symmetry gives the Boltzmann distribution of an ideal gas. The package's
+model uses a random sequential schedule instead, @def-abm (2), whose chain is not symmetric; the examples below show how close it comes.
+
+@fig-boltzmann-gibbs compares the exchange model with the geometric law.
+
+![The share of agents holding $k$ units in the exchange model with $200$ agents and one unit each, pooled over $200$ steps, on a logarithmic scale, with the geometric law $2^{-(k + 1)}$. The law halves with every unit, the discrete Boltzmann-Gibbs distribution.](figures/boltzmann_gibbs.svg){#fig-boltzmann-gibbs width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example compares the exact marginal with the geometric limit. For $N = M = 100$ they are close.
+
+::: {#exm-bg-exact}
+#### Exact and limiting laws
+
+For $N = M = 100$, the exact $P(w_1 = k)$ of statement (3) and the geometric $2^{-(k + 1)}$ agree to within a few per cent for small $k$.
+
+```{.python .run}
+from math import comb
+N = M = 100
+for k in (0, 1, 2, 5):
+    print(k, round(comb(M - k + N - 2, N - 2) / comb(M + N - 1, N - 1), 5), round(0.5 ** (k + 1), 5))
+```
+
+```{.text .run-output}
+0 0.49749 0.5
+1 0.25126 0.25
+2 0.12627 0.125
+5 0.01554 0.01562
+```
+:::
+
+The asynchronous simulation reproduces the geometric law. The histogram of wealth halves with every unit.
+
+::: {#exm-bg-simulation}
+#### Simulated Boltzmann-Gibbs
+
+Pooling the asynchronous model's wealth over snapshots, the frequencies of $w = 0, 1, 2$ and $w \geq 3$ are close to $0.5$, $0.25$, $0.125$ and $0.125$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1215)
+N = 100
+w = np.ones(N, int)
+counts = np.zeros(4)
+for t in range(400000):
+    i, j = rng.integers(N), rng.integers(N - 1)
+    j += j >= i
+    if w[i] > 0:
+        w[i] -= 1
+        w[j] += 1
+    if t > 100000 and t % 500 == 0:
+        counts += np.bincount(np.minimum(w, 3), minlength=4)[:4]
+print(np.round(counts / counts.sum(), 3))
+```
+
+```{.text .run-output}
+[0.497 0.25  0.127 0.125]
+```
+:::
+
+The package's random sequential schedule gives nearly the same law. The share of agents with nothing is near one half.
+
+::: {#exm-bg-package}
+#### The package's schedule
+
+Pooling the package's wealth over the last $200$ frames of a run with $100$ agents, the frequencies of $0$, $1$, $2$ and $3$ units are near the geometric $0.5$, $0.25$, $0.125$, $0.0625$, with fewer agents at nothing and more at one unit: the random sequential schedule's law is not exactly geometric.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.econophysics import BoltzmannWealthSystem
+tr = simulate(BoltzmannWealthSystem(100), until=400, random_state=1216)
+pooled = np.concatenate([np.asarray(tr.get_agents("traders", f).values["wealth"], int) for f in range(200, 401)])
+print(np.round(np.bincount(pooled, minlength=4)[:4] / len(pooled), 3))
+```
+
+```{.text .run-output}
+[0.456 0.29  0.142 0.063]
+```
+:::
+
+With more money per agent the law is broader. Its mean is $m$.
+
+::: {#exm-bg-mean}
+#### More money
+
+With $M = 3N$, the asynchronous model's share of agents with nothing is close to $1/(1 + 3) = 0.25$, and the mean wealth is $3$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1217)
+N = 100
+w = np.full(N, 3)
+z = []
+for t in range(500000):
+    i, j = rng.integers(N), rng.integers(N - 1)
+    j += j >= i
+    if w[i] > 0:
+        w[i] -= 1
+        w[j] += 1
+    if t > 200000 and t % 1000 == 0:
+        z.append((w == 0).mean())
+print(round(float(np.mean(z)), 3), float(w.mean()))
+```
+
+```{.text .run-output}
+0.246 3.0
+```
+:::
+
+The stationary law is reached from any start. Starting with all money at one agent gives the same law.
+
+::: {#exm-bg-start}
+#### Independence of the start
+
+Starting the asynchronous model with all $100$ units at one agent, the share with nothing after $4 \times 10^5$ ticks is again near one half.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1218)
+N = 100
+w = np.zeros(N, int)
+w[0] = 100
+z = []
+for t in range(400000):
+    i, j = rng.integers(N), rng.integers(N - 1)
+    j += j >= i
+    if w[i] > 0:
+        w[i] -= 1
+        w[j] += 1
+    if t > 200000 and t % 1000 == 0:
+        z.append((w == 0).mean())
+print(round(float(np.mean(z)), 3))
+```
+
+```{.text .run-output}
+0.497
+```
+:::
+
+The exact chain of a tiny economy can be solved directly. Its stationary vector is uniform.
+
+::: {#exm-bg-tiny}
+#### A tiny economy
+
+For $N = 3$ agents and $M = 3$ units, the left eigenvector of the transition matrix for eigenvalue $1$ is uniform over the $10$ configurations.
+
+```{.python .run}
+import itertools
+import numpy as np
+N, M = 3, 3
+states = [w for w in itertools.product(range(M + 1), repeat=N) if sum(w) == M]
+idx = {w: k for k, w in enumerate(states)}
+P = np.zeros((len(states), len(states)))
+for w in states:
+    for i, j in itertools.permutations(range(N), 2):
+        v = list(w)
+        if v[i] > 0:
+            v[i] -= 1
+            v[j] += 1
+        P[idx[w], idx[tuple(v)]] += 1 / (N * (N - 1))
+vals, vecs = np.linalg.eig(P.T)
+pi = np.real(vecs[:, np.argmin(np.abs(vals - 1))])
+pi /= pi.sum()
+print(len(states), np.round(pi, 4))
+```
+
+```{.text .run-output}
+10 [0.1 0.1 0.1 0.1 0.1 0.1 0.1 0.1 0.1 0.1]
+```
+:::
+
+The Gini coefficient of the stationary law follows from the geometric distribution. It exceeds the value $1/2$ of the continuous law.
+
+::: {#exm-bg-gini}
+#### Gini of the geometric law
+
+For the geometric law with mean $m = 1$, $\mathbb E\lvert W - W'\rvert$ and hence $G$ can be computed by summation; $G \approx 0.667$, larger than the $1/2$ of the exponential law because a discrete law with mean $1$ puts half its
+mass at $0$.
+
+```{.python .run}
+import numpy as np
+k = np.arange(200)
+p = 0.5 ** (k + 1)
+mad = float((np.abs(k[:, None] - k[None, :]) * p[:, None] * p[None, :]).sum())
+print(round(mad / 2, 4))
+```
+
+```{.text .run-output}
+0.6667
+```
+:::
+
+Increasing the money per agent brings the geometric law close to the exponential. Its Gini coefficient tends to $1/2$.
+
+::: {#exm-bg-continuum}
+#### Towards the exponential
+
+For mean $m = 1$, $5$ and $50$, the Gini coefficient of the geometric law is $0.667$, $0.545$ and $0.505$.
+
+```{.python .run}
+import numpy as np
+for m in (1, 5, 50):
+    q = m / (1 + m)
+    k = np.arange(int(40 * (m + 1)))
+    p = (1 - q) * q ** k
+    print(m, round(float((np.abs(k[:, None] - k[None, :]) * p[:, None] * p[None, :]).sum() / (2 * m)), 3))
+```
+
+```{.text .run-output}
+1 0.667
+5 0.545
+50 0.505
+```
+:::
+
+The entropy of the stationary state is maximal. Among laws with mean $m$ on the integers, the geometric one has the largest entropy.
+
+::: {#exm-bg-entropy}
+#### Maximum entropy
+
+The entropy of the geometric law with mean $1$, $2\ln 2 \approx 1.386$, exceeds that of a Poisson law and of a uniform law on $\{0, 1, 2\}$ with the same mean.
+
+```{.python .run}
+import numpy as np
+from scipy.stats import poisson
+k = np.arange(200)
+H = lambda p: float(-(p[p > 0] * np.log(p[p > 0])).sum())
+print(round(H(0.5 ** (k + 1)), 4), round(H(poisson.pmf(k, 1.0)), 4), round(H(np.array([1 / 3, 1 / 3, 1 / 3])), 4))
+```
+
+```{.text .run-output}
+1.3863 1.3048 1.0986
+```
+:::
+
+The exact marginal has the moments of the geometric law up to finite-size corrections. Its variance is slightly below $m(1 + m)$.
+
+::: {#exm-bg-moments}
+#### Moments of the exact marginal
+
+For $N = M = 100$, the exact marginal of statement (3) has mean $1$ and variance $1.96$, against the geometric $2$.
+
+```{.python .run}
+from math import comb
+N = M = 100
+p = [comb(M - k + N - 2, N - 2) / comb(M + N - 1, N - 1) for k in range(M + 1)]
+mean = sum(k * q for k, q in enumerate(p))
+var = sum(k * k * q for k, q in enumerate(p)) - mean ** 2
+print(round(mean, 6), round(var, 4))
+```
+
+```{.text .run-output}
+1.0 1.9604
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves stationarity of the uniform law for a symmetric matrix. It is one line.
+
+::: {#exr-bg-symmetric}
+#### Symmetric chains
+
+Show that the uniform distribution is stationary for any symmetric stochastic matrix.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(\mathbf 1^\top P)_j = \sum_iP_{ij} = \sum_iP_{ji} = 1$, so $\mathbf 1^\top P = \mathbf 1^\top$: a symmetric stochastic matrix is doubly stochastic.
+
+## Python
+
+A random symmetric stochastic matrix, built from a symmetric matrix by adding the missing mass to the diagonal.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1219)
+A = rng.random((5, 5)) * 0.1
+A = (A + A.T) / 2
+np.fill_diagonal(A, 0)
+P = A + np.diag(1 - A.sum(axis=1))
+print(np.round(np.ones(5) @ P, 6))
+```
+
+```{.text .run-output}
+[1. 1. 1. 1. 1.]
+```
+::::
+:::
+
+The second exercise computes the probability of being broke exactly. It is a ratio of binomials.
+
+::: {#exr-bg-broke}
+#### Being broke
+
+Show that $P(w_1 = 0) = (N - 1)/(M + N - 1)$ exactly, and evaluate for $N = 100$, $M = 100$ and $M = 300$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\binom{M + N - 2}{N - 2}/\binom{M + N - 1}{N - 1} = \frac{N - 1}{M + N - 1}$: $99/199 \approx 0.497$ and $99/399 \approx 0.248$, close to the limits $1/2$ and $1/4$.
+
+## Python
+
+The two values.
+
+```{.python .run}
+print(round(99 / 199, 4), round(99 / 399, 4))
+```
+
+```{.text .run-output}
+0.4975 0.2481
+```
+::::
+:::
+
+The third exercise derives the exponential law from the geometric one. Rescale the money.
+
+::: {#exr-bg-exponential}
+#### From geometric to exponential
+
+If each unit is worth $\delta$ and the mean wealth $m\delta = \bar w$ is held fixed as $\delta \to 0$, show that the geometric law tends to the exponential law with mean $\bar w$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$P(w > x) = (m/(1 + m))^{x/\delta + 1}$ with $m = \bar w/\delta$, and $(1 + \delta/\bar w)^{-x/\delta} \to e^{-x/\bar w}$.
+
+## Python
+
+The survival at $x = 2\bar w$ for decreasing $\delta$.
+
+```{.python .run}
+import numpy as np
+wbar, x = 1.0, 2.0
+for d in (0.5, 0.05, 0.005):
+    m = wbar / d
+    print(d, round(float((m / (1 + m)) ** (x / d + 1)), 5))
+print(round(float(np.exp(-2)), 5))
+```
+
+```{.text .run-output}
+0.5 0.13169
+0.05 0.13528
+0.005 0.13533
+0.13534
+```
+::::
+:::
+
+The fourth exercise checks the variance. The geometric law has variance $m(1 + m)$.
+
+::: {#exr-bg-variance}
+#### Variance of wealth
+
+Compute the variance of the stationary wealth for $m = 1$ and compare with the asynchronous simulation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The geometric law with mean $m$ has variance $m(1 + m) = 2$ for $m = 1$; a finite population has slightly less, since its total is fixed.
+
+## Python
+
+The time-averaged variance of the asynchronous model.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1220)
+N = 200
+w = np.ones(N, int)
+v = []
+for t in range(600000):
+    i, j = rng.integers(N), rng.integers(N - 1)
+    j += j >= i
+    if w[i] > 0:
+        w[i] -= 1
+        w[j] += 1
+    if t > 300000 and t % 1000 == 0:
+        v.append(w.var())
+print(round(float(np.mean(v)), 3))
+```
+
+```{.text .run-output}
+1.942
+```
+::::
+:::
+
+The fifth exercise considers a rule that is not symmetric. Giving a share of one's wealth breaks the symmetry.
+
+::: {#exr-bg-proportional}
+#### Proportional giving
+
+If the giver gives a unit with probability proportional to its wealth, $w_i/M$, instead of whenever $w_i \geq 1$, show that the chain is no longer symmetric, and compute the stationary share with nothing by simulation for
+$N = M = 100$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The move $w \to w'$ has probability proportional to $w_i$ and the reverse to $w'_j$, which differ in general. The rich give more often, which equalises wealth; the share with nothing falls well below one half.
+
+## Python
+
+The simulation, choosing the giver with probability proportional to wealth.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1221)
+N = 100
+w = np.ones(N, int)
+z = []
+for t in range(200000):
+    i = rng.choice(N, p=w / w.sum())
+    j = rng.integers(N - 1)
+    j += j >= i
+    w[i] -= 1
+    w[j] += 1
+    if t > 100000 and t % 500 == 0:
+        z.append((w == 0).mean())
+print(round(float(np.mean(z)), 3))
+```
+
+```{.text .run-output}
+0.367
+```
+::::
+:::
+
+The sixth exercise asks how long a given agent stays broke. The chain gives the mean.
+
+::: {#exr-bg-recurrence}
+#### Return to wealth
+
+In the stationary state with $m = 1$, an agent with nothing must wait to be chosen as receiver by a giver with money. Show that it stays broke for about $2N$ ticks on average, and check with the asynchronous simulation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It receives when it is chosen as receiver by a giver with money, probability $\frac1{N - 1}\cdot\frac{N - 1}N\cdot P(\text{giver has money}) \approx \frac1N\cdot\frac12$ per tick, since half of the agents have money. The spells are geometric with mean about $2N$ ticks.
+
+## Python
+
+The mean length of broke spells of agent $0$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1222)
+N = 50
+w = np.ones(N, int)
+spells, run = [], 0
+for t in range(1000000):
+    i, j = rng.integers(N), rng.integers(N - 1)
+    j += j >= i
+    if w[i] > 0:
+        w[i] -= 1
+        w[j] += 1
+    if t > 100000:
+        if w[0] == 0:
+            run += 1
+        elif run:
+            spells.append(run)
+            run = 0
+print(round(float(np.mean(spells)), 1), 2 * N)
+```
+
+```{.text .run-output}
+98.6 100
+```
+::::
+:::
+
+The seventh exercise looks at two agents. The law is uniform on $\{0, \dots, M\}$.
+
+::: {#exr-bg-two}
+#### Two agents
+
+For $N = 2$, show that the stationary law of $w_1$ is uniform on $\{0, \dots, M\}$, and compare with statement (3).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+There are $M + 1$ configurations $(k, M - k)$, all equally likely; statement (3) gives $\binom{M - k}{0}/\binom{M + 1}{1} = 1/(M + 1)$.
+
+## Python
+
+Statement (3) for $N = 2$, $M = 4$.
+
+```{.python .run}
+from math import comb
+print([comb(4 - k, 0) / comb(5, 1) for k in range(5)])
+```
+
+```{.text .run-output}
+[0.2, 0.2, 0.2, 0.2, 0.2]
+```
+::::
+:::
+
+The eighth exercise checks the convergence to the geometric limit. The error is of order $1/N$.
+
+::: {#exr-bg-error}
+#### Finite-size error
+
+For $m = 1$, compute $P(w_1 = 0) - 1/2$ for $N = 10$, $100$, $1000$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(N - 1)/(2N - 1) - 1/2 = -\frac{1}{2(2N - 1)}$, of order $1/N$.
+
+## Python
+
+The differences.
+
+```{.python .run}
+print([round((N - 1) / (2 * N - 1) - 0.5, 6) for N in (10, 100, 1000)])
+```
+
+```{.text .run-output}
+[-0.026316, -0.002513, -0.00025]
+```
+::::
+:::
+
+The ninth exercise identifies the marginal with a Pólya-like urn. It is a negative hypergeometric law.
+
+::: {#exr-bg-marginal-sum}
+#### Normalisation
+
+Check numerically that the marginal of statement (3) sums to $1$ and has mean $M/N$ for $N = 7$, $M = 12$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Summing over $k$ counts every configuration once, by the value of $w_1$; the mean is $M/N$ by symmetry among the agents.
+
+## Python
+
+The sum and the mean.
+
+```{.python .run}
+from math import comb
+N, M = 7, 12
+p = [comb(M - k + N - 2, N - 2) / comb(M + N - 1, N - 1) for k in range(M + 1)]
+print(round(sum(p), 10), round(sum(k * q for k, q in enumerate(p)), 6), round(M / N, 6))
+```
+
+```{.text .run-output}
+1.0 1.714286 1.714286
+```
+::::
+:::
+
+The last exercise asks whether a schedule can change the stationary law here. A uniform choice of givers among the rich does.
+
+::: {#exr-bg-rich-giver}
+#### Choosing only among the rich
+
+If in every tick the giver is chosen uniformly among the agents with money, show that the chain is no longer symmetric, and find the share with nothing by simulation for $N = M = 100$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The probability of a move from $w$ is $1/(n_+(w)(N - 1))$ with $n_+(w)$ the number of agents with money, which differs between $w$ and $w'$ when the move changes $n_+$. Configurations with few rich agents now move away faster, and
+the stationary law changes, though subtly: the share with nothing stays close to one half.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1223)
+N = 100
+w = np.ones(N, int)
+z = []
+for t in range(300000):
+    rich = np.flatnonzero(w > 0)
+    i = rich[rng.integers(len(rich))]
+    j = rng.integers(N - 1)
+    j += j >= i
+    w[i] -= 1
+    w[j] += 1
+    if t > 100000 and t % 500 == 0:
+        z.append((w == 0).mean())
+print(round(float(np.mean(z)), 3))
+```
+
+```{.text .run-output}
+0.495
+```
+::::
+:::
+::::

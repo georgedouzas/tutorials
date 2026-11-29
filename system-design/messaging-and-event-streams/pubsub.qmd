@@ -1,0 +1,516 @@
+---
+pagetitle: "Publish-subscribe and topics"
+---
+
+# Publish-subscribe and topics {#sec-pubsub}
+
+A queue gives each message to one consumer; many messages are of interest to several. Sinha describes the other pattern: "messages are published by
+producers (publishers) on a specific topic and consumers (subscribers) receive messages based on their subscription to those topics. This model
+is highly effective for broadcasting information to multiple consumers" [@sinhaSystemDesignGuide2024, Ch. 7, "Designing a pub/sub system"]. This
+section defines topics, subscriptions, push and pull, and retention, and compares queues with topics.
+
+For more on this topic, see @sinhaSystemDesignGuide2024 [Ch. 7, "Designing a pub/sub system"], @gandhiHeadFirstSoftware2024 [Ch. 3,
+pp. 86-89], @tanAcingSystemDesign2024 [Secs. 4.6.2-4.6.3, pp. 95-97], @liuSystemDesignInterview2020 [Ch. 5, "Publisher Subscriber"] and
+@reisFundamentalsDataEngineering2022 [Ch. 5, pp. 179-180].
+
+## Topics, subscriptions, push and pull
+
+A topic copies each message to every subscription, and each subscription is drained like a queue. @fig-ps-topologies draws the two arrangements.
+
+![A queue shared by a pool of workers, and a topic whose messages are copied to every subscription. Each subscription has its own consumers and its
+own backlog.](figures/topologies.svg){#fig-ps-topologies width=95%}
+
+:::: {.statement-box}
+::: {#def-pubsub}
+#### Topics and publish-subscribe
+
+1. A **topic** is a named channel to which **publishers** send messages. A **subscriber** registers a **subscription** to a topic and receives
+   every message published to it from then on. **Publish-subscribe** delivers each message to every subscription; a **point-to-point** queue
+   delivers it to one consumer.
+2. Each subscription keeps its own backlog and acknowledgements, so a topic with $S$ subscriptions delivers each message $S$ times, and
+   subscriptions progress independently.
+3. In **push** delivery the broker sends messages to the consumer; in **pull** delivery the consumer asks the broker for messages when it is ready.
+4. A broker either removes a message once every subscription has acknowledged it, or **retains** it for a fixed **retention period** whatever has
+   been consumed.
+:::
+
+::::
+
+Kafka offers both delivery models of item 1: "the point-to-point delivery model in which multiple consumers jointly consume a single copy of all
+messages in a topic, as well as the publish/subscribe model in which multiple consumers each retrieve its own copy of a topic" [@kreps2011kafka,
+Sec. 3]. Item 2's independence is Liu's: "each subscriber can behave independently from other subscribers" [@liuSystemDesignInterview2020, Ch. 5,
+"Publisher Subscriber"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Gandhi presents the choice with a trading service and two consumers. A queue is point-to-point, a topic a broadcast.
+
+::: {#exm-ps-gandhi-models}
+#### Queues and topics in Gandhi
+
+With a queue, "the publisher knows who is receiving the message. To reach multiple consumers, the publisher needs to send a message to one
+queue for each consumer"; with a topic, "the publisher simply produces and sends a message ... The publisher doesn't know (or care) how many
+services are listening" [@gandhiHeadFirstSoftware2024, Ch. 3, p. 86]. A topic with one subscription per consumer delivers the same messages as
+one queue per consumer; what differs is who knows the list of consumers.
+:::
+
+Gandhi lists what queues give. Each item follows from the publisher knowing its consumers.
+
+::: {#exm-ps-gandhi-queues}
+#### The case for queues
+
+Queues support "heterogeneous messages for different consumers", allow "independent monitoring and scaling", and are "more secure"; against
+that they have a "higher degree of coupling (hurts extensibility)", the trading service "must connect to multiple queues", and they need
+"additional infrastructure" [@gandhiHeadFirstSoftware2024, Ch. 3, p. 88].
+:::
+
+Topics trade the other way. Low coupling comes with one message for all.
+
+::: {#exm-ps-gandhi-topics}
+#### The case for topics
+
+Topics have "low coupling (helps extensibility)" and one place to publish, but a "homogeneous message for all services", one thing to monitor and
+scale, and are "less secure", since "anyone can subscribe to the topic without the trading service knowing" [@gandhiHeadFirstSoftware2024, Ch. 3,
+p. 89]. Gandhi's conclusion is the first law of software architecture, "it depends!": the sneaker company needs extensibility, so it picks topics
+[@gandhiHeadFirstSoftware2024, Ch. 3, p. 90].
+:::
+
+An upload interests several services. A topic serves them all without the upload handler knowing them.
+
+::: {#exm-ps-photo-topic}
+#### The photo service's upload topic
+
+The upload handler publishes "photo $x$ uploaded by user $u$" to a topic with four subscriptions: thumbnails, feed, search and notifications. At
+the peak the topic delivers $4 \times 694 = 2778$ messages per second, $2.8\,\mathrm{MB/s}$ of $1\,\mathrm{kB}$ messages, and a fifth service
+can subscribe without a change to the handler.
+
+```{.python .run}
+lam, size = 3 * 2e7 / 86400, 1e3
+subs = ["thumbnails", "feed", "search", "notifications"]
+print(f"{len(subs) * lam:.0f} deliveries/s, {len(subs) * lam * size / 1e6:.1f} MB/s")
+```
+
+```{.text .run-output}
+2778 deliveries/s, 2.8 MB/s
+```
+:::
+
+Item 2 is easy to model. Each subscription is its own queue.
+
+::: {#exm-ps-code}
+#### A topic in code
+
+Publishing appends to every subscription's queue; consuming one subscription does not touch the others.
+
+```{.python .run}
+from collections import deque
+subs = {"feed": deque(), "search": deque()}
+def publish(msg):
+    for q in subs.values(): q.append(msg)
+for i in range(3): publish(f"upload:{i}")
+subs["feed"].popleft(); subs["feed"].popleft()       # the feed consumer is fast
+print({name: list(q) for name, q in subs.items()})
+```
+
+```{.text .run-output}
+{'feed': ['upload:2'], 'search': ['upload:0', 'upload:1', 'upload:2']}
+```
+:::
+
+Liu's pub/sub broker deletes a message once it is processed. It is the first case of item 4.
+
+::: {#exm-ps-liu-ack}
+#### Remove after acknowledgement
+
+"Once the consumer successfully processes the event, the consumer will send an acknowledgment to the queue, and the queue will remove the event
+... Unlike a message queue like Kafka, there's no retention period for the message"; this fits a ride request, since "10 minutes later, that request
+is no longer relevant" [@liuSystemDesignInterview2020, Ch. 5, "Publisher Subscriber"].
+:::
+
+Tan prefers pull in general. The consumer sets its own pace.
+
+::: {#exm-ps-tan-pull}
+#### Pull protects the consumer
+
+"In pull, the consumer controls the rate of message consumption and will not be overloaded"; push is better where many data sources would need
+crawlers, and in "lossy applications like audio and video live-streaming" [@tanAcingSystemDesign2024, Sec. 4.6.2, p. 96].
+:::
+
+Kafka chose pull for the same reason. It adds a second one.
+
+::: {#exm-ps-kafka-pull}
+#### Why Kafka pulls
+
+Kafka finds pull "more suitable for our applications since each consumer can retrieve the messages at the maximum rate it can sustain and avoid
+being flooded by messages pushed faster than it can handle. The pull model also makes it easy to rewind a consumer" [@kreps2011kafka, Sec. 2].
+:::
+
+A topic can feed operational and analytical consumers at once. Reis's example is web orders.
+
+::: {#exm-ps-reis-orders}
+#### One topic, two kinds of consumer
+
+A web orders topic is sent "to a couple of consumers, such as fulfillment and marketing ... The fulfillment subscriber will use events to trigger
+a fulfillment process, while marketing runs real-time analytics"; "a topic can have zero, one, or multiple producers and customers"
+[@reisFundamentalsDataEngineering2022, Ch. 5, p. 180].
+:::
+
+Tan compares two brokers along item 4. The difference decides whether a consumer can read a message again.
+
+::: {#exm-ps-tan-table}
+#### Delete on dequeue or retain
+
+In Kafka "events on the queue are not removed after consumption, so the same event can be consumed repeatedly", with a retention period "seven
+days by default"; in RabbitMQ "messages on the queue are removed upon dequeuing, as per the definition of 'queue'" [@tanAcingSystemDesign2024,
+Sec. 4.6.3, Table 4.1, p. 97].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise follows item 1's \"from then on\". A subscription made after a message misses it.
+
+::: {#exr-ps-late}
+#### A late subscriber
+
+A search service subscribes to the upload topic after three uploads have been published. Which uploads does it receive, with a broker that removes
+acknowledged messages and with one that retains them for a week?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A subscription receives messages published from then on, so it misses the three in both cases. A retaining broker still holds them, so the
+search service can read them separately; a deleting broker has removed them once the existing subscriptions acknowledged them.
+
+## Python
+
+Two brokers.
+
+```{.python .run}
+log, subs = [], {"feed": []}
+def publish(m):
+    log.append(m)
+    for q in subs.values(): q.append(m)
+for i in range(3): publish(f"u{i}")
+subs["search"] = []
+publish("u3")
+print("search receives:", subs["search"], "| retained, readable again:", log)
+```
+
+```{.text .run-output}
+search receives: ['u3'] | retained, readable again: ['u0', 'u1', 'u2', 'u3']
+```
+::::
+:::
+
+The second exercise counts the bytes a topic sends. Each subscription multiplies them.
+
+::: {#exr-ps-egress}
+#### Egress grows with subscriptions
+
+Find the broker's outgoing bandwidth for the upload topic at the peak with $S = 1, 4, 16$ subscriptions and $1\,\mathrm{kB}$ messages, and with
+$2\,\mathrm{MB}$ messages if the photo itself were published.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Item 2 gives $S\lambda s$: with $1\,\mathrm{kB}$, $0.7$, $2.8$ and $11\,\mathrm{MB/s}$; with $2\,\mathrm{MB}$, $1.4$, $5.6$ and $22\,\mathrm{GB/s}$. Large payloads
+belong in object storage, with only their identifier in the message, as Pacheco advises: "Kafka is not a file server"
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 8, "Apache Kafka"].
+
+## Python
+
+The products.
+
+```{.python .run}
+lam = 3 * 2e7 / 86400
+for s, unit, div in ((1e3, "MB/s", 1e6), (2e6, "GB/s", 1e9)):
+    print([f"S={S}: {S * lam * s / div:.1f} {unit}" for S in (1, 4, 16)])
+```
+
+```{.text .run-output}
+['S=1: 0.7 MB/s', 'S=4: 2.8 MB/s', 'S=16: 11.1 MB/s']
+['S=1: 1.4 GB/s', 'S=4: 5.6 GB/s', 'S=16: 22.2 GB/s']
+```
+::::
+:::
+
+The third exercise applies Gandhi's trade-off tables. Each requirement favours one side.
+
+::: {#exr-ps-requirements}
+#### Queues or topics
+
+Gandhi asks which option fits each requirement: "Security is important to us", "Different downstream services need different kinds of
+information", "We'll be adding other downstream services in the future" [@gandhiHeadFirstSoftware2024, Ch. 3, p. 89]. Answer from the tables of
+@exm-ps-gandhi-queues and @exm-ps-gandhi-topics.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Security: queues, which are "more secure". Different information: queues, which support "heterogeneous messages". More services later: topics,
+which have "low coupling". The answers come from the two tables; a design with all three requirements must rank them.
+
+## Python
+
+The tables as data.
+
+```{.python .run}
+pros = {"queues": {"security", "heterogeneous messages", "independent scaling"},
+        "topics": {"extensibility", "one place to publish"}}
+needs = {"security": "security", "different information": "heterogeneous messages", "more services later": "extensibility"}
+for req, prop in needs.items():
+    print(req, "->", [k for k, v in pros.items() if prop in v][0])
+```
+
+```{.text .run-output}
+security -> queues
+different information -> queues
+more services later -> topics
+```
+::::
+:::
+
+The fourth exercise checks item 2's independence. One subscription can fall behind alone.
+
+::: {#exr-ps-slow}
+#### A slow subscriber
+
+The feed subscription processes $1000$ messages per second and the search subscription $500$, while the topic receives $694$. Find each backlog
+after an hour.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each subscription is its own queue (item 2), so @prp-backlog applies to each: the feed's backlog stays zero, the search backlog grows at $194$ per
+second to $7.0 \times 10^5$. The feed is unaffected.
+
+## Python
+
+The two backlogs.
+
+```{.python .run}
+lam = 3 * 2e7 / 86400
+for name, cap in (("feed", 1000), ("search", 500)):
+    print(name, f"{max(0, lam - cap) * 3600:.3g}")
+```
+
+```{.text .run-output}
+feed 0
+search 7e+05
+```
+::::
+:::
+
+The fifth exercise compares push and pull with a consumer that is too slow. Push fills the consumer's buffer.
+
+::: {#exr-ps-push-overflow}
+#### Push into a slow consumer
+
+A broker pushes $694$ messages per second to a consumer that processes $500$ and buffers $10^4$. When does the buffer overflow? What changes with
+pull?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The buffer fills at $194$ per second, in $51\,\mathrm{s}$, after which messages are dropped or the consumer fails. With pull the consumer asks only
+for what it can process, and the excess waits at the broker, as Kafka says (@exm-ps-kafka-pull); the backlog is the same, but it is held where
+it is meant to be.
+
+## Python
+
+The fill time.
+
+```{.python .run}
+lam, cap, buf = 3 * 2e7 / 86400, 500, 1e4
+print(f"overflow after {buf / (lam - cap):.0f} s")
+```
+
+```{.text .run-output}
+overflow after 51 s
+```
+::::
+:::
+
+The sixth exercise compares Gandhi's two set-ups when a consumer is added. The deliveries are the same; the change is elsewhere.
+
+::: {#exr-ps-queue-per-consumer}
+#### One queue per consumer
+
+Model the trading service publishing to one queue per consumer and to a topic with one subscription per consumer. Add a compliance consumer and
+count the changes to the trading service in each model.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both deliver every trade to every consumer. With queues the trading service holds the list of queues and must add one; with a topic the compliance
+service subscribes and the trading service is unchanged: "no need to make any changes to the trading service" [@gandhiHeadFirstSoftware2024,
+Ch. 3, p. 89].
+
+## Python
+
+Both models.
+
+```{.python .run}
+queues = {"notification": [], "analytics": []}           # known to the publisher
+topic_subs = {"notification": [], "analytics": []}       # known to the broker
+publisher_config = list(queues)
+queues["compliance"] = []; publisher_config.append("compliance")   # publisher changed
+topic_subs["compliance"] = []                                      # publisher untouched
+for q in publisher_config: queues[q].append("trade 1")
+for q in topic_subs.values(): q.append("trade 1")
+print("queues:", {k: len(v) for k, v in queues.items()}, "| topic:", {k: len(v) for k, v in topic_subs.items()})
+print("publisher changes: queues 1, topic 0")
+```
+
+```{.text .run-output}
+queues: {'notification': 1, 'analytics': 1, 'compliance': 1} | topic: {'notification': 1, 'analytics': 1, 'compliance': 1}
+publisher changes: queues 1, topic 0
+```
+::::
+:::
+
+The seventh exercise answers Gandhi's security objection. The broker can check subscriptions.
+
+::: {#exr-ps-acl}
+#### Who may subscribe
+
+Gandhi counts against topics that "anyone can subscribe to the topic without the trading service knowing". What does an access list on
+subscriptions change, and what does it not?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With an access list the broker refuses unknown subscribers, so the objection becomes a configuration of the broker instead of a property of
+topics. The publisher still does not know who is subscribed; the list is managed by whoever runs the broker.
+
+## Python
+
+A broker with an access list.
+
+```{.python .run}
+allowed = {"notification", "analytics"}
+subs = {}
+def subscribe(name):
+    if name not in allowed: return f"{name}: refused"
+    subs[name] = []; return f"{name}: subscribed"
+print([subscribe(n) for n in ("analytics", "rogue")])
+```
+
+```{.text .run-output}
+['analytics: subscribed', 'rogue: refused']
+```
+::::
+:::
+
+The eighth exercise sizes item 4's retention. Storage is rate times size times period.
+
+::: {#exr-ps-retention-size}
+#### What retention costs
+
+Find the storage needed to retain a week of upload messages of $1\,\mathrm{kB}$, at $2 \times 10^7$ a day, with three replicas.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2 \times 10^7 \times 10^3 \times 7 = 1.4 \times 10^{11}\,\mathrm{B}$, $140\,\mathrm{GB}$, and $420\,\mathrm{GB}$ with three replicas: small. Retention is
+cheap for metadata messages; for photos it would be $2000$ times more.
+
+## Python
+
+The product.
+
+```{.python .run}
+per_day, size, days, N = 2e7, 1e3, 7, 3
+print(f"{per_day * size * days / 1e9:.0f} GB, with replicas {N * per_day * size * days / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+140 GB, with replicas 420 GB
+```
+::::
+:::
+
+The ninth exercise checks a claim against the source's own table. A superset must have every feature.
+
+::: {#exr-ps-tan-superset}
+#### Is one broker a superset of the other?
+
+Tan writes that Kafka "provides a superset of capabilities over RabbitMQ. In other words, Kafka can always be used in place of RabbitMQ but not
+vice versa" [@tanAcingSystemDesign2024, Sec. 4.6.3, p. 96]. Does Table 4.1 of the same section support this?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+No. The table lists for RabbitMQ "AMQP standard per-message queue priority", and for Kafka "No concept of priority" [@tanAcingSystemDesign2024,
+Sec. 4.6.3, Table 4.1, p. 97]. A design that needs priorities, such as @exr-wq-priority, cannot use Kafka in place of RabbitMQ without building
+them itself, for example with one topic per priority.
+
+## Python
+
+The two feature sets from the table.
+
+```{.python .run}
+kafka = {"replication", "retention", "replay", "partitions"}
+rabbit = {"per-message priority", "delete on dequeue", "replay"}
+print("in RabbitMQ, not in Kafka:", sorted(rabbit - kafka))
+```
+
+```{.text .run-output}
+in RabbitMQ, not in Kafka: ['delete on dequeue', 'per-message priority']
+```
+::::
+:::
+
+The tenth exercise separates two terms that Tan joins. They deliver different numbers of copies.
+
+::: {#exr-ps-tan-terms}
+#### Producer/consumer or publish/subscribe
+
+Tan writes "Producer/consumer aka publisher/subscriber or pub/sub, is an asynchronous messaging system that decouples services that produce
+events from services that process events" [@tanAcingSystemDesign2024, Sec. 4.6.2, p. 95]. Count the deliveries of one message to three consumers
+in item 1's two models.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A point-to-point queue shared by three consumers delivers it once, to one of them; a topic with three subscriptions delivers it three times. Both
+decouple producers from consumers, which is Tan's point, but they are different models; Tan's own definition of a message queue, processed "only
+once by a single consumer", is the first.
+
+## Python
+
+Both models.
+
+```{.python .run}
+consumers = ["a", "b", "c"]
+queue_deliveries = 1                     # one consumer takes it
+topic_deliveries = len(consumers)        # every subscription gets a copy
+print("queue:", queue_deliveries, "| topic:", topic_deliveries)
+```
+
+```{.text .run-output}
+queue: 1 | topic: 3
+```
+::::
+:::
+
+::::

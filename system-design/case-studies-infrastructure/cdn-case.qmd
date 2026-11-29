@@ -1,0 +1,537 @@
+---
+pagetitle: "A content delivery network"
+---
+
+# A content delivery network {#sec-cdn-case}
+
+The CDN of @def-cdn is a cache in front of an origin; built as a service, it has its own storage, metadata and access control. Tan: "We use a CDN if our geographically distributed userbase can benefit from the extensive network of
+data centers that a CDN provides" [@tanAcingSystemDesign2024, Sec. 13.1.1, p. 288]. This section designs one from the CDN and HTTP caching of @def-cdn and @def-http-caching, invalidation (@def-invalidation), gateways
+(@def-microservices) and object storage (@def-storage-kinds), with the hit ratio of @prp-cdn-ttl-hit-ratio.
+
+For more on this topic, see @tanAcingSystemDesign2024 [Ch. 13, pp. 287-306].
+
+## The design
+
+@fig-cdnd-arch shows Tan's architecture.
+
+![The CDN: GeoDNS sends a client to a nearby site, where an API gateway checks the rate limit, asks the metadata service which storage hosts hold the asset, and streams it; on a miss it fetches the asset from the origin and stores it.](figures/cdn.svg){#fig-cdnd-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-cdn-design}
+#### Content delivery network service
+
+1. **GeoDNS** sends each client to a nearby site, where a load balancer passes requests to an **API gateway**, which terminates TLS, authenticates, applies rate limits and logs.
+2. A **metadata service** records which **storage hosts** hold each asset, their load and health, and the asset's ownership and access rules; the gateway uses it to choose a host and stream the asset.
+3. The **storage service** keeps each asset on several hosts, managed by an in-cluster manager that tracks hosts or an out-cluster manager that assigns assets to self-managing clusters.
+4. On a **miss** the gateway fetches the asset from the **origin**, stores it and updates the metadata; assets carry a freshness lifetime (@def-cdn (2)), and changed assets are published under new, fingerprinted names rather than
+   invalidated.
+5. Uploads, deletions and downloads are logged per customer for billing and monitoring.
+:::
+
+::::
+
+Items 1 and 2 are Tan's: "GeoDNS ... assigns the IP address of the closest host, where a load balancer directs it an API gateway host"; the gateway handles "SSL termination, authentication and authorization, rate limiting ... and logging", and
+"the metadata service keeps track of the storage service hosts and file directories that store each asset" [@tanAcingSystemDesign2024, Secs. 13.4 and 13.6, pp. 294-297]. Item 3 is Tan's: "Files should be replicated for availability and
+durability, with each file assigned to multiple (e.g., three) hosts", with in-cluster and out-cluster managers [@tanAcingSystemDesign2024, Sec. 13.5, pp. 295-296]. Item 4 is Tan's Fig. 13.2: "If the requested asset is missing, the API
+gateway retrieves it from the origin ... adds it to the storage service, and updates the metadata service", and his invalidation: "As a CDN is for static files, cache invalidation is much less of a concern. We can fingerprint the files"
+[@tanAcingSystemDesign2024, Secs. 13.4 and 13.7, pp. 294 and 306]. Item 5 is Tan's logging "for purposes such as analytics and billing" [@tanAcingSystemDesign2024, Sec. 13.4, p. 294].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+@def-load-estimate for the photo service's images. Egress dominates.
+
+::: {#exm-cdnd-estimate}
+#### The estimate
+
+$2 \times 10^9$ image views a day at $80\,\mathrm{kB}$ are $160\,\mathrm{TB}$ a day, $14.8\,\mathrm{Gbit/s}$ on average and $30$ at a peak factor of $2$; with a hit ratio of $0.95$ the origin serves $8\,\mathrm{TB}$ a day.
+
+```{.python .run}
+b = 2e9 * 80e3
+print(b / 1e12, "TB/day", round(b * 8 / 86400 / 1e9, 1), "Gbit/s", round(0.05 * b / 1e12, 1), "TB/day from origin")
+```
+
+```{.text .run-output}
+160.0 TB/day 14.8 Gbit/s 8.0 TB/day from origin
+```
+:::
+
+The algorithmic core: an edge with Zipf-popular objects. The simulated hit ratio matches @prp-cdn-ttl-hit-ratio per object.
+
+::: {#exm-cdnd-hit-ratio}
+#### Hit ratio by TTL
+
+$200$ requests a second over $2000$ objects for an hour, with TTLs of $10$, $60$ and $600\,\mathrm{s}$; the prediction averages $\lambda_o\Delta/(1 + \lambda_o\Delta)$ over objects weighted by popularity:
+
+```{.python .run}
+import numpy as np
+def cdn_hit_ratio(ttl, objects=2000, rate=200.0, T=3600.0, s=1.0, seed=1430):
+    """Requests at total rate `rate` over Zipf(s) objects; each object's copy is fresh for `ttl` after a miss."""
+    rng = np.random.default_rng(seed)
+    p = 1 / np.arange(1, objects + 1) ** s; p /= p.sum()
+    n = rng.poisson(rate * T); t = np.sort(rng.uniform(0, T, n)); o = rng.choice(objects, n, p=p)
+    expires = np.full(objects, -1.0); hits = 0
+    for ti, oi in zip(t, o):
+        if ti < expires[oi]: hits += 1
+        else: expires[oi] = ti + ttl
+    pred = float((p * (rate * p * ttl / (1 + rate * p * ttl))).sum() / p.sum())
+    return round(hits / n, 4), round(pred, 4)
+for ttl in (10, 60, 600): print(ttl, cdn_hit_ratio(ttl))
+```
+
+```{.text .run-output}
+10 (0.7294, 0.7292)
+60 (0.8944, 0.8949)
+600 (0.9835, 0.9844)
+```
+:::
+
+Tan's four steps for a hit. Rate limit, metadata, stream, load update.
+
+::: {#exm-cdnd-download}
+#### The download sequence
+
+"Query the rate limiting service ... Query the metadata service to get the storage service hosts that contain this asset. Select a storage host and stream the asset to the client. Update the metadata service with the load
+increase" [@tanAcingSystemDesign2024, Sec. 13.6.1, p. 297].
+
+```{.python .run}
+meta = {"img/42.jpg": {"hosts": ["s3", "s7", "s9"], "load": {"s3": 40, "s7": 12, "s9": 25}}}
+m = meta["img/42.jpg"]; host = min(m["hosts"], key=m["load"].get); m["load"][host] += 1
+print(host, m["load"])
+```
+
+```{.text .run-output}
+s7 {'s3': 40, 's7': 13, 's9': 25}
+```
+:::
+
+Item 4 avoids invalidation. A new version is a new URL.
+
+::: {#exm-cdnd-fingerprint}
+#### Fingerprinted names
+
+`photo-42.jpg` becomes `photo-42.3f9a1c.jpg` with a hash of its content; pages reference the new name, old copies expire on their own, and assets can carry a TTL of a year (@def-invalidation).
+
+```{.python .run}
+import hashlib
+data = b"...jpeg bytes v2..."
+print("photo-42." + hashlib.sha256(data).hexdigest()[:6] + ".jpg")
+```
+
+```{.text .run-output}
+photo-42.82993b.jpg
+```
+:::
+
+@prp-cdn-ttl-hit-ratio (a) bounds what the origin sees. Each edge asks at most once per TTL.
+
+::: {#exm-cdnd-origin-load}
+#### Origin load per object
+
+With $200$ edges and a TTL of $3600\,\mathrm{s}$, the origin sees at most $200 \times (24 + 1) = 5000$ requests a day for one object however popular it is.
+
+```{.python .run}
+print(200 * (86400 / 3600 + 1))
+```
+
+```{.text .run-output}
+5000.0
+```
+:::
+
+Item 3's replication at each site. A site holds the popular part.
+
+::: {#exm-cdnd-storage}
+#### Storage per site
+
+If each of $30$ sites holds the $10^8$ most requested images at $80\,\mathrm{kB}$ with three replicas, $24\,\mathrm{TB}$ per site, $720\,\mathrm{TB}$ in all; replicating every file to every site, Tan's simplest design, would store the whole
+library $30$ times.
+
+```{.python .run}
+s = 1e8 * 80e3 * 3
+print(s / 1e12, s * 30 / 1e12)
+```
+
+```{.text .run-output}
+24.0 720.0
+```
+:::
+
+Item 1's authentication for private assets. A signature and an expiry in the URL.
+
+::: {#exm-cdnd-auth}
+#### Signed URLs
+
+Private photos are served from URLs carrying an expiry and an HMAC over the path and expiry, checked at the gateway without a call to the origin; a leaked URL works only until it expires.
+
+```{.python .run}
+import hmac, hashlib
+key = b"edge-key"
+def sign(path, exp): return hmac.new(key, f"{path}|{exp}".encode(), hashlib.sha256).hexdigest()[:16]
+url = ("/p/u42/9.jpg", 1764320000); sig = sign(*url)
+print(hmac.compare_digest(sig, sign(*url)), hmac.compare_digest(sig, sign("/p/u43/9.jpg", 1764320000)))
+```
+
+```{.text .run-output}
+True False
+```
+:::
+
+Item 1's GeoDNS cuts the round trip. Transfers need several round trips.
+
+::: {#exm-cdnd-latency}
+#### Why nearby matters
+
+A $80\,\mathrm{kB}$ image over a new TLS connection takes about $4$ round trips (@prp-net-round-trips): $4 \times 150 = 600\,\mathrm{ms}$ across an ocean, $4 \times 15 = 60\,\mathrm{ms}$ from a nearby site.
+
+```{.python .run}
+print(4 * 150, 4 * 15)
+```
+
+```{.text .run-output}
+600 60
+```
+:::
+
+Tan logs misses with a low-urgency alert. A rising miss rate points at TTLs or capacity.
+
+::: {#exm-cdnd-miss-logging}
+#### Logging misses
+
+Tan: "Log CDN misses and then monitors and triggers low-urgency alerts for them" [@tanAcingSystemDesign2024, Sec. 13.8, p. 306]; a miss rate rising from $5\%$ to $15\%$ triples the origin's egress, a signal for a ticket rather
+than a page (@def-observability (3)).
+:::
+
+Item 4's lifetimes as configuration. Fingerprinted assets live long, HTML briefly.
+
+::: {#exm-cdnd-config}
+#### A cache rule
+
+Illustrative rules:
+
+```{.yaml .illustrative}
+- match: "/assets/*.[0-9a-f]{6}.*"     # fingerprinted, immutable
+  cache-control: "public, max-age=31536000, immutable"
+- match: "/p/*"                        # private photos, signed URLs
+  cache-control: "private, max-age=3600"
+  require: signed-url
+- match: "/*.html"
+  cache-control: "public, s-maxage=60, stale-while-revalidate=300"
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise uses the core to pick a TTL. Gains flatten.
+
+::: {#exr-cdnd-ttl-choice}
+#### Choosing a TTL
+
+From @exm-cdnd-hit-ratio, how much does raising the TTL from $60$ to $600\,\mathrm{s}$ gain, and what is the cost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The hit ratio rises by the difference in the run's output, at the price of up to $10$ minutes of staleness for assets that change without a new name; with fingerprinting the staleness cost disappears and the TTL can be a year.
+
+## Python
+
+The runs again.
+
+```{.python .run}
+import numpy as np
+def cdn_hit_ratio(ttl, objects=2000, rate=200.0, T=3600.0, s=1.0, seed=1430):
+    """Requests at total rate `rate` over Zipf(s) objects; each object's copy is fresh for `ttl` after a miss."""
+    rng = np.random.default_rng(seed)
+    p = 1 / np.arange(1, objects + 1) ** s; p /= p.sum()
+    n = rng.poisson(rate * T); t = np.sort(rng.uniform(0, T, n)); o = rng.choice(objects, n, p=p)
+    expires = np.full(objects, -1.0); hits = 0
+    for ti, oi in zip(t, o):
+        if ti < expires[oi]: hits += 1
+        else: expires[oi] = ti + ttl
+    pred = float((p * (rate * p * ttl / (1 + rate * p * ttl))).sum() / p.sum())
+    return round(hits / n, 4), round(pred, 4)
+a, b = cdn_hit_ratio(60)[0], cdn_hit_ratio(600)[0]
+print(a, b, round(b - a, 4))
+```
+
+```{.text .run-output}
+0.8944 0.9835 0.0891
+```
+::::
+:::
+
+The second exercise varies the Zipf exponent. Skewed popularity caches better.
+
+::: {#exr-cdnd-zipf}
+#### Popularity and hit ratio
+
+Run the core with exponents $0.8$ and $1.2$ at a TTL of $60\,\mathrm{s}$ and explain the difference.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With a steeper law, more requests go to few objects whose rates $\lambda_o\Delta$ are large, so their hit ratios are near $1$ and the average rises.
+
+## Python
+
+The runs.
+
+```{.python .run}
+import numpy as np
+def cdn_hit_ratio(ttl, objects=2000, rate=200.0, T=3600.0, s=1.0, seed=1430):
+    """Requests at total rate `rate` over Zipf(s) objects; each object's copy is fresh for `ttl` after a miss."""
+    rng = np.random.default_rng(seed)
+    p = 1 / np.arange(1, objects + 1) ** s; p /= p.sum()
+    n = rng.poisson(rate * T); t = np.sort(rng.uniform(0, T, n)); o = rng.choice(objects, n, p=p)
+    expires = np.full(objects, -1.0); hits = 0
+    for ti, oi in zip(t, o):
+        if ti < expires[oi]: hits += 1
+        else: expires[oi] = ti + ttl
+    pred = float((p * (rate * p * ttl / (1 + rate * p * ttl))).sum() / p.sum())
+    return round(hits / n, 4), round(pred, 4)
+for s in (0.8, 1.2): print(s, cdn_hit_ratio(60, s=s))
+```
+
+```{.text .run-output}
+0.8 (0.8757, 0.8763)
+1.2 (0.9212, 0.9217)
+```
+::::
+:::
+
+The third exercise chooses item 3's manager. Tan compares them in a table.
+
+::: {#exr-cdnd-in-out}
+#### In-cluster or out-cluster
+
+Which manager suits a CDN with many small sites run by a small team?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Out-cluster: each small cluster manages itself, and the manager only assigns files to clusters and watches their health and utilisation; Tan notes that "In practice, out-cluster manager is not really simpler than in-cluster
+manager" [@tanAcingSystemDesign2024, Sec. 13.5.3, p. 296], so the choice rests on operational familiarity.
+
+## Python
+
+Tan's comparison, as data.
+
+```{.python .run}
+print({"in-cluster": "tracks every node, heartbeats", "out-cluster": "tracks clusters, utilisation"})
+```
+
+```{.text .run-output}
+{'in-cluster': 'tracks every node, heartbeats', 'out-cluster': 'tracks clusters, utilisation'}
+```
+::::
+:::
+
+The fourth exercise prices item 5's billing from the customer side. Egress is the bill.
+
+::: {#exr-cdnd-cost}
+#### Third-party or own CDN
+
+At $\$0.02$ per GB from a third-party CDN, what does $160\,\mathrm{TB}$ a day cost a month, and what does Tan list as the advantages that justify it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$160\,000 \times 30 \times 0.02 = \$96\,000$ a month. Tan's advantages: "Lower latency", "Scalability", "Lower unit costs", "Higher throughput" [@tanAcingSystemDesign2024, Sec. 13.1.1, p. 288].
+
+## Python
+
+The bill.
+
+```{.python .run}
+print(160e3 * 30 * 0.02)
+```
+
+```{.text .run-output}
+96000.0
+```
+::::
+:::
+
+The fifth exercise handles Tan's asynchronous step. A crash loses the update.
+
+::: {#exr-cdnd-load-update}
+#### The lost load update
+
+Tan notes that if the gateway crashes during the asynchronous load update, the metadata service may not receive it. What is his remedy, and its guarantee?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Produce the update as an event to a log and have the metadata service consume it [@tanAcingSystemDesign2024, Sec. 13.6.1, p. 298]: at-least-once delivery (@def-delivery-semantics), so loads are counted, possibly twice unless updates carry identifiers.
+
+## Python
+
+Load with a duplicate event, with and without dedupe.
+
+```{.python .run}
+events = [("e1", "s3", 1), ("e2", "s3", 1), ("e2", "s3", 1)]
+unique = {e: x for e, h, x in events}
+print("without dedupe:", sum(x for _, _, x in events), "| with:", sum(unique.values()))
+```
+
+```{.text .run-output}
+without dedupe: 3 | with: 2
+```
+::::
+:::
+
+The sixth exercise meets a stampede at the edge. Many requests miss at once.
+
+::: {#exr-cdnd-thundering}
+#### Misses for a new asset
+
+A viral photo is requested $10^4$ times in its first second at one site. How many origin fetches without and with request coalescing (@prp-stampede)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without coalescing, every request that arrives before the first fetch completes misses: up to $10^4 \times$ the fetch time; at $100\,\mathrm{ms}$, $1000$ fetches. With coalescing, one.
+
+## Python
+
+The counts.
+
+```{.python .run}
+print(int(1e4 * 0.1), 1)
+```
+
+```{.text .run-output}
+1000 1
+```
+::::
+:::
+
+The seventh exercise serves video. Tan splits media into chunks.
+
+::: {#exr-cdnd-range}
+#### Large files
+
+How should a $2\,\mathrm{GB}$ video be cached, and why?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+As chunks of a few seconds each, cached separately, so a seek fetches only the chunks it needs and popular openings stay cached while the tail does not; Tan: "divide the media file into smaller files, which can be downloaded in sequence"
+[@tanAcingSystemDesign2024, Sec. 13.9, p. 306].
+
+## Python
+
+Chunks of $4\,\mathrm{MB}$.
+
+```{.python .run}
+print(2e9 / 4e6)
+```
+
+```{.text .run-output}
+500.0
+```
+::::
+:::
+
+The eighth exercise fails one site. GeoDNS moves users; @prp-regions (b) sizes the rest.
+
+::: {#exr-cdnd-availability}
+#### A site fails
+
+With $30$ sites, each at $60\%$ of capacity at the peak, can the others absorb a site's loss if its users spread evenly?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each survivor rises to $0.6 \times 30/29 = 0.62$, well below $1$; the threshold of @prp-regions (b) is $29/30 = 0.97$. Users of the failed site see higher latency and cold caches.
+
+## Python
+
+The utilisation.
+
+```{.python .run}
+print(round(0.6 * 30 / 29, 3), round(29 / 30, 3))
+```
+
+```{.text .run-output}
+0.621 0.967
+```
+::::
+:::
+
+The ninth exercise lists item 1's protections. The edge is the first line.
+
+::: {#exr-cdnd-security}
+#### Attacks on a CDN
+
+What does the gateway of item 1 protect against, and what must the origin still do?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Volumetric floods absorbed by many sites, abusive clients by rate limits (@def-overload), unauthorised access by signed URLs; the origin must still authenticate the CDN's own fetches and never trust request headers the CDN does
+not set.
+
+## Python
+
+Requests absorbed per site in a flood of $10^7$ a second over $30$ sites.
+
+```{.python .run}
+print(round(1e7 / 30))
+```
+
+```{.text .run-output}
+333333
+```
+::::
+:::
+
+The tenth exercise summarises the CDN. Estimate, sites, metadata, storage, TTLs.
+
+::: {#exr-cdnd-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$160\,\mathrm{TB}$ a day, $30\,\mathrm{Gbit/s}$ at the peak; $30$ sites behind GeoDNS; gateways with TLS, signed URLs, rate limits and logging; a metadata service choosing the least-loaded of three storage hosts; origin pulls with coalescing;
+fingerprinted assets with year-long TTLs and short TTLs for HTML; a hit ratio near $0.95$.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"TB/day": 160, "peak_Gbit_s": 30, "sites": 30, "replicas": 3, "hit": 0.95})
+```
+
+```{.text .run-output}
+{'TB/day': 160, 'peak_Gbit_s': 30, 'sites': 30, 'replicas': 3, 'hit': 0.95}
+```
+::::
+:::
+
+::::

@@ -1,0 +1,1123 @@
+---
+pagetitle: "Multi-leader and leaderless replication"
+---
+
+# Multi-leader and leaderless replication {#sec-leaderless}
+
+A single leader is a single place where writes can fail. Liu puts it plainly: "when the leader is down, nobody will be available to take writes
+until a new leader is available" [@liuSystemDesignInterview2020, Ch. 5, "Leader-Leader Replication"]. Two arrangements remove the bottleneck.
+Multi-leader replication lets several leaders accept writes and replicate to each other; leaderless replication, the design of Dynamo, sends
+every write and every read to several replicas and counts the answers. Both must cope with replicas that disagree, and Dynamo's techniques for
+that, sloppy quorums, hinted handoff and anti-entropy with Merkle trees, have become the standard vocabulary. This section defines them and
+proves that read and write quorums whose sizes add up to more than the number of replicas always meet.
+
+For more on this topic, see @decandia2007dynamo [Secs. 4.3, 4.5-4.7 and 6], @SystemDesignInterview2021 [Ch. 6], @tanAcingSystemDesign2024 [Secs.
+4.3.3-4.3.4, pp. 84-85], @sinhaSystemDesignGuide2024 [Ch. 5] and @liuSystemDesignInterview2020 [Ch. 5, "Leader-Leader Replication" and
+"Leaderless Replication"].
+
+## Quorums, hinted handoff and anti-entropy
+
+@fig-qr-topologies sets the three arrangements side by side. In the leaderless one, the parameters $N$, $R$ and $W$ of Dynamo replace the
+leader: they say how many replicas hold a key and how many must answer.
+
+![Three replication topologies: one leader feeding followers, several leaders replicating to each other, and a coordinator that sends each
+write to all replicas of a key and waits for some of them.](figures/topologies.svg){#fig-qr-topologies width=95%}
+
+:::: {.statement-box}
+::: {#def-quorum-replication}
+#### Multi-leader and leaderless replication
+
+1. In **multi-leader** replication several replicas accept writes and each forwards its writes to the others. In **leaderless** replication each
+   key has $N$ replicas, its **preference list**; a **coordinator** sends a write to the $N$ replicas and reports success after $W$ of them have
+   stored it, and sends a read to the $N$ replicas and answers after $R$ have replied. $R$ and $W$ are the **read and write quorums**.
+2. Every stored value carries a **version**. A read returns the newest version among the replies (or all versions that no reply supersedes), and
+   **read repair** sends that version to the replies that were older.
+3. A **strict quorum** uses the first $N$ nodes of the preference list. A **sloppy quorum** uses the first $N$ *healthy* nodes of a longer
+   preference list. Under **hinted handoff**, a node that stores a write meant for an unavailable node keeps it with a **hint** naming that node and
+   delivers it when the node returns.
+4. **Anti-entropy** compares replicas in the background and copies missing versions. A **Merkle tree** of a key range has the hashes of the values
+   in fixed buckets of the range as leaves and, at each internal node, the hash of its children's hashes; two replicas compare roots and descend only
+   into children whose hashes differ.
+:::
+
+::::
+
+Dynamo states the quorum rule: "Setting R and W such that R + W > N yields a quorum-like system", and since "the latency of a get (or put) operation
+is dictated by the slowest of the R (or W) replicas", "R and W are usually configured to be less than N" [@decandia2007dynamo, Sec. 4.5, p. 211].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Tan's multi-leader replication has a problem that single-leader replication does not. Two leaders can disagree about the order of writes.
+
+::: {#exm-qr-tan-multileader}
+#### Races between leaders
+
+"Each leader must replicate its writes to all other nodes", and "if a row is updated in one leader while it is being deleted in another, what should be
+the outcome? Using timestamps to order operations does not work because the clocks on different nodes cannot be perfectly synchronized"
+[@tanAcingSystemDesign2024, Sec. 4.3.3, p. 84].
+:::
+
+Liu's leaderless example has three replicas and $W = 2$. One replica may be down.
+
+::: {#exm-qr-liu-leaderless}
+#### Two of three
+
+"Take a cluster of 3; if the user configured w to 2, 2 of the nodes need to acknowledge success before the write request is successful. If any one of
+the nodes is down, the write can continue to operate" [@liuSystemDesignInterview2020, Ch. 5, "Leaderless Replication"].
+:::
+
+Dynamo's coordinator counts itself. It needs $W - 1$ further acknowledgements.
+
+::: {#exm-qr-dynamo-put}
+#### Dynamo's put and get
+
+The coordinator "generates the vector clock for the new version and writes the new version locally", sends it "to the N highest-ranked reachable
+nodes. If at least W-1 nodes respond then the write is considered successful"; for a get it "waits for R responses before returning the result to the
+client" [@decandia2007dynamo, Sec. 4.5, p. 211].
+:::
+
+The preference list is longer than $N$. That is what makes a sloppy quorum possible.
+
+::: {#exm-qr-preference-list}
+#### Preference lists
+
+"To account for node failures, preference list contains more than N nodes", and with virtual nodes it is built "by skipping positions in the ring to
+ensure that the list contains only distinct physical nodes" [@decandia2007dynamo, Sec. 4.3, p. 210].
+:::
+
+Dynamo's hinted handoff sends A's replica to D. The hint brings it back.
+
+::: {#exm-qr-hinted-handoff}
+#### Hinted handoff in Dynamo
+
+With $N = 3$, "if node A is temporarily down or unreachable during a write operation then a replica that would normally have lived on A will now be
+sent to node D", with "a hint in its metadata that suggests which node was the intended recipient"; "upon detecting that A has recovered, D will
+attempt to deliver the replica to A. Once the transfer succeeds, D may delete the object from its local store" [@decandia2007dynamo, Sec. 4.6,
+p. 211]. The run follows one key through the outage.
+
+```{.python .run}
+nodes = {n: {} for n in "ABCDE"}
+pref = ["A", "B", "C", "D", "E"]; N = 3
+down = {"A"}
+hints = {}
+def put(key, value):
+    healthy = [n for n in pref if n not in down][:N]
+    for n in healthy:
+        nodes[n][key] = value
+        intended = pref[:N]
+        if n not in intended:                                 # stored on behalf of a down node
+            hints.setdefault(n, []).append((next(m for m in intended if m in down), key))
+    return healthy
+print("write goes to", put("cart:42", "v1"), "| hints", hints)
+down.clear()
+for holder, items in hints.items():
+    for target, key in items:
+        nodes[target][key] = nodes[holder].pop(key)
+print("after handoff:", {n: list(v) for n, v in nodes.items()})
+```
+
+```{.text .run-output}
+write goes to ['B', 'C', 'D'] | hints {'D': [('A', 'cart:42')]}
+after handoff: {'A': ['cart:42'], 'B': ['cart:42'], 'C': ['cart:42'], 'D': [], 'E': []}
+```
+:::
+
+Read repair fixes stale replicas as a side effect of reads. Dynamo does it after answering.
+
+::: {#exm-qr-read-repair}
+#### Read repair
+
+After answering, the coordinator waits briefly, and "if stale versions were returned in any of the responses, the coordinator updates those nodes with
+the latest version. This process is called read repair" [@decandia2007dynamo, Sec. 5, p. 213].
+:::
+
+Xu builds a Merkle tree over twelve keys in four buckets. The run builds it with SHA-256.
+
+::: {#exm-qr-merkle-build}
+#### Building a Merkle tree
+
+Xu's steps: "Divide key space into buckets (4 in our example)", "hash each key in a bucket", "create a single hash node per bucket", and "build the tree
+upwards till root by calculating hashes of children" [@SystemDesignInterview2021, Ch. 6, "Handling permanent failures"].
+
+```{.python .run}
+import hashlib
+H = lambda s: hashlib.sha256(s.encode()).hexdigest()[:8]
+def merkle(store, buckets=4, keys=12):
+    size = keys // buckets
+    level = [H("".join(H(f"{k}={store.get(k)}") for k in range(b * size + 1, (b + 1) * size + 1))) for b in range(buckets)]
+    tree = [level]
+    while len(level) > 1:
+        level = [H(level[i] + level[i + 1]) for i in range(0, len(level), 2)]; tree.append(level)
+    return tree[::-1]                                          # root first
+store = {k: f"v{k}" for k in range(1, 13)}
+for depth, level in enumerate(merkle(store)):
+    print(depth, level)
+```
+
+```{.text .run-output}
+0 ['5f7e69a3']
+1 ['e5eb24fb', 'ad83f90f']
+2 ['518e6491', 'bfbe7536', 'd027a25c', '57415a1f']
+```
+:::
+
+Comparing two trees descends only where hashes differ. One changed key costs one path.
+
+::: {#exm-qr-merkle-compare}
+#### Comparing two trees
+
+"To compare two Merkle trees, start by comparing the root hashes. If root hashes match, both servers have the same data. If root hashes disagree, then the
+left child hashes are compared followed by right child hashes" [@SystemDesignInterview2021, Ch. 6, "Handling permanent failures"]. With key $6$ changed on
+one replica, the descent compares $5$ hashes and finds bucket $1$ (keys $4$ to $6$).
+
+```{.python .run}
+import hashlib
+H = lambda s: hashlib.sha256(s.encode()).hexdigest()[:8]
+def merkle(store, buckets=4, keys=12):
+    size = keys // buckets
+    level = [H("".join(H(f"{k}={store.get(k)}") for k in range(b * size + 1, (b + 1) * size + 1))) for b in range(buckets)]
+    tree = [level]
+    while len(level) > 1:
+        level = [H(level[i] + level[i + 1]) for i in range(0, len(level), 2)]; tree.append(level)
+    return tree[::-1]
+def diff(t1, t2, depth=0, i=0, count=[0]):
+    count[0] += 1
+    if t1[depth][i] == t2[depth][i]:
+        return []
+    if depth == len(t1) - 1:
+        return [i]
+    return diff(t1, t2, depth + 1, 2 * i, count) + diff(t1, t2, depth + 1, 2 * i + 1, count)
+a = {k: f"v{k}" for k in range(1, 13)}; b = dict(a); b[6] = "v6-new"
+count = [0]
+print("buckets out of sync:", diff(merkle(a), merkle(b), count=count), "| hashes compared:", count[0])
+```
+
+```{.text .run-output}
+buckets out of sync: [1] | hashes compared: 5
+```
+:::
+
+Dynamo keeps one Merkle tree per key range. Ranges are the virtual nodes of the ring.
+
+::: {#exm-qr-dynamo-anti-entropy}
+#### Anti-entropy in Dynamo
+
+"Each node maintains a separate Merkle tree for each key range (the set of keys covered by a virtual node) it hosts", and two nodes "exchange the root of
+the Merkle tree corresponding to the key ranges that they host in common"; the disadvantage is that "many key ranges change when a node joins or leaves
+the system thereby requiring the tree(s) to be recalculated" [@decandia2007dynamo, Sec. 4.7, p. 212].
+:::
+
+Sloppy quorums keep the store writable through failures. Dynamo's shopping cart needs that.
+
+::: {#exm-qr-always-writeable}
+#### Always writeable
+
+Without sloppy quorums Dynamo "would be unavailable during server failures and network partitions"; with them, an application can "set W to 1, which ensures
+that a write is accepted as long as a single node in the system has durably written the key", although "most Amazon services in production set a higher W
+to meet the desired level of durability" [@decandia2007dynamo, Sec. 4.6, pp. 211-212].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves that equal roots mean equal data. The proof needs an assumption about the hash.
+
+::: {#exr-qr-merkle-equal}
+#### Equal roots
+
+Assuming that the hash function has no collisions on the values that occur, prove that two Merkle trees over the same buckets have equal roots if and only
+if every bucket has the same contents.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If the buckets agree, every hash computed from them agrees, up to the root. Conversely, by induction from the root down: equal hashes of a node mean, with
+no collisions, equal inputs, that is equal children's hashes; at the leaves, equal bucket hashes mean equal bucket contents. Dynamo states the first
+direction, "if the hash values of the root of two trees are equal, then the values of the leaf nodes in the tree are equal" [@decandia2007dynamo, Sec. 4.7,
+p. 212], which is this argument; with a real hash it holds except with the probability of a collision.
+
+## Python
+
+Random changes to one replica are always detected by the root.
+
+```{.python .run}
+import hashlib, random
+random.seed(11)
+H = lambda s: hashlib.sha256(s.encode()).hexdigest()
+def root(store, buckets=16):
+    level = [H("".join(f"{k}={store[k]}" for k in sorted(store) if k % buckets == b)) for b in range(buckets)]
+    while len(level) > 1:
+        level = [H(level[i] + level[i + 1]) for i in range(0, len(level), 2)]
+    return level[0]
+a = {k: random.random() for k in range(1000)}
+detected = 0
+for _ in range(200):
+    b = dict(a); b[random.randrange(1000)] = random.random()
+    detected += root(a) != root(b)
+print(f"changes detected by the root: {detected}/200; identical copies agree: {root(a) == root(dict(a))}")
+```
+
+```{.text .run-output}
+changes detected by the root: 200/200; identical copies agree: True
+```
+::::
+:::
+
+The second exercise counts the hashes a comparison exchanges. Few differences mean a short descent.
+
+::: {#exr-qr-merkle-cost}
+#### The cost of a comparison
+
+For a complete binary Merkle tree of height $h$ (with $2^h$ buckets), prove that the descent of @exm-qr-merkle-compare compares at most $1 + 2dh$ hashes
+when $d$ buckets differ, and at most $2^{h+1} - 1$ in any case.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A node is compared only if it is the root or its parent differed. A node differs only if some differing bucket lies below it, so the differing nodes are the
+union of the $d$ root-to-leaf paths, at most $dh$ nodes below the root. Each differing internal node causes its two children to be compared, so the compared
+nodes are the root and at most $2dh$ children. The tree has $2^{h+1} - 1$ nodes in all. For $d = 1$ and $h = 2$ the bound is $5$, the count of
+@exm-qr-merkle-compare.
+
+## Python
+
+Comparisons against the bound for random sets of differing buckets.
+
+```{.python .run}
+import random
+random.seed(12)
+h = 10
+def compared(diff):                    # diff: set of differing leaf indices
+    count, frontier = 1, [(0, 0)]
+    while frontier:
+        depth, i = frontier.pop()
+        lo, hi = i << (h - depth), (i + 1) << (h - depth)
+        if depth < h and any(lo <= x < hi for x in diff):
+            count += 2; frontier += [(depth + 1, 2 * i), (depth + 1, 2 * i + 1)]
+    return count
+for d in (1, 5, 50):
+    c = max(compared(set(random.sample(range(2**h), d))) for _ in range(20))
+    print(f"d = {d:2d}: at most {c} compared, bound {min(1 + 2 * d * h, 2**(h + 1) - 1)}")
+```
+
+```{.text .run-output}
+d =  1: at most 21 compared, bound 21
+d =  5: at most 85 compared, bound 101
+d = 50: at most 487 compared, bound 1001
+```
+::::
+:::
+
+The third exercise sizes Xu's tree. A million buckets for a billion keys is his configuration.
+
+::: {#exr-qr-xu-buckets}
+#### A million buckets
+
+Xu suggests "one million buckets per one billion keys, so each bucket only contains 1000 keys" [@SystemDesignInterview2021, Ch. 6]. Find the height of the
+tree, the hashes compared when $10$ buckets differ (with $32$-byte hashes, the bytes exchanged), and the keys then transferred, against comparing all keys.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2^{20} \approx 10^6$ buckets give $h = 20$; at most $1 + 2 \cdot 10 \cdot 20 = 401$ hashes, $12.8\,\mathrm{kB}$; then $10$ buckets of $1000$ keys. Comparing
+all $10^9$ keys by their hashes would exchange $32\,\mathrm{GB}$.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+import math
+h = math.ceil(math.log2(1e6)); d = 10
+print(f"h = {h}, hashes <= {1 + 2 * d * h}, bytes {32 * (1 + 2 * d * h)}, keys sent {d * 1000}; naive {32 * 1e9 / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+h = 20, hashes <= 401, bytes 12832, keys sent 10000; naive 32 GB
+```
+::::
+:::
+
+The fourth exercise loses a hinted replica. Anti-entropy must recover it.
+
+::: {#exr-qr-hint-lost}
+#### A lost hint
+
+Dynamo notes that "hinted replicas become unavailable before they can be returned to the original replica node" in some scenarios, and handles it with
+anti-entropy [@decandia2007dynamo, Sec. 4.7, p. 212]. In the run of @exm-qr-hinted-handoff, let D fail permanently before A returns. Which replicas hold the
+key, and how does A get it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+B and C still hold it; D's copy and its hint are gone. When A returns, a Merkle comparison between A and B over their common key range finds the bucket
+that differs and copies the key to A, restoring three replicas.
+
+## Python
+
+The outage and the repair by comparison.
+
+```{.python .run}
+nodes = {"A": {}, "B": {"cart:42": "v1"}, "C": {"cart:42": "v1"}}          # D held A's copy and is gone
+def anti_entropy(x, y):
+    for k in set(nodes[x]) | set(nodes[y]):
+        if k not in nodes[x]: nodes[x][k] = nodes[y][k]
+        if k not in nodes[y]: nodes[y][k] = nodes[x][k]
+anti_entropy("A", "B")
+print({n: list(v) for n, v in nodes.items()})
+```
+
+```{.text .run-output}
+{'A': ['cart:42'], 'B': ['cart:42'], 'C': ['cart:42']}
+```
+::::
+:::
+
+The fifth exercise replays Tan's race in two orders. The outcome depends on the order.
+
+::: {#exr-qr-tan-race}
+#### Insert and delete
+
+Tan: "DELETE and INSERT the same row on a table with a primary key. If the DELETE executed first, the row should exist. If the INSERT was first, the primary
+key prevents execution, and DELETE should delete the row" [@tanAcingSystemDesign2024, Sec. 4.3.3, p. 85]. Apply the two statements in both orders to a table
+that already has the row and to one that does not, and show that two leaders applying them in different orders diverge.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With the row present, DELETE then INSERT leaves the row and INSERT then DELETE (the insert fails on the key) leaves none: two leaders that receive the
+statements in opposite orders end in different states. Multi-leader replication must therefore fix an order or detect the conflict.
+
+## Python
+
+Both orders in SQLite.
+
+```{.python .run}
+import sqlite3
+for start in (True, False):
+    for order in (("DELETE", "INSERT"), ("INSERT", "DELETE")):
+        db = sqlite3.connect(":memory:"); db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        if start: db.execute("INSERT INTO t VALUES (1)")
+        for op in order:
+            try:
+                db.execute("DELETE FROM t WHERE id = 1" if op == "DELETE" else "INSERT INTO t VALUES (1)")
+            except sqlite3.IntegrityError:
+                pass
+        print(f"row initially {'present' if start else 'absent '}, {order[0]} first: rows {db.execute('SELECT COUNT(*) FROM t').fetchone()[0]}")
+```
+
+```{.text .run-output}
+row initially present, DELETE first: rows 1
+row initially present, INSERT first: rows 0
+row initially absent , DELETE first: rows 1
+row initially absent , INSERT first: rows 0
+```
+::::
+:::
+
+The sixth exercise simulates read repair. Stale replicas converge as keys are read.
+
+::: {#exr-qr-read-repair-sim}
+#### Convergence by read repair
+
+$1000$ keys on $N = 3$ replicas start with one random stale replica each. Reads with $R = 2$ at random replicas repair the stale ones they touch. How many
+keys are still inconsistent after $1000$, $3000$ and $10^4$ reads of random keys?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A read of a key touches its stale replica with probability $2/3$, so a key stays stale after being read $r$ times with probability $(1/3)^r$; with $m$ reads
+spread over $1000$ keys, each key is read about $m/1000$ times. Keys that are never read are never repaired, which is why anti-entropy is still needed.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import random
+random.seed(13)
+stale = {k: random.randrange(3) for k in range(1000)}
+reads = 0
+for target in (1000, 3000, 10_000):
+    while reads < target:
+        k = random.randrange(1000); reads += 1
+        if k in stale and stale[k] in random.sample(range(3), 2):
+            del stale[k]
+    print(f"after {target:5d} reads: {len(stale)} keys inconsistent")
+```
+
+```{.text .run-output}
+after  1000 reads: 530 keys inconsistent
+after  3000 reads: 130 keys inconsistent
+after 10000 reads: 1 keys inconsistent
+```
+::::
+:::
+
+The seventh exercise checks that hinted handoff preserves the replica count. Dynamo claims it does.
+
+::: {#exr-qr-replica-count}
+#### Counting replicas
+
+Prove that if each hinted write is delivered and then deleted at its holder, the number of replicas of a key returns to $N$, as Dynamo says: D may delete the
+object "without decreasing the total number of replicas in the system" [@decandia2007dynamo, Sec. 4.6, p. 211].
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The sloppy write stored the key on $N$ healthy nodes, $N - h$ of them intended and $h$ holding hints for the $h$ intended nodes that were down. Each delivery
+adds one copy at an intended node and the deletion removes one at a holder, so the count stays $N$, and after all deliveries the $N$ copies are on the $N$
+intended nodes.
+
+## Python
+
+The run of @exm-qr-hinted-handoff, counted.
+
+```{.python .run}
+holders_before = ["B", "C", "D"]; hints = {"D": "A"}
+holders_after = [hints.get(n, n) for n in holders_before]
+print("before", holders_before, len(holders_before), "| after", sorted(holders_after), len(holders_after))
+```
+
+```{.text .run-output}
+before ['B', 'C', 'D'] 3 | after ['A', 'B', 'C'] 3
+```
+::::
+:::
+
+The eighth exercise computes the availability of writes with $W = 1$. Every node would have to be down.
+
+::: {#exr-qr-w1}
+#### Writes with $W = 1$
+
+Under a sloppy quorum with $W = 1$ and $M$ nodes in the ring, each up independently with probability $0.99$, find the probability that a write is rejected
+for $M = 3$ and $M = 100$, and compare with a strict quorum on three fixed nodes with $W = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A sloppy write with $W = 1$ fails only if all $M$ nodes are down: $0.01^M$, $10^{-6}$ and $10^{-200}$. A strict $W = 2$ on three nodes fails when at least two
+are down: $3 \cdot 0.01^2 \cdot 0.99 + 0.01^3 = 2.98 \times 10^{-4}$, by the $k$-out-of-$n$ rule of @prp-series-parallel-availability.
+
+## Python
+
+The three numbers.
+
+```{.python .run}
+from math import comb
+print(f"sloppy W=1: M=3 {0.01**3:.0e}, M=100 {0.01**100:.0e}; strict W=2 of 3: {sum(comb(3, j) * 0.01**j * 0.99**(3 - j) for j in (2, 3)):.3e}")
+```
+
+```{.text .run-output}
+sloppy W=1: M=3 1e-06, M=100 1e-200; strict W=2 of 3: 2.980e-04
+```
+::::
+:::
+
+The ninth exercise prices anti-entropy without trees. Every key must be compared.
+
+::: {#exr-qr-naive}
+#### Without a tree
+
+Two replicas of $10^8$ keys differ in $100$ keys. Compare the bytes exchanged by sending a $32$-byte hash per key with a Merkle tree of $2^{20}$ buckets,
+using @exr-qr-merkle-cost.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Per-key hashes: $3.2\,\mathrm{GB}$. The tree: at most $1 + 2 \cdot 100 \cdot 20 = 4001$ hashes, $128\,\mathrm{kB}$, then $100$ buckets of about $95$ keys. Xu's
+summary is that "the amount of data needed to be synchronized is proportional to the differences between the two replicas, and not the amount of data they
+contain" [@SystemDesignInterview2021, Ch. 6].
+
+## Python
+
+Both amounts.
+
+```{.python .run}
+keys, d, h = 1e8, 100, 20
+print(f"per key {32 * keys / 1e9:.1f} GB; tree {32 * (1 + 2 * d * h) / 1e3:.0f} kB plus {d} buckets of {keys / 2**h:.0f} keys")
+```
+
+```{.text .run-output}
+per key 3.2 GB; tree 128 kB plus 100 buckets of 95 keys
+```
+::::
+:::
+
+The tenth exercise sets up the preference list of a key. Skipping repeated physical nodes is the rule.
+
+::: {#exr-qr-pref-list}
+#### Building a preference list
+
+On a ring whose positions, in clockwise order from a key, belong to the physical nodes `A A B A C B D C`, list the preference list for $N = 3$ and the first
+two fallback nodes of a sloppy quorum.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Skipping repeats gives `A B C D`: the strict quorum is `A B C` and the first fallback is `D`; there is no second distinct node on this ring.
+
+## Python
+
+The skipping walk.
+
+```{.python .run}
+walk = list("AABACBDC")
+pref = list(dict.fromkeys(walk))
+print("preference list", pref[:3], "| fallbacks", pref[3:5])
+```
+
+```{.text .run-output}
+preference list ['A', 'B', 'C'] | fallbacks ['D']
+```
+::::
+:::
+::::
+
+## Quorum intersection
+
+A read that misses every replica holding the latest write returns an older value. The condition $R + W > N$ rules this out by counting, the same counting
+as part (c) of @prp-failover-loss; without it, a random read misses with a probability that the theorem computes.
+
+![A write with $N = 3$, $W = 2$ followed by a read with $R = 2$: the write is acknowledged by two replicas, and any two replicas the read reaches include one
+of them.](figures/quorum_sequence.svg){#fig-thq-sequence width=80%}
+
+:::: {.statement-box}
+::: {#thm-quorum-intersection}
+#### Quorum intersection
+
+Let a key have $N$ fixed replicas, let versions be totally ordered with each write receiving a version newer than every write completed before it started,
+and let replicas never replace a version by an older one.
+
+(a) If $R + W > N$, every set of $R$ replicas meets every set of $W$ replicas. Hence a read that starts after a write has completed returns a version at
+least as new as that write's.
+
+(b) If $R + W \leq N$, there are a write set and a read set that are disjoint, and a read that starts after a write has completed can return an older
+version.
+
+(c) If the write set and the read set are independent and each uniform among the sets of its size, a read misses the write set with probability
+$$
+\mathbb P(\text{miss}) = \binom{N - W}{R}\Big/\binom NR,
+$$
+which is $0$ exactly when $R + W > N$.
+:::
+
+::::
+
+*Proof.* (a) If a set $A$ of $R$ replicas and a set $B$ of $W$ replicas were disjoint, $A \cup B$ would have $R + W > N$ elements among $N$ replicas, which is
+impossible. Let the write have version $v$ and completed on the set $B$. The read starts later and receives replies from a set $A$; a replica in $A \cap B$
+stored $v$ before the read reached it and holds a version at least as new, since versions are never replaced by older ones. The read returns the newest
+reply, which is at least as new as $v$.
+
+(b) Take $B$ to be $W$ replicas and $A$ to be $R$ of the remaining $N - W \geq R$. If the replicas in $A$ have not yet received the write, every reply is
+older than $v$.
+
+(c) Condition on the write set $B$. The read set is uniform among the $\binom NR$ sets of size $R$, and it misses $B$ exactly when it lies among the $N - W$
+other replicas, which happens for $\binom{N - W}{R}$ of them. The ratio does not depend on $B$, so it is also the unconditional probability. It is $0$ exactly
+when $N - W < R$. $\square$
+
+The assumptions matter. A sloppy quorum changes the replica set, so the write may land on nodes the read does not ask, and part (a) fails; and two concurrent
+writes have no order between them, which is why Dynamo returns "all the versions it deems to be causally unrelated" [@decandia2007dynamo, Sec. 4.5, p. 211].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Dynamo's common setting meets part (a). Two plus two is more than three.
+
+::: {#exm-thq-322}
+#### $(3, 2, 2)$
+
+"The common (N,R,W) configuration used by several instances of Dynamo is (3,2,2)" [@decandia2007dynamo, Sec. 6, p. 214]: $R + W = 4 > 3$, and @fig-thq-sequence
+shows the overlap.
+:::
+
+Xu lists four configurations. Part (a) and part (b) sort them.
+
+::: {#exm-thq-xu-configs}
+#### Xu's configurations
+
+"If R = 1 and W = N, the system is optimized for a fast read. If W = 1 and R = N, the system is optimized for fast write. If W + R > N, strong consistency is
+guaranteed (Usually N = 3, W = R = 2). If W + R <= N, strong consistency is not guaranteed" [@SystemDesignInterview2021, Ch. 6, "Consistency"]. The run applies
+part (c) to each.
+
+```{.python .run}
+from math import comb
+for R, W in ((1, 3), (3, 1), (2, 2), (1, 1), (1, 2)):
+    print(f"N = 3, R = {R}, W = {W}: P(miss) = {comb(3 - W, R) / comb(3, R):.3f}")
+```
+
+```{.text .run-output}
+N = 3, R = 1, W = 3: P(miss) = 0.000
+N = 3, R = 3, W = 1: P(miss) = 0.000
+N = 3, R = 2, W = 2: P(miss) = 0.000
+N = 3, R = 1, W = 1: P(miss) = 0.667
+N = 3, R = 1, W = 2: P(miss) = 0.333
+```
+:::
+
+Sinha tabulates settings for $n = 3$. The first row fails part (a).
+
+::: {#exm-thq-sinha}
+#### Sinha's table
+
+Sinha's table marks $(n, r, w) = (3, 2, 1)$ as violating $r + w > n$, $(3, 2, 2)$ as fulfilling it, $(3, 3, 1)$ as "slow reads and fast writes" and $(3, 1, 3)$
+as "slow writes and fast reads" [@sinhaSystemDesignGuide2024, Ch. 5, Table 5.1]. For $(3, 2, 1)$ part (c) gives a miss probability of $\binom22/\binom32 =
+1/3$.
+:::
+
+Latency follows the slowest member of the quorum. The $R$-th fastest reply ends the read.
+
+::: {#exm-thq-latency}
+#### The $R$-th reply
+
+With replies after independent exponential times of mean $5\,\mathrm{ms}$ from three replicas, a read with $R = 1$, $2$, $3$ waits $1.7$, $4.2$ and
+$9.2\,\mathrm{ms}$ on average, by the order statistics of @exr-fl-kth.
+
+```{.python .run}
+for R in (1, 2, 3):
+    print(f"R = {R}: {5 * sum(1 / j for j in range(3, 3 - R, -1)):.2f} ms")
+```
+
+```{.text .run-output}
+R = 1: 1.67 ms
+R = 2: 4.17 ms
+R = 3: 9.17 ms
+```
+:::
+
+A sloppy quorum can break part (a). The write went elsewhere.
+
+::: {#exm-thq-sloppy}
+#### When the quorum is sloppy
+
+In @exm-qr-hinted-handoff the write went to B, C and D while A was down. If A returns before the handoff and B, C and D are then unreachable, a read with
+$R = 2$ uses the first two healthy nodes, A and E, and misses the write although $R + W = 4 > 3$: the read and write sets are not drawn from the same $N$
+replicas.
+:::
+
+Concurrent writes are not ordered. A quorum read then returns both.
+
+::: {#exm-thq-concurrent}
+#### Two concurrent writes
+
+Two clients write "johnSanFrancisco" and "johnNewYork" to the same key at the same time [@SystemDesignInterview2021, Ch. 6]. Each write completes on two of
+three replicas; a read with $R = 2$ can see both values, and neither started after the other completed, so part (a) says nothing about which is newer. The
+versions must record which writes each one has seen, not a single number.
+:::
+
+Tan's rule is a special case. Majorities intersect.
+
+::: {#exm-thq-tan-majority}
+#### Majorities
+
+"If our database has n nodes and reads and writes both have quorums of n/2 + 1 nodes, consistency is guaranteed" [@tanAcingSystemDesign2024, Sec. 4.3.4, p. 85]:
+with $R = W = \lfloor n/2\rfloor + 1$, $R + W \geq n + 1$, so part (a) applies. Any $R + W > n$ works as well, for example $R = 1$, $W = n$.
+:::
+
+Quorums also decide availability. A read needs $R$ live replicas.
+
+::: {#exm-thq-availability}
+#### Live replicas needed
+
+With each of three replicas up with probability $0.99$, reads with $R = 2$ are possible with probability $0.99^3 + 3 \cdot 0.99^2 \cdot 0.01 = 0.9997$, by the
+$k$-out-of-$n$ rule of @prp-series-parallel-availability; with $R = 3$ only $0.97$.
+
+```{.python .run}
+from math import comb
+for R in (1, 2, 3):
+    print(f"R = {R}: {sum(comb(3, j) * 0.99**j * 0.01**(3 - j) for j in range(R, 4)):.6f}")
+```
+
+```{.text .run-output}
+R = 1: 0.999999
+R = 2: 0.999702
+R = 3: 0.970299
+```
+:::
+
+Dynamo notes a durability window. Part (a) concerns reads, not losses.
+
+::: {#exm-thq-window}
+#### A window of vulnerability
+
+Low $W$ "introduces a vulnerability window for durability when a write request is successfully returned to the client even though it has been persisted at only a
+small number of nodes" [@decandia2007dynamo, Sec. 6, p. 214]. If those $W$ replicas fail before the others receive the write, the write is lost and no read can see
+it, whatever $R$ is.
+:::
+
+Part (c) applies to random replica choices. A simulation agrees.
+
+::: {#exm-thq-simulation}
+#### A simulation of part (c)
+
+With $N = 5$, $W = 2$, $R = 2$, part (c) gives $\binom32/\binom52 = 0.3$; random write and read sets miss in about that fraction of trials.
+
+```{.python .run}
+import random
+random.seed(14)
+miss = sum(not set(random.sample(range(5), 2)) & set(random.sample(range(5), 2)) for _ in range(10**5))
+print(f"simulated {miss / 1e5:.4f}, formula {3 / 10:.4f}")
+```
+
+```{.text .run-output}
+simulated 0.3011, formula 0.3000
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the formula of part (c) by enumeration. All pairs of sets are listed.
+
+::: {#exr-thq-enumerate}
+#### Enumeration
+
+For $N = 5$ and all $R, W \in \{1, \dots, 5\}$, enumerate all pairs of sets and compare the fraction of disjoint pairs with part (c).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For each $W$-set the number of disjoint $R$-sets is $\binom{5 - W}{R}$, the same for every $W$-set, so the fraction is the formula; it vanishes when $R + W \geq 6$.
+
+## Python
+
+The enumeration.
+
+```{.python .run}
+from itertools import combinations
+from math import comb
+N = 5; ok = True
+for R in range(1, 6):
+    for W in range(1, 6):
+        pairs = [(a, b) for a in combinations(range(N), R) for b in combinations(range(N), W)]
+        frac = sum(not set(a) & set(b) for a, b in pairs) / len(pairs)
+        ok &= abs(frac - comb(N - W, R) / comb(N, R)) < 1e-12
+print("all 25 cases agree:", ok)
+```
+
+```{.text .run-output}
+all 25 cases agree: True
+```
+::::
+:::
+
+The second exercise looks for the fastest configuration that meets part (a). Latency depends on both quorums.
+
+::: {#exr-thq-fastest}
+#### The fastest safe configuration
+
+With exponential replica times of mean $5\,\mathrm{ms}$, $N = 5$, and a workload of $90\%$ reads, choose $R$ and $W$ with $R + W > N$ that minimise the mean
+operation latency.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $j$-th fastest of five replies has mean $5(\frac15 + \dots + \frac{1}{6 - j})$. Taking $R + W = 6$ (larger sums only add latency), the weighted mean $0.9\,t_R +
+0.1\,t_W$ is smallest at $R = 1$, $W = 5$: fast reads paid for by slow writes, as Xu's "optimized for a fast read".
+
+## Python
+
+The search.
+
+```{.python .run}
+t = lambda j: 5 * sum(1 / i for i in range(5, 5 - j, -1))
+best = min(((R, 6 - R) for R in range(1, 6)), key=lambda c: 0.9 * t(c[0]) + 0.1 * t(c[1]))
+print({R: round(0.9 * t(R) + 0.1 * t(6 - R), 2) for R in range(1, 6)}, "best (R, W) =", best)
+```
+
+```{.text .run-output}
+{1: 2.04, 2: 2.67, 3: 3.92, 4: 6.0, 5: 10.38} best (R, W) = (1, 5)
+```
+::::
+:::
+
+The third exercise combines part (a) with failures. A write quorum must remain reachable.
+
+::: {#exr-thq-tolerance}
+#### Tolerating failures
+
+Prove that with $f$ replicas down, reads and writes both remain possible and part (a) still holds if $R + W > N$, $R \leq N - f$ and $W \leq N - f$; find the
+largest $f$ for $N = 5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $N - f$ replicas up, a read can collect $R \leq N - f$ replies and a write $W \leq N - f$ acknowledgements, from the same fixed replicas, so part (a) applies.
+Adding the two conditions, $R + W \leq 2(N - f)$, and with $R + W \geq N + 1$ this gives $f \leq (N - 1)/2$: two failures for $N = 5$, with $R = W = 3$.
+
+## Python
+
+All configurations for $N = 5$ and the failures each tolerates.
+
+```{.python .run}
+N = 5
+best = max(((R, W, N - max(R, W)) for R in range(1, N + 1) for W in range(1, N + 1) if R + W > N), key=lambda c: c[2])
+print("max tolerated failures", best[2], "with (R, W) =", best[:2])
+```
+
+```{.text .run-output}
+max tolerated failures 2 with (R, W) = (3, 3)
+```
+::::
+:::
+
+The fourth exercise measures stale reads under a sloppy quorum. Part (a) no longer holds.
+
+::: {#exr-thq-sloppy-stale}
+#### Stale reads with sloppy quorums
+
+Simulate a ring of $8$ nodes, $N = 3$, $R = W = 2$, where each node is unreachable independently with probability $0.1$ at each operation, writes and reads use the
+first healthy nodes of the preference list, and no handoff happens between a write and the next read. Estimate the fraction of reads that miss the latest write.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With strict quorums the fraction would be $0$ whenever both operations succeed. With sloppy quorums the write and the read can use different substitutes and
+miss each other, so a small fraction of reads are stale.
+
+## Python
+
+The simulation; the write stores on the first $W$ healthy nodes, the read asks the first $R$ healthy nodes.
+
+```{.python .run}
+import random
+random.seed(15)
+pref = list(range(8)); stale = total = 0
+for _ in range(10**5):
+    up_w = [n for n in pref if random.random() > 0.1]; up_r = [n for n in pref if random.random() > 0.1]
+    if len(up_w) < 2 or len(up_r) < 2:
+        continue
+    total += 1; stale += not set(up_w[:2]) & set(up_r[:2])
+print(f"stale reads: {stale / total:.4f}")
+```
+
+```{.text .run-output}
+stale reads: 0.0192
+```
+::::
+:::
+
+The fifth exercise corrects Sinha's remark on $r$. Larger read quorums cost availability.
+
+::: {#exr-thq-sinha-claim}
+#### What a larger $r$ buys
+
+Sinha writes that "the latency of a get operation is determined by the slowest of the r replicas. This is because a larger r value prioritizes availability over
+consistency" [@sinhaSystemDesignGuide2024, Ch. 5]. Using part (c) and @exm-thq-availability, say what a larger $r$ does to consistency and to availability.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first sentence is right. The second is reversed: a larger $r$ lowers the miss probability of part (c), so it favours consistency, and needs more live replicas,
+so it lowers availability.
+
+## Python
+
+Both effects for $N = 3$, $W = 1$.
+
+```{.python .run}
+from math import comb
+for r in (1, 2, 3):
+    avail = sum(comb(3, j) * 0.99**j * 0.01**(3 - j) for j in range(r, 4))
+    print(f"r = {r}: P(miss) = {comb(2, r) / comb(3, r):.3f}, read availability = {avail:.6f}")
+```
+
+```{.text .run-output}
+r = 1: P(miss) = 0.667, read availability = 0.999999
+r = 2: P(miss) = 0.333, read availability = 0.999702
+r = 3: P(miss) = 0.000, read availability = 0.970299
+```
+::::
+:::
+
+The sixth exercise shows that $R + W > N$ is not linearisability. A read during a write can see the new value, and a later read the old.
+
+::: {#exr-thq-xu-strong}
+#### Not quite strong
+
+Xu writes that if $W + R > N$, "strong consistency is guaranteed" [@SystemDesignInterview2021, Ch. 6]. With $N = 3$, $R = W = 2$, construct a write in progress
+that has reached one replica, a read that sees it, and a later read that does not; which hypothesis of part (a) does the example avoid?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Replica 1 has the new value; replicas 2 and 3 do not. A read from $\{1, 2\}$ returns the new value; a later read from $\{2, 3\}$ returns the old one, although it
+started after the first read finished. Part (a) is about reads that start after the write *completes*, and here the write had not completed: the order seen by
+readers is not a single order in time, so the store is not linearisable. Read repair before answering would fix it.
+
+## Python
+
+The two reads.
+
+```{.python .run}
+replicas = {1: ("new", 2), 2: ("old", 1), 3: ("old", 1)}           # (value, version)
+read = lambda s: max((replicas[r] for r in s), key=lambda v: v[1])[0]
+print("first read {1, 2}:", read({1, 2}), "| later read {2, 3}:", read({2, 3}))
+```
+
+```{.text .run-output}
+first read {1, 2}: new | later read {2, 3}: old
+```
+::::
+:::
+
+The seventh exercise drops the assumption that replicas never lose versions. A replaced disk is the case.
+
+::: {#exr-thq-lost-replica}
+#### A replica that forgets
+
+Show that if a replica in the write set is replaced by an empty one after the write completes, a read with $R + W > N$ can return an older version, and say which
+mechanism of @def-quorum-replication restores part (a).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $N = 3$, $W = 2$ on replicas $\{1, 2\}$, if replica 2 is replaced empty, a read from $\{2, 3\}$ sees no new version. The hypothesis "replicas never replace a
+version by an older one" fails. Anti-entropy (item 4) copies the version back to the new replica, after which part (a) holds again.
+
+## Python
+
+The read before and after anti-entropy.
+
+```{.python .run}
+reps = {1: 2, 2: 0, 3: 1}                          # versions held; replica 2 was replaced empty
+print("read {2, 3} returns version", max(reps[2], reps[3]))
+reps[2] = max(reps.values())                       # anti-entropy copies the newest version
+print("after anti-entropy:", max(reps[2], reps[3]))
+```
+
+```{.text .run-output}
+read {2, 3} returns version 1
+after anti-entropy: 2
+```
+::::
+:::
+
+The eighth exercise detects concurrent writes with write quorums. Two write sets meet when $2W > N$.
+
+::: {#exr-thq-two-writes}
+#### Two write quorums
+
+Prove that if $2W > N$, any two writes share a replica, and say what that replica can do when it receives a second write that does not supersede the first.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Two sets of $W$ replicas with $2W > N$ cannot be disjoint, by the counting of part (a). The shared replica sees both writes; if neither supersedes the other it can
+keep both versions, so that the conflict is reported to a later read instead of one write silently overwriting the other.
+
+## Python
+
+All pairs of write sets for $N = 5$, $W = 3$.
+
+```{.python .run}
+from itertools import combinations
+print("every pair of 3-sets of 5 replicas meets:", all(set(a) & set(b) for a in combinations(range(5), 3) for b in combinations(range(5), 3)))
+```
+
+```{.text .run-output}
+every pair of 3-sets of 5 replicas meets: True
+```
+::::
+:::
+
+The ninth exercise compares the availability of Xu's settings. Each trades reads against writes.
+
+::: {#exr-thq-availability-configs}
+#### Availability of the settings
+
+With $N = 3$ and replicas up independently with probability $0.99$, compute the availability of reads and of writes for $(R, W) = (1, 3)$, $(2, 2)$ and $(3, 1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An operation needing $q$ of three live replicas has availability $\sum_{j \geq q}\binom3j 0.99^j 0.01^{3-j}$: $0.999999$ for $q = 1$, $0.999702$ for $q = 2$,
+$0.970299$ for $q = 3$. $(2, 2)$ gives both operations the middle value; the extremes give one operation near-perfect availability and the other $0.97$.
+
+## Python
+
+The table.
+
+```{.python .run}
+from math import comb
+A = lambda q: sum(comb(3, j) * 0.99**j * 0.01**(3 - j) for j in range(q, 4))
+for R, W in ((1, 3), (2, 2), (3, 1)):
+    print(f"(R, W) = ({R}, {W}): reads {A(R):.6f}, writes {A(W):.6f}")
+```
+
+```{.text .run-output}
+(R, W) = (1, 3): reads 0.999999, writes 0.970299
+(R, W) = (2, 2): reads 0.999702, writes 0.999702
+(R, W) = (3, 1): reads 0.970299, writes 0.999999
+```
+::::
+:::
+
+The tenth exercise computes how often a read with $R + W \leq N$ is fresh at the photo service's scale. Small miss probabilities still mean many stale reads.
+
+::: {#exr-thq-scale}
+#### Stale reads at scale
+
+The feed issues $1.74 \times 10^5$ reads per second at the peak. With $N = 3$, $R = 1$, $W = 2$ and random replicas, how many reads per second may miss the latest
+write of a key just updated, and what does $W = 3$ change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (c) gives $\binom11/\binom31 = 1/3$ for reads of keys whose write has reached only its quorum: up to $5.8 \times 10^4$ such reads a second if all reads hit
+just-written keys. With $W = 3$, $R + W = 4 > 3$ and the probability is $0$, at the cost of writes that wait for the slowest replica.
+
+## Python
+
+The two cases.
+
+```{.python .run}
+from math import comb
+peak = 1.74e5
+for W in (2, 3):
+    p = comb(3 - W, 1) / comb(3, 1)
+    print(f"W = {W}: P(miss) = {p:.3f}, at most {p * peak:.0f} stale reads per second")
+```
+
+```{.text .run-output}
+W = 2: P(miss) = 0.333, at most 58000 stale reads per second
+W = 3: P(miss) = 0.000, at most 0 stale reads per second
+```
+::::
+:::
+::::

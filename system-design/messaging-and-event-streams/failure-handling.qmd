@@ -1,0 +1,1090 @@
+---
+pagetitle: "Failure handling"
+---
+
+# Failure handling {#sec-failure-handling}
+
+Consumers fail, and some messages make them fail. Gilbert: "Sooner or later, our stream processors will run into trouble. A target system may go
+down, poison events may start arriving, or someone may make an honest human error" [@gilbertSoftwareArchitecturePatterns2024, Ch. 4,
+"Designing for failure"]. This section defines retries with backoff, poison messages, dead-letter queues, backpressure and batching, and proves
+what retries cost and what a dead-letter queue saves.
+
+For more on this topic, see @tanAcingSystemDesign2024 [Secs. 3.3.4, 3.3.6 and 3.3.7, pp. 62-63], @gilbertSoftwareArchitecturePatterns2024
+[Ch. 4, "Designing for failure"], @reisFundamentalsDataEngineering2022 [Ch. 7, pp. 248-249] and @liuSystemDesignInterview2020 [Ch. 5,
+"Buffering"].
+
+## Retries, dead letters and backpressure
+
+A failure is either transient or permanent, and the two need opposite treatment. Retries cure the first; a dead-letter queue sets the second aside.
+
+:::: {.statement-box}
+::: {#def-failure-handling}
+#### Retries, dead-letter queues and backpressure
+
+1. A failed processing attempt is **retried** after a delay. With **exponential backoff** the delay before the $j$-th retry is $t_02^{j-1}$, often
+   capped; with **jitter** it is randomised. A **maximum number of attempts** $n_a$ bounds the retries.
+2. A failure is **transient** if a later attempt can succeed. A **poison message** is one whose processing fails on every attempt.
+3. A **dead-letter queue** (DLQ) is a separate queue to which a message is moved when it cannot be processed, for example after $n_a$ failed
+   attempts, so that the messages behind it proceed; its messages are inspected and may be **resubmitted**.
+4. **Backpressure** limits the rate at which a stage takes or sends work to what the next stage can sustain: by pulling the next message only after
+   finishing the current one, or by a **rate limit**. A **bounded buffer** between two stages, when full, either blocks the producer or drops
+   messages.
+5. **Batching** sends $b$ messages in one request, sharing the per-request overhead at the cost of the time to collect them.
+:::
+
+::::
+
+Item 1 is Tan's: "When a client receives an error response, it will wait before reattempting the request and exponentially increase the wait
+duration between retries. The client also adjusts the wait period by a small random negative or positive amount, a technique called 'jitter'"
+[@tanAcingSystemDesign2024, Sec. 3.3.4, p. 62]. Item 2 is Gilbert's: "Some errors are transient and self-healing ... Poison events, on the other hand,
+are not recoverable. A poison event contains data that breaks the consuming stream processor" [@gilbertSoftwareArchitecturePatterns2024, Ch. 4,
+"Poison events"]. Item 3 follows Reis: "Events that cannot be ingested need to be rerouted and stored in a separate location called a dead-letter
+queue" [@reisFundamentalsDataEngineering2022, Ch. 7, p. 248].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Retries without jitter arrive together. Tan names the result.
+
+::: {#exm-fh-tan-storm}
+#### Why jitter
+
+Jitter "prevents multiple clients from submitting retries at exactly the same time, causing a 'retry storm' that may overwhelm the downstream service"
+[@tanAcingSystemDesign2024, Sec. 3.3.4, p. 62].
+:::
+
+Item 1 in numbers. Delays double up to a cap, and jitter spreads them.
+
+::: {#exm-fh-backoff}
+#### A backoff schedule
+
+With $t_0 = 0.1\,\mathrm{s}$, a cap of $5\,\mathrm{s}$ and full jitter, a uniform draw between zero and the capped delay, the delays before six retries
+are computed below.
+
+```{.python .run}
+import random
+random.seed(12)
+t0, cap = 0.1, 5.0
+plain = [min(cap, t0 * 2 ** (j - 1)) for j in range(1, 7)]
+jittered = [round(random.uniform(0, d), 3) for d in plain]
+print("backoff", plain, "\njittered", jittered)
+```
+
+```{.text .run-output}
+backoff [0.1, 0.2, 0.4, 0.8, 1.6, 3.2]
+jittered [0.047, 0.131, 0.267, 0.114, 0.017, 1.199]
+```
+:::
+
+Tan gives three choices for a failed write to a third party. They trade complexity for reliability.
+
+::: {#exm-fh-tan-dlq}
+#### Where a DLQ lives
+
+Drop the request "if it is acceptable to miss requests"; "implement the dead letter queue locally with a try-catch block. Requests will be lost if the
+host fails"; or, "a more complex and reliable option", use "an event-streaming platform like Kafka" [@tanAcingSystemDesign2024, Sec. 3.3.7,
+pp. 62-63].
+:::
+
+Reis lists failures of ingestion, not only of processing. Each would block the messages behind it.
+
+::: {#exm-fh-reis-dlq}
+#### What goes to a DLQ
+
+"Perhaps an event is sent to a nonexistent topic or message queue, the message size may be too large, or the event has expired past its TTL";
+without a DLQ "these erroneous events risk blocking other messages from being ingested", and engineers "might be able to reprocess some messages in the
+queue after fixing the underlying cause of errors" [@reisFundamentalsDataEngineering2022, Ch. 7, pp. 248-249].
+:::
+
+A corrupt image is a poison message for the thumbnail service. Every attempt fails the same way.
+
+::: {#exm-fh-photo-poison}
+#### A poison upload
+
+The decoder raises an error on a truncated file. A retry cannot help, so after $n_a$ attempts the message goes to the DLQ with the error, and the
+uploader is told the photo could not be processed; a time-out of the image store, by contrast, is transient.
+:::
+
+Gilbert finds backpressure in pulling. A slow target slows the processor.
+
+::: {#exm-fh-gilbert-pull}
+#### Natural backpressure
+
+Stream processing "provides natural backpressure, because it is pull-oriented. In other words, a step only pulls the next unit of work after it has
+completed the current"; for targets that throttle instead, Gilbert adds a rate limit, `.rateLimit(2, 100)`, "we call the target no more than twice every
+100 milliseconds" [@gilbertSoftwareArchitecturePatterns2024, Ch. 4, "Backpressure and rate limiting"].
+:::
+
+Gilbert makes the DLQ a topic like any other. Failed messages become fault events.
+
+::: {#exm-fh-gilbert-fault}
+#### Faults as events
+
+Processors "emit fault events when they encounter expected error conditions. A fault is an event type that contains an error and the corresponding
+event or events that caused the error"; a fault monitor stores them, and "once we address the root cause of a fault, we can resubmit the original event
+back to the stream processor that raised the fault" [@gilbertSoftwareArchitecturePatterns2024, Ch. 4, "Fault events" and "Resubmission"].
+:::
+
+A bounded buffer must do something when full. The run compares the two choices.
+
+::: {#exm-fh-buffer}
+#### Blocking or dropping
+
+A producer offers $20$ messages, one per step, to a buffer of $5$ drained every second step. Blocking delays the producer; dropping loses messages.
+
+```{.python .run}
+def run(policy):
+    buf, dropped, t, sent = [], 0, 0, 0
+    while sent < 20:
+        if len(buf) < 5: buf.append(sent); sent += 1
+        elif policy == "drop": dropped += 1; sent += 1
+        if t % 2 == 1 and buf: buf.pop(0)
+        t += 1
+    return t, dropped
+for policy in ("block", "drop"):
+    steps, dropped = run(policy)
+    print(f"{policy}: producer took {steps} steps, dropped {dropped}")
+```
+
+```{.text .run-output}
+block: producer took 31 steps, dropped 0
+drop: producer took 20 steps, dropped 6
+```
+:::
+
+Liu's example of item 5 is a metrics client. Waiting a second saves hundreds of requests.
+
+::: {#exm-fh-liu-buffer}
+#### Buffering metrics
+
+"Instead of sending data one at a time, it may wait for a second and collect hundreds of data points before sending it in. The trade-off here is the
+longer you wait, the less overhead you incur per request. However, the downside to buffering is that it decreases freshness"
+[@liuSystemDesignInterview2020, Ch. 5, "Buffering"].
+:::
+
+Tan's checkpointing is the commit of a consumer group. A replacement resumes from it.
+
+::: {#exm-fh-tan-checkpoint}
+#### Checkpoints
+
+A machine "can fetch several events from a Kafka topic, process the events, and then write the result, followed by writing a checkpoint. Should
+this machine fail, its replacement can resume at the most recent checkpoint" [@tanAcingSystemDesign2024, Sec. 3.3.6, p. 62]: committing after
+processing, as in @prp-consumer-group (c).
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise measures what jitter does. A thousand clients fail at once and retry.
+
+::: {#exr-fh-storm}
+#### A retry storm
+
+$1000$ clients fail at time $0$ and retry after $1\,\mathrm{s}$, either exactly or after a uniform delay in $[0, 2]\,\mathrm{s}$. Find the largest number
+of retries in any $10\,\mathrm{ms}$ window.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without jitter all $1000$ arrive in one window; with jitter about $1000 \times 0.01/2 = 5$ per window on average, and the largest window in the run
+holds $14$. The downstream service sees a spread load instead of a spike.
+
+## Python
+
+Both, with NumPy.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(13)
+for name, t in (("exact", np.full(1000, 1.0)), ("jitter", rng.uniform(0, 2, 1000))):
+    print(name, "largest 10 ms window:", np.bincount((t / 0.01).astype(int)).max())
+```
+
+```{.text .run-output}
+exact largest 10 ms window: 1000
+jitter largest 10 ms window: 14
+```
+::::
+:::
+
+The second exercise sums a capped schedule. The cap turns exponential growth into linear.
+
+::: {#exr-fh-capped}
+#### Total wait with a cap
+
+With $t_0 = 0.1\,\mathrm{s}$ and a cap of $10\,\mathrm{s}$, find the total wait before the tenth attempt, with and without the cap.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without the cap $0.1(2^9 - 1) = 51.1\,\mathrm{s}$; with it the delays are $0.1, 0.2, \dots, 6.4, 10, 10$, summing to $32.7\,\mathrm{s}$. Beyond the cap each
+retry adds a constant wait.
+
+## Python
+
+The sums.
+
+```{.python .run}
+t0, cap, n = 0.1, 10.0, 10
+d = [t0 * 2 ** (j - 1) for j in range(1, n)]
+print(f"uncapped {sum(d):.1f} s, capped {sum(min(cap, x) for x in d):.1f} s")
+```
+
+```{.text .run-output}
+uncapped 51.1 s, capped 32.7 s
+```
+::::
+:::
+
+The third exercise classifies failures by item 2. The test is whether waiting can help.
+
+::: {#exr-fh-classify}
+#### Transient or poison
+
+Classify: a time-out of the image store; HTTP $503$ from the search index; a JSON parse error; a missing required field; a foreign key to a photo whose
+row has not been written yet.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Time-out and $503$: transient. Parse error and missing field: poison, since every attempt reads the same bytes. The foreign key: transient if the row is
+merely late, since a later attempt finds it; it is a failure of order, which Gilbert's order tolerance addresses.
+
+## Python
+
+The classification.
+
+```{.python .run}
+kinds = {"store time-out": "transient", "503 from index": "transient", "JSON parse error": "poison",
+         "missing field": "poison", "row not yet written": "transient (out of order)"}
+for k, v in kinds.items(): print(f"{k:20s} {v}")
+```
+
+```{.text .run-output}
+store time-out       transient
+503 from index       transient
+JSON parse error     poison
+missing field        poison
+row not yet written  transient (out of order)
+```
+::::
+:::
+
+The fourth exercise simulates Gilbert's bisection. A failing batch is halved until the poison event is alone.
+
+::: {#exr-fh-bisection}
+#### Bisecting a batch
+
+Gilbert describes a retry that "will cut the batch size in half before retrying" until "it reaches a batch size of 1 that contains the poison event"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 4, "Poison events"]. Model it: a batch is processed in order and stops at the first failure, earlier
+events having been applied; a failing batch is split into halves that are processed in turn. For a batch of $100$ with the poison event at position
+$60$, count the attempts and how often good events are applied.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The run counts $13$ attempts, about twice the logarithm of the batch size, and $188$ applications of the $99$ good events: those before the poison
+event are applied several times each, which is Gilbert's reason for idempotence (@exm-idc-gilbert-batch). The poison event ends alone, in a batch of one, and goes
+to the DLQ.
+
+## Python
+
+A recursive simulation.
+
+```{.python .run}
+applied, attempts, dlq = [], 0, []
+def process(batch, poison=60):
+    global attempts
+    attempts += 1
+    for e in batch:
+        if e == poison:
+            if len(batch) == 1: dlq.append(e); return
+            half = len(batch) // 2
+            process(batch[:half]); process(batch[half:]); return
+        applied.append(e)
+process(list(range(1, 101)))
+print("attempts", attempts, "| good applications", len(applied), "for 99 good events | DLQ", dlq)
+```
+
+```{.text .run-output}
+attempts 13 | good applications 188 for 99 good events | DLQ [60]
+```
+::::
+:::
+
+The fifth exercise combines a bounded buffer with @prp-backlog. A burst larger than the buffer loses the excess.
+
+::: {#exr-fh-buffer-drop}
+#### Losses in a bounded buffer
+
+A buffer of $10^5$ messages sits in front of a pool of capacity $600$ per second. In the busiest hour, at $694$ per second, how many messages does a
+dropping buffer lose?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By @prp-backlog (a) the backlog would reach $3.4 \times 10^5$; the buffer holds $10^5$, reached after $1059\,\mathrm{s}$, and from then on the excess
+$94.4$ per second is dropped: $2.4 \times 10^5$ messages.
+
+## Python
+
+The fluid computation.
+
+```{.python .run}
+lam, cap, buf, Delta = 3 * 2e7 / 86400, 600, 1e5, 3600
+t_full = buf / (lam - cap)
+print(f"full after {t_full:.0f} s, dropped {(lam - cap) * (Delta - t_full):.3g}")
+```
+
+```{.text .run-output}
+full after 1059 s, dropped 2.4e+05
+```
+::::
+:::
+
+The sixth exercise divides a target's capacity among parallel processors. Gilbert warns about shards.
+
+::: {#exr-fh-rate-limit}
+#### Rate limits and shards
+
+A target throttles above $100$ requests per second. Eight processors read eight shards in parallel, each limited to "2 per 100ms". Is the target safe?
+What limit per processor is? Gilbert: "You will also need to account for multiple shards and parallel calls" [@gilbertSoftwareArchitecturePatterns2024,
+Ch. 4, "Backpressure and rate limiting"].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each processor sends $20$ per second, so eight send $160 > 100$: the target throttles. A limit of $12$ per second per processor, $1.2$ per $100\,\mathrm{ms}$,
+keeps the total at $96$.
+
+## Python
+
+The totals.
+
+```{.python .run}
+shards, target = 8, 100
+print("total", shards * 2 / 0.1, "| per-processor limit", target // shards, "-> total", shards * (target // shards))
+```
+
+```{.text .run-output}
+total 160.0 | per-processor limit 12 -> total 96
+```
+::::
+:::
+
+The seventh exercise bounds the delay of item 5. A batch is sent when full or when its oldest message is a second old.
+
+::: {#exr-fh-batch-time}
+#### A batch with a deadline
+
+Metrics arrive at $50$ per second; a batch is sent at $100$ messages or after $1\,\mathrm{s}$. How large are the batches and what is the mean delay?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In one second only $50$ arrive, so the deadline sends each batch, of about $50$; a message waits from its arrival to the end of the second, $0.5\,\mathrm{s}$
+on average. The deadline bounds freshness at $1\,\mathrm{s}$ whatever the rate.
+
+## Python
+
+A simulation with Poisson arrivals.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(14)
+t = np.cumsum(rng.exponential(1 / 50, 50000))
+sizes, delays, start, batch = [], [], t[0], []
+for x in t:
+    if x - start >= 1.0 or len(batch) == 100:
+        send = min(start + 1.0, x) if len(batch) < 100 else x
+        sizes.append(len(batch)); delays += [send - y for y in batch]; batch, start = [], x
+    batch.append(x)
+print(f"mean batch {np.mean(sizes):.1f}, mean delay {np.mean(delays):.2f} s")
+```
+
+```{.text .run-output}
+mean batch 51.2, mean delay 0.51 s
+```
+::::
+:::
+
+The eighth exercise adds Reis's TTL to a burst. Messages that would wait longer than the TTL are lost.
+
+::: {#exr-fh-ttl}
+#### Messages that expire in a backlog
+
+In the busiest hour of @exm-bl-peak-hour, messages expire after $\theta = 300\,\mathrm{s}$ in the queue. Using @prp-backlog, from when do messages
+expire, and how many by the end of the hour?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A message arriving at $t$ waits $(\lambda_1 - c\mu)t/(c\mu)$ by @prp-backlog (a) and (c), which reaches $300\,\mathrm{s}$ at $t = 1906\,\mathrm{s}$, when
+the backlog is $c\mu\theta = 1.8 \times 10^5$. From then on the queue cannot grow: in the fluid model with expiry it stays at $1.8 \times 10^5$ and the
+excess of $94.4$ per second expires, $1.6 \times 10^5$ messages by the end of the hour.
+
+## Python
+
+Fluid model with expiry: the queue cannot hold more than $c\mu\theta$.
+
+```{.python .run}
+lam, cap, theta, Delta = 3 * 2e7 / 86400, 600, 300, 3600
+t_exp = cap * theta / (lam - cap)
+print(f"expiry starts at {t_exp:.0f} s; dropped {(lam - cap) * (Delta - t_exp):.3g} (queue held at {cap * theta:.0f})")
+```
+
+```{.text .run-output}
+expiry starts at 1906 s; dropped 1.6e+05 (queue held at 180000)
+```
+::::
+:::
+
+The ninth exercise resubmits a message from the DLQ. By then later messages for its key have been processed.
+
+::: {#exr-fh-resubmit}
+#### Resubmission out of order
+
+Caption edit $v_2$ of a photo fails transiently, goes to the DLQ, and is resubmitted after $v_3$ has been applied. What caption results with plain
+overwriting and with @prp-idempotent-consumer (d)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Overwriting ends with $v_2$, an older caption; the version check ignores it and keeps $v_3$. Gilbert notes of resubmission that "we are now processing
+these events out of order" [@gilbertSoftwareArchitecturePatterns2024, Ch. 4, "Resubmission"], which is why the consumer must tolerate order.
+
+## Python
+
+Both consumers.
+
+```{.python .run}
+seq = [(1, "v1"), (3, "v3"), (2, "v2")]       # v2 resubmitted last
+plain = seq[-1][1]
+ver, val = 0, None
+for t, v in seq:
+    if t > ver: ver, val = t, v
+print("overwrite:", plain, "| versions:", val)
+```
+
+```{.text .run-output}
+overwrite: v2 | versions: v3
+```
+::::
+:::
+
+The tenth exercise estimates the dead letters of the photo service. Poison and unlucky transients both arrive.
+
+::: {#exr-fh-dlq-inflow}
+#### How fast the DLQ fills
+
+One upload in $10^4$ is a corrupt image, and other attempts fail transiently with probability $0.05$, with $n_a = 4$. How many messages a day enter the
+DLQ?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Poison: $2 \times 10^7 \times 10^{-4} = 2000$. Transient: a message fails all four attempts with probability $0.05^4 = 6.25 \times 10^{-6}$, so about $125$.
+The DLQ receives about $2100$ a day, almost all corrupt images.
+
+## Python
+
+The two terms.
+
+```{.python .run}
+n, f_poison, q, na = 2e7, 1e-4, 0.05, 4
+print(f"poison {n * f_poison:.0f}, transient {n * (1 - f_poison) * q ** na:.0f}")
+```
+
+```{.text .run-output}
+poison 2000, transient 125
+```
+::::
+:::
+
+::::
+
+## What retries cost and what a dead-letter queue saves
+
+Retries buy success for transient failures with attempts and time, and spend both in vain on poison messages. The proposition counts both, and
+the cost of retrying at several layers.
+
+:::: {.statement-box}
+::: {#prp-retry-dlq}
+#### Retries, dead letters and head-of-line blocking
+
+Let each attempt to process a message fail independently with probability $q < 1$ if its failures are transient, and on every attempt if it is a
+poison message. Allow at most $n_a$ attempts, waiting $t_0, 2t_0, \dots, 2^{n_a - 2}t_0$ before the second to the last, and move a message that fails
+all of them to a dead-letter queue.
+
+(a) A transient message reaches the DLQ with probability $q^{n_a}$, and its expected number of attempts is $(1 - q^{n_a})/(1 - q)$.
+
+(b) A poison message makes exactly $n_a$ attempts and waits $t_0(2^{n_a - 1} - 1)$ in all before reaching the DLQ.
+
+(c) In a partition or queue processed in order, one message at a time, with attempts lasting at most $s$ each: with unlimited attempts and no DLQ, a
+poison message holds back every later message for ever; with the DLQ it delays each later message by at most $n_as + t_0(2^{n_a - 1} - 1)$.
+
+(d) If a request passes through $n_\ell$ layers, each of which makes up to $n_a$ attempts at a failing call to the next, a failure at the bottom causes
+up to $n_a^{n_\ell}$ attempts there.
+:::
+
+::::
+
+*Proof.* (a) Attempts stop at the first success or after $n_a$ failures, so the number $N$ of attempts satisfies $\mathbb P(N \geq j) = q^{j - 1}$
+for $1 \leq j \leq n_a$, the first $j - 1$ attempts having failed, by independence. Then $\mathbb E N = \sum_{j = 1}^{n_a}\mathbb P(N \geq j) =
+\sum_{j = 0}^{n_a - 1}q^j = (1 - q^{n_a})/(1 - q)$. The message reaches the DLQ if all $n_a$ attempts fail, with probability $q^{n_a}$.
+
+(b) Every attempt fails, so all $n_a$ are made, and the waits sum to $t_0(1 + 2 + \cdots + 2^{n_a - 2}) = t_0(2^{n_a - 1} - 1)$.
+
+(c) In order, a later message starts only after the poison message is finished. With unlimited attempts that never happens. With the DLQ the poison
+message is finished after its $n_a$ attempts and waits, at most $n_as + t_0(2^{n_a - 1} - 1)$ by (b).
+
+(d) By induction on $n_\ell$: one layer makes up to $n_a$ attempts. A call to a stack of $n_\ell + 1$ layers is up to $n_a$ attempts of the top layer, each a
+call to the $n_\ell$ layers below, which by induction causes up to $n_a^{n_\ell}$ attempts at the bottom when every attempt fails: $n_a^{n_\ell + 1}$ in
+all. $\square$
+
+Part (a) shows that a few attempts suffice for transient failures; parts (b) and (c) show that a poison message without a limit costs the whole
+partition; part (d) is why retries belong at one layer.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) with a ten-percent failure rate. Five attempts leave one message in a hundred thousand.
+
+::: {#exm-rtq-numbers}
+#### A few attempts suffice
+
+With $q = 0.1$ and $n_a = 5$, a transient message reaches the DLQ with probability $10^{-5}$ and needs $1.111$ attempts on average.
+
+```{.python .run}
+q, na = 0.1, 5
+print(f"P(DLQ) {q ** na:.0e}, mean attempts {(1 - q ** na) / (1 - q):.4f}")
+```
+
+```{.text .run-output}
+P(DLQ) 1e-05, mean attempts 1.1111
+```
+:::
+
+Part (b) prices a poison message. With $t_0 = 0.1\,\mathrm{s}$ and five attempts it is short.
+
+::: {#exm-rtq-poison-wait}
+#### The time a poison message takes
+
+Five attempts wait $0.1 \times 15 = 1.5\,\mathrm{s}$; ten attempts would wait $51.1\,\mathrm{s}$, in which the messages behind it wait too, by part (c).
+
+```{.python .run}
+t0 = 0.1
+for na in (5, 10):
+    print(na, "attempts: waits", round(t0 * (2 ** (na - 1) - 1), 1), "s")
+```
+
+```{.text .run-output}
+5 attempts: waits 1.5 s
+10 attempts: waits 51.1 s
+```
+:::
+
+A simulation confirms the two formulas. Each attempt is a coin.
+
+::: {#exm-rtq-sim}
+#### Part (a) by simulation
+
+With $q = 0.3$ and $n_a = 3$, the formulas give $P = 0.027$ and $1.39$ attempts.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(15)
+q, na = 0.3, 3
+fails = rng.random((200000, na)) < q
+attempts = np.where(fails.all(axis=1), na, fails.argmin(axis=1) + 1)
+print(f"DLQ {fails.all(axis=1).mean():.4f} (formula {q ** na:.4f}), attempts {attempts.mean():.3f} (formula {(1 - q ** na) / (1 - q):.3f})")
+```
+
+```{.text .run-output}
+DLQ 0.0268 (formula 0.0270), attempts 1.389 (formula 1.390)
+```
+:::
+
+Part (c) on a partition with a poison message at position three. Without a DLQ nothing behind it is processed.
+
+::: {#exm-rtq-hol}
+#### Head-of-line blocking
+
+Messages $0$ to $9$, with $3$ poison, processed in order with at most $50$ attempts in the first run, standing for unlimited ones, and with $n_a = 3$ and a DLQ in
+the second.
+
+```{.python .run}
+def run(max_attempts, use_dlq):
+    done, dlq = [], []
+    for m in range(10):
+        tries = 0
+        while True:
+            tries += 1
+            if m != 3: done.append(m); break
+            if tries == max_attempts:
+                if use_dlq: dlq.append(m); break
+                return done, dlq, "stuck at 3"
+    return done, dlq, "finished"
+print(run(50, False)); print(run(3, True))
+```
+
+```{.text .run-output}
+([0, 1, 2], [], 'stuck at 3')
+([0, 1, 2, 4, 5, 6, 7, 8, 9], [3], 'finished')
+```
+:::
+
+Part (d) with three layers that each try three times. The bottom sees twenty-seven attempts.
+
+::: {#exm-rtq-layers}
+#### Retries at every layer
+
+A client, a gateway and a service each make three attempts at a failing database call: $3^3 = 27$ calls reach the database for one request, the retry
+storm of @exm-fh-tan-storm in multiplied form.
+
+```{.python .run}
+def calls(layers, na):
+    if layers == 0: return 1          # one call at the bottom
+    return na * calls(layers - 1, na)  # every attempt fails
+print(calls(3, 3))
+```
+
+```{.text .run-output}
+27
+```
+:::
+
+The running example with $n_a = 4$. Part (a) and (b) give the numbers.
+
+::: {#exm-rtq-photo}
+#### The thumbnail service's settings
+
+With transient failures at $q = 0.05$, $n_a = 4$ sends $6.25 \times 10^{-6}$ of messages to the DLQ, about $125$ a day, and costs $1.053$ attempts per
+message; a corrupt image costs four attempts and $t_0 \cdot 7$ of waiting.
+
+```{.python .run}
+q, na, n = 0.05, 4, 2e7
+print(f"DLQ per day {n * q ** na:.0f}, attempts per message {(1 - q ** na) / (1 - q):.3f}, poison wait {2 ** (na - 1) - 1} t0")
+```
+
+```{.text .run-output}
+DLQ per day 125, attempts per message 1.053, poison wait 7 t0
+```
+:::
+
+Part (a) sets $n_a$ from a target. The target is the rate of good messages wrongly set aside.
+
+::: {#exm-rtq-choose}
+#### Choosing the number of attempts
+
+For at most one transient message in a million to reach the DLQ with $q = 0.1$, $n_a \geq 6$.
+
+```{.python .run}
+import math
+q, target = 0.1, 1e-6
+print("n_a >=", math.ceil(math.log(target) / math.log(q)))
+```
+
+```{.text .run-output}
+n_a >= 6
+```
+:::
+
+Gilbert's poison event blocks its stream until retention removes it. Part (c) with retention as the only limit.
+
+::: {#exm-rtq-gilbert-expire}
+#### Blocked until expiry
+
+Without handling, the processor "will retry the batch over and over again until the poison event expires from the stream" [@gilbertSoftwareArchitecturePatterns2024,
+Ch. 4, "Poison events"]: retention is then the only limit on attempts, and the partition waits for up to the retention period.
+:::
+
+Reis states part (c) for ingestion. The DLQ is what unblocks the stream.
+
+::: {#exm-rtq-reis-block}
+#### Blocking other messages
+
+If problematic events "are not rerouted to a dead-letter queue, these erroneous events risk blocking other messages from being ingested"
+[@reisFundamentalsDataEngineering2022, Ch. 7, p. 249].
+:::
+
+Part (a)'s attempts multiply the load on the consumer's targets. In an outage they multiply it by $n_a$.
+
+::: {#exm-rtq-load}
+#### Retries are load
+
+At $q = 0.3$ and $n_a = 4$ the target receives $1.42$ attempts per message; when it is down, $q = 1$, every message makes four: retries quadruple the
+load on a target that is already failing.
+
+```{.python .run}
+na = 4
+for q in (0.0, 0.3, 0.9, 1.0):
+    print(q, round(na if q == 1 else (1 - q ** na) / (1 - q), 2))
+```
+
+```{.text .run-output}
+0.0 1.0
+0.3 1.42
+0.9 3.44
+1.0 4
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves the identity used in part (a). The mean of a count is the sum of its tails.
+
+::: {#exr-rtq-tail-sum}
+#### The tail-sum formula
+
+Prove that $\mathbb E N = \sum_{j \geq 1}\mathbb P(N \geq j)$ for a random variable with values in $\{1, \dots, n_a\}$, and check (a)'s mean for $q = 0.5$,
+$n_a = 6$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\sum_{j \geq 1}\mathbb P(N \geq j) = \sum_{j \geq 1}\sum_{k \geq j}\mathbb P(N = k) = \sum_{k}k\,\mathbb P(N = k) = \mathbb E N$, exchanging the finite sums.
+For $q = 0.5$, $n_a = 6$: $(1 - 2^{-6})/0.5 = 1.96875$.
+
+## Python
+
+The distribution of $N$ and both sums.
+
+```{.python .run}
+q, na = 0.5, 6
+pmf = {k: q ** (k - 1) * (1 - q) for k in range(1, na)}; pmf[na] = q ** (na - 1)
+mean = sum(k * p for k, p in pmf.items())
+tails = sum(sum(p for k, p in pmf.items() if k >= j) for j in range(1, na + 1))
+print(mean, tails, (1 - q ** na) / (1 - q))
+```
+
+```{.text .run-output}
+1.96875 1.96875 1.96875
+```
+::::
+:::
+
+The second exercise drops independence. In an outage every attempt fails until it ends.
+
+::: {#exr-rtq-outage}
+#### Outlasting an outage
+
+The image store is down for $D = 30\,\mathrm{s}$. With $t_0 = 0.1\,\mathrm{s}$ and no cap, how many attempts must be allowed for a message that first fails at
+the start of the outage to succeed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Attempt $j + 1$ comes $t_0(2^j - 1)$ after the first, so it falls after the outage when $0.1(2^j - 1) > 30$, $j \geq 9$: $n_a = 10$, with the last wait
+$25.6\,\mathrm{s}$. Part (a)'s independence does not hold in an outage, so its probabilities say nothing here.
+
+## Python
+
+The schedule.
+
+```{.python .run}
+t0, D = 0.1, 30
+j = 0
+while t0 * (2 ** j - 1) <= D: j += 1
+print("n_a =", j + 1, "| attempt times:", [round(t0 * (2 ** i - 1), 1) for i in range(j + 1)])
+```
+
+```{.text .run-output}
+n_a = 10 | attempt times: [0.0, 0.1, 0.3, 0.7, 1.5, 3.1, 6.3, 12.7, 25.5, 51.1]
+```
+::::
+:::
+
+The third exercise prices part (c) without a DLQ. A week of retention holds a week of messages back.
+
+::: {#exr-rtq-retention-block}
+#### A blocked partition
+
+A poison message blocks one of $64$ partitions of the upload topic, retried until retention removes it after $7$ days. How many messages are held
+back, and how many would be with $n_a = 5$, $t_0 = 0.1\,\mathrm{s}$ and attempts of $0.2\,\mathrm{s}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The partition receives $231/64 = 3.6$ per second, so a week holds back $2.2 \times 10^6$ messages. With the DLQ the block lasts at most
+$5 \times 0.2 + 1.5 = 2.5\,\mathrm{s}$ (part (c)), holding back about nine.
+
+## Python
+
+Both.
+
+```{.python .run}
+rate = 2e7 / 86400 / 64
+print(f"without DLQ {rate * 7 * 86400:.3g}, with DLQ {rate * (5 * 0.2 + 0.1 * (2 ** 4 - 1)):.0f}")
+```
+
+```{.text .run-output}
+without DLQ 2.19e+06, with DLQ 9
+```
+::::
+:::
+
+The fourth exercise applies part (d)'s lesson. Only the top retries.
+
+::: {#exr-rtq-one-layer}
+#### Retrying at one layer
+
+In @exm-rtq-layers only the client retries, three times; the gateway and service make one attempt each. How many calls reach the failing database, and
+what is lost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Three, against $27$. What is lost is the chance that a lower layer's quick retry hides a brief fault from the layers above; a retry budget, a cap on the
+fraction of retried requests, is the usual compromise.
+
+## Python
+
+Both settings.
+
+```{.python .run}
+def calls(attempts_per_layer):
+    total = 1
+    for a in attempts_per_layer: total *= a
+    return total
+print("every layer:", calls([3, 3, 3]), "| top only:", calls([3, 1, 1]))
+```
+
+```{.text .run-output}
+every layer: 27 | top only: 3
+```
+::::
+:::
+
+The fifth exercise finds the mean waiting of a transient message. Each retry adds its backoff.
+
+::: {#exr-rtq-extra-delay}
+#### Delay added by retries
+
+With $q = 0.2$, $n_a = 5$ and $t_0 = 0.1\,\mathrm{s}$, find the mean total backoff of a transient message.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Retry $j$ happens with probability $q^j$ and is preceded by $t_02^{j - 1}$, so the mean is $\sum_{j = 1}^{4}q^jt_02^{j - 1} = 0.1(0.2 + 0.08 + 0.032 +
+0.0128) = 0.0325\,\mathrm{s}$.
+
+## Python
+
+The sum and a simulation.
+
+```{.python .run}
+import numpy as np
+q, na, t0 = 0.2, 5, 0.1
+print(f"formula {sum(q ** j * t0 * 2 ** (j - 1) for j in range(1, na)):.4f} s")
+rng = np.random.default_rng(16)
+fails = rng.random((200000, na - 1)) < q
+waits = np.zeros(200000); alive = np.ones(200000, bool)
+for j in range(1, na):
+    alive &= fails[:, j - 1]; waits += alive * t0 * 2 ** (j - 1)
+print(f"simulated {waits.mean():.4f} s")
+```
+
+```{.text .run-output}
+formula 0.0325 s
+simulated 0.0324 s
+```
+::::
+:::
+
+The sixth exercise sets $n_a = 1$. Every transient failure becomes a dead letter.
+
+::: {#exr-rtq-misclassify}
+#### Treating transients as poison
+
+With $q = 0.05$ and $n_a = 1$, what fraction of messages enters the DLQ, and how many a day for the photo service?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$q = 0.05$ by part (a), so $10^6$ a day: the DLQ becomes a second queue that someone must resubmit. One retry already cuts it to $0.0025$.
+
+## Python
+
+Both.
+
+```{.python .run}
+n, q = 2e7, 0.05
+for na in (1, 2, 4):
+    print(na, f"{n * q ** na:.3g} per day")
+```
+
+```{.text .run-output}
+1 1e+06 per day
+2 5e+04 per day
+4 125 per day
+```
+::::
+:::
+
+The seventh exercise checks part (c)'s bound by simulation. Attempts last random times up to $s$.
+
+::: {#exr-rtq-block-bound}
+#### The bound of part (c)
+
+With $n_a = 4$, $t_0 = 0.05\,\mathrm{s}$ and attempts lasting uniformly up to $s = 0.2\,\mathrm{s}$, simulate the delay a poison message causes and compare
+with $n_as + t_0(2^{n_a - 1} - 1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The bound is $0.8 + 0.35 = 1.15\,\mathrm{s}$; the simulated delays are below it, with mean $0.4 + 0.35 = 0.75\,\mathrm{s}$.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(17)
+na, t0, s = 4, 0.05, 0.2
+delay = rng.uniform(0, s, (100000, na)).sum(axis=1) + t0 * (2 ** (na - 1) - 1)
+print(f"max {delay.max():.3f}, mean {delay.mean():.3f}, bound {na * s + t0 * (2 ** (na - 1) - 1):.3f}")
+```
+
+```{.text .run-output}
+max 1.119, mean 0.749, bound 1.150
+```
+::::
+:::
+
+The eighth exercise follows a key whose message is set aside. Later messages of the key overtake it.
+
+::: {#exr-rtq-dlq-order}
+#### What the DLQ does to order
+
+Messages $a_1, a_2, a_3$ of key $a$ are in one partition; $a_1$ fails $n_a$ times and goes to the DLQ, and is resubmitted after a fix. In what order are
+they applied, and what keeps the final state right?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$a_2, a_3, a_1$: the DLQ breaks @prp-consumer-group (b)'s order for the key. Versions (@prp-idempotent-consumer (d)) keep the final state right if $a_1$ is an
+overwrite; if later messages depend on $a_1$, a consumer can instead hold the key's later messages back until $a_1$ is resolved, at the cost of blocking
+that key.
+
+## Python
+
+The order of application.
+
+```{.python .run}
+partition, dlq, applied = ["a1", "a2", "a3"], [], []
+for m in partition:
+    (dlq if m == "a1" else applied).append(m)
+applied += dlq                       # resubmitted after the fix
+print(applied)
+```
+
+```{.text .run-output}
+['a2', 'a3', 'a1']
+```
+::::
+:::
+
+The ninth exercise asks what share of the consumer's time poison messages take. Each takes $n_a$ attempts.
+
+::: {#exr-rtq-poison-time}
+#### Time spent on poison
+
+A fraction $f = 10^{-3}$ of messages is poison, transient failures have $q = 0.05$, and $n_a = 10$. What fraction of attempts is spent on poison
+messages?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Poison messages take $fn_a$ attempts per message, transient ones $(1 - f)(1 - q^{n_a})/(1 - q)$; the share is $0.01/(0.01 + 1.05) = 0.94\%$. With
+$n_a = 100$ it would be $8.7\%$: a high limit wastes the consumer on messages that cannot succeed.
+
+## Python
+
+Both limits.
+
+```{.python .run}
+f, q = 1e-3, 0.05
+for na in (10, 100):
+    poison, transient = f * na, (1 - f) * (1 - q ** na) / (1 - q)
+    print(na, f"{poison / (poison + transient):.2%}")
+```
+
+```{.text .run-output}
+10 0.94%
+100 8.68%
+```
+::::
+:::
+
+The tenth exercise adds jitter to part (b). Full jitter halves the mean wait.
+
+::: {#exr-rtq-jitter-mean}
+#### The mean wait with full jitter
+
+With full jitter, the wait before retry $j$ is uniform on $[0, t_02^{j - 1}]$. Find the mean total wait of a poison message and compare with part (b).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each wait has mean half its bound, so the total has mean $t_0(2^{n_a - 1} - 1)/2$, half of part (b)'s; the bound of part (c) still holds, since each wait
+is at most its unjittered value.
+
+## Python
+
+A simulation with $t_0 = 0.1$ and $n_a = 6$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(18)
+t0, na = 0.1, 6
+bounds = t0 * 2.0 ** np.arange(na - 1)
+w = rng.uniform(0, 1, (100000, na - 1)) * bounds
+print(f"mean {w.sum(axis=1).mean():.3f}, half of part (b) {t0 * (2 ** (na - 1) - 1) / 2:.3f}")
+```
+
+```{.text .run-output}
+mean 1.548, half of part (b) 1.550
+```
+::::
+:::
+
+::::

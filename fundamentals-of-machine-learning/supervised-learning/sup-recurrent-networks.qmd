@@ -1,0 +1,353 @@
+---
+pagetitle: "Recurrent Neural Networks (RNNs)"
+---
+
+# Recurrent Neural Networks (RNNs) {#sec-sup-recurrent-networks}
+
+Recurrent Neural Networks are designed for sequential data where the order of inputs matters. Unlike feedforward networks that
+process inputs independently, RNNs maintain a hidden state that captures information about previous inputs, enabling them to model
+temporal dependencies.
+
+For more on this topic, see @bishop2024deeplearning [Secs. 12.2.5, 12.2.6], @theodoridis2025ml [Sec. 18.13] and @aggarwalNeuralNetworksDeep2023 [Ch. 8].
+
+**Motivation:** Many real-world problems involve sequential data: - **Natural language:** Words in sentences have temporal
+dependencies - **Speech:** Audio signals are inherently sequential - **Time series:** Stock prices, weather, sensor data -
+**Video:** Sequences of frames
+
+Feedforward networks cannot handle variable-length sequences or capture temporal patterns. RNNs address this through recurrent
+connections that create memory.
+
+## Vanilla RNN Architecture
+
+The recurrence below is the whole model: a hidden state updated from the previous state and the current input, and an
+output read from the state. The same weights are used at every step.
+
+:::: {.statement-box}
+::: {#def-sup-recurrent-network}
+#### Vanilla recurrent neural network
+
+**Recurrence Relation:** For input sequence $\mathbf{x}_1, \ldots, \mathbf{x}_T$ where $\mathbf{x}_t \in \mathbb{R}^d$:
+
+$$\mathbf{h}_t = \sigma(\mathbf{W}_{hh}\mathbf{h}_{t-1} + \mathbf{W}_{xh}\mathbf{x}_t + \mathbf{b}_h)$$ $$\mathbf{y}_t =
+\mathbf{W}_{hy}\mathbf{h}_t + \mathbf{b}_y$$
+
+where: - $\mathbf{h}_t \in \mathbb{R}^h$ is the hidden state at time $t$
+- $\mathbf{W}_{hh} \in \mathbb{R}^{h \times h}$ are
+recurrent weights - $\mathbf{W}_{xh} \in \mathbb{R}^{h \times d}$ are input weights - $\mathbf{W}_{hy} \in \mathbb{R}^{o \times
+h}$ are output weights - $\sigma$ is typically $\tanh$ or ReLU - $\mathbf{h}_0$ is initialized (often to zeros)
+
+:::
+
+::::
+
+**Key Insight:** Same weights $\mathbf{W}_{hh}, \mathbf{W}_{xh}, \mathbf{W}_{hy}$ applied at every time step. This parameter
+sharing enables processing variable-length sequences.
+
+**Unrolling Through Time:** The recurrence can be "unrolled" into a feedforward network:
+
+$$\mathbf{h}_1 = \sigma(\mathbf{W}_{xh}\mathbf{x}_1 + \mathbf{b}_h)$$ $$\mathbf{h}_2 = \sigma(\mathbf{W}_{hh}\mathbf{h}_1 +
+\mathbf{W}_{xh}\mathbf{x}_2 + \mathbf{b}_h)$$ $$\mathbf{h}_3 = \sigma(\mathbf{W}_{hh}\mathbf{h}_2 + \mathbf{W}_{xh}\mathbf{x}_3 +
+\mathbf{b}_h)$$ $$\vdots$$
+
+This unrolled view enables backpropagation through time (BPTT).
+
+**RNN Architectures:**
+
+1. **One-to-One:** Standard feedforward (not really recurrent) 2. **One-to-Many:** Image captioning (image → sequence of words) 3.
+**Many-to-One:** Sentiment analysis (sequence of words → sentiment) 4. **Many-to-Many (synced):** Video classification (frame
+sequence → label sequence) 5. **Many-to-Many (encoder-decoder):** Machine translation (source sequence → target sequence)
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A scalar RNN fed a single pulse shows how the hidden state remembers and forgets. The example runs three steps.
+
+::: {#exm-sup-rnn-pulse}
+#### Memory of a pulse
+
+Take $h_t = \tanh(0.5h_{t-1} + x_t)$ with $h_0 = 0$ and inputs $x = (1, 0, 0)$. Then $h_1 = \tanh(1) \approx 0.762$,
+$h_2 = \tanh(0.381) \approx 0.363$ and $h_3 = \tanh(0.182) \approx 0.180$: the pulse fades roughly by the recurrent
+weight $0.5$ at each step.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The parameter count of an RNN does not depend on the sequence length. The exercise evaluates the formula of the LSTM
+comparison below for a vanilla RNN.
+
+::: {#exr-sup-rnn-parameters}
+#### Parameters of an RNN
+
+Count the weights $h^2 + hd + ho$ of a vanilla RNN with $h = 128$, $d = 50$, $o = 10$, and add the biases.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$128^2 + 128 \cdot 50 + 128 \cdot 10 = 16{,}384 + 6{,}400 + 1{,}280 = 24{,}064$ weights, plus $h + o = 138$ biases,
+$24{,}202$ in total, whether the sequences have length $10$ or $10{,}000$.
+:::
+::::
+
+## Training RNNs: Backpropagation Through Time (BPTT)
+
+**Forward Pass:** Compute hidden states and outputs for all time steps.
+
+**Backward Pass:** Compute gradients by backpropagating through the unrolled network.
+
+For loss $L = \sum_{t=1}^T \ell(\hat{\mathbf{y}}_t, \mathbf{y}_t)$, the gradient with respect to $\mathbf{W}_{hh}$ involves a sum
+over time:
+
+$$\frac{\partial L}{\partial \mathbf{W}_{hh}} = \sum_{t=1}^T \frac{\partial L_t}{\partial \mathbf{W}_{hh}}$$
+
+Each $\frac{\partial L_t}{\partial \mathbf{W}_{hh}}$ requires backpropagating through all previous time steps:
+
+$$\frac{\partial L_t}{\partial \mathbf{W}_{hh}} = \sum_{k=1}^t \frac{\partial L_t}{\partial \mathbf{h}_t} \frac{\partial
+\mathbf{h}_t}{\partial \mathbf{h}_k} \frac{\partial \mathbf{h}_k}{\partial \mathbf{W}_{hh}}$$
+
+The term $\frac{\partial \mathbf{h}_t}{\partial \mathbf{h}_k}$ is a product of Jacobians:
+
+$$\frac{\partial \mathbf{h}_t}{\partial \mathbf{h}_k} = \prod_{i=k+1}^t \frac{\partial \mathbf{h}_i}{\partial \mathbf{h}_{i-1}} =
+\prod_{i=k+1}^t \mathbf{W}_{hh}^\top \operatorname{diag}(\sigma'(\mathbf{z}_i))$$
+
+**Vanishing Gradient Problem:** When $t - k$ is large, this product can vanish exponentially:
+
+:::: {.statement-box}
+::: {#prp-sup-rnn-gradient-bound}
+#### Bound on the RNN Jacobian
+
+$$\left\|\frac{\partial \mathbf{h}_t}{\partial \mathbf{h}_k}\right\| \leq \|\mathbf{W}_{hh}\|^{t-k} \prod_{i=k+1}^t
+\|\operatorname{diag}(\sigma'(\mathbf{z}_i))\|$$
+
+:::
+
+::::
+
+*Proof.* Take norms in the product formula above and use $\|\mathbf{A}\mathbf{B}\| \leq \|\mathbf{A}\|\|\mathbf{B}\|$
+for the operator norm, together with $\|\mathbf{W}_{hh}^\top\| = \|\mathbf{W}_{hh}\|$.
+
+If $\|\mathbf{W}_{hh}\| < 1$ and $\sigma$ is $\tanh$ (with $|\sigma'| \leq 1$), gradients decay exponentially with sequence
+length. This makes learning long-term dependencies extremely difficult.
+
+**Exploding Gradient Problem:** Conversely, if $\|\mathbf{W}_{hh}\| > 1$, gradients can explode.
+
+**Solutions:** - **Gradient clipping:** Rescale gradients if norm exceeds threshold (see @sec-neural-networks) - **Careful
+initialization:** Initialize $\mathbf{W}_{hh}$ to identity or orthogonal matrix - **Better architectures:** LSTM, GRU (see below)
+
+**Truncated BPTT:** For very long sequences, backpropagate only $k$ steps back to reduce computation and memory.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+With a contractive recurrent matrix and $\tanh$ units the bound decays fast with the distance in time. The example
+evaluates it over fifty steps.
+
+::: {#exm-sup-rnn-vanishing}
+#### Fifty steps back
+
+If $\|\mathbf{W}_{hh}\| = 0.9$ and $|\sigma'| \leq 1$, then $\|\partial\mathbf{h}_t/\partial\mathbf{h}_{t-50}\| \leq
+0.9^{50} \approx 0.005$: an input fifty steps back affects the gradient two hundred times less than the current one.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The same product can also grow. The exercise looks at a ReLU RNN in its linear regime, where the bound is attained.
+
+::: {#exr-sup-rnn-exploding}
+#### Exploding gradients
+
+For a scalar ReLU RNN $h_t = \text{ReLU}(1.1h_{t-1} + x_t)$ with all pre-activations positive, compute $\partial
+h_t/\partial h_{t-50}$. What does gradient clipping with threshold $c = 1$ do to a gradient of that size?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+In the linear regime $\partial h_i/\partial h_{i-1} = 1.1$, so $\partial h_t/\partial h_{t-50} = 1.1^{50} \approx
+117$. Clipping rescales any gradient of norm $\|\mathbf{g}\| > 1$ to $\mathbf{g}/\|\mathbf{g}\|$, keeping its direction
+but cutting its length by a factor of about $117$.
+:::
+::::
+
+## Long Short-Term Memory (LSTM)
+
+LSTMs address the vanishing gradient problem through a sophisticated gating mechanism that allows gradients to flow unchanged
+through many time steps.
+
+**Architecture:** LSTM introduces a cell state $\mathbf{c}_t$ that runs parallel to the hidden state $\mathbf{h}_t$, controlled by
+three gates:
+
+:::: {.statement-box}
+::: {#def-sup-lstm}
+#### Long short-term memory cell
+
+**1. Forget Gate:** Decides what information to discard from cell state: $$\mathbf{f}_t = \sigma(\mathbf{W}_f[\mathbf{h}_{t-1},
+\mathbf{x}_t] + \mathbf{b}_f)$$
+
+where $[\mathbf{h}_{t-1}, \mathbf{x}_t]$ denotes concatenation and $\sigma$ is the logistic sigmoid.
+
+**2. Input Gate:** Decides what new information to store: $$\mathbf{i}_t = \sigma(\mathbf{W}_i[\mathbf{h}_{t-1}, \mathbf{x}_t] +
+\mathbf{b}_i)$$
+
+**Candidate Cell State:** New information to potentially add: $$\tilde{\mathbf{c}}_t = \tanh(\mathbf{W}_c[\mathbf{h}_{t-1},
+\mathbf{x}_t] + \mathbf{b}_c)$$
+
+**3. Cell State Update:** Combine forget and input: $$\mathbf{c}_t = \mathbf{f}_t \odot \mathbf{c}_{t-1} + \mathbf{i}_t \odot
+\tilde{\mathbf{c}}_t$$
+
+where $\odot$ is element-wise multiplication.
+
+**4. Output Gate:** Decides what to output: $$\mathbf{o}_t = \sigma(\mathbf{W}_o[\mathbf{h}_{t-1}, \mathbf{x}_t] + \mathbf{b}_o)$$
+
+**5. Hidden State:** Filtered version of cell state: $$\mathbf{h}_t = \mathbf{o}_t \odot \tanh(\mathbf{c}_t)$$
+
+:::
+
+::::
+
+**Why LSTMs Work:**
+
+1. **Constant Error Carousel:** The cell state update $\mathbf{c}_t = \mathbf{f}_t \odot \mathbf{c}_{t-1} + \ldots$ allows
+gradients to flow unchanged when $\mathbf{f}_t \approx 1$:
+
+$$\frac{\partial \mathbf{c}_t}{\partial \mathbf{c}_{t-1}} = \mathbf{f}_t$$
+
+If forget gate is open ($\mathbf{f}_t \approx 1$), gradient flows without vanishing.
+
+2. **Additive Updates:** The $+$ operation (not multiplication) preserves gradients better than repeated matrix multiplications in
+vanilla RNNs.
+
+3. **Learned Gating:** Gates learn when to remember, forget, and output, adapting to the task.
+
+**Parameter Count:** LSTM has 4× parameters of vanilla RNN: - Vanilla RNN: $h^2 + hd + ho$ parameters - LSTM: $4(h^2 + hd) + 4h$
+parameters (4 gates)
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Fixing the gates shows the two extreme behaviours of the cell, perfect memory and gradual overwrite. The example
+iterates the cell state for constant gates.
+
+::: {#exm-sup-lstm-constant-gates}
+#### Constant gates
+
+With $\mathbf{f}_t = 1$ and $\mathbf{i}_t = 0$, $\mathbf{c}_t = \mathbf{c}_{t-1}$: the cell keeps its content
+indefinitely. With $f_t = i_t = 0.5$, $\tilde{c}_t = 1$ and $c_0 = 0$, the cell state is $0.5$, $0.75$, $0.875$, ...,
+approaching $1$ geometrically.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The parameter count quoted above makes an LSTM about four times as large as a vanilla RNN. The exercise evaluates it.
+
+::: {#exr-sup-lstm-parameters}
+#### Parameters of an LSTM
+
+Evaluate $4(h^2 + hd) + 4h$ for $h = 128$, $d = 50$ and compare with the recurrent and input weights of
+@exr-sup-rnn-parameters.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$4(16{,}384 + 6{,}400) + 512 = 91{,}136 + 512 = 91{,}648$. The vanilla RNN has $h^2 + hd = 22{,}784$ such weights, so the
+ratio is about $4$, one block of weights per gate and one for the candidate.
+:::
+::::
+
+## Gated Recurrent Unit (GRU)
+
+GRU is a simpler alternative to LSTM with fewer parameters:
+
+The GRU merges the forget and input gates into one update gate and drops the separate cell state. Its four equations
+are the definition.
+
+:::: {.statement-box}
+::: {#def-sup-gru}
+#### Gated recurrent unit
+
+**1. Reset Gate:** Controls how much past information to forget: $$\mathbf{r}_t = \sigma(\mathbf{W}_r[\mathbf{h}_{t-1},
+\mathbf{x}_t] + \mathbf{b}_r)$$
+
+**2. Update Gate:** Controls how much to update hidden state: $$\mathbf{z}_t = \sigma(\mathbf{W}_z[\mathbf{h}_{t-1}, \mathbf{x}_t]
++ \mathbf{b}_z)$$
+
+**3. Candidate Hidden State:** $$\tilde{\mathbf{h}}_t = \tanh(\mathbf{W}_h[\mathbf{r}_t \odot \mathbf{h}_{t-1}, \mathbf{x}_t] +
+\mathbf{b}_h)$$
+
+**4. Hidden State Update:** $$\mathbf{h}_t = (1 - \mathbf{z}_t) \odot \mathbf{h}_{t-1} + \mathbf{z}_t \odot \tilde{\mathbf{h}}_t$$
+
+:::
+
+::::
+
+**GRU vs LSTM:** - GRU has fewer parameters (3 gates vs 4, no separate cell state) - GRU often trains faster - LSTM sometimes
+performs better on complex tasks - No clear winner; try both
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The update gate interpolates between the old state and the candidate state. The example evaluates one update and the
+limiting case of a closed gate.
+
+::: {#exm-sup-gru-interpolation}
+#### One GRU update
+
+With $h_{t-1} = 0.8$, $\tilde{h}_t = -0.2$ and $z_t = 0.25$, $h_t = 0.75 \cdot 0.8 + 0.25 \cdot (-0.2) = 0.55$. With
+$z_t = 0$ the state would be copied unchanged, the GRU analogue of an open forget gate.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+With three weight blocks instead of four, a GRU should have three quarters of the parameters of an LSTM. The exercise
+checks the count.
+
+::: {#exr-sup-gru-parameters}
+#### Parameters of a GRU
+
+Count the parameters $3(h^2 + hd) + 3h$ of a GRU with $h = 128$, $d = 50$, and compare with @exr-sup-lstm-parameters.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$3 \cdot 22{,}784 + 384 = 68{,}736$, exactly three quarters of the LSTM's $91{,}648$.
+:::
+::::
+
+## Bidirectional RNNs
+
+Process sequence in both directions to capture future context:
+
+$$\overrightarrow{\mathbf{h}}_t = \text{RNN}_{\text{forward}}(\mathbf{x}_t, \overrightarrow{\mathbf{h}}_{t-1})$$
+$$\overleftarrow{\mathbf{h}}_t = \text{RNN}_{\text{backward}}(\mathbf{x}_t, \overleftarrow{\mathbf{h}}_{t+1})$$ $$\mathbf{h}_t =
+[\overrightarrow{\mathbf{h}}_t; \overleftarrow{\mathbf{h}}_t]$$
+
+Useful when entire sequence is available (e.g., sentence classification), not for online prediction.
+
+## Encoder-Decoder Architecture
+
+For sequence-to-sequence tasks (translation, summarization):
+
+**Encoder:** Processes input sequence into fixed-size context vector: $$\mathbf{h}_t^{\text{enc}} =
+\text{RNN}_{\text{enc}}(\mathbf{x}_t, \mathbf{h}_{t-1}^{\text{enc}})$$ $$\mathbf{c} = \mathbf{h}_T^{\text{enc}}$$
+
+**Decoder:** Generates output sequence conditioned on context: $$\mathbf{h}_t^{\text{dec}} =
+\text{RNN}_{\text{dec}}(\mathbf{y}_{t-1}, \mathbf{h}_{t-1}^{\text{dec}}, \mathbf{c})$$ $$\mathbf{y}_t =
+\text{softmax}(\mathbf{W}\mathbf{h}_t^{\text{dec}})$$
+
+**Limitation:** Fixed-size context vector is a bottleneck for long sequences. Attention mechanisms address this (see Transformers
+below).
+
+## Practical Considerations
+
+**Computational Cost:** RNNs are inherently sequential—cannot parallelize across time steps. Training time scales linearly with
+sequence length.
+
+**Memory:** Must store all hidden states for BPTT. Memory usage: $O(T \cdot h)$ where $T$ is sequence length.
+
+**Sequence Length:** Very long sequences (>100-1000 steps) remain challenging even with LSTMs. Solutions: - Truncated BPTT -
+Hierarchical models - Attention mechanisms - Transformers (see below)
+
+**Teacher Forcing:** During training, use ground truth $\mathbf{y}_{t-1}$ as input to decoder (not predicted
+$\hat{\mathbf{y}}_{t-1}$). Speeds training but can cause train-test mismatch.
+
+**Scheduled Sampling:** Gradually transition from teacher forcing to using model predictions during training.
+
+**Advantages of RNNs:** 1. **Variable-length sequences:** Natural handling of sequences of any length 2. **Parameter sharing:**
+Same weights across time steps 3. **Memory:** Hidden state captures temporal dependencies 4. **Flexible architectures:**
+Many-to-one, one-to-many, many-to-many
+
+**Limitations:** 1. **Sequential computation:** Cannot parallelize across time 2. **Long-term dependencies:** Still challenging
+despite LSTM/GRU 3. **Vanishing/exploding gradients:** Requires careful tuning 4. **Slow training:** Especially for long sequences
+
+**Applications:** - **Language modeling:** Predict next word - **Machine translation:** Sequence-to-sequence - **Speech
+recognition:** Audio to text - **Video analysis:** Frame sequences to labels - **Time series forecasting:** Predict future values
+- **Music generation:** Generate note sequences
+
+RNNs were the dominant architecture for sequential data until the advent of Transformers, which address many of RNN limitations
+through attention mechanisms [@bishop2024deeplearning, Sec. 12.1; @theodoridis2025ml, Sec. 19.3.2].

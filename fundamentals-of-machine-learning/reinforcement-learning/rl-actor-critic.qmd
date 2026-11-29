@@ -1,0 +1,355 @@
+---
+pagetitle: "Actor-Critic Methods"
+---
+
+# Actor-Critic Methods {#sec-rl-actor-critic}
+
+Actor-critic methods combine the policy gradients of the previous section with the learned value functions of the earlier ones.
+This section introduces the basic architecture and the advantage estimates it relies on, and then the trust-region, deterministic
+and maximum-entropy algorithms built on it.
+
+## Actor-critic architecture
+
+Actor-critic methods combine the strengths of policy gradient methods (which directly optimize the policy) and value-based methods
+(which learn value functions). The "actor" updates the policy parameters, while the "critic" evaluates the policy by estimating
+the value function. This architecture reduces variance compared to pure policy gradient methods while maintaining the ability to
+handle continuous actions.
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Sec. 13.5, pp. 331--332], @zhao2025rl [Secs. 10.1--10.2, pp. 215--221], @aggarwalNeuralNetworksDeep2023 [Sec. 11.6.3, pp. 411--412] and @zai2020deeprl [Ch. 5, pp. 111--136].
+
+**Architecture Components:**
+
+1. **Actor:** A parameterized policy $\pi(a \mid s;\boldsymbol{\theta})$ that selects actions 2. **Critic:** A value function
+approximator that can be: - State-value function: $\hat{v}(s, \mathbf{w}) \approx v_{\pi}(s)$
+- Action-value function:
+   $\hat{q}(s,a, \mathbf{w}) \approx q_{\pi}(s,a)$
+- Advantage function: $\hat{a}(s,a,\mathbf{w}) \approx a_{\pi}(s,a)$
+
+**Basic Actor-Critic Algorithm:** The simplest form uses TD(0) for the critic:
+
+**Critic Update (TD Error):**
+
+$$\delta_t = R_{t+1} + \gamma \hat{v}(S_{t+1}, \mathbf{w}) - \hat{v}(S_t, \mathbf{w})$$ $$\mathbf{w} \leftarrow \mathbf{w} +
+\alpha_w \delta_t \nabla_{\mathbf{w}} \hat{v}(S_t, \mathbf{w})$$
+
+The TD error serves as an estimate of the advantage: $\delta_t \approx a_{\pi}(S_t, A_t)$.
+
+**Actor Update (Policy Gradient):**
+
+$$\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} + \alpha_{\theta} \delta_t \nabla_{\boldsymbol{\theta}} \log
+\pi(A_t \mid S_t;\boldsymbol{\theta})$$
+
+The TD error acts as a baseline-reduced return estimate, reducing variance compared to REINFORCE.
+
+**Algorithm (One-Step Actor-Critic):** ``` Input: Differentiable policy π(a|s;θ), differentiable value function V(s;w) Parameters:
+Step sizes α_θ, α_w, discount γ Initialize: θ, w arbitrarily
+
+For each episode: Initialize S For each step: A ~ π(·|S;θ) Take action A, observe R, S' δ ← R + γV(S';w) - V(S;w) w ← w + α_w δ
+    ∇_w V(S;w) θ ← θ + α_θ δ ∇_θ log π(A|S;θ) S ← S' Until S is terminal ```
+
+**Bias-Variance Tradeoff:** Actor-critic methods trade off bias and variance: - **REINFORCE:** Unbiased but high variance (uses
+full returns) - **Actor-Critic:** Biased (due to bootstrapping) but lower variance - The bias decreases as the value function
+estimate improves
+
+**n-Step Actor-Critic:** Generalize to n-step returns for better bias-variance tradeoff:
+
+$$G_t^{(n)} = R_{t+1} + \gamma R_{t+2} + \cdots + \gamma^{n-1} R_{t+n} + \gamma^n \hat{v}(S_{t+n}, \mathbf{w})$$
+
+The actor update becomes:
+
+$$\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} + \alpha_{\theta} (G_t^{(n)} - \hat{v}(S_t, \mathbf{w}))
+\nabla_{\boldsymbol{\theta}} \log \pi(A_t \mid S_t;\boldsymbol{\theta})$$
+
+**Advantage Actor-Critic (A2C):** A2C is a synchronous version of A3C that uses the advantage function explicitly:
+
+$$\nabla_{\boldsymbol{\theta}} J(\boldsymbol{\theta}) \approx \mathbb{E}[\nabla_{\boldsymbol{\theta}} \log
+\pi(a \mid s;\boldsymbol{\theta}) \hat{a}(s,a,\mathbf{w})]$$
+
+**Advantage Estimation:** Several methods to estimate advantages:
+
+1. **One-step TD:** $\hat{A}_t = R_{t+1} + \gamma V(S_{t+1}) - V(S_t)$
+2. **n-step:** $\hat{A}_t = G_t^{(n)} - V(S_t)$
+3. **GAE
+(Generalized Advantage Estimation):** Exponentially weighted average of n-step advantages, defined below
+[@schulman2016gae, Sec. 3, eqs. 14, 16, pp. 4--5].
+
+The third estimator plays the same role for advantages that the $\lambda$-return of @def-rl-eligibility-trace plays for values
+[@schulman2016gae, Sec. 3, p. 5]. It is the estimator used by most modern policy-gradient implementations.
+
+:::: {.statement-box}
+::: {#def-rl-generalized-advantage-estimation}
+#### Generalized advantage estimation
+
+$$\hat{A}_t^{GAE(\gamma,\lambda)} = \sum_{l=0}^\infty (\gamma\lambda)^l \delta_{t+l}$$
+
+where $\delta_t = R_{t+1} + \gamma V(S_{t+1}) - V(S_t)$.
+:::
+
+::::
+
+The parameter $\lambda \in [0,1]$ controls the bias-variance tradeoff: -
+$\lambda = 0$: High bias, low variance (one-step TD) - $\lambda = 1$: Low bias, high variance (Monte Carlo) - $\lambda \in (0,1)$:
+Intermediate tradeoff [@schulman2016gae, Sec. 3, eqs. 17--18, p. 5]
+
+GAE is widely used in modern algorithms like PPO and TRPO
+[@schulman2017ppo, Sec. 5, eqs. 11--12, p. 5; @schulman2016gae, Sec. 6.1, p. 8]. The examples check the two ends of the $\lambda$ range.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The two ends of the $\lambda$ range recover estimators already met. The example checks both, using the telescoping identity of
+@exr-rl-td-error-properties.
+
+::: {#exm-rl-gae-limits}
+#### λ = 0 and λ = 1
+
+For $\lambda = 0$ only the $l = 0$ term survives and $\hat A_t = \delta_t$, the one-step TD advantage. For $\lambda = 1$ and an
+episode ending at $T$ with $V(S_T) = 0$, $\hat A_t = \sum_{l} \gamma^l \delta_{t+l} = G_t - V(S_t)$, the Monte Carlo advantage.
+:::
+::::
+
+The exercise computes a GAE estimate on a short episode. It shows how future TD errors are discounted by $\gamma\lambda$ rather
+than by $\gamma$ alone.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+@def-rl-generalized-advantage-estimation is a finite sum on a finite episode. The reader evaluates it.
+
+::: {#exr-rl-gae-numeric}
+#### A GAE computation
+
+An episode has TD errors $\delta_0 = 1$, $\delta_1 = 0.5$, $\delta_2 = -0.2$ and then ends. Compute $\hat A_0$ for $\gamma = 0.9$
+and $\lambda = 0.5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\gamma\lambda = 0.45$, so $\hat A_0 = 1 + 0.45 \cdot 0.5 + 0.45^2 \cdot (-0.2) = 1 + 0.225 - 0.0405 = 1.1845$.
+:::
+::::
+
+**A2C Algorithm:** ``` Initialize: Policy π(a|s;θ), value function V(s;w)
+
+For each iteration: Collect trajectories using current policy For each timestep t in trajectories: Compute advantage: A_t = G_t -
+    V(S_t;w) Compute value target: V_target = G_t
+
+    Update critic: w ← w - α_w ∇_w Σ_t (V(S_t;w) - V_target)^2
+
+    Update actor: θ ← θ + α_θ ∇_θ Σ_t log π(A_t|S_t;θ) A_t ```
+
+**Asynchronous Advantage Actor-Critic (A3C):** A3C runs multiple agents in parallel, each interacting with its own copy of the
+environment:
+
+**Key Ideas:** 1. **Parallel actors:** Multiple workers collect experience simultaneously 2. **Asynchronous updates:** Workers
+update shared parameters independently 3. **Decorrelated experience:** Different workers explore different parts of state space 4.
+**No replay buffer:** Online learning from parallel streams
+
+**Benefits:** - **Sample efficiency:** Parallel collection speeds up learning - **Stability:** Decorrelated updates reduce
+correlation - **Simplicity:** No need for experience replay - **CPU-friendly:** Efficient on multi-core CPUs
+
+**A3C Algorithm (per worker):** ``` Global shared parameters: θ, w Worker-specific parameters: θ', w'
+
+Repeat: Synchronize: θ' = θ, w' = w Collect trajectory of length t_max using π(·|·;θ')
+
+    Compute advantages using GAE
+
+    Compute gradients: dθ = ∇_θ' Σ_t log π(a_t|s_t;θ') A_t dw = ∇_w' Σ_t (V(s_t;w') - V_target)^2
+
+    Asynchronously update global parameters: θ ← θ + α_θ dθ w ← w - α_w dw ```
+
+**Entropy Regularization:** Add entropy bonus to encourage exploration:
+
+$$J(\boldsymbol{\theta}) = \mathbb{E}[\sum_t R_{t+1} + \beta H(\pi(\cdot \mid S_t;\boldsymbol{\theta}))]$$
+
+where $H(\pi) = -\sum_a \pi(a \mid s) \log \pi(a \mid s)$ is the policy entropy. The gradient becomes:
+
+$$\nabla_{\boldsymbol{\theta}} J \approx \mathbb{E}[\nabla_{\boldsymbol{\theta}} \log \pi(a \mid s;\boldsymbol{\theta}) a_\pi(s,a) + \beta
+\nabla_{\boldsymbol{\theta}} H(\pi(\cdot \mid s;\boldsymbol{\theta}))]$$
+
+Entropy regularization prevents premature convergence to deterministic policies.
+
+**Shared vs. Separate Networks:** Two architectural choices:
+
+1. **Separate networks:** Independent networks for actor and critic - More flexible - Can use different architectures - No
+   interference between objectives
+
+2. **Shared networks:** Common feature extraction layers, separate heads - More sample efficient - Shared representations - Faster
+   training - Risk of conflicting gradients
+
+**Typical Shared Architecture:** ``` Input (state) ↓ Shared layers (CNN/MLP) ↓ / \ /   \ Policy  Value head    head |      | a
+V(s) ```
+
+**Off-Policy Actor-Critic:** Standard actor-critic is on-policy, but we can make it off-policy using importance sampling:
+
+$$\nabla_{\boldsymbol{\theta}} J \approx \mathbb{E}_{s,a \sim b}\left[\frac{\pi(a \mid s;\boldsymbol{\theta})}{b(a \mid s)}
+\nabla_{\boldsymbol{\theta}} \log \pi(a \mid s;\boldsymbol{\theta}) a_\pi(s,a)\right]$$
+
+where $b$ is the behavior policy. However, importance sampling can have high variance.
+
+**Practical Considerations:**
+
+1. **Value function fitting:** Use multiple epochs of gradient descent on collected data 2. **Advantage normalization:** Normalize
+advantages to zero mean, unit variance 3. **Gradient clipping:** Clip gradients to prevent instability 4. **Learning rate
+scheduling:** Decay learning rates over time 5. **Reward scaling:** Normalize rewards for stable learning 6. **Parallel
+environments:** Use vectorized environments for efficiency
+
+**Convergence Properties:** Under appropriate conditions: - The critic converges to the true value function - The actor converges
+to a local optimum of the policy - Two-timescale analysis: critic updates faster than actor
+
+**Advantages of Actor-Critic:** 1. **Lower variance:** Compared to REINFORCE 2. **Online learning:** Can learn from each
+transition 3. **Continuous actions:** Natural handling 4. **Flexible:** Many variants and extensions 5. **Parallelizable:**
+A3C-style parallelism
+
+**Disadvantages:** 1. **Biased estimates:** Due to bootstrapping 2. **Two sets of parameters:** More hyperparameters to tune 3.
+**Instability:** Can diverge if not careful 4. **Sample inefficiency:** Still requires many samples
+
+Actor-critic methods form the foundation for many state-of-the-art algorithms including PPO, SAC, and TD3, combining the benefits
+of policy optimization and value-based learning [@zhao2025rl, Ch. 10, pp. 215--235].
+
+## Trust Region and Proximal Methods
+
+A policy-gradient step that is too large can change the policy so much that the advantage estimates it was based on no longer
+apply. Trust-region methods limit the size of the change, either by a hard constraint or by clipping.
+
+**Trust Region Policy Optimization (TRPO):**
+
+Maximize expected return subject to KL constraint
+[@schulman2015trpo, Secs. 4--5, eqs. 12--14, p. 4; @schulman2017ppo, Sec. 2.2, eqs. 3--4, p. 2]:
+
+$$\max_{\boldsymbol{\theta}} \mathbb{E}[\frac{\pi_{\boldsymbol{\theta}}(a \mid s)}{\pi_{\boldsymbol{\theta}_{\text{old}}}(a \mid s)}
+a_{\pi_{\boldsymbol{\theta}_{\text{old}}}}(s,a)]$$ $$\text{s.t.} \quad
+\mathbb{E}[D_{\mathrm{KL}}(\pi_{\boldsymbol{\theta}_{\text{old}}}(\cdot \mid s) \,\Vert\, \pi_{\boldsymbol{\theta}}(\cdot \mid s))] \leq \delta$$
+
+The constrained problem requires second-order machinery to solve [@schulman2015trpo, Sec. 6, p. 5]. PPO replaces the constraint
+by a clipped objective, defined below [@schulman2017ppo, Sec. 3, eq. 7, p. 3].
+
+:::: {.statement-box}
+::: {#def-rl-ppo-clipped-objective}
+#### Proximal Policy Optimization (PPO)
+
+Clipped surrogate objective:
+
+$$J^{\text{CLIP}}(\boldsymbol{\theta}) = \mathbb{E}[\min(\rho_t(\boldsymbol{\theta})\hat{A}_t, \text{clip}(\rho_t(\boldsymbol{\theta}),
+1-\varepsilon, 1+\varepsilon)\hat{A}_t)]$$
+
+where $\rho_t(\boldsymbol{\theta}) = \frac{\pi_{\boldsymbol{\theta}}(A_t \mid S_t)}{\pi_{\boldsymbol{\theta}_{\text{old}}}(A_t \mid S_t)}$.
+:::
+
+::::
+
+PPO is simpler than TRPO and often performs better in practice. The minimum makes the objective pessimistic: the clipped term
+removes any incentive to move the ratio beyond $1 \pm \varepsilon$ in the direction the advantage favors
+[@schulman2017ppo, Sec. 3, Fig. 1, p. 3; Sec. 6.2, pp. 6--7].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+For a positive advantage, the objective grows with the ratio only up to $1 + \varepsilon$. The example evaluates it on both sides of
+that point.
+
+::: {#exm-rl-ppo-positive-advantage}
+#### Clipping a positive advantage
+
+With $\varepsilon = 0.2$ and $\hat{A}_t = 1$: for $\rho_t = 1.1$, $\min(1.1, 1.1) = 1.1$; for $\rho_t = 1.5$, $\min(1.5, 1.2) = 1.2$. Beyond
+$\rho_t = 1.2$ the objective is flat, so its gradient with respect to $\boldsymbol\theta$ vanishes.
+:::
+::::
+
+The case of a negative advantage is less obvious, because the minimum then selects the more negative of the two terms. The
+exercise works it out.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+@def-rl-ppo-clipped-objective treats positive and negative advantages asymmetrically through the minimum. The reader evaluates the
+negative case.
+
+::: {#exr-rl-ppo-negative-advantage}
+#### Clipping a negative advantage
+
+With $\varepsilon = 0.2$ and $\hat{A}_t = -1$, evaluate $J^{\text{CLIP}}$ for $\rho_t = 0.5$ and $\rho_t = 1.5$, and say for which of the two
+the gradient vanishes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+For $\rho_t = 0.5$: $\min(-0.5, -0.8) = -0.8$, the clipped term, which does not depend on $\boldsymbol\theta$, so the gradient
+vanishes: there is no incentive to lower the probability of the bad action further. For $\rho_t = 1.5$: $\min(-1.5, -1.2) = -1.5$,
+the unclipped term, so the gradient pushes the ratio back down.
+:::
+::::
+
+## Deterministic Policy Gradient
+
+For more on this topic, see @zhao2025rl [Sec. 10.4, pp. 226--235].
+
+**Deep Deterministic Policy Gradient (DDPG):**
+
+For continuous action spaces, use deterministic policy $\pi_{\boldsymbol{\theta}}(s)$
+[@lillicrap2016ddpg, Sec. 3, eqs. 6--7, pp. 3--5]:
+
+$$\nabla_{\boldsymbol{\theta}} J \approx \mathbb{E}[\nabla_a \hat{q}(s,a,\mathbf{w})\big|_{a=\pi_{\boldsymbol{\theta}}(s)}
+\nabla_{\boldsymbol{\theta}} \pi_{\boldsymbol{\theta}}(s)]$$
+
+**Components:** - Actor: $\pi_{\boldsymbol{\theta}}(s)$
+- Critic: $\hat{q}(s,a,\mathbf{w})$
+- Target networks for both - Experience replay
+- Exploration noise: $A_t = \pi_{\boldsymbol{\theta}}(S_t) + \varepsilon_t$
+
+**Twin Delayed DDPG (TD3)**
+[@murphy2023probabilistic, Sec. 35.3.5, p. 1163]: Improvements over DDPG: 1. **Clipped Double Q-Learning:** Use minimum of two critics 2. **Delayed
+Policy Updates:** Update policy less frequently than critic 3. **Target Policy Smoothing:** Add noise to target actions
+
+## Soft Actor-Critic (SAC)
+
+Entropy regularization appeared above as a bonus added to the policy-gradient objective. Soft actor-critic makes it part of the
+objective itself, which changes the Bellman equations as well.
+
+For the maximum entropy objective and the soft Bellman equation, see
+@haarnoja2018sac [Sec. 3.2, eq. 1, p. 3; Sec. 4.1, eqs. 2--3, p. 4]. For the entropy regularization term of SAC, see @prudencioSurveyOfflineReinforcement2024 [Sec. IV-C, eq. 25, p. 11].
+
+:::: {.statement-box}
+::: {#def-rl-maximum-entropy-objective}
+#### Maximum entropy objective
+
+Maximum entropy RL framework:
+
+$$J(\pi) = \sum_t \mathbb{E}_{S_t \sim \mu_\pi,\, A_t \sim \pi(\cdot \mid S_t)}[r(S_t,A_t) + \alpha H(\pi(\cdot \mid S_t))]$$
+
+where $H(\pi(\cdot \mid s)) = -\mathbb{E}_{a \sim \pi}[\log \pi(a \mid s)]$ is the entropy.
+
+**Soft Bellman Equation:**
+
+$$Q(s,a) = r(s,a) + \gamma \mathbb{E}_{s'}[V(s')]$$ $$V(s) = \mathbb{E}_{a \sim \pi}[Q(s,a) - \alpha \log \pi(a \mid s)]$$
+:::
+
+::::
+
+**Benefits** [@haarnoja2018sac, Secs. 1, 3.2, 5.2, pp. 1--3, 7--8]: - Improved exploration - Robustness to hyperparameters - Better sample efficiency
+
+The temperature $\alpha$ sets the exchange rate between reward and entropy. The example computes the largest possible entropy
+bonus, and the exercise finds the policy that the objective prefers in a single state.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The entropy bonus is bounded, and its maximum is attained by the uniform policy. The example computes this bound.
+
+::: {#exm-rl-entropy-uniform}
+#### Entropy of the uniform policy
+
+For $|\mathcal{A}| = n$ actions, the uniform policy has $H = -\sum_a \frac1n \log \frac1n = \log n$, which is the
+maximum entropy of a distribution on $n$ points. With $n = 4$ and $\alpha = 0.1$ the bonus per step is at most $0.1 \log 4
+\approx 0.139$.
+:::
+::::
+
+Maximizing reward plus entropy does not pick the best action outright but spreads probability according to the action values.
+The exercise derives the resulting softmax policy.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+In a single state the objective of @def-rl-maximum-entropy-objective reduces to maximizing $\sum_a \pi(a) Q(a) + \alpha
+H(\pi)$. The reader finds the maximizer, which is the policy SAC moves toward [@haarnoja2018sac, Sec. 4.1, eq. 4, p. 4].
+
+::: {#exr-rl-soft-greedy-policy}
+#### The soft-greedy policy
+
+Maximize $\sum_a \pi(a) Q(a) - \alpha \sum_a \pi(a) \log \pi(a)$ over probability vectors $\pi$, and compute the maximum value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+With a multiplier $\nu$ for $\sum_a \pi(a) = 1$, stationarity gives $Q(a) - \alpha(\log \pi(a) + 1) - \nu = 0$, so $\pi(a) \propto
+\exp(Q(a)/\alpha)$, i.e. $\pi(a) = \exp(Q(a)/\alpha) / Z$ with $Z = \sum_{a'} \exp(Q(a')/\alpha)$. Then $Q(a) - \alpha \log \pi(a)
+= \alpha \log Z$ for every $a$, so the maximum is $\alpha \log \sum_a \exp(Q(a)/\alpha)$, which is the soft value $V(s)$ of the
+soft Bellman equation. The objective is concave, so this stationary point is the maximum.
+:::
+::::

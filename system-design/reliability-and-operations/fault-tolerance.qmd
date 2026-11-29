@@ -1,0 +1,1756 @@
+---
+pagetitle: "Fault tolerance"
+---
+
+# Fault tolerance {#sec-fault-tolerance}
+
+Faults are certain; failures are not. Tan's fault-tolerance techniques let "our system ... maintain some functionality when parts of it fail, rather than a complete
+catastrophic failure" [@tanAcingSystemDesign2024, Sec. 3.3, p. 60]. This section defines timeouts and deadlines, retry policies, circuit breakers, bulkheads, fallbacks
+and cascading failures, building on the retries and backoff of @def-failure-handling, and proves how retries multiply load, how budgets and deadlines bound it, and
+how often a breaker opens and what it lets through.
+
+For more on this topic, see @tanAcingSystemDesign2024 [Sec. 3.3, pp. 60-65], @beyer2016site [Ch. 21, "Handling Overload Errors"; Ch. 22],
+@liuSystemDesignInterview2020 [Ch. 5, "Timeout" and "Exponential Backoff"] and @gilbertSoftwareArchitecturePatterns2024 [Ch. 7, "Egress – circuit breaker"].
+
+## Timeouts, retry policies, breakers, bulkheads and fallbacks
+
+Each pattern limits what one failing dependency can do to its callers. The circuit breaker is a small state machine, drawn in @fig-ftol-breaker.
+
+Retries are the other half: @fig-ftol-storm shows what three retry policies do to an overloaded backend.
+
+![Attempts per second reaching a backend that accepts 1000 a second, under three retry policies. Retrying for ever grows without bound, while an attempt limit or a retry budget keeps the load bounded.](figures/retry_storm.svg){#fig-ftol-storm width=80%}
+
+![The circuit breaker's three states. Failures past a threshold open it, a timer moves it to half-open, and one probe's result closes or reopens it.](figures/circuit_breaker.svg){#fig-ftol-breaker width=80%}
+
+:::: {.statement-box}
+::: {#def-fault-tolerance}
+#### Timeouts, retry policies, circuit breakers, bulkheads, fallbacks and cascading failures
+
+1. A **timeout** bounds how long a caller waits for a response before treating the call as failed. A **deadline** is an absolute time by which a request's answer is
+   useful; with **deadline propagation** every call made on behalf of the request carries the same absolute deadline, so a callee knows the time remaining.
+2. A **retry policy** decides which failed calls to repeat and how. Besides backoff and jitter (@def-failure-handling (1)), it limits **attempts per request**, keeps a
+   **retry budget** bounding the ratio of retries to requests sent, retries only **retriable** errors, and retries only at the layer immediately above the one that
+   failed; a server that is overloaded can answer that the caller should not retry.
+3. A **circuit breaker** wraps calls to a dependency. While **closed** it passes calls and counts failures; when the failures reach a threshold it **opens** and fails
+   calls at once without making them; after an **open timeout** it becomes **half-open** and lets a probe call through, closing if the probe succeeds and opening again if
+   it fails.
+4. A **bulkhead** divides a service's resources, such as threads, connections or hosts, into isolated pools, each serving one kind of request or one class of caller,
+   so that exhausting one pool leaves the others working.
+5. A **fallback** replaces a failed call by an alternative result, such as a cached or default response or another provider's; **graceful degradation** serves
+   cheaper or partial responses so that the service keeps some function under failure or overload.
+6. A **cascading failure** is a failure that grows by positive feedback: the failure of part of a system raises the load on, or otherwise the probability of failure
+   of, the remaining parts.
+:::
+
+::::
+
+Item 1's timeouts are Liu's: "Since you may never get a response back, the client shouldn't be sitting there waiting" [@liuSystemDesignInterview2020, Ch. 5,
+"Timeout"]; deadline propagation is the SRE book's: "The tree of RPCs emanating from an initial request will all have the same absolute deadline" [@beyer2016site, Ch. 22,
+"Deadline propagation"]. Item 2 follows the SRE book's mechanisms: "a per-request retry budget of up to three attempts", "a per-client retry budget. Each client keeps
+track of the ratio of requests that correspond to retries", "requests should only be retried at the layer immediately above the layer that is rejecting them", and an
+"overloaded; don't retry" error [@beyer2016site, Ch. 21, "Deciding to Retry"]. Item 3 is Gilbert's state machine: "When the calls reach the failure threshold, then the
+circuit breaker transitions to the open state ... After the timeout period, the circuit breaker transitions to the half-open state" [@gilbertSoftwareArchitecturePatterns2024,
+Ch. 7, "Egress – circuit breaker"], and Tan's: it "stops a client from repeatedly attempting an operation that is likely to fail" [@tanAcingSystemDesign2024, Sec. 3.3.3,
+p. 61]. Item 4 is Tan's: "a system is divided into isolated pools, so a fault in one pool will not affect the entire system" [@tanAcingSystemDesign2024, Sec. 3.3.9,
+p. 63]. Item 5 combines Tan's fallback, "detecting a problem and then executing an alternative code path, such as cached responses or alternative services"
+[@tanAcingSystemDesign2024, Sec. 3.3.10, p. 64], with the SRE book's degraded responses, "not as accurate as or that contain less data than normal responses, but that
+are easier to compute" [@beyer2016site, Ch. 21]. Item 6 is the SRE book's: "A cascading failure is a failure that grows over time as a result of positive feedback"
+[@beyer2016site, Ch. 22].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu's trade-off in numbers. A timeout shorter than the work wastes it.
+
+::: {#exm-ftol-timeout-tradeoff}
+#### Choosing a timeout
+
+If processing takes $60\,\mathrm{s}$ and the timeout is $50\,\mathrm{s}$, "The system just wasted 50 seconds. If the client had waited 10 more seconds, they could've gotten the
+result" [@liuSystemDesignInterview2020, Ch. 5, "Timeout"]. For the feed, whose calls to Search take under $80\,\mathrm{ms}$ in $99.9\%$ of cases, a $250\,\mathrm{ms}$
+timeout wastes little and frees the caller quickly.
+:::
+
+The SRE book's numbers for item 1. Each hop subtracts the time already spent.
+
+::: {#exm-ftol-deadline}
+#### Deadline propagation in the SRE book
+
+"If server A selects a 30-second deadline, and processes the request for 7 seconds before sending an RPC to server B, the RPC from A to B will have a 23-second deadline.
+If server B takes 4 seconds ... the RPC from B to C will have a 19-second deadline" [@beyer2016site, Ch. 22, "Deadline propagation"].
+
+```{.python .run}
+deadline, spent = 30, 0
+for server, work in (("A", 7), ("B", 4)):
+    spent += work; print(f"{server} -> next: {deadline - spent} s left")
+```
+
+```{.text .run-output}
+A -> next: 23 s left
+B -> next: 19 s left
+```
+:::
+
+Item 2's layering rule prevents multiplication. The messaging chapter computed the alternative.
+
+::: {#exm-ftol-layers}
+#### Retrying at one layer
+
+If the browser, the frontend and the feed each make $4$ attempts at a failing call, the database sees $4^3 = 64$ attempts per user action (@prp-retry-dlq (d)); the SRE
+book's example is exactly this: "a single user action may create 64 attempts (4^3) on the database" [@beyer2016site, Ch. 22, "Retries"]. Retrying only at the feed, the
+layer above the database, gives $4$.
+
+```{.python .run}
+print(4 ** 3, "vs", 4)
+```
+
+```{.text .run-output}
+64 vs 4
+```
+:::
+
+Item 3 run on a short trace. The breaker opens after three failures and recovers by a probe.
+
+::: {#exm-ftol-breaker-trace}
+#### A breaker on a trace
+
+With a threshold of $3$ consecutive failures and an open timeout of $5\,\mathrm{s}$, calls once a second to a dependency down from $t = 2$ to $t = 9$:
+
+```{.python .run}
+class Breaker:
+    """Opens after k consecutive failures, stays open T_o, then lets one probe through."""
+    def __init__(self, k, T_o): self.k, self.T_o, self.fails, self.opened = k, T_o, 0, None
+    def allow(self, t): return self.opened is None or t >= self.opened + self.T_o
+    def record(self, t, ok):
+        if ok: self.fails, self.opened = 0, None
+        elif self.opened is not None: self.opened = t           # failed probe: open again
+        else:
+            self.fails += 1
+            if self.fails >= self.k: self.opened = t
+b, log = Breaker(3, 5), []
+for t in range(16):
+    if not b.allow(t): log.append(f"{t}:fast-fail"); continue
+    ok = not (2 <= t <= 9); b.record(t, ok); log.append(f"{t}:{'ok' if ok else 'FAIL'}")
+print(" ".join(log))
+```
+
+```{.text .run-output}
+0:ok 1:ok 2:FAIL 3:FAIL 4:FAIL 5:fast-fail 6:fast-fail 7:fast-fail 8:fast-fail 9:FAIL 10:fast-fail 11:fast-fail 12:fast-fail 13:fast-fail 14:ok 15:ok
+```
+:::
+
+Tan's first bulkhead example. Each endpoint gets its own thread pool.
+
+::: {#exm-ftol-bulkhead-pools}
+#### Bulkheads by endpoint
+
+The feed service gives $60$ threads to feed reads and $20$ to profile reads, instead of a shared pool of $80$. When Accounts hangs and every profile read blocks, the $20$
+profile threads fill and the $60$ feed threads keep serving: "if an endpoint's thread pool is exhausted, this will not affect the ability of other endpoints to serve
+requests" [@tanAcingSystemDesign2024, Sec. 3.3.9, p. 63].
+:::
+
+Item 5 for each dependency of the feed. The fallback depends on what the user can do without.
+
+::: {#exm-ftol-fallback-feed}
+#### Fallbacks for the feed
+
+If Search is down, show the feed without the "related" panel; if Notify is down, skip the unread count; if Accounts is down, use the cached profile names. Tan prefers
+"graceful degradation instead of crashing or returning an error" and stale cached responses "If using stale data is better than no data" [@tanAcingSystemDesign2024,
+Sec. 3.3.5, p. 62].
+:::
+
+Item 6's first example. Losing a cluster overloads the rest.
+
+::: {#exm-ftol-cascade}
+#### A cascade in the SRE book
+
+Two clusters share the load; "If cluster B fails ... requests to cluster A increase to 1,200 QPS. The frontends in A are not able to handle requests at 1,200 QPS ...
+As a result, the rate of successfully handled requests in A dips well below 1,000 QPS" [@beyer2016site, Ch. 22, "Server Overload"]. The failure of B raised A's load, and A's
+overload lowered its useful work: positive feedback.
+:::
+
+Retries that never stop feed on themselves. The simulation grows by about a hundred a second, as the SRE book's example does.
+
+::: {#exm-ftol-retry-storm-sim}
+#### A retry storm simulated
+
+New requests at $1100$ a second, a backend accepting $1000$ a second, rejected attempts retried after one second for ever, and then jittered doubling backoff with at most
+three attempts, and finally with a $10\%$ retry budget as well; @fig-ftol-storm plots the three.
+
+```{.python .run}
+import random, simpy
+def storm(policy, X=1100, C=1000, T=30, seed=1204, ratio=0.1):
+    """Attempts per second at a backend accepting C a second, for new requests at rate X."""
+    rnd, env = random.Random(seed), simpy.Environment()
+    used, attempts, sent = {}, [0] * T, {"new": 0, "retries": 0}
+    def accept(t):
+        s = int(t); attempts[s] += 1; used[s] = used.get(s, 0) + 1
+        return used[s] <= C
+    def request(env):
+        sent["new"] += 1
+        for k in range(1, 10**9):
+            if env.now >= T or accept(env.now): return
+            if policy == "fixed":                       # retry after one second, for ever
+                yield env.timeout(1.0); continue
+            if k == 3: return                           # at most three attempts
+            if policy == "budget" and sent["retries"] + 1 > ratio * sent["new"]: return
+            sent["retries"] += 1
+            yield env.timeout(rnd.uniform(0, 0.5 * 2**k))   # full jitter, doubling
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(X)); env.process(request(env))
+    env.process(source(env)); env.run(until=T)
+    return attempts
+for policy in ("fixed", "backoff", "budget"):
+    a = storm(policy); print(policy, a[1:6], "... second 29:", a[29])
+```
+
+```{.text .run-output}
+fixed [1207, 1352, 1488, 1581, 1642] ... second 29: 4252
+backoff [1252, 1399, 1479, 1511, 1645] ... second 29: 1762
+budget [1247, 1265, 1226, 1195, 1194] ... second 29: 1167
+```
+:::
+
+Item 2 distinguishes retriable errors. Some will never succeed.
+
+::: {#exm-ftol-dont-retry}
+#### Errors that should not be retried
+
+A malformed request (HTTP $400$) or a permission error ($403$) fails on every attempt; an overloaded backend's $503$ with "don't retry" asks the caller to stop. The SRE
+book: "Don't retry permanent errors or malformed requests in a client, because neither will ever succeed. Return a specific status when overloaded so that clients and
+other layers back off and do not retry" [@beyer2016site, Ch. 22, "Retries"].
+
+```{.python .run}
+RETRIABLE = {429: "after backoff", 500: "yes", 502: "yes", 503: "unless told not to", 504: "yes"}
+for code in (400, 403, 429, 503, 504): print(code, RETRIABLE.get(code, "no"))
+```
+
+```{.text .run-output}
+400 no
+403 no
+429 after backoff
+503 unless told not to
+504 yes
+```
+:::
+
+Gilbert avoids breakers inside a system and uses them at its edge. Legacy systems recover slowly.
+
+::: {#exm-ftol-breaker-legacy}
+#### Where Gilbert uses a breaker
+
+Autonomous services "are designed to avoid the need for the Circuit Breaker pattern" by avoiding synchronous calls between them, but "the Circuit Breaker pattern may be
+unavoidable when integrating with external systems"; legacy systems "take longer to recover when they experience a failure", so the gateway must not "exacerbate the
+problem by continuing to overload the external system" [@gilbertSoftwareArchitecturePatterns2024, Ch. 7, "Egress – circuit breaker"].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise sets a timeout. It trades waiting against wasted work.
+
+::: {#exr-ftol-timeout-choice}
+#### A timeout from a latency distribution
+
+Search's latency is lognormal with median $20\,\mathrm{ms}$ and $\sigma = 0.8$. Which timeout abandons only $0.1\%$ of calls that would have succeeded, and what does a caller
+waste on a call that is really lost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $99.9$th percentile is $20e^{0.8 \times 3.09} = 236\,\mathrm{ms}$; a $250\,\mathrm{ms}$ timeout abandons under $0.1\%$, and a lost call costs the caller $250\,\mathrm{ms}$ of waiting
+before it can fall back.
+
+## Python
+
+The percentile.
+
+```{.python .run}
+import math
+z = 3.0902
+print(round(20 * math.exp(0.8 * z)), "ms")
+```
+
+```{.text .run-output}
+237 ms
+```
+::::
+:::
+
+The second exercise replays the SRE book's counterexample. A hard-coded deadline wastes work.
+
+::: {#exr-ftol-propagate}
+#### Without deadline propagation
+
+A calls B with a $10\,\mathrm{s}$ deadline; B starts after $8\,\mathrm{s}$ and calls C with a hard-coded $20\,\mathrm{s}$ deadline; C takes the request from its queue after
+$5\,\mathrm{s}$ more. What does C do with and without propagation?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With propagation B sends $2\,\mathrm{s}$, and C, at $13\,\mathrm{s}$, sees the deadline passed and drops the request. Without it, C "processes the request thinking it has 15
+seconds to spare, but is not doing useful work, since the request from server A to server B has already exceeded its deadline" [@beyer2016site, Ch. 22, "Deadline
+propagation"].
+
+## Python
+
+C's view of the time left.
+
+```{.python .run}
+start_c = 8 + 5
+print("propagated:", 10 - start_c, "s left | hard-coded:", 20 - 5, "s left")
+```
+
+```{.text .run-output}
+propagated: -3 s left | hard-coded: 15 s left
+```
+::::
+:::
+
+The third exercise picks a threshold. A low one opens on noise.
+
+::: {#exr-ftol-breaker-threshold}
+#### Tuning a breaker
+
+Run the breaker of @exm-ftol-breaker-trace against a healthy dependency that fails $2\%$ of calls independently, $10^5$ calls, for thresholds $2$, $3$ and $5$. How often does it
+open?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The run gives $47$, $0$ and $0$: a threshold of $2$ opens on chance pairs of failures, while three or more consecutive failures at $2\%$ are rare.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+class Breaker:
+    """Opens after k consecutive failures, stays open T_o, then lets one probe through."""
+    def __init__(self, k, T_o): self.k, self.T_o, self.fails, self.opened = k, T_o, 0, None
+    def allow(self, t): return self.opened is None or t >= self.opened + self.T_o
+    def record(self, t, ok):
+        if ok: self.fails, self.opened = 0, None
+        elif self.opened is not None: self.opened = t           # failed probe: open again
+        else:
+            self.fails += 1
+            if self.fails >= self.k: self.opened = t
+import random
+random.seed(1205)
+for k in (2, 3, 5):
+    b, opens = Breaker(k, 0), 0
+    for t in range(100000):
+        b.record(t, random.random() >= 0.02)
+        if b.opened is not None: opens += 1; b.fails, b.opened = 0, None    # count the opening, then close at once
+    print(k, opens)
+```
+
+```{.text .run-output}
+2 47
+3 0
+5 0
+```
+::::
+:::
+
+The fourth exercise sizes pools for callers. Tan names the cost: pools cannot help each other.
+
+::: {#exr-ftol-bulkhead-callers}
+#### Bulkheads by caller
+
+Accounts serves the feed ($600$ requests a second) and the upload path ($200$), each request taking $50\,\mathrm{ms}$ of a thread. Size two pools with $30\%$ headroom, and say
+what happens if uploads spike to $500$ a second.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By Little's law (@thm-littles-law) the feed needs $30$ busy threads and uploads $10$: pools of $39$ and $13$. At $500$ uploads a second the upload pool needs $25$ and rejects
+the excess, while the feed is unaffected; "the pools cannot support each other if there are traffic spikes from certain requestors" [@tanAcingSystemDesign2024,
+Sec. 3.3.9, p. 64].
+
+## Python
+
+The sizes.
+
+```{.python .run}
+import math
+for name, rate in (("feed", 600), ("upload", 200), ("upload spike", 500)):
+    busy = rate * 0.05; print(name, busy, math.ceil(busy * 1.3))
+```
+
+```{.text .run-output}
+feed 30.0 39
+upload 10.0 13
+upload spike 25.0 33
+```
+::::
+:::
+
+The fifth exercise prices a fallback. It adds a parallel path.
+
+::: {#exr-ftol-fallback-reliability}
+#### A fallback that can fail
+
+The feed's profile lookup succeeds with probability $0.999$; on failure it falls back to a cache that has the profile with probability $0.95$. What is the lookup's success
+probability, and what does Tan warn about?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1 - 0.001 \times 0.05 = 0.99995$, a parallel system (@prp-series-parallel-availability (b)) if the cache's misses are independent of the outage. Tan: "we should consider its
+reliability and that the fallback itself may fail" [@tanAcingSystemDesign2024, Sec. 3.3.10, p. 64].
+
+## Python
+
+The product.
+
+```{.python .run}
+print(1 - 0.001 * 0.05)
+```
+
+```{.text .run-output}
+0.99995
+```
+::::
+:::
+
+The sixth exercise reproduces the SRE book's recovery arithmetic. Healthy capacity, not demand, sets the safe load.
+
+::: {#exr-ftol-cascade-crash}
+#### Recovering from a crash loop
+
+A service healthy at $10\,000$ requests a second starts crash-looping at $11\,000$; while it recovers only $10\%$ of its servers are healthy. To what must the load drop?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+To about $10\%$ of capacity, $1000$ a second: "if 10% of the servers are healthy enough to handle requests, the request rate would need to drop to about 1,000 QPS in order for
+the system to stabilize and recover" [@beyer2016site, Ch. 22, "Service Unavailability"]; dropping to $9000$ does not help.
+
+## Python
+
+The safe load.
+
+```{.python .run}
+print(0.10 * 10000)
+```
+
+```{.text .run-output}
+1000.0
+```
+::::
+:::
+
+The seventh exercise sends a second copy of a slow call. It trades load for latency.
+
+::: {#exr-ftol-hedge}
+#### Hedged requests and the tail
+
+A call exceeds $100\,\mathrm{ms}$ with probability $1\%$. If the caller sends a second copy to another replica when the first has not answered by $100\,\mathrm{ms}$, and uses
+the first answer, what fraction of calls exceeds $200\,\mathrm{ms}$, assuming the copies are independent and the second also exceeds $100\,\mathrm{ms}$ with probability $1\%$?
+What extra load does it add?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A call exceeds $200\,\mathrm{ms}$ only if the first copy exceeds $200$ and the second exceeds $100$: probability $\mathbb P(T_1 > 200) \times 0.01 \leq 0.01 \times 0.01 = 10^{-4}$,
+against $\mathbb P(T_1 > 200)$ without the hedge; for an exponential latency it is $10^{-6}$. The extra load is $1\%$ of calls, sent only when the first is slow.
+
+## Python
+
+The bound and a simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1206)
+t1, t2 = rng.exponential(100 / np.log(100), (2, 10**6))       # P(t > 100) = 0.01
+done = np.where(t1 <= 100, t1, np.minimum(t1, 100 + t2))
+print((done > 200).mean(), (t1 > 100).mean())
+```
+
+```{.text .run-output}
+0.0 0.009996
+```
+::::
+:::
+
+The eighth exercise asks how to keep a rarely used path working. The SRE book's advice is to run it on purpose.
+
+::: {#exr-ftol-degrade-mode}
+#### Exercising degraded mode
+
+The feed's degraded mode (no ranking, recent posts only) is used only under overload. How can the team know it still works?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Run a small subset of servers near overload, or switch a small fraction of traffic into degraded mode regularly. The SRE book: "the code path you never use is the code path
+that (often) doesn't work ... You can make sure that graceful degradation stays working by regularly running a small subset of servers near overload in order to exercise
+this code path" [@beyer2016site, Ch. 22, "Load Shedding and Graceful Degradation"].
+
+## Python
+
+Expected exercised requests per day with one server in two hundred running degraded.
+
+```{.python .run}
+print(round(5e8 / 200))
+```
+
+```{.text .run-output}
+2500000
+```
+::::
+:::
+
+The ninth exercise checks that a retry is safe. A retried write must be idempotent.
+
+::: {#exr-ftol-idempotent-retry}
+#### Which calls may be retried
+
+A feed request posts a like and times out. May the client retry, and what makes it safe (@prp-idempotent-consumer)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The like may have been applied; a blind retry could apply it twice. With an idempotency key the server deduplicates, and the retry is safe; without one, a read-then-retry or
+a non-retriable classification is needed.
+
+## Python
+
+Deduplication by key.
+
+```{.python .run}
+applied = set()
+def like(key): applied.add(key); return len(applied)
+print(like("u1-p9-1"), like("u1-p9-1"))
+```
+
+```{.text .run-output}
+1 1
+```
+::::
+:::
+
+The tenth exercise matches patterns to faults. Each pattern limits a different spread.
+
+::: {#exr-ftol-pattern-choice}
+#### Which pattern for which fault
+
+Match: (i) a slow dependency holding all threads, (ii) a dependency down for minutes, (iii) a burst of transient errors, (iv) a request that crashes any host that serves it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) timeouts and a bulkhead; (ii) a circuit breaker and a fallback; (iii) retries with jittered backoff and a budget; (iv) bulkheads of hosts, so the request crashes one pool,
+which is Tan's second bulkhead example [@tanAcingSystemDesign2024, Sec. 3.3.9, p. 63], plus logging to find it.
+
+## Python
+
+The table.
+
+```{.python .run}
+print({"slow": "timeout + bulkhead", "down": "breaker + fallback", "transient": "retry + jitter + budget", "poison": "host bulkheads"})
+```
+
+```{.text .run-output}
+{'slow': 'timeout + bulkhead', 'down': 'breaker + fallback', 'transient': 'retry + jitter + budget', 'poison': 'host bulkheads'}
+```
+::::
+:::
+
+::::
+
+## The load of retries, retry budgets and deadlines
+
+Retries help a lightly loaded system and harm an overloaded one. The proposition bounds the load of an attempt limit and of a retry budget, solves the SRE book's
+retry storm, and states what deadline propagation guarantees.
+
+:::: {.statement-box}
+::: {#prp-retry-load}
+#### Retry load, retry budgets, storms and deadlines
+
+Let new requests be sent at rate $X$ and let each attempt be rejected independently with probability $q \in [0, 1)$.
+
+(a) With at most $n_a$ attempts per request, attempts are sent at rate $X(1 - q^{n_a})/(1 - q)$, which is less than $n_aX$ and tends to $n_aX$ as $q \to 1$.
+
+(b) If a client sends a retry only when, counting it, the retries it has sent are at most $r$ times the new requests it has sent, then at every time its attempts are at most
+$(1 + r)$ times its new requests, whatever $q$ is.
+
+(c) Let time run in rounds, let $X > C$ new requests arrive in each round, let the backend accept at most $C$ attempts a round and reject the rest, and let every rejected
+attempt be retried in the next round, without limit. Then round $k \geq 1$ carries $A_k = X + (k - 1)(X - C)$ attempts, of which $R_k = k(X - C)$ are rejected.
+
+(d) Let a request with absolute deadline $D$ pass through servers $S_1, \dots, S_m$, where $S_i$ calls $S_{i+1}$ after working a time $t_i$. With deadline propagation, and servers that
+check the remaining time before working, no server works on the request after time $D$. If instead each server gives its callee a fixed timeout $D'$, server $S_{i+1}$ may still
+be working at time $t_1 + \dots + t_i + D'$, which exceeds $D$ whenever $t_1 + \dots + t_i > D - D'$.
+:::
+
+::::
+
+*Proof.* (a) The expected number of attempts per request is $\sum_{j = 0}^{n_a - 1}q^j = (1 - q^{n_a})/(1 - q)$, as in @prp-retry-dlq (a); multiplying by the rate of requests gives the
+rate of attempts. Each term $q^j < 1$ for $j \geq 1$, so the sum is less than $n_a$, and each term tends to $1$ as $q \to 1$.
+
+(b) Let $u$ be the client's new requests and $v$ its retries at some time. The rule allows a retry only if $v + 1 \leq ru$ after it, so $v \leq ru$ holds after every retry, and a new
+request only increases $u$. Hence $u + v \leq (1 + r)u$ at all times.
+
+(c) By induction. In round $1$ only new requests are sent: $A_1 = X$, and since $X > C$, $R_1 = X - C$. If $R_{k - 1} = (k - 1)(X - C)$, round $k$ carries $A_k = X + R_{k - 1} = X + (k -
+1)(X - C) > C$, so $R_k = A_k - C = k(X - C)$.
+
+(d) With propagation, every call carries the absolute deadline $D$, and a server checks it before each piece of work, so none starts after $D$. Without it, $S_{i+1}$ receives the
+call at $t_1 + \dots + t_i$ and, under its caller's timeout $D'$, may work until $t_1 + \dots + t_i + D'$; nothing tells it that $S_1$'s caller stopped waiting at $D$. $\square$
+
+Part (a) is the SRE book's "somewhere just below 3X" for three attempts, part (b) its "reduces the growth to just 1.1x" for a $10\%$ ratio [@beyer2016site, Ch. 21, "Deciding to
+Retry"], and part (c) its storm of $10\,200$, then $10\,300$ requests a second [@beyer2016site, Ch. 22, "Retries"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The attempt limit's load at several rejection rates. It approaches three times the requests.
+
+::: {#exm-rty-three}
+#### Part (a) for three attempts
+
+At $q = 0.1$ attempts are $1.11X$; at $q = 0.5$, $1.75X$; at $q = 0.9$, $2.71X$; at $q = 0.99$, $2.97X$.
+
+```{.python .run}
+for q in (0.1, 0.5, 0.9, 0.99): print(q, round((1 - q**3) / (1 - q), 3))
+```
+
+```{.text .run-output}
+0.1 1.11
+0.5 1.75
+0.9 2.71
+0.99 2.97
+```
+:::
+
+A retry budget caps the load whatever the backend does. The cap is $1.1X$.
+
+::: {#exm-rty-budget}
+#### Part (b) for a ten percent budget
+
+A client sending $1000$ new requests a second never sends more than $100$ retries a second on average, even when every attempt fails; the SRE book's "just 1.1x in the
+general case" [@beyer2016site, Ch. 21, "Deciding to Retry"].
+
+```{.python .run}
+u = v = 0
+for i in range(10000):
+    u += 1
+    if v + 1 <= 0.1 * u: v += 1            # every attempt fails; retry when the budget allows
+print(u, v, round((u + v) / u, 3))
+```
+
+```{.text .run-output}
+10000 1000 1.1
+```
+:::
+
+The storm of the SRE book follows part (c). The load grows by a hundred a second.
+
+::: {#exm-rty-storm}
+#### Part (c) with the SRE book's numbers
+
+$X = 10\,100$, $C = 10\,000$: rounds of one second carry $10\,100$, $10\,200$, $10\,300$, ... attempts.
+
+```{.python .run}
+X, C, R = 10100, 10000, 0
+for k in range(1, 6):
+    A = X + R; R = A - C; print(k, A, R)
+```
+
+```{.text .run-output}
+1 10100 100
+2 10200 200
+3 10300 300
+4 10400 400
+5 10500 500
+```
+:::
+
+The fixed-delay run of @exm-ftol-retry-storm-sim, against part (c). Random arrivals add noise around the line.
+
+::: {#exm-rty-storm-sim}
+#### Part (c) in the simulation
+
+With $X = 1100$ and $C = 1000$, part (c) predicts $1100 + 100(k - 1)$ attempts in second $k$; the simulation follows it.
+
+```{.python .run}
+import random, simpy
+def storm(policy, X=1100, C=1000, T=30, seed=1204, ratio=0.1):
+    """Attempts per second at a backend accepting C a second, for new requests at rate X."""
+    rnd, env = random.Random(seed), simpy.Environment()
+    used, attempts, sent = {}, [0] * T, {"new": 0, "retries": 0}
+    def accept(t):
+        s = int(t); attempts[s] += 1; used[s] = used.get(s, 0) + 1
+        return used[s] <= C
+    def request(env):
+        sent["new"] += 1
+        for k in range(1, 10**9):
+            if env.now >= T or accept(env.now): return
+            if policy == "fixed":                       # retry after one second, for ever
+                yield env.timeout(1.0); continue
+            if k == 3: return                           # at most three attempts
+            if policy == "budget" and sent["retries"] + 1 > ratio * sent["new"]: return
+            sent["retries"] += 1
+            yield env.timeout(rnd.uniform(0, 0.5 * 2**k))   # full jitter, doubling
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(X)); env.process(request(env))
+    env.process(source(env)); env.run(until=T)
+    return attempts
+a = storm("fixed", T=12)
+print([(k, a[k - 1], 1100 + 100 * (k - 2)) for k in range(2, 12, 3)])
+```
+
+```{.text .run-output}
+[(2, 1207, 1100), (5, 1581, 1400), (8, 1870, 1700), (11, 2200, 2000)]
+```
+:::
+
+Part (c) keeps the backend busy with retries. Fewer first attempts succeed.
+
+::: {#exm-rty-goodput}
+#### Useful work in a storm
+
+In round $k$ the backend still accepts $C$ attempts, but only the share $X/A_k$ of the attempts are new; by round $20$ of the SRE example that share is $X/A_{20} = 10\,100/12\,000 =
+0.84$, and if the backend accepts attempts at random, most new requests wait at least one round.
+
+```{.python .run}
+X, C = 10100, 10000
+for k in (1, 10, 20): A = X + (k - 1) * (X - C); print(k, A, round(X / A, 3))
+```
+
+```{.text .run-output}
+1 10100 1.0
+10 11000 0.918
+20 12000 0.842
+```
+:::
+
+The counterexample of @exr-ftol-propagate, as part (d) states it. The fixed timeout outlives the deadline.
+
+::: {#exm-rty-deadline}
+#### Part (d) in the SRE book's example
+
+$D = 10$, $t_1 = 8$, $D' = 20$: $S_2$ may work until $28 > 10$, and a server receiving the call there wastes up to $18\,\mathrm{s}$.
+
+```{.python .run}
+D, t1, Dp = 10, 8, 20
+print(t1 + Dp, t1 + Dp > D, t1 + Dp - D)
+```
+
+```{.text .run-output}
+28 True 18
+```
+:::
+
+The SRE book's backends count attempts. The histogram reveals global overload.
+
+::: {#exm-rty-attempts-histogram}
+#### The attempt counter
+
+Clients send the attempt number with each request; if many arriving requests are retries, "other backend tasks are likely also overloaded" and the backend answers
+"overloaded; don't retry" [@beyer2016site, Ch. 21, "Deciding to Retry"]. Under part (a)'s model, the fraction of arriving attempts that are retries is $(q - q^{n_a})/(1 - q^{n_a})$:
+$0.10$ at $q = 0.1$, $0.63$ at $q = 0.9$.
+
+```{.python .run}
+for q in (0.1, 0.9):
+    total = (1 - q**3) / (1 - q); print(q, round((total - 1) / total, 3))
+```
+
+```{.text .run-output}
+0.1 0.099
+0.9 0.631
+```
+:::
+
+Part (b) composes. With a budget at each of three layers the bottom sees a bounded multiple.
+
+::: {#exm-rty-layer-budget}
+#### Budgets at every layer
+
+If each of $3$ layers keeps a $10\%$ retry budget, the bottom receives at most $1.1^3 = 1.33$ times the user's requests, against $4^3 = 64$ for four unbudgeted attempts per
+layer.
+
+```{.python .run}
+print(round(1.1 ** 3, 3), 4 ** 3)
+```
+
+```{.text .run-output}
+1.331 64
+```
+:::
+
+When the whole backend is overloaded, retries only add load. The SRE book stops them.
+
+::: {#exm-rty-no-retry-overload}
+#### Not retrying a global overload
+
+"If a large subset of backend tasks in the datacenter are overloaded, requests should not be retried and errors should bubble up all the way to the caller"
+[@beyer2016site, Ch. 21, "Handling Overload Errors"]. In part (c)'s terms, setting the retries to zero keeps $A_k = X$ for all $k$.
+:::
+
+A blip makes many clients fail at once. Jitter turns one spike into a plateau.
+
+::: {#exm-rty-jitter-spread}
+#### Jitter spreads a synchronised retry
+
+If $10^4$ clients fail at the same instant and retry after exactly $1\,\mathrm{s}$, the backend receives $10^4$ attempts in one instant; with full jitter on $[0, 1\,\mathrm{s}]$ it
+receives about $100$ in each $10\,\mathrm{ms}$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1207)
+counts = np.histogram(rng.uniform(0, 1, 10**4), bins=100)[0]
+print(counts.max(), counts.mean())
+```
+
+```{.text .run-output}
+132 100.0
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise makes part (a)'s limit quantitative. The gap to $n_aX$ is about $(n_a - 1)n_a/2$ times $1 - q$.
+
+::: {#exr-rty-proof-a-limit}
+#### Part (a) as $q \to 1$
+
+Show that $n_a - (1 - q^{n_a})/(1 - q) = \sum_{j = 1}^{n_a - 1}(1 - q^j)$ and that this is at most $(1 - q)n_a(n_a - 1)/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$n_a - \sum_{j < n_a}q^j = \sum_{j < n_a}(1 - q^j)$, and $1 - q^j = (1 - q)(1 + q + \dots + q^{j - 1}) \leq j(1 - q)$; summing over $j = 1, \dots, n_a - 1$ gives $(1 - q)n_a(n_a -
+1)/2$.
+
+## Python
+
+The gap and its bound.
+
+```{.python .run}
+na = 3
+for q in (0.9, 0.99):
+    print(q, round(na - (1 - q**na) / (1 - q), 4), round((1 - q) * na * (na - 1) / 2, 4))
+```
+
+```{.text .run-output}
+0.9 0.29 0.3
+0.99 0.0299 0.03
+```
+::::
+:::
+
+The second exercise checks that a budget does not hurt when failures are rare. Retries still go through.
+
+::: {#exr-rty-budget-light}
+#### A budget under light failure
+
+With $q = 0.02$ and three attempts, what fraction of retries does a $10\%$ budget refuse?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Retries are $q + q^2 = 2.04\%$ of new requests, well under $10\%$: none is refused in the long run, and the budget only binds when failures are widespread, which is when
+retries no longer help.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import random
+random.seed(1208)
+u = v = refused = 0
+for i in range(10**5):
+    u += 1
+    for k in range(2):
+        if random.random() >= 0.02: break
+        if v + 1 <= 0.1 * u: v += 1
+        else: refused += 1; break
+print(round(v / u, 4), refused)
+```
+
+```{.text .run-output}
+0.0211 0
+```
+::::
+:::
+
+The third exercise adds a limit to the storm. The load settles instead of growing.
+
+::: {#exr-rty-storm-limit}
+#### Part (c) with an attempt limit
+
+Modify part (c) so that a request is dropped after $n_a = 3$ attempts. Simulate rounds with $X = 1100$, $C = 1000$, accepting attempts at random, and find the steady load.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The load settles where $A = X(1 + q + q^2)$ with $q = 1 - C/A$, about $1800$; the per-request limit caps the growth at under $3X$, as part (a) says.
+
+## Python
+
+Rounds with random acceptance.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1209)
+X, C = 1100, 1000
+waiting = np.zeros(3, dtype=int)                 # waiting[j]: requests on their (j+1)-th attempt
+for k in range(60):
+    waiting[0] = X
+    A = waiting.sum(); acc = rng.permutation(np.repeat(np.arange(3), waiting))[:C]
+    rej = waiting - np.bincount(acc, minlength=3)
+    waiting = np.array([0, rej[0], rej[1]])
+print(A)
+```
+
+```{.text .run-output}
+1826
+```
+::::
+:::
+
+The fourth exercise drops the load after a storm. Part (c)'s backlog must drain first.
+
+::: {#exr-rty-recovery}
+#### Escaping a storm
+
+After $20$ rounds of part (c) with $X = 10\,100$ and $C = 10\,000$, new requests fall to $9000$ a round. How many rounds until no retries remain?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$R_{20} = 2000$; each round the backend absorbs $1000$ more than the new requests: $R$ falls to $1000$, then $0$. Two rounds, if the backend survives; the SRE book warns that a
+backend that crashed may need the load cut much further (@exr-ftol-cascade-crash).
+
+## Python
+
+The rounds.
+
+```{.python .run}
+R, X, C, k = 20 * 100, 9000, 10000, 0
+while R > 0: A = X + R; R = max(0, A - C); k += 1; print(k, A, R)
+```
+
+```{.text .run-output}
+1 11000 1000
+2 10000 0
+```
+::::
+:::
+
+The fifth exercise budgets a deadline along a chain. Each hop gets what remains.
+
+::: {#exr-rty-deadline-budget}
+#### Splitting a deadline
+
+The feed's deadline is $300\,\mathrm{ms}$. The feed works $40\,\mathrm{ms}$ and calls Search, which works $60\,\mathrm{ms}$ and calls the index, with $5\,\mathrm{ms}$ per network hop
+subtracted. What deadline does each call carry?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Search receives $300 - 40 - 5 = 255\,\mathrm{ms}$, the index $255 - 60 - 5 = 190\,\mathrm{ms}$. The SRE book: "You may want to reduce the outgoing deadline a bit (e.g., a few
+hundred milliseconds) to account for network transit times" [@beyer2016site, Ch. 22, "Deadline propagation"].
+
+## Python
+
+The remaining times.
+
+```{.python .run}
+left = 300
+for name, work in (("Search", 40), ("index", 60)):
+    left -= work + 5; print(name, left)
+```
+
+```{.text .run-output}
+Search 255
+index 190
+```
+::::
+:::
+
+The sixth exercise finds a weakness of part (b)'s cumulative count. Quiet periods save up retries.
+
+::: {#exr-rty-banked-budget}
+#### A budget that banks
+
+Show that under part (b)'s rule a client that has sent $u$ new requests and no retries may then send $\lfloor ru\rfloor$ retries in a burst, and explain why the SRE book's ratio over recent
+history avoids this.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The rule only requires $v + 1 \leq ru$; with $v = 0$, retries are allowed until $v = \lfloor ru\rfloor$, however long ago the $u$ requests were sent. A client with a million requests
+behind it may send $10^5$ retries in a minute of overload. Counting requests and retries over a recent window, as the SRE book's clients do for "the last two minutes of its history"
+[@beyer2016site, Ch. 21, "Client-Side Throttling"], limits retries to a fraction of recent traffic.
+
+## Python
+
+Burst sizes after a quiet day, cumulative and windowed.
+
+```{.python .run}
+u_day, u_minute, r = 10**6, 700, 0.1
+print("cumulative:", int(r * u_day), "| two-minute window:", int(r * 2 * u_minute))
+```
+
+```{.text .run-output}
+cumulative: 100000 | two-minute window: 140
+```
+::::
+:::
+
+The seventh exercise reads the simulation of @exm-ftol-retry-storm-sim. Each policy's load matches a part.
+
+::: {#exr-rty-sim-policies}
+#### Comparing policies in the simulation
+
+Compare the steady attempts per second of the three policies with parts (a)-(c).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Fixed retries grow by about $100$ a second (part (c)); jittered backoff with three attempts levels off below $3X$, near the $1800$ of @exr-rty-storm-limit (part (a)); the
+budget keeps attempts near $1.1X = 1210$ (part (b)).
+
+## Python
+
+The averages over the last ten seconds.
+
+```{.python .run}
+import random, simpy
+def storm(policy, X=1100, C=1000, T=30, seed=1204, ratio=0.1):
+    """Attempts per second at a backend accepting C a second, for new requests at rate X."""
+    rnd, env = random.Random(seed), simpy.Environment()
+    used, attempts, sent = {}, [0] * T, {"new": 0, "retries": 0}
+    def accept(t):
+        s = int(t); attempts[s] += 1; used[s] = used.get(s, 0) + 1
+        return used[s] <= C
+    def request(env):
+        sent["new"] += 1
+        for k in range(1, 10**9):
+            if env.now >= T or accept(env.now): return
+            if policy == "fixed":                       # retry after one second, for ever
+                yield env.timeout(1.0); continue
+            if k == 3: return                           # at most three attempts
+            if policy == "budget" and sent["retries"] + 1 > ratio * sent["new"]: return
+            sent["retries"] += 1
+            yield env.timeout(rnd.uniform(0, 0.5 * 2**k))   # full jitter, doubling
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(X)); env.process(request(env))
+    env.process(source(env)); env.run(until=T)
+    return attempts
+for policy in ("fixed", "backoff", "budget"):
+    a = storm(policy); print(policy, round(sum(a[20:30]) / 10))
+```
+
+```{.text .run-output}
+fixed 3791
+backoff 1806
+budget 1208
+```
+::::
+:::
+
+The eighth exercise applies item 2's layering to the feed. One layer retries; the others pass errors up.
+
+::: {#exr-rty-which-layer}
+#### Choosing the retrying layer
+
+Browser, CDN, feed service, Search client library and Search's own index client all retry by default. Which should, and what should the others do?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The feed's Search client, immediately above Search, retries with a budget; Search's index client retries against the index; the browser and CDN should not retry server errors
+that the layers below already retried, and Search should return "overloaded; don't retry" when its histogram of attempts shows a global overload
+(@exm-rty-attempts-histogram).
+
+## Python
+
+Attempts at the index per user action, before and after.
+
+```{.python .run}
+print("before:", 4 ** 4, "after:", 4)
+```
+
+```{.text .run-output}
+before: 256 after: 4
+```
+::::
+:::
+
+The ninth exercise prices rejected attempts. A storm can saturate a backend with rejections alone.
+
+::: {#exr-rty-cost-of-rejection}
+#### When rejecting costs as much as serving
+
+Rejecting an attempt costs a backend $30\%$ of serving one. With capacity for $C$ served requests a second and $A$ attempts arriving, how many
+attempts can it serve, and what does part (c) imply?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Measure work in units of one served request, so the backend does $C$ units a second. Serving $S$ attempts and rejecting $A - S$ costs $S + 0.3(A - S) \leq C$, so $S \leq
+(C - 0.3A)/0.7$. Under part (c)'s linear growth of $A$, $S$ falls to zero at $A = C/0.3$: rejections alone saturate it, the SRE book's case where "the backend can become overloaded
+even though the vast majority of its CPU is spent just rejecting requests" [@beyer2016site, Ch. 21, "Client-Side Throttling"].
+
+## Python
+
+Served requests as attempts grow.
+
+```{.python .run}
+C = 1000
+for A in (1000, 2000, 3000, 3333):
+    print(A, max(0, round((C - 0.3 * A) / 0.7)))
+```
+
+```{.text .run-output}
+1000 1000
+2000 571
+3000 143
+3333 0
+```
+::::
+:::
+
+The tenth exercise sizes a jitter window. The peak rate falls as the window grows.
+
+::: {#exr-rty-full-jitter}
+#### How much jitter
+
+$5000$ clients fail together. With full jitter on $[0, J]$, what $J$ keeps the expected number of retries in any $100\,\mathrm{ms}$ below $250$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The expected count in $100\,\mathrm{ms}$ is $5000 \times 0.1/J \leq 250$, so $J \geq 2\,\mathrm{s}$; the maximum over the windows is a little higher, as the simulation shows.
+
+## Python
+
+The bound and a simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1210)
+J = 2.0
+c = np.histogram(rng.uniform(0, J, 5000), bins=int(J / 0.1))[0]
+print(5000 * 0.1 / J, c.max())
+```
+
+```{.text .run-output}
+250.0 298
+```
+::::
+:::
+
+::::
+
+## How often a breaker opens and what it lets through
+
+A breaker should open during outages and stay closed otherwise. The proposition bounds the calls that reach a dead dependency, the time to close after recovery, and the
+rate of false openings on a healthy one.
+
+:::: {.statement-box}
+::: {#prp-circuit-breaker}
+#### Calls through a circuit breaker
+
+Let a breaker open when $k$ consecutive calls have failed, stay open for $T_o$, then pass the next call as a probe, closing on its success and opening again for $T_o$ on its
+failure.
+
+(a) If the dependency fails every call during an interval of length $D$, at most $k + \lfloor D/T_o\rfloor$ calls reach it during the interval, whatever the call rate; without the
+breaker, calls arriving at rate $\lambda$ reach it $\lambda D$ times on average.
+
+(b) If from time $t_r$ on the dependency succeeds on every call, and calls arrive with gaps of at most $g$, the breaker is closed by time $t_r + T_o + g$.
+
+(c) If calls fail independently with probability $q \in (0, 1)$, the expected number of calls until the breaker first opens, starting closed with no failures, is
+$$
+\sum_{i = 1}^k q^{-i} = \frac{1 - q^k}{(1 - q)q^k} .
+$$
+
+(d) If instead the breaker opens when at least $j$ of the last $m$ calls failed, and calls fail independently with probability $q$, a given window of $m$ calls opens it with
+probability $\mathbb P(\operatorname{Bin}(m, q) \geq j)$, and among $n$ windows the probability that any opens it is at most $n\,\mathbb P(\operatorname{Bin}(m, q) \geq j)$.
+:::
+
+::::
+
+*Proof.* (a) While closed, the breaker passes calls until $k$ consecutive failures; since every call in the interval fails, at most $k$ calls pass before it opens (fewer if failures
+had accumulated before the interval). Once open at time $s$, it passes no call before $s + T_o$; the probe then fails and reopens it, so successive probes are at least $T_o$ apart,
+and at most $\lfloor D/T_o\rfloor$ of them fit after the opening in the interval. Without a breaker every call reaches the dependency, $\lambda D$ on average for a Poisson stream.
+
+(b) At $t_r$ the breaker is closed, half-open or open. If closed, every call succeeds and it stays closed. If open, its current open period began at most at $t_r$ and ends by $t_r + T_o$;
+the first call after that arrives within $g$, is a probe, and succeeds, closing it.
+
+(c) Let $E_j$ be the expected number of further calls until opening when the last $j < k$ calls failed, with $E_k = 0$. Each call fails with probability $q$, moving to $j + 1$, or
+succeeds, moving to $0$, so $E_j = 1 + qE_{j + 1} + (1 - q)E_0$. The $E_j$ are finite: each block of $k$ calls opens the breaker with probability at least $q^k$, so the number of calls
+is dominated by $k$ times a geometric variable. Put $d_j = E_0 - E_j$; the equation becomes $d_{j + 1} = (1 + d_j)/q$, with $d_0 = 0$, so $d_j = \sum_{i = 1}^jq^{-i}$ by induction.
+Since $E_k = 0$, $E_0 = d_k = \sum_{i = 1}^kq^{-i}$, a geometric sum equal to $(q^{-k} - 1)/(1 - q)$.
+
+(d) The failures in a window are $\operatorname{Bin}(m, q)$, and the union bound over $n$ windows gives the second claim. $\square$
+
+Part (a) is the breaker's purpose: during a ten-minute outage with a $30\,\mathrm{s}$ open timeout, the dependency sees at most $k + 20$ calls instead of every call. Part (c) sets $k$:
+the expected time between false openings grows like $q^{-k}$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A ten-minute outage behind a breaker. The dependency sees a handful of calls.
+
+::: {#exm-brk-outage}
+#### Part (a) for a Search outage
+
+With $k = 5$, $T_o = 30\,\mathrm{s}$ and $D = 600\,\mathrm{s}$, at most $25$ calls reach Search, against $1.2 \times 10^4 \times 600 = 7.2 \times 10^6$ at the feed's peak rate.
+
+```{.python .run}
+print(5 + 600 // 30, 12000 * 600)
+```
+
+```{.text .run-output}
+25 7200000
+```
+:::
+
+The breaker of @exm-ftol-breaker-trace on random traffic. Part (a)'s bound holds.
+
+::: {#exm-brk-sim}
+#### A breaker on a simulated flaky dependency
+
+Calls arrive as a Poisson stream of $20$ a second; the dependency fails $1\%$ of calls, and all of them between $t = 100$ and $t = 160\,\mathrm{s}$. With $k = 5$ and $T_o = 5\,\mathrm{s}$:
+
+```{.python .run}
+class Breaker:
+    """Opens after k consecutive failures, stays open T_o, then lets one probe through."""
+    def __init__(self, k, T_o): self.k, self.T_o, self.fails, self.opened = k, T_o, 0, None
+    def allow(self, t): return self.opened is None or t >= self.opened + self.T_o
+    def record(self, t, ok):
+        if ok: self.fails, self.opened = 0, None
+        elif self.opened is not None: self.opened = t           # failed probe: open again
+        else:
+            self.fails += 1
+            if self.fails >= self.k: self.opened = t
+import random
+random.seed(1211)
+b, t, reached, closed_at = Breaker(5, 5.0), 0.0, 0, None
+while t < 200:
+    t += random.expovariate(20)
+    if not b.allow(t): continue
+    down = 100 <= t <= 160
+    ok = (not down) and random.random() >= 0.01
+    reached += down; b.record(t, ok)
+    if t > 160 and ok and closed_at is None: closed_at = t
+print("calls reaching it during the outage:", reached, "<= bound", 5 + int(60 // 5))
+print("closed again at", round(closed_at, 2))
+```
+
+```{.text .run-output}
+calls reaching it during the outage: 16 <= bound 17
+closed again at 160.76
+```
+:::
+
+The simulation's recovery, by part (b). The breaker closes within one open timeout and one gap.
+
+::: {#exm-brk-close}
+#### Part (b) after recovery
+
+In @exm-brk-sim the dependency recovers at $160\,\mathrm{s}$; calls arrive every $0.05\,\mathrm{s}$ on average, so part (b) promises closing by about $165\,\mathrm{s}$; the run closed at $160.8\,\mathrm{s}$, its open period having begun before the recovery.
+:::
+
+False openings for three thresholds. Each extra failure multiplies the time between them.
+
+::: {#exm-brk-false-open}
+#### Part (c) for the feed's breaker
+
+At $q = 0.01$: $k = 3$ gives $1.0 \times 10^6$ calls between false openings, $k = 5$ gives $1.0 \times 10^{10}$; at $5800$ calls a second, three minutes and twenty days.
+
+```{.python .run}
+q = 0.01
+for k in (3, 5):
+    E = (1 - q**k) / ((1 - q) * q**k); print(k, f"{E:.2e} calls, {E / 5800 / 60:.1f} min = {E / 5800 / 86400:.2f} days")
+```
+
+```{.text .run-output}
+3 1.01e+06 calls, 2.9 min = 0.00 days
+5 1.01e+10 calls, 29025.9 min = 20.16 days
+```
+:::
+
+A breaker on the failure rate over the last hundred calls. A healthy dependency rarely trips it.
+
+::: {#exm-brk-window}
+#### Part (d) for a rate threshold
+
+Opening when at least $10$ of the last $100$ calls failed: at $q = 1\%$ a window does so with probability $7.6 \times 10^{-8}$; at $q = 5\%$ with $0.028$.
+
+```{.python .run}
+from math import comb
+tail = lambda m, j, q: sum(comb(m, i) * q**i * (1 - q)**(m - i) for i in range(j, m + 1))
+print(f"{tail(100, 10, 0.01):.1e} {tail(100, 10, 0.05):.3f}")
+```
+
+```{.text .run-output}
+7.6e-08 0.028
+```
+:::
+
+Part (a) also saves the caller's waiting. Fast failures replace timeouts.
+
+::: {#exm-brk-cost}
+#### What the breaker saves the caller
+
+Without the breaker every feed request waits the full $250\,\mathrm{ms}$ timeout on Search during the outage; with it, all but $k + \lfloor D/T_o\rfloor$ fail in microseconds and
+take the fallback at once. Gilbert's reason is the same: "avoid the increase in cost that results from the stream processor function repeatedly waiting for the calls to timeout
+and retry" [@gilbertSoftwareArchitecturePatterns2024, Ch. 7, "Egress – circuit breaker"].
+:::
+
+Tan names a testing hazard. The breaker opens and the test passes.
+
+::: {#exm-brk-load-test}
+#### A breaker hides a broken load test
+
+A load test "making incorrect requests" trips the breaker, so "a load that may have previously overwhelmed the downstream services and will now pass. A similar load by our
+customers will cause an outage" [@tanAcingSystemDesign2024, Sec. 3.3.3, p. 61]. A test of capacity should report the breaker's state and count fast failures as failures.
+:::
+
+Part (a)'s second term counts probes. A longer open timeout means fewer probes and slower recovery.
+
+::: {#exm-brk-probe-count}
+#### Probes during a long outage
+
+For a one-hour outage, $T_o = 5\,\mathrm{s}$ makes $720$ probes and closes within about $5\,\mathrm{s}$ of recovery; $T_o = 60\,\mathrm{s}$ makes $60$ probes and may take a minute
+(part (b)).
+
+```{.python .run}
+for T in (5, 60): print(T, 3600 // T, "probes, closes within", T, "s")
+```
+
+```{.text .run-output}
+5 720 probes, closes within 5 s
+60 60 probes, closes within 60 s
+```
+:::
+
+Doubling $T_o$ after each failed probe makes part (a)'s count logarithmic. It slows recovery in proportion.
+
+::: {#exm-brk-exponential-open}
+#### Growing the open timeout
+
+With $T_o$ doubling from $5\,\mathrm{s}$ up to a cap of $5$ minutes, a one-hour outage sees $17$ probes instead of $720$, at the price of up to $5$ minutes' delay in
+closing.
+
+```{.python .run}
+t, T, probes = 0, 5, 0
+while t < 3600: t += T; probes += 1; T = min(2 * T, 300)
+print(probes)
+```
+
+```{.text .run-output}
+17
+```
+:::
+
+Some breakers let several probes through. A majority rule reduces flapping.
+
+::: {#exm-brk-half-open-several}
+#### A half-open state with several probes
+
+If the half-open state lets $5$ probes through and closes only if at least $4$ succeed, a dependency that has recovered to $q = 0.01$ closes it with probability $0.9990$, and one
+still failing half its calls with probability $0.19$, against $0.99$ and $0.5$ for a single probe.
+
+```{.python .run}
+from math import comb
+close = lambda q: sum(comb(5, i) * (1 - q)**i * q**(5 - i) for i in (4, 5))
+print(round(close(0.01), 4), round(close(0.5), 4))
+```
+
+```{.text .run-output}
+0.999 0.1875
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (c) by hand. Small cases give familiar answers.
+
+::: {#exr-brk-proof-c-small}
+#### Part (c) for $k = 1$ and $k = 2$
+
+Verify part (c) for $k = 1$ and $k = 2$ directly from the recurrence.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $k = 1$, $E_0 = 1 + (1 - q)E_0$, so $E_0 = 1/q$, the mean of a geometric variable. For $k = 2$, $E_1 = 1 + (1 - q)E_0$ and $E_0 = 1 + qE_1 + (1 - q)E_0$; substituting,
+$qE_0 = 1 + q + q(1 - q)E_0$, so $q^2E_0 = 1 + q$ and $E_0 = 1/q + 1/q^2$, as the formula says.
+
+## Python
+
+A simulation for $k = 2$, $q = 0.1$.
+
+```{.python .run}
+import random
+random.seed(1212)
+def calls(k, q):
+    run = n = 0
+    while run < k: n += 1; run = run + 1 if random.random() < q else 0
+    return n
+print(sum(calls(2, 0.1) for _ in range(20000)) / 20000, 1 / 0.1 + 1 / 0.01)
+```
+
+```{.text .run-output}
+109.8765 110.0
+```
+::::
+:::
+
+The second exercise inverts part (c). A target time between false openings fixes the threshold.
+
+::: {#exr-brk-choose-k}
+#### Choosing $k$
+
+The feed makes $5800$ calls a second to Accounts, which fails $0.5\%$ of calls when healthy. Find the smallest $k$ with at most one false opening a week.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A week is $3.5 \times 10^9$ calls; $\sum_{i \leq k}0.005^{-i} \geq 3.5 \times 10^9$ first holds at $k = 5$ ($3.2 \times 10^{11}$); $k = 4$ gives $1.6 \times 10^9$, about two a week.
+
+## Python
+
+The search.
+
+```{.python .run}
+q, week = 0.005, 5800 * 7 * 86400
+for k in range(1, 8):
+    E = sum(q**-i for i in range(1, k + 1))
+    if E >= week: print(k, f"{E:.1e}"); break
+```
+
+```{.text .run-output}
+5 3.2e+11
+```
+::::
+:::
+
+The third exercise times the opening at the start of an outage. It takes $k$ calls.
+
+::: {#exr-brk-detection-delay}
+#### How fast the breaker opens
+
+At $5800$ calls a second and $k = 5$, how long after Search dies does the feed's breaker open, and how many calls wait for a timeout meanwhile?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The next $5$ calls fail, but each fails only after its $250\,\mathrm{ms}$ timeout; the breaker opens when the fifth times out, about $250\,\mathrm{ms}$ after the outage, and all
+calls started in that interval, about $1450$, wait out their timeouts, since a count of consecutive failures sees only completed calls.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(round(5800 * 0.25))
+```
+
+```{.text .run-output}
+1450
+```
+::::
+:::
+
+The fourth exercise shows the bound can be reached. Calls must arrive at the right times.
+
+::: {#exr-brk-proof-a-tight}
+#### Part (a) is tight
+
+Construct call times for which exactly $k + \lfloor D/T_o\rfloor$ calls reach a dependency failing throughout $[0, D]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $k$ calls arrive at time $0$, processed in order; the $k$-th failure opens the breaker at $s = 0$. Let a call arrive at each $jT_o$, $j = 1, 2, \dots$: each finds the open
+period over, is a probe, fails and reopens the breaker at once. Those with $jT_o \leq D$ number $\lfloor D/T_o\rfloor$, so $k + \lfloor D/T_o\rfloor$ calls reach the dependency.
+
+## Python
+
+The construction run.
+
+```{.python .run}
+class Breaker:
+    """Opens after k consecutive failures, stays open T_o, then lets one probe through."""
+    def __init__(self, k, T_o): self.k, self.T_o, self.fails, self.opened = k, T_o, 0, None
+    def allow(self, t): return self.opened is None or t >= self.opened + self.T_o
+    def record(self, t, ok):
+        if ok: self.fails, self.opened = 0, None
+        elif self.opened is not None: self.opened = t           # failed probe: open again
+        else:
+            self.fails += 1
+            if self.fails >= self.k: self.opened = t
+k, T_o, Dur = 5, 30, 600
+b, reached = Breaker(k, T_o), 0
+for t in [0] * k + [j * T_o for j in range(1, 40)]:
+    if t > Dur: break
+    if b.allow(t): reached += 1; b.record(t, False)
+print(reached, k + Dur // T_o)
+```
+
+```{.text .run-output}
+25 25
+```
+::::
+:::
+
+The fifth exercise runs a breaker on intermittent failure. Opening and closing should track the outages.
+
+::: {#exr-brk-sim-flaky}
+#### A breaker on a dependency that flaps
+
+A dependency alternates $20\,\mathrm{s}$ healthy and $10\,\mathrm{s}$ down for $10$ minutes, with calls at $50$ a second. With $k = 5$ and $T_o = 2\,\mathrm{s}$, what fraction of calls during
+the down periods reach it, and what fraction of calls during healthy periods are failed fast?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+During outages only $5$ calls and about one probe every $2\,\mathrm{s}$ reach it, under $2\%$; after each recovery the breaker stays open up to $2\,\mathrm{s}$ plus a gap, so under
+$1\%$ of healthy calls fail fast: the price of the open timeout.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+class Breaker:
+    """Opens after k consecutive failures, stays open T_o, then lets one probe through."""
+    def __init__(self, k, T_o): self.k, self.T_o, self.fails, self.opened = k, T_o, 0, None
+    def allow(self, t): return self.opened is None or t >= self.opened + self.T_o
+    def record(self, t, ok):
+        if ok: self.fails, self.opened = 0, None
+        elif self.opened is not None: self.opened = t           # failed probe: open again
+        else:
+            self.fails += 1
+            if self.fails >= self.k: self.opened = t
+import random
+random.seed(1213)
+b, t = Breaker(5, 2.0), 0.0
+stats = {"down": [0, 0], "up": [0, 0]}          # [calls, reached or fast-failed]
+while t < 600:
+    t += random.expovariate(50); down = (t % 30) >= 20
+    s = stats["down" if down else "up"]; s[0] += 1
+    if b.allow(t):
+        b.record(t, not down); s[1] += down
+    else: s[1] += not down
+print("reached during outages:", round(stats["down"][1] / stats["down"][0], 4),
+      "| fast-failed while healthy:", round(stats["up"][1] / stats["up"][0], 4))
+```
+
+```{.text .run-output}
+reached during outages: 0.018 | fast-failed while healthy: 0.0076
+```
+::::
+:::
+
+The sixth exercise places breakers per backend host. A bad host is isolated without cutting off the rest.
+
+::: {#exr-brk-per-host}
+#### One breaker per host
+
+Search has $10$ hosts and one fails. Compare one breaker for all of Search with one per host, for a feed that picks hosts at random.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With one shared breaker, failures from the bad host are interleaved with successes, so $k$ consecutive failures are rare and the breaker stays closed while $10\%$ of calls fail; a
+rate threshold of part (d) may instead open it for all hosts. Per-host breakers open for the bad host only, and the load balancer's health checks (@def-load-balancer) do the same at
+another layer.
+
+## Python
+
+Probability of $5$ consecutive failures among calls to all hosts.
+
+```{.python .run}
+print(0.1 ** 5)
+```
+
+```{.text .run-output}
+1.0000000000000003e-05
+```
+::::
+:::
+
+The seventh exercise compares the union bound with the truth. Overlapping windows are dependent.
+
+::: {#exr-brk-proof-d-union}
+#### How loose part (d)'s union bound is
+
+For $m = 100$, $j = 10$, $q = 0.03$ and $n = 10^4$ overlapping windows (one per call), compare $n\,\mathbb P(\operatorname{Bin}(m, q) \geq j)$ with a simulated probability of any
+opening.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The bound is about $9$, useless as a probability; overlapping windows share calls, so openings cluster, and the simulated chance of any opening is about $0.4$. The union bound is
+informative only when $n$ times the window probability is small.
+
+## Python
+
+Bound and simulation.
+
+```{.python .run}
+import numpy as np
+from math import comb
+m, j, q, n = 100, 10, 0.03, 10**4
+pw = sum(comb(m, i) * q**i * (1 - q)**(m - i) for i in range(j, m + 1))
+rng = np.random.default_rng(1214)
+runs = [(np.convolve(rng.random(n + m) < q, np.ones(m), "valid") >= j).any() for _ in range(200)]
+print(round(n * pw, 2), np.mean(runs))
+```
+
+```{.text .run-output}
+8.74 0.41
+```
+::::
+:::
+
+The eighth exercise combines patterns. Fast failures go straight to the fallback.
+
+::: {#exr-brk-fallback-combo}
+#### A breaker with a fallback
+
+During a $10$-minute Accounts outage, the feed serves cached names (hit ratio $0.95$) when its breaker is open. What fraction of feed requests show names, with and without the
+breaker, if a timed-out call also falls back after $250\,\mathrm{ms}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both show names for $95\%$ of requests; the difference is latency: without the breaker every request waits $250\,\mathrm{ms}$ first, which may break the feed's own latency SLO and
+spend its budget (@def-slo).
+
+## Python
+
+The latency added per request.
+
+```{.python .run}
+print("with breaker: ~0 ms | without: 250 ms, for", 12000 * 600, "requests")
+```
+
+```{.text .run-output}
+with breaker: ~0 ms | without: 250 ms, for 7200000 requests
+```
+::::
+:::
+
+The ninth exercise orders two patterns. A retry inside the breaker counts its failures.
+
+::: {#exr-brk-retry-interaction}
+#### Breakers and retries
+
+A client retries up to $3$ attempts per call and has a breaker with $k = 5$. Should the breaker count attempts or calls, and how does the choice change part (a)'s bound?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Counting attempts opens it after $5$ attempts, under two calls; counting calls opens after $5$ calls, $15$ attempts. Part (a)'s first term becomes $k$ attempts or $n_ak$ attempts.
+Placing the breaker inside the retry loop and counting attempts lets it stop retries early.
+
+## Python
+
+The two counts.
+
+```{.python .run}
+print("count attempts:", 5, "| count calls:", 5 * 3)
+```
+
+```{.text .run-output}
+count attempts: 5 | count calls: 15
+```
+::::
+:::
+
+The tenth exercise tunes the open timeout for a legacy system. Probes must not slow its recovery.
+
+::: {#exr-brk-legacy}
+#### A breaker for a slow-recovering system
+
+A legacy inventory system takes $10$ minutes to restart and is harmed by any load while it does. Choose $T_o$ and justify it with parts (a) and (b).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A long open timeout, say $2$ minutes, sends at most $k + 5$ calls during a $10$-minute restart (part (a)) and closes within about $2$ minutes after it (part (b)); Gilbert's
+concern is exactly that the caller must "not exacerbate the problem by continuing to overload the external system" [@gilbertSoftwareArchitecturePatterns2024, Ch. 7].
+
+## Python
+
+The counts.
+
+```{.python .run}
+print("calls during restart:", "k +", 600 // 120)
+```
+
+```{.text .run-output}
+calls during restart: k + 5
+```
+::::
+:::
+
+::::

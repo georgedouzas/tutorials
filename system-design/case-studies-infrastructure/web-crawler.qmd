@@ -1,0 +1,1142 @@
+---
+pagetitle: "A web crawler"
+---
+
+# A web crawler {#sec-web-crawler}
+
+A crawler downloads the web by following links, and must not overwhelm the sites it reads. Xu: "Assume 1 billion web pages are downloaded every month" and "The crawler should not make too many requests to a website
+within a short time interval" [@SystemDesignInterview2021, Ch. 9]. This section designs it from pipelines (@def-pipeline), Bloom filters (@prp-bloom-false-positive), queues (@def-message-queue) and object storage
+(@def-storage-kinds), orders its frontier by PageRank, the stationary random walk of
+[Dynamics on networks](../../complexity-science/dynamics-on-networks/random-walks.qmd#def-random-walk), and proves how fast a polite crawler can go.
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 9].
+
+## The design
+
+@fig-crw-arch shows the crawl loop: frontier, downloader, parser, deduplication and back to the frontier.
+
+![The web crawler: URLs leave the frontier's prioritised front queues and per-host back queues for downloaders, which resolve DNS and fetch pages; parsed pages are checked for duplicate content and stored, and their extracted links pass a filter and a seen-URL check before joining the frontier.](figures/web_crawler.svg){#fig-crw-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-web-crawler}
+#### Web crawler
+
+1. Crawling starts from **seed URLs**. The **URL frontier** holds the URLs still to be downloaded; **downloaders** take URLs from it, resolve their hosts with a cached **DNS resolver**, and fetch the pages, obeying each site's
+   `robots.txt`.
+2. A **content parser** validates each page; a **content-seen** check compares a hash of the page with those already stored and drops duplicates; new pages go to **content storage**.
+3. A **URL extractor** turns links into absolute URLs; a **URL filter** drops unwanted ones; a **URL-seen** check, a hash set or a Bloom filter of URLs already queued or downloaded, drops repeats; the rest join the frontier.
+4. The frontier has **front queues** by **priority**, for example by PageRank or update frequency, and **back queues** by host: a mapping table sends each host's URLs to one back queue, and a selector assigns each
+   back queue to one worker at a time, which waits at least a **politeness delay** $\delta$ between two fetches from one host.
+5. Pages are **recrawled** at rates set by their update history and importance, to keep the store fresh.
+:::
+
+::::
+
+Items 1 to 3 are Xu's components: "The component that stores URLs to be downloaded is called the URL Frontier", the "Content Seen?" structure because "29% of the web pages are duplicated contents", and "'URL Seen?' is a data
+structure that keeps track of URLs that are visited before or already in the Frontier ... Bloom filter and hash table are common techniques" [@SystemDesignInterview2021, Ch. 9, "Step 2"]. Item 4 is Xu's politeness and priority
+design: "Each downloader thread has a separate FIFO queue and only downloads URLs obtained from that queue", "A delay can be added between two download tasks", "We prioritize URLs based on usefulness, which can be measured by
+PageRank", with "Front queues: manage prioritization Back queues: manage politeness" [@SystemDesignInterview2021, Ch. 9, "Politeness" and "Priority"]. Item 5 is Xu's freshness: "Recrawl based on web pages' update history.
+Prioritize URLs and recrawl important pages first and more frequently" [@SystemDesignInterview2021, Ch. 9, "Freshness"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's numbers by @def-load-estimate. Bandwidth and storage dominate.
+
+::: {#exm-crw-estimate}
+#### The estimate
+
+$10^9$ pages a month are $386$ a second, $772$ at Xu's peak factor of $2$; at $500\,\mathrm{kB}$ a page, $500\,\mathrm{TB}$ a month and $30\,\mathrm{PB}$ in five years, and $1.5\,\mathrm{Gbit/s}$ of download on average
+[@SystemDesignInterview2021, Ch. 9, "Back of the envelope estimation"].
+
+```{.python .run}
+qps = 1e9 / (30 * 86400)
+print(round(qps), round(2 * qps), 1e9 * 500e3 / 1e12, "TB/month", 1e9 * 500e3 * 60 / 1e15, "PB", round(qps * 500e3 * 8 / 1e9, 2), "Gbit/s")
+```
+
+```{.text .run-output}
+386 772 500.0 TB/month 30.0 PB 1.54 Gbit/s
+```
+:::
+
+The algorithmic core: back queues in a heap of next allowed times. No host is fetched twice within $\delta$.
+
+::: {#exm-crw-frontier}
+#### The frontier's politeness queues
+
+$50$ hosts with Zipf-distributed page counts, $8$ workers, $\tau = 0.2\,\mathrm{s}$ per fetch, $\delta = 1\,\mathrm{s}$:
+
+```{.python .run}
+import heapq, random
+def polite_crawl(pages_per_host, workers, tau, delta, seed=1410):
+    """Back queues per host; a free worker takes the host whose next allowed time is earliest.
+    Returns the finishing time and the smallest gap between two fetches of one host."""
+    rnd = random.Random(seed)
+    ready = [(0.0, h) for h in pages_per_host]; heapq.heapify(ready)      # (next allowed time, host)
+    left, free, last, gap = dict(pages_per_host), [0.0] * workers, {}, float("inf")
+    heapq.heapify(free); end = 0.0
+    while ready:
+        t_host, h = heapq.heappop(ready); t_w = heapq.heappop(free)
+        start = max(t_host, t_w)
+        if h in last: gap = min(gap, start - last[h])
+        last[h] = start; left[h] -= 1; done = start + tau; end = max(end, done)
+        heapq.heappush(free, done)
+        if left[h]: heapq.heappush(ready, (start + delta, h))
+    return end, gap
+rnd = random.Random(1411)
+hosts = {f"h{i}": max(1, int(200 / (i + 1))) for i in range(50)}
+end, gap = polite_crawl(hosts, 8, 0.2, 1.0)
+print(sum(hosts.values()), "pages in", round(end, 1), "s; smallest gap", round(gap, 3), "; largest host", max(hosts.values()))
+```
+
+```{.text .run-output}
+882 pages in 200.0 s; smallest gap 1.0 ; largest host 200
+```
+:::
+
+Item 3's URL-seen check at crawl scale. A Bloom filter fits in memory where a hash set does not.
+
+::: {#exm-crw-seen}
+#### A Bloom filter for seen URLs
+
+For $10^{10}$ URLs at a false-positive rate of $1\%$, a Bloom filter needs $9.6$ bits per URL, $12\,\mathrm{GB}$ (@prp-bloom-false-positive); a hash set of $8$-byte fingerprints needs $80\,\mathrm{GB}$. A false positive skips a new URL,
+which a crawl tolerates.
+
+```{.python .run}
+import math
+bits = -math.log(0.01) / math.log(2) ** 2
+print(round(bits, 1), round(1e10 * bits / 8 / 1e9, 1), "GB vs", 1e10 * 8 / 1e9, "GB")
+```
+
+```{.text .run-output}
+9.6 12.0 GB vs 80.0 GB
+```
+:::
+
+Item 2's duplicate check by hash. Identical pages map to one stored copy.
+
+::: {#exm-crw-content-hash}
+#### Content seen
+
+Hashing page bodies and keeping the hashes finds exact duplicates; Xu's $29\%$ of duplicated content [@SystemDesignInterview2021, Ch. 9] saves $145\,\mathrm{TB}$ a month of the $500$.
+
+```{.python .run}
+import hashlib
+pages = ["<p>a</p>", "<p>b</p>", "<p>a</p>"]
+seen = set(); stored = [p for p in pages if not (h := hashlib.sha256(p.encode()).hexdigest()) in seen and not seen.add(h)]
+print(len(stored), round(0.29 * 500), "TB saved a month")
+```
+
+```{.text .run-output}
+2 145 TB saved a month
+```
+:::
+
+Item 4's priority from a random walk. Pages that many important pages link to rank high.
+
+::: {#exm-crw-pagerank}
+#### Ordering by PageRank
+
+Power iteration on a six-page link graph with damping $0.85$ gives the order in which front queues favour them; the walk and its stationary state are those of
+[Dynamics on networks](../../complexity-science/dynamics-on-networks/random-walks.qmd#def-random-walk).
+
+```{.python .run}
+import numpy as np
+links = {0: [1, 2], 1: [2], 2: [0], 3: [2], 4: [2, 3], 5: [4]}
+n = 6; M = np.zeros((n, n))
+for i, outs in links.items():
+    for j in outs: M[j, i] = 1 / len(outs)
+r = np.full(n, 1 / n)
+for _ in range(100): r = 0.15 / n + 0.85 * M @ r
+print(np.argsort(-r).tolist(), np.round(r, 3).tolist())
+```
+
+```{.text .run-output}
+[2, 0, 1, 4, 3, 5] [0.342, 0.17, 0.372, 0.045, 0.046, 0.025]
+```
+:::
+
+Item 1's resolver is a bottleneck without a cache. Many pages share a host.
+
+::: {#exm-crw-dns}
+#### Caching DNS
+
+At $772$ fetches a second and $10$ pages per host on average in a crawl window, a DNS cache answers $90\%$ of lookups; Xu: "DNS Resolver is a bottleneck for crawlers because DNS requests might take time due to the
+synchronous nature of many DNS interfaces", and recommends a cache [@SystemDesignInterview2021, Ch. 9,
+"Performance optimization"].
+
+```{.python .run}
+print(round(772 * (1 - 0.9)), "uncached lookups a second")
+```
+
+```{.text .run-output}
+77 uncached lookups a second
+```
+:::
+
+Item 1's rules from each site. A crawler fetches and caches them per host.
+
+::: {#exm-crw-robots}
+#### robots.txt
+
+A site's `robots.txt` lists paths crawlers must not fetch; Xu: "Before attempting to crawl a web site, a crawler should check its corresponding robots.txt first and follow its rules" [@SystemDesignInterview2021, Ch. 9,
+"Robots.txt"].
+
+```{.python .run}
+rules = {"example.org": ["/private/", "/tmp/"]}
+allowed = lambda host, path: not any(path.startswith(p) for p in rules.get(host, []))
+print(allowed("example.org", "/photos/1"), allowed("example.org", "/private/x"))
+```
+
+```{.text .run-output}
+True False
+```
+:::
+
+A site can generate infinitely many URLs. A depth or length limit stops the crawler.
+
+::: {#exm-crw-traps}
+#### Spider traps
+
+A calendar page links to the next month for ever; capping URL length, path depth, or pages per host per crawl ends the loop. Xu: "A spider trap is a web page that causes a crawler in an infinite loop"
+[@SystemDesignInterview2021, Ch. 9, "Detect and avoid problematic content"].
+:::
+
+Item 4's host mapping across machines. Hashing hosts keeps politeness local to one machine.
+
+::: {#exm-crw-distributed}
+#### Distributing the crawl
+
+Assigning each host to one of $20$ crawl machines by hashing keeps each host's back queue, and its politeness clock, on one machine; no coordination is needed for politeness, only for the URL-seen set, which is
+partitioned by URL hash.
+
+```{.python .run}
+import collections, hashlib
+own = collections.Counter(int(hashlib.md5(f"site{i}.org".encode()).hexdigest(), 16) % 20 for i in range(100000))
+print(min(own.values()), max(own.values()))
+```
+
+```{.text .run-output}
+4883 5300
+```
+:::
+
+Item 2's content storage is an object store. Pages are immutable blobs keyed by URL and crawl time.
+
+::: {#exm-crw-storage}
+#### Storing pages
+
+Pages are written once per crawl and read in batch by indexers, the access pattern of object storage (@def-storage-kinds); $500\,\mathrm{TB}$ a month in compressed objects, with recent crawls hot and old ones cold.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks Xu's arithmetic. It is right, with one rounding.
+
+::: {#exr-crw-xu-check}
+#### Checking Xu's estimate
+
+Verify Xu's "~400 pages per second" and "30 PB" for five years.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10^9/(30 \times 86\,400) = 386$, rounded to $400$; $500\,\mathrm{TB} \times 60 = 30\,\mathrm{PB}$, without replication; three replicas make $90\,\mathrm{PB}$.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+print(round(1e9 / (30 * 86400)), 500 * 60 / 1000, 3 * 500 * 60 / 1000)
+```
+
+```{.text .run-output}
+386 30.0 90.0
+```
+::::
+:::
+
+The second exercise sizes item 1's workers by Little's law. Fetch time sets concurrency.
+
+::: {#exr-crw-workers}
+#### How many downloaders
+
+At $772$ fetches a second and $\tau = 0.5\,\mathrm{s}$ per fetch, how many concurrent downloads, and how many machines of $200$ threads?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$L = \lambda W = 386$ concurrent downloads (@thm-littles-law); $2$ machines, $3$ with headroom.
+
+## Python
+
+The count.
+
+```{.python .run}
+import math
+L = 772 * 0.5; print(L, math.ceil(L / 200), math.ceil(L / (0.7 * 200)))
+```
+
+```{.text .run-output}
+386.0 2 3
+```
+::::
+:::
+
+The third exercise implements item 4's priority selection. Higher priority is chosen more often, not always.
+
+::: {#exr-crw-priority}
+#### Front queues
+
+With three front queues of priorities $3$, $2$, $1$, a selector chooses a queue with probability proportional to its priority. What fraction of picks does each get, and why not always the highest?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1/2$, $1/3$, $1/6$; always choosing the highest would starve the others whenever it is non-empty. Xu: "Queues with high priority are selected with higher probability" [@SystemDesignInterview2021, Ch. 9].
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import random
+random.seed(1412)
+picks = random.choices([0, 1, 2], weights=[3, 2, 1], k=60000)
+print([round(picks.count(i) / 60000, 3) for i in range(3)])
+```
+
+```{.text .run-output}
+[0.501, 0.331, 0.168]
+```
+::::
+:::
+
+The fourth exercise goes beyond item 2's exact hashes. Pages differing in a timestamp hash differently.
+
+::: {#exr-crw-near-duplicates}
+#### Near-duplicates
+
+Two copies of a page differ only in a footer date. Why does item 2's hash miss them, and what kind of fingerprint would catch them?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A cryptographic hash changes completely with one character. A fingerprint that compares sets of word shingles, such as the Jaccard similarity of their hashed shingles, finds near-duplicates; it is a standard technique not
+covered in the sources read here.
+
+## Python
+
+Jaccard similarity of shingles.
+
+```{.python .run}
+def sh(t, k=3): w = t.split(); return {" ".join(w[i:i + k]) for i in range(len(w) - k + 1)}
+a = "photos of lisbon in june with the old tram and the river updated 2025-06-01"
+b = "photos of lisbon in june with the old tram and the river updated 2025-06-02"
+print(round(len(sh(a) & sh(b)) / len(sh(a) | sh(b)), 3))
+```
+
+```{.text .run-output}
+0.846
+```
+::::
+:::
+
+The fifth exercise sets item 5's rates. Pages that change often are fetched often.
+
+::: {#exr-crw-recrawl}
+#### Recrawl rates
+
+Pages change as Poisson processes at rates $\lambda_i$. If page $i$ is recrawled every $T_i$, what fraction of time is its stored copy stale, and what does it suggest for allocating a fixed crawl budget?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The copy is stale from the first change after a crawl until the next crawl: the expected fresh fraction is $(1 - e^{-\lambda_iT_i})/(\lambda_iT_i)$ (the mean warm time of @prp-cold-start (b) divided by $T_i$). Budget goes to
+pages whose freshness gains most per crawl, which is not simply the fastest-changing: those are stale again almost at once.
+
+## Python
+
+Fresh fractions for daily recrawls.
+
+```{.python .run}
+import math
+for lam in (0.1, 1, 10): x = lam * 1; print(lam, round((1 - math.exp(-x)) / x, 3))
+```
+
+```{.text .run-output}
+0.1 0.952
+1 0.632
+10 0.1
+```
+::::
+:::
+
+The sixth exercise refines the estimate. HTML compresses well.
+
+::: {#exr-crw-storage-replication}
+#### Storage with compression
+
+If pages compress by a factor of $5$ and duplicates ($29\%$) are not stored, what does five years of crawling need with three replicas?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$30\,\mathrm{PB} \times 0.71/5 \times 3 = 12.8\,\mathrm{PB}$.
+
+## Python
+
+The product.
+
+```{.python .run}
+print(round(30 * 0.71 / 5 * 3, 1), "PB")
+```
+
+```{.text .run-output}
+12.8 PB
+```
+::::
+:::
+
+The seventh exercise makes item 3's URL-seen check effective. Equivalent URLs must compare equal.
+
+::: {#exr-crw-url-normalise}
+#### Normalising URLs
+
+`HTTP://Example.org:80/a/../b/?x=1#top` and `http://example.org/b/?x=1` are the same page. Normalise them.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Lower-case the scheme and host, drop the default port and the fragment, resolve `..`; the URL-seen set then stores the normalised form.
+
+## Python
+
+A normaliser.
+
+```{.python .run}
+from urllib.parse import urlsplit, urlunsplit
+import posixpath
+def norm(u):
+    s = urlsplit(u); host = s.hostname.lower(); port = s.port
+    netloc = host if port in (None, 80, 443) else f"{host}:{port}"
+    path = posixpath.normpath(s.path) + ("/" if s.path.endswith("/") else "")
+    return urlunsplit((s.scheme.lower(), netloc, path, s.query, ""))
+print(norm("HTTP://Example.org:80/a/../b/?x=1#top") == norm("http://example.org/b/?x=1"))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The eighth exercise applies fault tolerance to item 1. Sites time out and return errors.
+
+::: {#exr-crw-failures}
+#### Robust downloaders
+
+Which patterns of @def-fault-tolerance apply to downloaders, and what should happen to a URL that fails three times?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Timeouts per fetch, retries with backoff for transient errors (but not for $404$), a per-host circuit breaker for sites that are down, and a dead-letter list for URLs failing three times, retried in a later crawl
+(@prp-retry-dlq).
+
+## Python
+
+Expected fetches per URL with failure probability $0.05$ and three attempts.
+
+```{.python .run}
+q = 0.05; print(round((1 - q ** 3) / (1 - q), 4))
+```
+
+```{.text .run-output}
+1.0525
+```
+::::
+:::
+
+The ninth exercise sizes item 4's frontier. It lives mostly on disk.
+
+::: {#exr-crw-frontier-size}
+#### Frontier storage
+
+A frontier of $5 \times 10^8$ URLs of $100$ bytes: how large, and why does Xu keep buffers in memory?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$50\,\mathrm{GB}$; on disk for durability, with in-memory buffers for enqueue and dequeue "to reduce the cost of reading from the disk and writing to the disk" [@SystemDesignInterview2021, Ch. 9, "Storage for URL Frontier"].
+
+## Python
+
+The size.
+
+```{.python .run}
+print(5e8 * 100 / 1e9, "GB")
+```
+
+```{.text .run-output}
+50.0 GB
+```
+::::
+:::
+
+The tenth exercise summarises the crawler. Estimate, frontier, checks, storage, politeness.
+
+::: {#exr-crw-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$386$ pages a second, $772$ at the peak, $500\,\mathrm{TB}$ a month; $20$ crawl machines with hosts hashed onto them; front queues by PageRank, back queues by host with $\delta = 1\,\mathrm{s}$; a cached DNS resolver; content
+hashes and a $12\,\mathrm{GB}$ Bloom filter of seen URLs; compressed pages in an object store; recrawls by change rate.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"pages/s": 386, "peak": 772, "TB/month": 500, "machines": 20, "delta_s": 1, "bloom_GB": 12})
+```
+
+```{.text .run-output}
+{'pages/s': 386, 'peak': 772, 'TB/month': 500, 'machines': 20, 'delta_s': 1, 'bloom_GB': 12}
+```
+::::
+:::
+
+::::
+
+## How fast a polite crawl can go
+
+Politeness caps the rate at which any one host can be fetched. The proposition bounds a crawl's duration and rate by the workers and by the hosts, and shows that item 4's scheduler is polite and never idles a worker
+needlessly.
+
+:::: {.statement-box}
+::: {#prp-crawl-rate}
+#### Duration and rate of a polite crawl
+
+Let $W$ workers each take a time $\tau$ per fetch, let host $h$ have $n_h$ pages to fetch, $H$ hosts in all, and let two fetches of one host start at least $\delta$ apart.
+
+(a) Every polite schedule takes at least $\max\bigl(\tau\sum_hn_h/W,\ \max_h((n_h - 1)\delta + \tau)\bigr)$ to fetch every page.
+
+(b) In any interval of length $t$, at most $W(t/\tau + 1)$ fetches and at most $H(t/\delta + 1)$ fetches start; so the long-run rate is at most $\min(W/\tau, H/\delta)$.
+
+(c) Let the scheduler keep for each host the earliest time $a_h$ at which it may next be fetched, initially $0$, and let a worker that becomes free at time $s$ take the host with the smallest $a_h$ among hosts with pages left, start
+at $\max(s, a_h)$ and set $a_h$ to the start time plus $\delta$. Then the schedule is polite, and a free worker waits only when every host with pages left has $a_h$ later than the time it became free.
+:::
+
+::::
+
+*Proof.* (a) The $\sum_hn_h$ fetches take $\tau$ each on $W$ workers, so the last ends no earlier than $\tau\sum_hn_h/W$. Host $h$'s $n_h$ fetches start at least $\delta$ apart, so its last starts at least $(n_h - 1)\delta$ after its first
+and ends $\tau$ later.
+
+(b) A worker starts at most $t/\tau + 1$ fetches in an interval of length $t$, since its fetches do not overlap; a host has at most $t/\delta + 1$ fetch starts in it, since they are $\delta$ apart. Summing over workers and over
+hosts gives the two bounds, and dividing by $t$ and letting $t \to \infty$ gives the rate.
+
+(c) A host is fetched only at a time at least $a_h$, and after each fetch $a_h$ becomes the start plus $\delta$; so consecutive fetches of a host start at least $\delta$ apart. A free worker starts at $\max(s, \min_ha_h)$, so it waits
+($\min_ha_h > s$) only if every host with pages left has $a_h > s$. $\square$
+
+Part (a)'s second term is why a crawl's tail belongs to its largest sites: a host with $10^5$ pages at $\delta = 1\,\mathrm{s}$ needs more than a day, however many workers there are. Part (b) is why a crawler needs many hosts in
+flight: with $\delta = 1\,\mathrm{s}$, $772$ fetches a second need at least $772$ hosts with pages ready at once.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The run of @exm-crw-frontier against part (a). The largest host sets the finish.
+
+::: {#exm-pol-bound}
+#### Part (a) on the frontier run
+
+The largest host has $200$ pages: $(200 - 1) \times 1 + 0.2 = 199.2\,\mathrm{s}$, far above the workers' bound $0.2 \times 882/8 = 22.1\,\mathrm{s}$; the run finishes at $200.0$, within a second of it.
+
+```{.python .run}
+import heapq, random
+def polite_crawl(pages_per_host, workers, tau, delta, seed=1410):
+    """Back queues per host; a free worker takes the host whose next allowed time is earliest.
+    Returns the finishing time and the smallest gap between two fetches of one host."""
+    rnd = random.Random(seed)
+    ready = [(0.0, h) for h in pages_per_host]; heapq.heapify(ready)      # (next allowed time, host)
+    left, free, last, gap = dict(pages_per_host), [0.0] * workers, {}, float("inf")
+    heapq.heapify(free); end = 0.0
+    while ready:
+        t_host, h = heapq.heappop(ready); t_w = heapq.heappop(free)
+        start = max(t_host, t_w)
+        if h in last: gap = min(gap, start - last[h])
+        last[h] = start; left[h] -= 1; done = start + tau; end = max(end, done)
+        heapq.heappush(free, done)
+        if left[h]: heapq.heappush(ready, (start + delta, h))
+    return end, gap
+hosts = {f"h{i}": max(1, int(200 / (i + 1))) for i in range(50)}
+end, gap = polite_crawl(hosts, 8, 0.2, 1.0)
+print(round(end, 1), round(max(0.2 * sum(hosts.values()) / 8, 199 * 1.0 + 0.2), 1))
+```
+
+```{.text .run-output}
+200.0 199.2
+```
+:::
+
+The hosts needed for Xu's rate. Politeness needs breadth.
+
+::: {#exm-pol-rate}
+#### Part (b) for Xu's crawl
+
+At $772$ fetches a second with $\delta = 1\,\mathrm{s}$, at least $772$ hosts must have pages ready; with $\tau = 0.5\,\mathrm{s}$, at least $386$ workers.
+
+```{.python .run}
+print(772 * 1.0, 772 * 0.5)
+```
+
+```{.text .run-output}
+772.0 386.0
+```
+:::
+
+Part (a)'s second term for one site. A million pages take eleven days at one a second.
+
+::: {#exm-pol-big-site}
+#### A large site
+
+$10^6$ pages at $\delta = 1\,\mathrm{s}$: $11.6$ days, however many workers; a site that allows $10$ fetches a second, by agreement or `Crawl-delay`, brings it to $28$ hours.
+
+```{.python .run}
+print(round(1e6 / 86400, 1), "days;", round(1e6 / 10 / 3600, 1), "hours")
+```
+
+```{.text .run-output}
+11.6 days; 27.8 hours
+```
+:::
+
+The smallest gap between two fetches of one host. It equals $\delta$.
+
+::: {#exm-pol-gap}
+#### Part (c)'s politeness in the run
+
+The run of @exm-crw-frontier reports a smallest gap of $1.0\,\mathrm{s}$: the scheduler of part (c) never fetches a host sooner.
+:::
+
+Part (a)'s first term dominates for many small hosts. Then more workers help.
+
+::: {#exm-pol-workers-bound}
+#### When workers bind
+
+$10^4$ hosts of $5$ pages each, $\tau = 0.2$, $\delta = 1$: the hosts' bound is $4.2\,\mathrm{s}$, the workers' bound with $W = 8$ is $1250\,\mathrm{s}$; doubling $W$ halves the crawl.
+
+```{.python .run}
+import heapq, random
+def polite_crawl(pages_per_host, workers, tau, delta, seed=1410):
+    """Back queues per host; a free worker takes the host whose next allowed time is earliest.
+    Returns the finishing time and the smallest gap between two fetches of one host."""
+    rnd = random.Random(seed)
+    ready = [(0.0, h) for h in pages_per_host]; heapq.heapify(ready)      # (next allowed time, host)
+    left, free, last, gap = dict(pages_per_host), [0.0] * workers, {}, float("inf")
+    heapq.heapify(free); end = 0.0
+    while ready:
+        t_host, h = heapq.heappop(ready); t_w = heapq.heappop(free)
+        start = max(t_host, t_w)
+        if h in last: gap = min(gap, start - last[h])
+        last[h] = start; left[h] -= 1; done = start + tau; end = max(end, done)
+        heapq.heappush(free, done)
+        if left[h]: heapq.heappush(ready, (start + delta, h))
+    return end, gap
+hosts = {f"h{i}": 5 for i in range(10000)}
+for W in (8, 16): print(W, round(polite_crawl(hosts, W, 0.2, 1.0)[0], 1), 0.2 * 50000 / W)
+```
+
+```{.text .run-output}
+8 1250.0 1250.0
+16 625.0 625.0
+```
+:::
+
+Part (c)'s scheduler interleaves hosts. A worker never waits while another host is ready.
+
+::: {#exm-pol-mixed}
+#### Interleaving hosts
+
+With two hosts of $10$ pages, $\delta = 1$, $\tau = 0.2$ and one worker, the scheduler alternates hosts, finishing at $9.4\,\mathrm{s}$, near part (a)'s $9.2$; serving one host to the end first would take $18.2$.
+
+```{.python .run}
+import heapq, random
+def polite_crawl(pages_per_host, workers, tau, delta, seed=1410):
+    """Back queues per host; a free worker takes the host whose next allowed time is earliest.
+    Returns the finishing time and the smallest gap between two fetches of one host."""
+    rnd = random.Random(seed)
+    ready = [(0.0, h) for h in pages_per_host]; heapq.heapify(ready)      # (next allowed time, host)
+    left, free, last, gap = dict(pages_per_host), [0.0] * workers, {}, float("inf")
+    heapq.heapify(free); end = 0.0
+    while ready:
+        t_host, h = heapq.heappop(ready); t_w = heapq.heappop(free)
+        start = max(t_host, t_w)
+        if h in last: gap = min(gap, start - last[h])
+        last[h] = start; left[h] -= 1; done = start + tau; end = max(end, done)
+        heapq.heappush(free, done)
+        if left[h]: heapq.heappush(ready, (start + delta, h))
+    return end, gap
+print(round(polite_crawl({"a": 10, "b": 10}, 1, 0.2, 1.0)[0], 1))
+```
+
+```{.text .run-output}
+9.4
+```
+:::
+
+The long-run rate of a run with few hosts. It approaches $H/\delta$.
+
+::: {#exm-pol-rate-run}
+#### Part (b) measured
+
+Five hosts of $1000$ pages, $20$ workers, $\tau = 0.2$, $\delta = 1$: the rate is $5$ pages a second, $H/\delta$, though the workers could do $100$.
+
+```{.python .run}
+import heapq, random
+def polite_crawl(pages_per_host, workers, tau, delta, seed=1410):
+    """Back queues per host; a free worker takes the host whose next allowed time is earliest.
+    Returns the finishing time and the smallest gap between two fetches of one host."""
+    rnd = random.Random(seed)
+    ready = [(0.0, h) for h in pages_per_host]; heapq.heapify(ready)      # (next allowed time, host)
+    left, free, last, gap = dict(pages_per_host), [0.0] * workers, {}, float("inf")
+    heapq.heapify(free); end = 0.0
+    while ready:
+        t_host, h = heapq.heappop(ready); t_w = heapq.heappop(free)
+        start = max(t_host, t_w)
+        if h in last: gap = min(gap, start - last[h])
+        last[h] = start; left[h] -= 1; done = start + tau; end = max(end, done)
+        heapq.heappush(free, done)
+        if left[h]: heapq.heappush(ready, (start + delta, h))
+    return end, gap
+end, _ = polite_crawl({f"h{i}": 1000 for i in range(5)}, 20, 0.2, 1.0)
+print(round(5000 / end, 2))
+```
+
+```{.text .run-output}
+5.0
+```
+:::
+
+Sites set their own delays. Part (a) then uses each host's $\delta_h$.
+
+::: {#exm-pol-crawl-delay}
+#### Per-host delays
+
+With host-specific delays, part (a)'s second term becomes $\max_h((n_h - 1)\delta_h + \tau)$ and part (b)'s host bound $\sum_h1/\delta_h$: a few slow sites set the tail, many fast ones the rate.
+:::
+
+Item 4's two queues pull apart. The most important pages may all be on one host.
+
+::: {#exm-pol-priority-tension}
+#### Priority against politeness
+
+If the top $10^4$ pages by PageRank are on $20$ hosts, part (b) caps their fetching at $20$ a second with $\delta = 1$: $500\,\mathrm{s}$ for the top tier, during which workers fetch lower-priority pages from other hosts.
+
+```{.python .run}
+print(1e4 / 20)
+```
+
+```{.text .run-output}
+500.0
+```
+:::
+
+Part (a) with a lookup in each fetch. Uncached DNS lengthens $\tau$.
+
+::: {#exm-pol-dns-time}
+#### Adding DNS to $\tau$
+
+A $50\,\mathrm{ms}$ uncached lookup on $10\%$ of fetches raises the mean $\tau$ from $0.5$ to $0.505\,\mathrm{s}$; the workers' bound rises by $1\%$, the hosts' bound not at all.
+
+```{.python .run}
+print(0.5 + 0.1 * 0.05)
+```
+
+```{.text .run-output}
+0.505
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise finds a case where part (a)'s bound is reached. One host, one worker per fetch slot.
+
+::: {#exr-pol-proof-a-tight}
+#### Part (a) is attained
+
+Show that with one host of $n$ pages and $\tau \leq \delta$, one worker finishes at exactly $(n - 1)\delta + \tau$ under part (c)'s scheduler.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The worker is free again at $\tau \leq \delta$ after each fetch, and $a_h$ is the previous start plus $\delta$, so fetch $j$ starts at $(j - 1)\delta$; the last ends at $(n - 1)\delta + \tau$, part (a)'s bound.
+
+## Python
+
+The run.
+
+```{.python .run}
+import heapq, random
+def polite_crawl(pages_per_host, workers, tau, delta, seed=1410):
+    """Back queues per host; a free worker takes the host whose next allowed time is earliest.
+    Returns the finishing time and the smallest gap between two fetches of one host."""
+    rnd = random.Random(seed)
+    ready = [(0.0, h) for h in pages_per_host]; heapq.heapify(ready)      # (next allowed time, host)
+    left, free, last, gap = dict(pages_per_host), [0.0] * workers, {}, float("inf")
+    heapq.heapify(free); end = 0.0
+    while ready:
+        t_host, h = heapq.heappop(ready); t_w = heapq.heappop(free)
+        start = max(t_host, t_w)
+        if h in last: gap = min(gap, start - last[h])
+        last[h] = start; left[h] -= 1; done = start + tau; end = max(end, done)
+        heapq.heappush(free, done)
+        if left[h]: heapq.heappush(ready, (start + delta, h))
+    return end, gap
+print(round(polite_crawl({"a": 50}, 1, 0.2, 1.0)[0], 3), 49 * 1.0 + 0.2)
+```
+
+```{.text .run-output}
+49.2 49.2
+```
+::::
+:::
+
+The second exercise generalises part (b). Each host contributes its own rate.
+
+::: {#exr-pol-proof-b-sum}
+#### Part (b) for unequal delays
+
+Show that with host delays $\delta_h$, the long-run rate is at most $\min(W/\tau, \sum_h1/\delta_h)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Host $h$ starts at most $t/\delta_h + 1$ fetches in an interval of length $t$; summing over hosts and dividing by $t$, then letting $t \to \infty$, gives $\sum_h1/\delta_h$; the worker bound is as in part (b).
+
+## Python
+
+The bound for $100$ hosts at $\delta = 1$ and $10$ at $\delta = 0.1$.
+
+```{.python .run}
+print(100 / 1 + 10 / 0.1)
+```
+
+```{.text .run-output}
+200.0
+```
+::::
+:::
+
+The third exercise sizes item 4's back queues with part (b). Enough hosts must be in flight.
+
+::: {#exr-pol-schedule-design}
+#### Choosing the number of back queues
+
+For $772$ fetches a second at $\delta = 2\,\mathrm{s}$, how many back queues must have pages ready at once, and why does Xu map each queue to one host?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At least $1544$ (part (b)); one host per queue makes the queue's own pacing the host's politeness, so part (c)'s invariant needs no coordination between queues.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(772 * 2)
+```
+
+```{.text .run-output}
+1544
+```
+::::
+:::
+
+The fourth exercise shows the greedy scheduler can lose to part (a)'s bound. A big host started late finishes late.
+
+::: {#exr-pol-proof-c-greedy}
+#### Part (c) is not always optimal
+
+With one worker, $\tau = 0.5$, $\delta = 1$, host A of $1$ page and host B of $3$, compare part (c)'s finish with part (a)'s bound, and explain.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (a): $\max(0.5 \times 4, 2 \times 1 + 0.5) = 2.5$. The scheduler, choosing by earliest $a_h$ with ties broken by name, fetches A first and B at $0.5, 1.5, 2.5$, finishing at $3$; when the large host's name sorts first it starts first and the crawl ends at $2.5$. Prioritising
+hosts with most pages left by part (a)'s second term avoids the loss.
+
+## Python
+
+Both orders.
+
+```{.python .run}
+import heapq, random
+def polite_crawl(pages_per_host, workers, tau, delta, seed=1410):
+    """Back queues per host; a free worker takes the host whose next allowed time is earliest.
+    Returns the finishing time and the smallest gap between two fetches of one host."""
+    rnd = random.Random(seed)
+    ready = [(0.0, h) for h in pages_per_host]; heapq.heapify(ready)      # (next allowed time, host)
+    left, free, last, gap = dict(pages_per_host), [0.0] * workers, {}, float("inf")
+    heapq.heapify(free); end = 0.0
+    while ready:
+        t_host, h = heapq.heappop(ready); t_w = heapq.heappop(free)
+        start = max(t_host, t_w)
+        if h in last: gap = min(gap, start - last[h])
+        last[h] = start; left[h] -= 1; done = start + tau; end = max(end, done)
+        heapq.heappush(free, done)
+        if left[h]: heapq.heappush(ready, (start + delta, h))
+    return end, gap
+print(polite_crawl({"A": 1, "B": 3}, 1, 0.5, 1.0)[0], polite_crawl({"A": 3, "B": 1}, 1, 0.5, 1.0)[0])
+```
+
+```{.text .run-output}
+3.0 2.5
+```
+::::
+:::
+
+The fifth exercise applies part (a) to a skewed web. The largest host dominates.
+
+::: {#exr-pol-zipf-tail}
+#### The tail of a Zipf crawl
+
+If host sizes follow $n_h = 10^6/h$ for $h = 1, \dots, 10^5$ and $\delta = 1$, with $10^3$ workers at $\tau = 0.5$, which term of part (a) binds?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sum_hn_h \approx 10^6 \ln 10^5 = 1.2 \times 10^7$ pages, the workers' bound $6000\,\mathrm{s}$; the largest host's bound $10^6\,\mathrm{s}$, $11.6$ days. The largest host binds by far: split its crawl over time, or negotiate a
+higher rate.
+
+## Python
+
+Both terms.
+
+```{.python .run}
+total = sum(10**6 // h for h in range(1, 10**5 + 1))
+print(total, round(0.5 * total / 1e3), 10**6 - 1 + 0.5)
+```
+
+```{.text .run-output}
+12041067 6021 999999.5
+```
+::::
+:::
+
+The sixth exercise relaxes politeness to $k$ parallel connections. Part (a)'s host term divides by $k$.
+
+::: {#exr-pol-parallel-hosts}
+#### Fetching one host in parallel
+
+If a host allows $k$ simultaneous fetches with each connection pacing at $\delta$, how does part (a) change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each connection is a polite stream with $\lceil n_h/k\rceil$ pages, so the host term becomes $(\lceil n_h/k\rceil - 1)\delta + \tau$, and part (b)'s host bound $kH/\delta$.
+
+## Python
+
+The million-page site at $k = 4$.
+
+```{.python .run}
+import math
+print(round(((math.ceil(1e6 / 4) - 1) * 1 + 0.5) / 86400, 2), "days")
+```
+
+```{.text .run-output}
+2.89 days
+```
+::::
+:::
+
+The seventh exercise checks part (a) on random sizes. The run never beats the bound.
+
+::: {#exr-pol-sim-vs-bound}
+#### Simulation against part (a)
+
+For $10$ random host sets, compare the run's finish with part (a)'s bound.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The finish is always at least the bound, as part (a) proves, and close to it when one term dominates.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+import heapq, random
+def polite_crawl(pages_per_host, workers, tau, delta, seed=1410):
+    """Back queues per host; a free worker takes the host whose next allowed time is earliest.
+    Returns the finishing time and the smallest gap between two fetches of one host."""
+    rnd = random.Random(seed)
+    ready = [(0.0, h) for h in pages_per_host]; heapq.heapify(ready)      # (next allowed time, host)
+    left, free, last, gap = dict(pages_per_host), [0.0] * workers, {}, float("inf")
+    heapq.heapify(free); end = 0.0
+    while ready:
+        t_host, h = heapq.heappop(ready); t_w = heapq.heappop(free)
+        start = max(t_host, t_w)
+        if h in last: gap = min(gap, start - last[h])
+        last[h] = start; left[h] -= 1; done = start + tau; end = max(end, done)
+        heapq.heappush(free, done)
+        if left[h]: heapq.heappush(ready, (start + delta, h))
+    return end, gap
+r = random.Random(1413); worst = 10
+for trial in range(10):
+    hosts = {f"h{i}": r.randint(1, 40) for i in range(r.randint(5, 60))}
+    end, _ = polite_crawl(hosts, 6, 0.3, 1.0)
+    bound = max(0.3 * sum(hosts.values()) / 6, max(hosts.values()) - 1 + 0.3)
+    worst = min(worst, end / bound)
+print(round(worst, 3), ">= 1")
+```
+
+```{.text .run-output}
+1.0 >= 1
+```
+::::
+:::
+
+The eighth exercise combines part (b) with item 5. Recrawls compete with new pages.
+
+::: {#exr-pol-recrawl-budget}
+#### Recrawling under politeness
+
+If recrawls take $60\%$ of a crawler's $772$ fetches a second, how many new pages a month remain?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.4 \times 772 \times 2.6 \times 10^6 = 8 \times 10^8$ a month; recrawls also obey politeness, so frequently changing large sites limit both.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(f"{0.4 * 772 * 30 * 86400:.1e}")
+```
+
+```{.text .run-output}
+8.0e+08
+```
+::::
+:::
+
+The ninth exercise checks that part (c)'s claims do not depend on ties. Any tie-breaking keeps politeness.
+
+::: {#exr-pol-proof-c-ties}
+#### Ties in part (c)
+
+Show that politeness holds however ties among equal $a_h$ are broken.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The proof of part (c) uses only that a host is started no earlier than $a_h$ and that $a_h$ is reset to the start plus $\delta$; the choice among hosts with equal $a_h$ does not enter.
+
+## Python
+
+Two orders of a tied start.
+
+```{.python .run}
+import heapq, random
+def polite_crawl(pages_per_host, workers, tau, delta, seed=1410):
+    """Back queues per host; a free worker takes the host whose next allowed time is earliest.
+    Returns the finishing time and the smallest gap between two fetches of one host."""
+    rnd = random.Random(seed)
+    ready = [(0.0, h) for h in pages_per_host]; heapq.heapify(ready)      # (next allowed time, host)
+    left, free, last, gap = dict(pages_per_host), [0.0] * workers, {}, float("inf")
+    heapq.heapify(free); end = 0.0
+    while ready:
+        t_host, h = heapq.heappop(ready); t_w = heapq.heappop(free)
+        start = max(t_host, t_w)
+        if h in last: gap = min(gap, start - last[h])
+        last[h] = start; left[h] -= 1; done = start + tau; end = max(end, done)
+        heapq.heappush(free, done)
+        if left[h]: heapq.heappush(ready, (start + delta, h))
+    return end, gap
+print(polite_crawl({"a": 3, "b": 3}, 2, 0.2, 1.0)[1], polite_crawl({"b": 3, "a": 3}, 2, 0.2, 1.0)[1])
+```
+
+```{.text .run-output}
+1.0 1.0
+```
+::::
+:::
+
+The tenth exercise plans a month's crawl with the proposition. Workers, hosts and large sites.
+
+::: {#exr-pol-design}
+#### Planning a crawl
+
+For $10^9$ pages a month on $10^7$ hosts, with $\delta = 1$ and $\tau = 0.5$, how many workers, how many hosts in flight, and what about the largest sites?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Workers: $386$ fetches a second need $193$ busy workers, $400$ with headroom. Hosts: at least $386$ ready at once, easy among $10^7$. Sites with more than $2.6 \times 10^6$ pages cannot be crawled in a month at one fetch a second
+(part (a)), so they are crawled over several months or by agreement at higher rates.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+rate = 1e9 / (30 * 86400)
+print(round(rate), round(rate * 0.5), round(30 * 86400))
+```
+
+```{.text .run-output}
+386 193 2592000
+```
+::::
+:::
+
+::::

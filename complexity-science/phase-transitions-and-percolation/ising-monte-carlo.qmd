@@ -1,0 +1,1188 @@
+---
+pagetitle: "The Ising model and Monte Carlo"
+---
+
+# The Ising model and Monte Carlo {#sec-ising-monte-carlo}
+
+The Ising model assigns to each configuration $\mathbf s = (s_1, \dots, s_N)$ of spins $s_i = \pm1$ on a graph the energy $H(\mathbf s) = -J\sum_{\langle
+ij\rangle}s_is_j - h\sum_is_i$, the sum running over the edges, and gives it the Boltzmann probability $\pi(\mathbf s) = e^{-H(\mathbf s)/T}/Z$
+[@jensenComplexityScienceStudy2023, Sec. 6.2, eq. (6.29)]. The canonical ensemble and the partition function $Z$ are those of the physics tutorial
+([`def-canonical-ensemble`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/ensembles.qmd#def-canonical-ensemble)). Exact
+averages need sums over $2^N$ configurations, which is impossible beyond a few dozen spins and solved in closed form only on the chain and the
+square lattice. Monte Carlo methods replace the sum by a Markov chain that visits configurations with the Boltzmann frequencies
+[@argunSimulationComplexSystems2021, Sec. 2.1]. This section defines the single-spin-flip chains that every simulation of the chapter uses and
+proves that they converge to the Boltzmann distribution.
+
+For more on this topic, see @jensenComplexityScienceStudy2023 [Sec. 6.2], @bertinStatisticalPhysicsComplex2021 [Sec. 1.4] and
+@argunSimulationComplexSystems2021 [Secs. 2.1-2.3].
+
+## Single-spin-flip dynamics
+
+A Monte Carlo step changes one spin at a time. It picks a spin, computes the energy change $\Delta E$ that flipping it would cause, and flips it
+with a probability that depends only on $\Delta E$; the two standard choices are Metropolis' rule and the heat-bath (Glauber) rule, which Argun,
+Callegari and Volpe use for the Ising model [@argunSimulationComplexSystems2021, Sec. 2.2]. The definition keeps only this local structure; it
+forgets the physical time, so the chain reproduces equilibrium averages but not necessarily the true dynamics of a magnet, as Argun and
+coauthors stress [@argunSimulationComplexSystems2021, Sec. 2.1].
+
+:::: {.statement-box}
+::: {#def-spin-flip-dynamics}
+#### Single-spin-flip dynamics, Metropolis and heat-bath rules
+
+Let $H$ be an Ising energy on $N$ spins, $T > 0$, and $\mathbf s^{(i)}$ the configuration $\mathbf s$ with spin $i$ flipped, so that flipping changes the
+energy by $\Delta E_i(\mathbf s) = H(\mathbf s^{(i)}) - H(\mathbf s) = 2s_i(J\sum_{j \sim i}s_j + h)$. An **acceptance function** is a map $a : \mathbb R \to
+(0, 1]$. The **single-spin-flip chain** with acceptance $a$ is the Markov chain on $\{-1, 1\}^N$ that, from $\mathbf s$, chooses $i$ uniformly and moves to
+$\mathbf s^{(i)}$ with probability $a(\Delta E_i(\mathbf s))$, staying at $\mathbf s$ otherwise. The **Metropolis rule** is $a(x) = \min(1, e^{-x/T})$ and the
+**heat-bath (Glauber) rule** is $a(x) = 1/(1 + e^{x/T})$. A **sweep** is $N$ steps, one attempted flip per spin on average.
+:::
+
+::::
+
+`IsingSystem` updates the square lattice by checkerboard sweeps: all spins of one colour, which do not interact with each other, then all of the other
+colour, each with the chosen rule. One unit of its time is one sweep. A checkerboard sweep is a product of single-spin chains, each of which preserves the
+Boltzmann distribution, as the proposition after this unit shows.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The simplest case is one spin in a field. It is the two-level Metropolis chain of the physics tutorial, whose convergence is shown there.
+
+::: {#exm-mc-one-spin}
+#### One spin in a field
+
+For $N = 1$, $H = -hs$, so flipping $s = 1$ costs $\Delta E = 2h$. With the Metropolis rule the chain leaves $+1$ with probability $e^{-2h/T}$ and leaves $-1$
+always ($h > 0$): it is the chain of
+[`exm-tsb-metropolis-two-state`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/ensembles.qmd#exm-tsb-metropolis-two-state) with
+$\epsilon = 2h$, whose stationary law gives $\langle s\rangle = \tanh(h/T)$, the paramagnet of Bertin's eq. (1.81).
+:::
+
+The energy change of a flip involves only the neighbours of the spin. On the square lattice it takes five values, which is what makes the chain cheap to
+run.
+
+::: {#exm-mc-local-field}
+#### The local field
+
+With four neighbours and $h = 0$, $\Delta E_i = 2Js_i\sum_{j \sim i}s_j \in \{-8J, -4J, 0, 4J, 8J\}$. Argun and coauthors compute the energies $E_\pm = \mp(H_{\mathrm
+{ext}} + JM)$ of the two states of a spin from the sum $M$ of its four neighbours [@argunSimulationComplexSystems2021, Sec. 2.2, eq. (2.2), Fig. 2.2]; the
+difference $E_- - E_+$ is the $\Delta E$ of flipping an up spin.
+:::
+
+The two acceptance rules differ in how often they accept. Metropolis always accepts a move that lowers the energy, heat bath only with probability above a
+half.
+
+::: {#exm-mc-rules-compared}
+#### Metropolis against heat bath
+
+At $\Delta E = 0$ Metropolis accepts with probability $1$ and heat bath with $\frac12$; at $\Delta E = 4J$, $T = 2$: $e^{-2} \approx 0.135$ against $1/(1 + e^2) \approx
+0.119$. Both satisfy $a(x)/a(-x) = e^{-x/T}$, the property the proposition uses.
+
+```{.python .run}
+import numpy as np
+T = 2.0
+for dE in (-8, -4, 0, 4, 8):
+    metropolis, heat_bath = min(1.0, np.exp(-dE / T)), 1 / (1 + np.exp(dE / T))
+    print(f"dE = {dE:+d}: Metropolis {metropolis:.4f}, heat bath {heat_bath:.4f}")
+```
+
+```{.text .run-output}
+dE = -8: Metropolis 1.0000, heat bath 0.9820
+dE = -4: Metropolis 1.0000, heat bath 0.8808
+dE = +0: Metropolis 1.0000, heat bath 0.5000
+dE = +4: Metropolis 0.1353, heat bath 0.1192
+dE = +8: Metropolis 0.0183, heat bath 0.0180
+```
+:::
+
+Snapshots after a few sweeps show the three regimes that Argun and coauthors describe: domains that grow at low temperature, a patchwork of all sizes at
+$T_c = 2/\log(1 + \sqrt2) \approx 2.269$, and a fine random texture at high temperature [@argunSimulationComplexSystems2021, Sec. 2.2, Fig. 2.3].
+@fig-ising-snapshots shows them.
+
+::: {#exm-mc-snapshots}
+#### Three temperatures
+
+On a $128 \times 128$ lattice started at random, $500$ sweeps at $T = 1.5$ leave large domains, at $T_c$ clusters of every size, and at $T = 3.5$ small uncorrelated
+patches.
+
+![Configurations of the Ising model on a $128 \times 128$ lattice after $500$ sweeps from random spins, at $T = 1.5$ (left), $T = 2.269$ (middle) and $T = 3.5$ (right).
+Below the critical temperature domains of each sign coarsen, at it they occur on all scales, and above it they stay small.](figures/ising_snapshots.svg){#fig-ising-snapshots width=95%}
+:::
+
+The magnetisation per spin is the order parameter. Starting from all spins up, the chain relaxes to the spontaneous magnetisation below $T_c$ and to zero above
+it.
+
+::: {#exm-mc-magnetisation}
+#### Magnetisation from a run
+
+For $L = 32$, after $500$ sweeps of transient, the mean of $\lvert m\rvert$ over $2000$ sweeps is compared with Yang's exact value $m_0 = (1 - \sinh^{-4}(2/T))^{1/8}$
+below $T_c$ (quoted in
+[`exm-lan-onsager`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/landau-theory.qmd#exm-lan-onsager)).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+for T in (1.5, 2.0, 2.2, 3.0):
+    spins = simulate(IsingSystem(32, temperature=T, initial="up", random_state=1), until=2500, random_state=1).get_values("spins.spin")
+    m = np.abs(np.asarray(spins)[500:].mean(axis=1)).mean()
+    exact = (1 - np.sinh(2 / T) ** -4) ** 0.125 if T < 2.269 else 0.0
+    print(f"T = {T}: <|m|> = {m:.4f}, infinite lattice {exact:.4f}")
+```
+
+```{.text .run-output}
+T = 1.5: <|m|> = 0.9862, infinite lattice 0.9865
+T = 2.0: <|m|> = 0.9117, infinite lattice 0.9113
+T = 2.2: <|m|> = 0.7785, infinite lattice 0.7848
+T = 3.0: <|m|> = 0.0857, infinite lattice 0.0000
+```
+:::
+
+The energy per spin is the other basic observable. At $T \to 0$ it approaches $-2J$, the ground state with all bonds satisfied, and at high temperature it approaches
+$0$.
+
+::: {#exm-mc-energy}
+#### Energy per spin
+
+On the torus each spin has two bonds to the right and below, so $H/N = -\frac JN\sum_is_i(s_{i + \hat x} + s_{i + \hat y})$. Its average decreases monotonically with
+$T$ from $0$ to $-2J$, with the steepest change near $T_c$, where the heat capacity, the derivative of the energy, peaks.
+:::
+
+The rules apply to any graph. `GraphIsingSystem` runs them on networks, where the number of neighbours varies from node to node, and Jensen notes that the Ising model
+then describes opinions as well as magnets [@jensenComplexityScienceStudy2023, Sec. 6.2].
+
+::: {#exm-mc-graph}
+#### Opinions on a network
+
+For a node of degree $k_i$, $\Delta E_i = 2s_i(J\sum_{j \sim i}s_j + h)$ ranges over $2J\{-k_i, -k_i + 2, \dots, k_i\}$ plus the field term. Hubs feel large local fields
+and rarely flip, so they anchor the majority opinion; the field $h$ plays the role of an external influence such as media coverage.
+:::
+
+The Potts model generalises the spins to $q$ states. The same single-site updates apply, with a proposal of a new state instead of a flip.
+
+::: {#exm-mc-potts}
+#### Potts spins
+
+With states $\sigma_i \in \{1, \dots, q\}$ and $H = -J\sum_{\langle ij\rangle}\delta_{\sigma_i\sigma_j}$, a heat-bath update draws $\sigma_i$ with probabilities
+$\propto e^{Jn_\sigma/T}$, where $n_\sigma$ counts the neighbours in state $\sigma$. For $q = 2$ it is the Ising model with coupling $J/2$; `PottsSystem` implements it on the
+torus, where the transition is continuous for $q \leq 4$.
+:::
+
+The fully connected model is the mean-field limit. Every spin interacts with every other, so the energy depends on the magnetisation only, and the chain is a
+birth-death chain in $M = Nm$ [@bertinStatisticalPhysicsComplex2021, Sec. 1.4.1, eqs. (1.83)-(1.86)].
+
+::: {#exm-mc-curie-weiss}
+#### The fully connected model
+
+With $H = -\frac J{2N}M^2$, flipping an up spin changes $M$ by $-2$ and the energy by $\frac{2J}N(M - 1)$. `CurieWeissSystem` runs Glauber dynamics on it; its transition at
+$T_c = J$ is the one solved exactly in
+[`prp-curie-weiss-exact`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/landau-theory.qmd#prp-curie-weiss-exact), and the chain on $M$ is a
+birth-death process of @prp-birth-death.
+:::
+
+Monte Carlo time is not physical time. The chain samples configurations correctly, but how fast it relaxes depends on the rule and on the order of updates, which is
+why dynamical exponents are quoted with their dynamics [@argunSimulationComplexSystems2021, Sec. 2.1].
+
+::: {#exm-mc-time}
+#### What a sweep means
+
+Argun and coauthors update a random $10\%$ of the spins per step; `IsingSystem` updates all spins per sweep in two checkerboard halves; Jensen's master equation of
+@sec-master-equation runs in continuous time. All three have the Boltzmann distribution as stationary state, but their relaxation times differ by constant factors, and
+near $T_c$ by the same power of the system size.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the energy change of a flip. It is the formula of the definition, which every implementation uses.
+
+::: {#exr-mc-delta-e}
+#### The energy of a flip
+
+Show that $\Delta E_i = 2s_i(J\sum_{j \sim i}s_j + h)$, and check it on a random $8 \times 8$ periodic configuration by computing $H$ before and after a flip.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Only the terms containing $s_i$ change: $-Js_i\sum_{j \sim i}s_j - hs_i$ becomes its negative. The difference is twice the term with the sign reversed, $2s_i(J\sum_{j \sim
+i}s_j + h)$.
+
+## Python
+
+The energy on the torus and a flip at $(3, 5)$, with $J = 1$ and $h = 0.3$.
+
+```{.python .run}
+import numpy as np
+def energy(s, J=1.0, h=0.3):
+    return -J * (s * (np.roll(s, 1, 0) + np.roll(s, 1, 1))).sum() - h * s.sum()
+s = np.random.default_rng(0).choice([-1, 1], (8, 8))
+i, j = 3, 5
+neighbours = s[i - 1, j] + s[(i + 1) % 8, j] + s[i, j - 1] + s[i, (j + 1) % 8]
+flipped = s.copy()
+flipped[i, j] *= -1
+print(f"direct {energy(flipped) - energy(s):.1f}, formula {2 * s[i, j] * (neighbours + 0.3):.1f}")
+```
+
+```{.text .run-output}
+direct 4.6, formula 4.6
+```
+::::
+:::
+
+The second exercise checks the property of the acceptance functions that the proposition uses. It is a one-line computation for each rule.
+
+::: {#exr-mc-ratio}
+#### The ratio condition
+
+Show that both rules satisfy $a(x) = e^{-x/T}a(-x)$, and that so does $a(x) = \frac12\min(1, e^{-x/T})$. Is $a(x) = e^{-x/(2T)}/2$ admissible?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Metropolis: for $x > 0$, $a(x) = e^{-x/T}$ and $a(-x) = 1$. Heat bath: $\frac{1/(1 + e^{x/T})}{1/(1 + e^{-x/T})} = \frac{1 + e^{-x/T}}{1 + e^{x/T}} = e^{-x/T}$. Halving
+a rule keeps the ratio. $e^{-x/(2T)}/2$ also has the ratio $e^{-x/T}$, but it exceeds $1$ for $x < -2T\log 2$, so it is not a probability there unless capped.
+
+## Python
+
+The ratios at several energy differences, with $T = 1.5$.
+
+```{.python .run}
+import numpy as np
+T, x = 1.5, np.array([-6.0, -1.0, 0.5, 4.0])
+rules = {"Metropolis": lambda x: np.minimum(1, np.exp(-x / T)), "heat bath": lambda x: 1 / (1 + np.exp(x / T)),
+         "half Metropolis": lambda x: 0.5 * np.minimum(1, np.exp(-x / T))}
+for name, a in rules.items():
+    print(name, np.round(a(x) / a(-x) / np.exp(-x / T), 12).tolist())
+```
+
+```{.text .run-output}
+Metropolis [1.0, 1.0, 1.0, 1.0]
+heat bath [1.0, 1.0, 1.0, 1.0]
+half Metropolis [1.0, 1.0, 1.0, 1.0]
+```
+::::
+:::
+
+The third exercise builds the chain exactly for a tiny system. On four spins the transition matrix has $16 \times 16$ entries, and its stationary vector can be compared with
+the Boltzmann weights.
+
+::: {#exr-mc-exact-chain}
+#### The chain of four spins
+
+For four spins on a ring with $J = 1$, $h = 0.2$, $T = 1.5$, build the Metropolis transition matrix and check that the Boltzmann distribution is its stationary distribution.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+From $\mathbf s$, each of the four flips is proposed with probability $\frac14$ and accepted with $\min(1, e^{-\Delta E/T})$; the rest of the probability stays on the diagonal. By the
+proposition the Boltzmann vector satisfies $\boldsymbol\pi\mathbf P = \boldsymbol\pi$, which the computation confirms to rounding error.
+
+## Python
+
+The matrix, its left eigenvector of eigenvalue $1$, and the Boltzmann weights.
+
+```{.python .run}
+import itertools
+import numpy as np
+J, h, T, n = 1.0, 0.2, 1.5, 4
+states = [np.array(s) for s in itertools.product([-1, 1], repeat=n)]
+H = lambda s: -J * (s * np.roll(s, 1)).sum() - h * s.sum()
+index = {tuple(s): k for k, s in enumerate(states)}
+P = np.zeros((16, 16))
+for k, s in enumerate(states):
+    for i in range(n):
+        t = s.copy()
+        t[i] *= -1
+        P[k, index[tuple(t)]] = min(1, np.exp(-(H(t) - H(s)) / T)) / n
+    P[k, k] = 1 - P[k].sum()
+w = np.exp(-np.array([H(s) for s in states]) / T)
+w /= w.sum()
+print("max |wP - w| =", float(np.abs(w @ P - w).max()))
+```
+
+```{.text .run-output}
+max |wP - w| = 2.7755575615628914e-17
+```
+::::
+:::
+
+The fourth exercise is Argun's Exercise 2.2(c): at high temperature the lattice behaves like a paramagnet. The induced magnetisation is linear in a small field, with the
+susceptibility of Curie's law corrected by the interactions.
+
+::: {#exr-mc-paramagnet}
+#### Paramagnetic response
+
+At $T = 5$ on a $32 \times 32$ lattice, measure $m$ for $h = 0.05, 0.1, 0.2$ and estimate $\chi = \partial m/\partial h$. Compare with the free spin, $\chi = 1/T$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For independent spins $m = \tanh(h/T) \approx h/T$, so $\chi = 0.2$. The ferromagnetic coupling helps neighbours align with each other and with the field, so the measured $\chi$ is
+larger: the high-temperature series of the square lattice, $T\chi = 1 + 4t + 12t^2 + 36t^3 + 100t^4 + \dots$ with $t = \tanh(J/T) \approx 0.197$, sums to about $2.8$, so $\chi \approx 0.56$
+[@argunSimulationComplexSystems2021, Exercise 2.2(c)-(d)]. Even at $T = 5$, more than twice $T_c$, the interactions nearly triple the response.
+
+## Python
+
+The mean magnetisation after $300$ sweeps of transient.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+fields, m = (0.05, 0.1, 0.2), []
+for h in fields:
+    spins = simulate(IsingSystem(32, temperature=5.0, h=h, random_state=2), until=2300, random_state=2).get_values("spins.spin")
+    m.append(np.asarray(spins)[300:].mean())
+print("m:", np.round(m, 4).tolist(), f"slope {np.polyfit(fields, m, 1)[0]:.3f}, free spin 0.2")
+```
+
+```{.text .run-output}
+m: [0.0274, 0.0554, 0.1137] slope 0.577, free spin 0.2
+```
+::::
+:::
+
+The fifth exercise computes the acceptance rate of the two rules. Fewer rejections mean faster exploration, which is one reason Metropolis is the usual default.
+
+::: {#exr-mc-acceptance}
+#### Acceptance rates
+
+Show that the Metropolis acceptance is never smaller than the heat-bath acceptance, and compute the mean acceptance of both on equilibrium configurations of a $32 \times 32$ lattice at
+$T = 2.5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $x \leq 0$, $\min(1, e^{-x/T}) = 1 \geq 1/(1 + e^{x/T})$; for $x > 0$, $e^{-x/T} \geq 1/(1 + e^{x/T})$ because $e^{x/T} + 1 \geq e^{x/T}$. Peskun's theorem turns this into lower
+asymptotic variances for Metropolis. The mean acceptance is the average of $a(\Delta E_i)$ over spins and configurations.
+
+## Python
+
+The acceptance probabilities averaged over all spins of $20$ configurations from a run.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+T = 2.5
+spins = np.asarray(simulate(IsingSystem(32, temperature=T, random_state=3), until=1000, random_state=3).get_values("spins.spin"))[500::25].reshape(-1, 32, 32)
+# scikit-complexity #49: the neighbour sum of the lattice is not public, so it is written out
+field = sum(np.roll(spins, shift, axis) for shift in (1, -1) for axis in (1, 2))
+dE = 2 * spins * field
+print(f"Metropolis {np.minimum(1, np.exp(-dE / T)).mean():.3f}, heat bath {(1 / (1 + np.exp(dE / T))).mean():.3f}")
+```
+
+```{.text .run-output}
+Metropolis 0.320, heat bath 0.217
+```
+::::
+:::
+
+The sixth exercise checks the checkerboard update. The two colours of the square lattice do not interact, so the spins of one colour can be updated at once.
+
+::: {#exr-mc-checkerboard}
+#### Why checkerboards work
+
+Show that on an $L \times L$ torus with $L$ even, updating all black spins simultaneously by the heat-bath rule, given the white spins, draws them exactly from their conditional
+Boltzmann distribution. Why does this fail for odd $L$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Given the white spins, the energy is a sum of terms each involving one black spin and its white neighbours, so the conditional distribution of the black spins is a product of independent
+two-point laws, $\mathbb P(s_i = 1 \mid \text{white}) = 1/(1 + e^{-2(Jf_i + h)/T})$ with $f_i$ the sum of the neighbours. Drawing each from this law is the heat-bath rule. The joint draw
+leaves $\pi$ invariant, as a Gibbs-sampler step does. On an odd torus the colouring is not proper (a row of odd length wraps onto the same colour), two neighbours share a colour, and the
+factorisation fails; this is consistent with issue #26 that `IsingSystem` rejects odd sizes.
+
+## Python
+
+Check on a $4 \times 4$ torus at $T = 2$: the conditional law of two black spins, by enumeration, is the product of their marginals.
+
+```{.python .run}
+import itertools
+import numpy as np
+rng, T = np.random.default_rng(4), 2.0
+s = rng.choice([-1, 1], (4, 4))
+energy = lambda s: -(s * (np.roll(s, 1, 0) + np.roll(s, 1, 1))).sum()
+weights = {}
+for a, b in itertools.product([-1, 1], repeat=2):
+    t = s.copy()
+    t[0, 0], t[1, 1] = a, b
+    weights[(a, b)] = np.exp(-energy(t) / T)
+Z = sum(weights.values())
+joint = weights[(1, 1)] / Z
+marg_a = (weights[(1, 1)] + weights[(1, -1)]) / Z
+marg_b = (weights[(1, 1)] + weights[(-1, 1)]) / Z
+print(f"P(both up) {joint:.6f}, product of marginals {marg_a * marg_b:.6f}")
+```
+
+```{.text .run-output}
+P(both up) 0.964351, product of marginals 0.964351
+```
+::::
+:::
+
+The seventh exercise computes the energy per spin and the heat capacity from fluctuations. The relation $C = \operatorname{Var}(E)/T^2$ is the one of Jensen's eq. (6.49) and of the physics
+tutorial.
+
+::: {#exr-mc-heat-capacity}
+#### Heat capacity from fluctuations
+
+For $L = 16$, estimate the energy per spin and $C/N = \operatorname{Var}(E)/(NT^2)$ at $T = 1.8, 2.27, 3$, and locate the peak.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\langle E\rangle = -\partial_{1/T}\log Z$ and $\operatorname{Var}E = \partial^2_{1/T}\log Z$, so $C = \partial\langle E\rangle/\partial T = \operatorname{Var}E/T^2$
+[@jensenComplexityScienceStudy2023, eq. (6.49); physics
+[`prp-ensemble-identities`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/ensembles.qmd#prp-ensemble-identities)]. On a finite lattice the logarithmic
+divergence of Onsager's heat capacity is rounded into a peak near $T_c$, the largest of the three values.
+
+## Python
+
+Energies from $3000$ sweeps after $500$ of transient.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+for T in (1.8, 2.27, 3.0):
+    s = np.asarray(simulate(IsingSystem(16, temperature=T, random_state=5), until=3500, random_state=5).get_values("spins.spin"))[500:].reshape(-1, 16, 16)
+    # scikit-complexity #49: IsingSystem has no energy function, so the energy is written out
+    E = -(s * (np.roll(s, 1, 1) + np.roll(s, 1, 2))).sum(axis=(1, 2))
+    print(f"T = {T}: E/N = {E.mean() / 256:.4f}, C/N = {E.var() / (256 * T**2):.3f}")
+```
+
+```{.text .run-output}
+T = 1.8: E/N = -1.8597, C/N = 0.444
+T = 2.27: E/N = -1.4505, C/N = 1.671
+T = 3.0: E/N = -0.8211, C/N = 0.401
+```
+::::
+:::
+
+The eighth exercise compares the chain with an exact enumeration. On a $4 \times 4$ torus all $65\,536$ configurations can be summed, which tests the simulation without any theory.
+
+::: {#exr-mc-enumeration}
+#### Simulation against enumeration
+
+Compute $\langle\lvert m\rvert\rangle$ and $\langle E\rangle/N$ exactly on the $4 \times 4$ torus at $T = 2.5$ and compare with a long run of `IsingSystem`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The exact averages are sums over $2^{16}$ configurations weighted by $e^{-H/T}$. The chain's time averages converge to them by the proposition, with statistical errors of order
+$\sqrt{2\tau_{\mathrm{int}}/n}$ times the standard deviation, which the run shows to be well under $1\%$ for $20\,000$ sweeps.
+
+## Python
+
+Enumeration by bit patterns, and a run of $20\,000$ sweeps.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+T = 2.5
+codes = np.arange(2**16)
+s = (2 * ((codes[:, None] >> np.arange(16)) & 1) - 1).reshape(-1, 4, 4)
+# scikit-complexity #49: IsingSystem has no energy function, so the energy is written out
+E = -(s * (np.roll(s, 1, 1) + np.roll(s, 1, 2))).sum(axis=(1, 2))
+w = np.exp(-(E - E.min()) / T)
+w /= w.sum()
+exact_m, exact_e = (w * np.abs(s.mean(axis=(1, 2)))).sum(), (w * E).sum() / 16
+run = np.asarray(simulate(IsingSystem(4, temperature=T, random_state=6), until=20000, random_state=6).get_values("spins.spin"))[100:].reshape(-1, 4, 4)
+sim_e = -(run * (np.roll(run, 1, 1) + np.roll(run, 1, 2))).sum(axis=(1, 2)).mean() / 16
+print(f"<|m|>: exact {exact_m:.4f}, simulated {np.abs(run.mean(axis=(1, 2))).mean():.4f}; E/N: exact {exact_e:.4f}, simulated {sim_e:.4f}")
+```
+
+```{.text .run-output}
+<|m|>: exact 0.7647, simulated 0.7677; E/N: exact -1.3791, simulated -1.3854
+```
+::::
+:::
+
+The ninth exercise is Argun's antiferromagnet, Exercise 2.3. With $J < 0$ neighbours anti-align, the lattice orders in a checkerboard pattern, and the uniform magnetisation stays small.
+
+::: {#exr-mc-antiferromagnet}
+#### The antiferromagnet
+
+Show that on a bipartite lattice the map $s_i \to (-1)^{x_i + y_i}s_i$ turns the model with $J < 0$, $h = 0$ into the one with $-J > 0$, so the staggered magnetisation orders below the same
+$T_c$. Measure the uniform and staggered magnetisations at $T = 1.5$ with $J = -1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each edge joins sites of opposite parity, so $s_is_j \to -s_is_j$ and $H$ with coupling $J$ becomes $H$ with coupling $-J$; the Boltzmann weights correspond, and the magnetisation of the
+transformed spins is the staggered magnetisation $\frac1N\sum_i(-1)^{x_i + y_i}s_i$ of the original ones. With a field the map fails, which is why an antiferromagnet resists magnetisation
+[@argunSimulationComplexSystems2021, Exercise 2.3].
+
+## Python
+
+The two order parameters after $1500$ sweeps from random spins.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+s = np.asarray(simulate(IsingSystem(32, temperature=1.5, J=-1.0, random_state=7), until=1500, random_state=7).get_values("spins.spin"))[-500:].reshape(-1, 32, 32)
+sign = (-1) ** np.add.outer(np.arange(32), np.arange(32))
+print(f"<|m|> = {np.abs(s.mean(axis=(1, 2))).mean():.3f}, <|staggered m|> = {np.abs((s * sign).mean(axis=(1, 2))).mean():.3f}")
+```
+
+```{.text .run-output}
+<|m|> = 0.003, <|staggered m|> = 0.987
+```
+::::
+:::
+
+The last exercise is Argun's Exercise 2.4, on the three regimes of the magnetisation in time. Ten runs at each temperature show polarisation, slow critical wandering, and fluctuations around
+zero [@argunSimulationComplexSystems2021, Fig. 2.4].
+
+::: {#exr-mc-three-regimes}
+#### Magnetisation in time
+
+From random spins on a $32 \times 32$ lattice, record $m(t)$ for $10$ runs at $T = 1, 2.269, 5$, and report the spread of $m$ over runs after $1000$ sweeps and the typical size of its changes
+over $100$ sweeps.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $T = 1$ each run polarises to $m \approx \pm1$ and stays there, so the spread over runs is near $1$ and the changes are tiny. At $T_c$, $m$ wanders slowly over a wide range: large changes
+and a large spread. At $T = 5$, $m$ fluctuates quickly around $0$ with an amplitude of order $N^{-1/2}\sqrt{\chi T}$, small and uncorrelated.
+
+## Python
+
+Ten seeds per temperature.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+for T in (1.0, 2.269, 5.0):
+    m = np.array([np.asarray(simulate(IsingSystem(32, temperature=T, random_state=r), until=1100, random_state=r).get_values("spins.spin")).mean(axis=1) for r in range(10)])
+    print(f"T = {T}: mean |m| at 1000 {np.abs(m[:, 1000]).mean():.3f}, sd over runs {m[:, 1000].std():.3f}, mean |m(1100) - m(1000)| {np.abs(m[:, 1100] - m[:, 1000]).mean():.3f}")
+```
+
+```{.text .run-output}
+T = 1.0: mean |m| at 1000 0.998, sd over runs 0.998, mean |m(1100) - m(1000)| 0.001
+T = 2.269: mean |m| at 1000 0.578, sd over runs 0.611, mean |m(1100) - m(1000)| 0.302
+T = 5.0: mean |m| at 1000 0.031, sd over runs 0.036, mean |m(1100) - m(1000)| 0.055
+```
+::::
+:::
+::::
+
+## Convergence to the Boltzmann distribution
+
+Why do the chains of the definition sample the Boltzmann distribution? The answer is detailed balance: the ratio condition of the acceptance function makes the flow
+of probability between any two configurations balance, so the Boltzmann weights are stationary, and the convergence theorem of @thm-markov-convergence does the rest.
+The proposition states this for any acceptance function with the ratio property, which covers both rules, and adds the ergodic statement that justifies time averages.
+Detailed balance for general chains is @exr-mchain-detailed-balance, and Jensen's Glauber rates on a ring are @exm-mconv-metropolis.
+
+:::: {.statement-box}
+::: {#prp-spin-flip-convergence}
+#### Single-spin-flip chains sample the Boltzmann distribution
+
+Let $H$ be an Ising energy on a finite connected graph with $N$ spins, $T > 0$, and $a$ an acceptance function with $a(x) = e^{-x/T}a(-x)$ for all $x$. Let $\mathbf P$ be
+the transition matrix of the single-spin-flip chain with acceptance $a$, and $\pi(\mathbf s) = e^{-H(\mathbf s)/T}/Z$.
+
+(a) $\pi(\mathbf s)P(\mathbf s, \mathbf t) = \pi(\mathbf t)P(\mathbf t, \mathbf s)$ for all configurations, so $\pi$ is stationary.
+
+(b) The chain is irreducible, and it is aperiodic as soon as some $P(\mathbf s, \mathbf s) > 0$, which holds for both rules. Hence for every initial distribution the law of the
+state after $n$ steps converges to $\pi$, geometrically fast.
+
+(c) For every function $f$ of the configuration, the time average $\frac1n\sum_{k < n}f(\mathbf s_k)$ converges almost surely to $\sum_{\mathbf s}\pi(\mathbf s)f(\mathbf s)$.
+:::
+
+::::
+
+*Proof.* (a) $P(\mathbf s, \mathbf t) > 0$ for $\mathbf t \neq \mathbf s$ only if $\mathbf t = \mathbf s^{(i)}$ for one $i$, and then $P(\mathbf s, \mathbf s^{(i)}) =
+\frac1Na(\Delta E_i(\mathbf s))$ while $P(\mathbf s^{(i)}, \mathbf s) = \frac1Na(-\Delta E_i(\mathbf s))$, since flipping back reverses the energy change. Hence
+$$
+\frac{\pi(\mathbf s)P(\mathbf s, \mathbf s^{(i)})}{\pi(\mathbf s^{(i)})P(\mathbf s^{(i)}, \mathbf s)} = e^{(H(\mathbf s^{(i)}) - H(\mathbf s))/T}\frac{a(\Delta E_i)}{a(-\Delta
+E_i)} = e^{\Delta E_i/T}e^{-\Delta E_i/T} = 1 .
+$$
+The equation holds trivially for $\mathbf t = \mathbf s$ and for pairs not related by one flip. Summing it over $\mathbf s$ gives $\sum_{\mathbf s}\pi(\mathbf s)P(\mathbf s,
+\mathbf t) = \pi(\mathbf t)\sum_{\mathbf s}P(\mathbf t, \mathbf s) = \pi(\mathbf t)$.
+
+(b) Any configuration is reached from any other by flipping the spins where they differ one at a time, each step having probability $a(\cdot)/N > 0$: the chain is irreducible. For
+Metropolis, a configuration with some $\Delta E_i > 0$ stays put with positive probability; such configurations exist (a ground state, since the graph is connected and $J \neq 0$,
+or any configuration if $h \neq 0$); the heat-bath rule always rejects with probability $a(-x)/(1 + \dots) > 0$. An irreducible chain with one positive diagonal entry is aperiodic,
+because the return times to that state include $1$. @thm-markov-convergence gives the convergence, geometric in $n$.
+
+(c) For an irreducible chain on a finite set, the strong law of large numbers for Markov chains (the ergodic theorem cited with @thm-markov-convergence) gives almost sure convergence of
+time averages to averages under the stationary distribution, which is $\pi$ by (a) and uniqueness. $\square$
+
+The proposition says nothing about how fast the chain mixes. Near $T_c$ and at low temperature the geometric rate becomes extremely slow, the subject of the autocorrelation time in the
+next section.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The heat-bath rule is the conditional distribution of one spin given the others. For it, detailed balance is immediate.
+
+::: {#exm-conv-heat-bath}
+#### Heat bath as a Gibbs sampler
+
+Given the other spins, $\pi(s_i = 1 \mid \text{rest}) = 1/(1 + e^{-2(Jf_i + h)/T})$ with $f_i = \sum_{j \sim i}s_j$. Choosing $s_i$ from this law, whatever its present value, is the heat-bath
+update; it flips an up spin with probability $1/(1 + e^{\Delta E_i/T})$, the rule of the definition [@argunSimulationComplexSystems2021, Sec. 2.2, step 5].
+:::
+
+Detailed balance is sufficient, not necessary. Sweeping the spins in a fixed order is a product of single-site kernels, each with $\pi$ stationary, so the product keeps $\pi$, though the
+sweep itself is not reversible.
+
+::: {#exm-conv-sequential}
+#### Sequential sweeps
+
+If $\mathbf P_i$ updates spin $i$ only, $\pi\mathbf P_i = \pi$ for each $i$, so $\pi\mathbf P_1\mathbf P_2\cdots\mathbf P_N = \pi$. The checkerboard sweeps of `IsingSystem` are of this kind.
+Reversing the order gives the adjoint chain, and $\mathbf P_1\cdots\mathbf P_N \neq \mathbf P_N\cdots\mathbf P_1$ in general, so detailed balance fails for the sweep as a whole.
+:::
+
+Convergence is from any start. A run from all spins up and one from random spins reach the same averages, which is how equilibration is checked in practice.
+
+::: {#exm-conv-two-starts}
+#### Two starts
+
+At $T = 2.6$ on $L = 32$, runs from `initial="up"` and from random spins give the same mean energy after the transient; the up start reaches it from below (it starts in the ground state).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+for start in ("up", "random"):
+    s = np.asarray(simulate(IsingSystem(32, temperature=2.6, initial=start, random_state=8), until=3000, random_state=8).get_values("spins.spin")).reshape(-1, 32, 32)
+    # scikit-complexity #49: IsingSystem has no energy function, so the energy is written out
+    E = -(s * (np.roll(s, 1, 1) + np.roll(s, 1, 2))).sum(axis=(1, 2)) / 1024
+    print(f"{start}: E/N at t = 0, 10, 100: {E[[0, 10, 100]].round(3).tolist()}, mean after 500 sweeps {E[500:].mean():.4f}")
+```
+
+```{.text .run-output}
+up: E/N at t = 0, 10, 100: [-2.0, -0.918, -0.898], mean after 500 sweeps -1.0329
+random: E/N at t = 0, 10, 100: [-0.004, -0.918, -0.938], mean after 500 sweeps -1.0277
+```
+:::
+
+Aperiodicity can fail for rules that always accept. A rule with $a \equiv 1$ is not admissible, and the zero-temperature limit shows what goes wrong.
+
+::: {#exm-conv-zero-temperature}
+#### Zero temperature
+
+As $T \to 0$, Metropolis accepts only flips that do not raise the energy, the chain is no longer irreducible (it cannot leave a ground state), and many configurations are absorbing local
+minima: frozen stripes on the square lattice. The proposition needs $T > 0$.
+:::
+
+The rate of convergence is the second eigenvalue. For a small chain it can be computed and compared at several temperatures.
+
+::: {#exm-conv-spectral-gap}
+#### The spectral gap of a ring
+
+For six spins on a ring, the Metropolis chain has $64$ states; its second largest eigenvalue modulus $\lambda_2$ approaches $1$ as $T$ decreases, so convergence slows exponentially, since
+the chain must cross an energy barrier to reverse the magnetisation.
+
+```{.python .run}
+import itertools
+import numpy as np
+from skcomplex.core.analysis import markov
+n = 6
+states = [np.array(s) for s in itertools.product([-1, 1], repeat=n)]
+index = {tuple(s): k for k, s in enumerate(states)}
+H = lambda s: -(s * np.roll(s, 1)).sum()
+for T in (3.0, 1.5, 0.75):
+    P = np.zeros((64, 64))
+    for k, s in enumerate(states):
+        for i in range(n):
+            t = s.copy()
+            t[i] *= -1
+            P[k, index[tuple(t)]] = min(1, np.exp(-(H(t) - H(s)) / T)) / n
+        P[k, k] = 1 - P[k].sum()
+    print(f"T = {T}: second eigenvalue modulus {1 - markov(P, kind='spectral-gap', matrix='transition').spectral_gap:.5f}")
+```
+
+```{.text .run-output}
+T = 3.0: second eigenvalue modulus 0.88729
+T = 1.5: second eigenvalue modulus 0.96683
+T = 0.75: second eigenvalue modulus 0.99759
+```
+:::
+
+Time averages need no knowledge of $Z$. Only energy differences enter the chain, so the normalisation that makes exact sums impossible is never computed [@argunSimulationComplexSystems2021,
+Sec. 2.1].
+
+::: {#exm-conv-no-partition-function}
+#### Why $Z$ is never needed
+
+The ratio $\pi(\mathbf s^{(i)})/\pi(\mathbf s) = e^{-\Delta E_i/T}$ is all that the acceptance uses, and $\Delta E_i$ involves five spins on the square lattice. For $N = 10^6$ spins, $Z$ is a sum of
+$2^{10^6}$ terms, but a sweep costs $10^6$ local evaluations.
+:::
+
+Symmetry breaking is invisible to the theorem. On a finite lattice at $h = 0$ the Boltzmann distribution is symmetric, so $\langle m\rangle = 0$ at every temperature; what orders is $\lvert m\rvert$,
+or $m$ over times shorter than the flipping time [@bertinStatisticalPhysicsComplex2021, Sec. 1.4.1].
+
+::: {#exm-conv-symmetry}
+#### $\langle m\rangle = 0$ on a finite lattice
+
+By (c), the long-run average of $m$ is $\sum\pi(\mathbf s)m(\mathbf s) = 0$, since $\pi(-\mathbf s) = \pi(\mathbf s)$. Bertin notes that the time to switch between $\pm m_0$ grows very fast with the
+size, so over any practical run below $T_c$ the average is $\pm m_0$; the ordered state is a property of long but finite observation times.
+:::
+
+The same construction samples any distribution known up to a constant. Glauber rates make the Potts, XY and lattice-gas models, and the energy landscapes of @exm-mconv-metropolis, accessible
+to simulation.
+
+::: {#exm-conv-general}
+#### Beyond the Ising model
+
+For any target $\pi(x) \propto e^{-U(x)/T}$ on a finite set and any symmetric proposal, accepting with $a(U(y) - U(x))$, $a$ with the ratio property, gives a chain with $\pi$ stationary; the
+proof of (a) is unchanged. For the lattice gas, which is an Ising model in disguise
+([`exm-tsb-lattice-gas`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/ensembles.qmd#exm-tsb-lattice-gas)), particle moves are such proposals.
+:::
+
+The proposition covers fields as well. With $h \neq 0$ the symmetry is broken by hand, and the chain converges to the magnetised state at every temperature.
+
+::: {#exm-conv-field}
+#### A field breaks the symmetry
+
+At $T = 3$ and $h = 0.1$ on $L = 32$, the run settles at the same $m > 0$ whatever the start, unlike the symmetric case, and the induced magnetisation is about ten times $h/T$, because
+near $T_c$ the susceptibility is large.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+for start in ("up", "random"):
+    s = np.asarray(simulate(IsingSystem(32, temperature=3.0, h=0.1, initial=start, random_state=9), until=2000, random_state=9).get_values("spins.spin"))
+    print(f"{start}: mean m after 500 sweeps {s[500:].mean():.4f}, h/T = {0.1 / 3:.4f}")
+```
+
+```{.text .run-output}
+up: mean m after 500 sweeps 0.3410, h/T = 0.0333
+random: mean m after 500 sweeps 0.3450, h/T = 0.0333
+```
+:::
+
+Monte Carlo errors are not those of independent samples. Successive configurations are correlated, and the error of a time average is set by the integrated autocorrelation time of the next
+section.
+
+::: {#exm-conv-errors}
+#### Correlated samples
+
+With $n$ sweeps and integrated autocorrelation time $\tau_{\mathrm{int}}$ of $f$, the variance of the time average is about $2\tau_{\mathrm{int}}\operatorname{Var}_\pi(f)/n$, the long-run
+variance of @prp-variance-of-sums divided by $n$. Part (c) gives consistency, the autocorrelation the rate.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) for the heat-bath rule on a small system. It compares both sides of detailed balance for every pair of neighbouring configurations.
+
+::: {#exr-conv-detailed-balance}
+#### Detailed balance by enumeration
+
+For five spins on a ring with $J = 1$, $h = -0.3$, $T = 1.2$, verify $\pi(\mathbf s)P(\mathbf s, \mathbf s^{(i)}) = \pi(\mathbf s^{(i)})P(\mathbf s^{(i)}, \mathbf s)$ for all $\mathbf s$ and $i$ with the
+heat-bath rule.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+This is part (a) with $a(x) = 1/(1 + e^{x/T})$, which has the ratio property by @exr-mc-ratio. The largest violation over the $32 \times 5$ pairs is at the level of rounding.
+
+## Python
+
+Both sides for every configuration and flip.
+
+```{.python .run}
+import itertools
+import numpy as np
+J, h, T = 1.0, -0.3, 1.2
+H = lambda s: -J * (s * np.roll(s, 1)).sum() - h * s.sum()
+Z = sum(np.exp(-H(np.array(s)) / T) for s in itertools.product([-1, 1], repeat=5))
+worst = 0.0
+for s in itertools.product([-1, 1], repeat=5):
+    s = np.array(s)
+    for i in range(5):
+        t = s.copy()
+        t[i] *= -1
+        a = lambda x: 1 / (1 + np.exp(x / T))
+        lhs = np.exp(-H(s) / T) / Z * a(H(t) - H(s)) / 5
+        rhs = np.exp(-H(t) / T) / Z * a(H(s) - H(t)) / 5
+        worst = max(worst, abs(lhs - rhs))
+print("largest violation:", worst)
+```
+
+```{.text .run-output}
+largest violation: 1.734723475976807e-18
+```
+::::
+:::
+
+The second exercise constructs an acceptance function that breaks the ratio property, and measures the bias it causes. The chain then samples the wrong distribution.
+
+::: {#exr-conv-wrong-rule}
+#### A biased rule
+
+For a single spin in a field $h = 1$ at $T = 1$, accept flips with probability $\frac12$ whatever $\Delta E$. Find the stationary distribution and compare $\langle s\rangle$ with $\tanh(h/T)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The chain flips with probability $\frac12$ from both states, so it is symmetric and its stationary law is uniform: $\langle s\rangle = 0$, against $\tanh 1 \approx 0.762$. The ratio $a(x)/a(-x) = 1$
+does not equal $e^{-x/T}$, so part (a) fails. The rule ignores the energy entirely.
+
+## Python
+
+The stationary vector of the $2 \times 2$ matrix.
+
+```{.python .run}
+import numpy as np
+P = np.array([[0.5, 0.5], [0.5, 0.5]])
+w, v = np.linalg.eig(P.T)
+pi = np.real(v[:, np.argmax(np.real(w))])
+pi /= pi.sum()
+print(f"<s> under the chain {pi[0] - pi[1]:.4f}, Boltzmann tanh(1) = {np.tanh(1):.4f}")
+```
+
+```{.text .run-output}
+<s> under the chain 0.0000, Boltzmann tanh(1) = 0.7616
+```
+::::
+:::
+
+The third exercise proves the product statement of @exm-conv-sequential. It shows that checkerboard and sequential sweeps are valid even without detailed balance.
+
+::: {#exr-conv-products}
+#### Products of stationary kernels
+
+Show that if $\pi\mathbf P = \pi$ and $\pi\mathbf Q = \pi$ then $\pi\mathbf P\mathbf Q = \pi$, and check that the sequential Metropolis sweep of three spins on a ring is not reversible but keeps $\pi$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\pi\mathbf P\mathbf Q = (\pi\mathbf P)\mathbf Q = \pi\mathbf Q = \pi$. A kernel $\mathbf K$ is reversible when $\operatorname{diag}(\pi)\mathbf K$ is symmetric. Each
+single-site kernel $\mathbf P_i$ is reversible by part (a), so the adjoint of $\mathbf K = \mathbf P_1\mathbf P_2\mathbf P_3$ with respect to $\pi$ is $\mathbf P_3\mathbf
+P_2\mathbf P_1$, and $\mathbf K$ is reversible only if the two products agree, which fails in general.
+
+## Python
+
+The sweep matrix, the stationarity residual and the asymmetry of $\operatorname{diag}(\pi)\mathbf K$.
+
+```{.python .run}
+import itertools
+import numpy as np
+n, T = 3, 1.0
+states = [np.array(s) for s in itertools.product([-1, 1], repeat=n)]
+index = {tuple(s): k for k, s in enumerate(states)}
+H = lambda s: -(s * np.roll(s, 1)).sum() - 0.4 * s.sum()
+pi = np.exp(-np.array([H(s) for s in states]) / T)
+pi /= pi.sum()
+def site(i):
+    P = np.zeros((8, 8))
+    for k, s in enumerate(states):
+        t = s.copy()
+        t[i] *= -1
+        P[k, index[tuple(t)]] = min(1, np.exp(-(H(t) - H(s)) / T))
+        P[k, k] = 1 - P[k, index[tuple(t)]]
+    return P
+K = site(0) @ site(1) @ site(2)
+D = np.diag(pi) @ K
+print(f"max |pi K - pi| = {np.abs(pi @ K - pi).max():.2e}, max asymmetry of diag(pi) K = {np.abs(D - D.T).max():.4f}")
+```
+
+```{.text .run-output}
+max |pi K - pi| = 1.39e-17, max asymmetry of diag(pi) K = 0.0050
+```
+::::
+:::
+
+Part (c) justifies time averages. The fourth exercise checks the rate of convergence of a time average on the four-spin ring, where the exact average is known.
+
+::: {#exr-conv-time-average}
+#### A time average converges
+
+For four spins on a ring with $J = 1$, $h = 0$, $T = 1$, compute $\langle s_1s_2\rangle$ exactly and simulate the Metropolis chain for $10^3$, $10^4$ and $10^5$ steps.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+On a ring of $n$ spins $\langle s_1s_2\rangle = (t + t^{n - 1})/(1 + t^n)$ with $t = \tanh(J/T)$, from the transfer matrix; for $n = 4$, $T = 1$ this is about $0.900$. The time averages approach it with
+errors shrinking like $n^{-1/2}$, the rate the central limit theorem for Markov chains gives.
+
+## Python
+
+A direct simulation of the chain and the closed form.
+
+```{.python .run}
+import numpy as np
+rng, T = np.random.default_rng(10), 1.0
+t = np.tanh(1 / T)
+exact = (t + t**3) / (1 + t**4)
+s, total, marks = np.ones(4), 0.0, {10**3, 10**4, 10**5}
+for k in range(1, 10**5 + 1):
+    i = rng.integers(4)
+    dE = 2 * s[i] * (s[i - 1] + s[(i + 1) % 4])
+    if rng.random() < min(1, np.exp(-dE / T)):
+        s[i] *= -1
+    total += s[0] * s[1]
+    if k in marks:
+        print(f"n = {k}: time average {total / k:.4f}, exact {exact:.4f}")
+```
+
+```{.text .run-output}
+n = 1000: time average 0.9360, exact 0.9004
+n = 10000: time average 0.9128, exact 0.9004
+n = 100000: time average 0.9003, exact 0.9004
+```
+::::
+:::
+
+The fifth exercise proves irreducibility directly, the first half of part (b). It counts the steps needed between two configurations.
+
+::: {#exr-conv-irreducible}
+#### Reaching every configuration
+
+Show that $P^n(\mathbf s, \mathbf t) \geq (a_{\min}/N)^d$ for $n = d$, where $d$ is the number of spins in which $\mathbf s$ and $\mathbf t$ differ and $a_{\min} = \min_ia(\Delta E_i)$ over all
+configurations. Evaluate $a_{\min}$ for Metropolis on the square lattice at $T = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Flip the differing spins in a fixed order; each step chooses the right spin with probability $1/N$ and accepts with probability at least $a_{\min}$, so this path alone has probability at least
+$(a_{\min}/N)^d$. The largest energy change on the square lattice at $h = 0$ is $8J$, so $a_{\min} = e^{-8/T} = e^{-4} \approx 0.018$ at $T = 2$. The bound is tiny but positive, which is all
+that irreducibility needs.
+
+## Python
+
+The value of $a_{\min}$ and the bound for $N = 16$, $d = 3$.
+
+```{.python .run}
+import numpy as np
+a_min = np.exp(-8 / 2.0)
+print(f"a_min = {a_min:.5f}, bound for N = 16, d = 3: {(a_min / 16) ** 3:.3e}")
+```
+
+```{.text .run-output}
+a_min = 0.01832, bound for N = 16, d = 3: 1.500e-09
+```
+::::
+:::
+
+The sixth exercise uses part (c) to measure a correlation function. Jensen's definition $C(r) = \langle s_0s_r\rangle - \langle s\rangle^2$ is estimated by averaging over sites and sweeps
+[@jensenComplexityScienceStudy2023, eq. (6.55)].
+
+::: {#exr-conv-correlation}
+#### A correlation function from a run
+
+At $T = 3$ on $L = 64$, estimate $C(r)$ along the axes for $r = 1, \dots, 6$ and fit $\xi$ from $C(r) \propto e^{-r/\xi}$; compare with `correlation(kind="length")`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Above $T_c$, $\langle s\rangle = 0$ and $C(r) = \langle s_0s_r\rangle$ decays exponentially (for the chain see
+[`exm-crl-ising-chain`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/landau-theory.qmd#exm-crl-ising-chain); the definition of $\xi$ is in
+[`def-correlation-length`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/landau-theory.qmd#def-correlation-length)). Averaging the products over all sites and
+many sweeps gives the estimate; the slope of $\log C$ gives $1/\xi$, about $1.5$ lattice spacings at $T = 3$. The moment method of `correlation` fits the Ornstein-Zernike form to
+the structure factor at small wave numbers and gives about $2$: the two estimators weight short and long distances differently, and they agree better near $T_c$, where $\xi$ is large.
+
+## Python
+
+The axial correlations and both estimates.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import correlation
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+run = simulate(IsingSystem(64, temperature=3.0, random_state=11), until=1500, random_state=11)
+s = np.asarray(run.get_values("spins.spin"))[500::5].reshape(-1, 64, 64)
+C = np.array([(s * np.roll(s, r, axis=2)).mean() for r in range(1, 7)])
+xi_fit = -1 / np.polyfit(np.arange(1, 7), np.log(C), 1)[0]
+xi_moment = correlation(s.reshape(len(s), 64, 64), kind="length", frames=True).length
+print("C(r):", C.round(4).tolist(), f"fitted xi {xi_fit:.3f}, moment method {np.ravel(xi_moment)[0]:.3f}")
+```
+
+```{.text .run-output}
+C(r): [0.4075, 0.1915, 0.0975, 0.0523, 0.0282, 0.0151] fitted xi 1.532, moment method 2.022
+```
+::::
+:::
+
+The seventh exercise checks the susceptibility from fluctuations, Jensen's eq. (6.50), against the response to a small field. The two must agree by the fluctuation-response relation.
+
+::: {#exr-conv-susceptibility}
+#### Susceptibility two ways
+
+At $T = 3$ on $L = 16$, compute $\chi/N = N\operatorname{Var}(m)/T$ at $h = 0$, and $\Delta m/\Delta h$ from runs at $h = \pm0.05$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\langle M\rangle = T\partial_h\log Z$, so $\partial_h\langle M\rangle = \operatorname{Var}(M)/T$ [@jensenComplexityScienceStudy2023, eqs. (6.48)-(6.50)], which per spin is $N\operatorname{Var}(m)/T$;
+equivalently $\chi$ is the sum of the correlations, as in
+[`exm-crl-susceptibility-sum`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/landau-theory.qmd#exm-crl-susceptibility-sum). The finite difference with a small field
+agrees to within about $10\%$, the statistical error of runs of this length.
+
+## Python
+
+Both estimates from $5000$ sweeps.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+mean_m = lambda h, seed: np.asarray(simulate(IsingSystem(16, temperature=3.0, h=h, random_state=seed), until=5500, random_state=seed).get_values("spins.spin"))[500:].mean(axis=1)
+m0 = mean_m(0.0, 12)
+response = (mean_m(0.05, 13).mean() - mean_m(-0.05, 14).mean()) / 0.1
+print(f"N Var(m)/T = {256 * m0.var() / 3.0:.3f}, dm/dh = {response:.3f}")
+```
+
+```{.text .run-output}
+N Var(m)/T = 4.077, dm/dh = 3.790
+```
+::::
+:::
+
+The eighth exercise compares the two rules on the same observable. They converge to the same averages, as part (b) requires, but at different speeds.
+
+::: {#exr-conv-rules-agree}
+#### Two rules, one distribution
+
+At $T = 2.5$ on $L = 16$, run `IsingSystem` with `sampler="metropolis"` and `sampler="heat-bath"` and compare the mean energy per spin and $\langle\lvert m\rvert\rangle$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both have the Boltzmann distribution as their unique stationary law, so their long-run averages agree up to statistical error. Their autocorrelation times differ, heat bath being slower
+because it accepts less often (@exr-mc-acceptance).
+
+## Python
+
+The two samplers with the same seeds.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+for sampler in ("metropolis", "heat-bath"):
+    s = np.asarray(simulate(IsingSystem(16, temperature=2.5, sampler=sampler, random_state=15), until=6000, random_state=15).get_values("spins.spin"))[500:].reshape(-1, 16, 16)
+    # scikit-complexity #49: IsingSystem has no energy function, so the energy is written out
+    E = -(s * (np.roll(s, 1, 1) + np.roll(s, 1, 2))).sum(axis=(1, 2)) / 256
+    print(f"{sampler}: E/N = {E.mean():.4f}, <|m|> = {np.abs(s.mean(axis=(1, 2))).mean():.4f}")
+```
+
+```{.text .run-output}
+metropolis: E/N = -1.1233, <|m|> = 0.3648
+heat-bath: E/N = -1.1268, <|m|> = 0.3808
+```
+::::
+:::
+
+The ninth exercise computes how the second eigenvalue of @exm-conv-spectral-gap behaves at low temperature. The relaxation time grows like the exponential of the barrier.
+
+::: {#exr-conv-barrier}
+#### Barrier crossing
+
+For the ring of six spins, the smallest energy barrier between the two ground states is $4J$ (create a pair of domain walls, then move them at no cost). Show that $1 - \lambda_2$ should
+behave like $e^{-4J/T}$ at low $T$, and check the slope of $\log(1 - \lambda_2)$ against $1/T$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Reversing the magnetisation requires visiting a state with two domain walls, of energy $4J$ above the ground state; by detailed balance the probability flow over this barrier is proportional to
+$e^{-4J/T}$, and the slowest relaxation rate is of that order (an Arrhenius law). So $\log(1 - \lambda_2) \approx \text{const} - 4/T$.
+
+## Python
+
+The gap at four low temperatures and the fitted slope.
+
+```{.python .run}
+import itertools
+import numpy as np
+from skcomplex.core.analysis import markov
+n = 6
+states = [np.array(s) for s in itertools.product([-1, 1], repeat=n)]
+index = {tuple(s): k for k, s in enumerate(states)}
+H = lambda s: -(s * np.roll(s, 1)).sum()
+temps, gaps = (0.4, 0.5, 0.6, 0.8), []
+for T in temps:
+    P = np.zeros((64, 64))
+    for k, s in enumerate(states):
+        for i in range(n):
+            t = s.copy()
+            t[i] *= -1
+            P[k, index[tuple(t)]] = min(1, np.exp(-(H(t) - H(s)) / T)) / n
+        P[k, k] = 1 - P[k].sum()
+    gaps.append(markov(P, kind="spectral-gap", matrix="transition").spectral_gap)
+print("gaps:", [f"{g:.3e}" for g in gaps], f"slope of log gap against 1/T: {np.polyfit(1 / np.array(temps), np.log(gaps), 1)[0]:.3f}")
+```
+
+```{.text .run-output}
+gaps: ['2.270e-05', '1.677e-04', '6.358e-04', '3.353e-03'] slope of log gap against 1/T: -3.997
+```
+::::
+:::
+
+The last exercise estimates the critical temperature from the simulation alone, the task of Argun's Exercise 2.4. The magnetisation curve of a finite lattice is smooth, but its steepest
+point is close to $T_c$.
+
+::: {#exr-conv-estimate-tc}
+#### Estimating $T_c$
+
+For $L = 32$, compute $\langle\lvert m\rvert\rangle$ at $T = 2.0, 2.1, \dots, 2.6$ and locate the steepest descent; compare with Onsager's $2.269$ and with the mean-field value $4$ of
+[`exm-lan-onsager`](../../fundamentals-of-theoretical-physics/thermodynamics-statistical-mechanics/landau-theory.qmd#exm-lan-onsager).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (c) each point estimates the Boltzmann average of $\lvert m\rvert$ on the $32 \times 32$ torus. The largest drop lies between $2.2$ and $2.4$, close to $T_c = 2.269$; mean field
+predicts $zJ = 4$, far too high, because it neglects the fluctuations that disorder the lattice [@jensenComplexityScienceStudy2023, Table 6.1]. Finite-size scaling, the subject of a later section,
+sharpens the estimate.
+
+## Python
+
+The curve and its largest drop.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.statistical_mechanics import IsingSystem
+temps = np.round(np.arange(2.0, 2.65, 0.1), 2)
+m = [np.abs(np.asarray(simulate(IsingSystem(32, temperature=T, initial="up", random_state=16), until=2500, random_state=16).get_values("spins.spin"))[500:].mean(axis=1)).mean() for T in temps]
+drops = -np.diff(m)
+print("<|m|>:", np.round(m, 3).tolist(), f"largest drop between T = {temps[np.argmax(drops)]} and {temps[np.argmax(drops) + 1]}")
+```
+
+```{.text .run-output}
+<|m|>: [0.91, 0.867, 0.799, 0.587, 0.296, 0.216, 0.149] largest drop between T = 2.3 and 2.4
+```
+::::
+:::
+::::

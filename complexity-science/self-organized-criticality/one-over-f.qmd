@@ -1,0 +1,1180 @@
+---
+pagetitle: "1/f noise"
+---
+
+# $1/f$ noise {#sec-one-over-f}
+
+The paper that introduced the sandpile was titled as an explanation of $1/f$ noise, the fluctuations whose power falls inversely with frequency in heartbeats, electronic devices and weather records
+[@grosComplexAdaptiveDynamical2015, Sec. 6.2.1, p. 190; @downeyThinkComplexity2018, Ch. 8]. Gros shows how a broad distribution of relaxation times produces it, and Downey measures the spectrum of his sandpile. Jensen records that
+the spectrum originally reported for the sandpile turned out to be $1/f^2$, because the square root of the power spectrum had been plotted [@jensenComplexityScienceStudy2023, p. 357].
+
+:::: {.statement-box}
+::: {#def-power-spectrum}
+#### Power spectrum and coloured noise
+
+Let $X(t)$ be a stationary process with mean $0$ and autocovariance $C(t) = \mathbb E[X(s)X(s + t)]$, integrable over $\mathbb R$.
+
+1. Its **power spectrum** is $S(\omega) = \int_{-\infty}^\infty C(t)e^{-i\omega t}\,dt$, at angular frequency $\omega = 2\pi f$; for a sampled series it is estimated by averaging the squared Fourier transforms of segments, Welch's
+   method.
+2. A process with $S \propto f^{-\beta}$ over a range of frequencies is **white** noise for $\beta = 0$, **$1/f$** noise for $\beta = 1$ and **red** or **brown** noise for $\beta = 2$; Downey calls any $0 < \beta < 2$
+   **pink** [@downeyThinkComplexity2018, Ch. 8].
+3. A process with a single relaxation time $\tau$, $C(t) = e^{-\lvert t\rvert/\tau}$, has the **Lorentzian** spectrum $S(\omega; \tau) = 2\tau/(1 + \omega^2\tau^2)$.
+:::
+
+::::
+
+Gros writes the Lorentzian of a damped oscillator with eigenfrequency $\omega_0$ as $\tau/(1 + \tau^2(\omega - \omega_0)^2)$ and drops $\omega_0$ for large frequencies [@grosComplexAdaptiveDynamical2015, p. 190]; the factor $2$ in (3) comes
+from integrating over negative times as well. The package's `spectrum(series)` returns the one-sided Welch density `power` at the `frequencies` $f$ from $0$ to $1/2$, in segments of $1024$ samples, a length it does not let one choose (scikit-complexity #78), so white noise of variance $1$
+has density $2$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example measures white noise. Its spectrum is flat.
+
+::: {#exm-ps-white}
+#### White noise
+
+Independent normal samples of variance $1$ have a density close to $2$ at every frequency, and a fitted log-log slope close to $0$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+x = np.random.default_rng(1061).normal(size=2 ** 16)
+r = spectrum(x)
+f, S = r.frequencies[1:], r.power[0][1:]
+print(round(float(S.mean()), 3), round(float(np.polyfit(np.log(f), np.log(S), 1)[0]), 3))
+```
+
+```{.text .run-output}
+2.017 0.006
+```
+:::
+
+A random walk is brown noise. Summing white noise multiplies its spectrum by $1/\omega^2$ at low frequencies.
+
+::: {#exm-ps-brown}
+#### Brown noise
+
+The spectrum of the cumulative sum of white noise has slope close to $-2$ below $f = 0.05$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+x = np.cumsum(np.random.default_rng(1062).normal(size=2 ** 16))
+r = spectrum(x)
+m = (r.frequencies > 0.002) & (r.frequencies < 0.05)
+print(round(float(np.polyfit(np.log(r.frequencies[m]), np.log(r.power[0][m]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+-2.048
+```
+:::
+
+One relaxation time gives a Lorentzian. An autoregressive series $X_{t + 1} = aX_t + \xi_t$ has $C(t) \propto a^{\lvert t\rvert}$, so $\tau = -1/\ln a$.
+
+::: {#exm-ps-lorentzian}
+#### A single relaxation time
+
+For $a = 0.99$, $\tau \approx 99.5$; the spectrum is flat below the corner frequency $1/(2\pi\tau) \approx 0.0016$ and falls with slope close to $-2$ above it.
+
+```{.python .run}
+# The autoregressive series is generated with SciPy's filter; the spectrum is the package's.
+import numpy as np
+from scipy.signal import lfilter
+from skcomplex.core.analysis import spectrum
+a = 0.99
+x = lfilter([1.0], [1.0, -a], np.random.default_rng(1063).normal(size=2 ** 17))
+r = spectrum(x)
+f, S = r.frequencies, r.power[0]
+m = (f > 0.01) & (f < 0.1)
+print(round(-1 / np.log(a), 1), round(1 / (2 * np.pi * -1 / np.log(a)), 4), round(float(np.polyfit(np.log(f[m]), np.log(S[m]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+99.5 0.0016 -1.975
+```
+:::
+
+The sandpile's avalanche sizes per drop are nearly independent. In the slow time of drops their spectrum is close to white.
+
+::: {#exm-ps-sandpile-drops}
+#### The sandpile in slow time
+
+The topplings per drop of the package's $32 \times 32$ sandpile have a spectrum with slope near $0$: the noise Downey measures is in the fast time of the topplings within avalanches, which the package does not record (scikit-complexity
+#78).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+ev = simulate(SandpileSystem((32, 32), random_state=3), until=40000, random_state=3).events
+s = np.zeros(40001)
+for e in ev:
+    s[int(e.time)] += e.size
+r = spectrum(s[8000:])
+f, S = r.frequencies[1:], r.power[0][1:]
+print(round(float(np.polyfit(np.log(f), np.log(S), 1)[0]), 3))
+```
+
+```{.text .run-output}
+0.082
+```
+:::
+
+The self-organised branching process runs in fast time. Its activity, the active sites per generation, has a spectrum that falls with frequency.
+
+::: {#exm-ps-branching}
+#### Activity in fast time
+
+The activity of the critical branching process on a tree of $n = 10$ generations has a log-log slope between $-1$ and $-2$ at intermediate frequencies, a pink spectrum.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SelfOrganizedBranchingSystem
+tr = simulate(SelfOrganizedBranchingSystem(0.5, generations=10), until=100000, random_state=25)
+r = spectrum(np.asarray(tr.get_values("tree.z")).ravel())
+m = (r.frequencies > 0.01) & (r.frequencies < 0.2)
+print(round(float(np.polyfit(np.log(r.frequencies[m]), np.log(r.power[0][m]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+-1.137
+```
+:::
+
+Plotting the square root of a spectrum halves its slope. This is the slip that Jensen records.
+
+::: {#exm-ps-sqrt}
+#### Square root of a spectrum
+
+For brown noise, the square root of the spectrum has slope near $-1$, so it looks like $1/f$ noise.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+r = spectrum(np.cumsum(np.random.default_rng(1062).normal(size=2 ** 16)))
+m = (r.frequencies > 0.002) & (r.frequencies < 0.05)
+print(round(float(np.polyfit(np.log(r.frequencies[m]), 0.5 * np.log(r.power[0][m]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+-1.024
+```
+:::
+
+Spectra add over frequency to the variance. The area under the one-sided density is the variance of the series.
+
+::: {#exm-ps-parseval}
+#### Area and variance
+
+For the autoregressive series of @exm-ps-lorentzian, the integral of the package's density over $f$, about $42$, falls short of the sample variance, about $55$, and of the variance $1/(1 - a^2) \approx 50$ of the process: Welch's method removes the mean of every segment of $1024$ samples, which discards the slowest fluctuations of a series with $\tau \approx 100$.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+from skcomplex.core.analysis import spectrum
+x = lfilter([1.0], [1.0, -0.99], np.random.default_rng(1063).normal(size=2 ** 17))
+r = spectrum(x)
+print(round(float(np.trapezoid(r.power[0], r.frequencies)), 2), round(float(x.var()), 2), round(1 / (1 - 0.99 ** 2), 2))
+```
+
+```{.text .run-output}
+42.36 54.65 50.25
+```
+:::
+
+Noise of any colour can be made by shaping white noise. Multiplying its Fourier transform by $f^{-\beta/2}$ gives $S \propto f^{-\beta}$.
+
+::: {#exm-ps-shaped}
+#### Pink noise by shaping
+
+Shaping white noise with $\beta = 1$ gives a spectrum whose fitted slope is close to $-1$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+n = 2 ** 16
+X = np.fft.rfft(np.random.default_rng(1064).normal(size=n))
+f = np.fft.rfftfreq(n)
+X[1:] *= f[1:] ** -0.5
+X[0] = 0
+r = spectrum(np.fft.irfft(X, n))
+m = (r.frequencies > 0.002) & (r.frequencies < 0.2)
+print(round(float(np.polyfit(np.log(r.frequencies[m]), np.log(r.power[0][m]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+-1.006
+```
+:::
+
+The forest fire also produces fluctuating activity. Its burning sites per step have a spectrum that falls at low frequencies.
+
+::: {#exm-ps-forest}
+#### The sound of fire
+
+The number of burning sites per step on the $48 \times 48$ forest of @exm-ff-density has a log-log slope below $-1$ between $f = 0.005$ and $0.05$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import ForestFireSystem
+tr = simulate(ForestFireSystem((48, 48), growth=0.01, lightning=1e-4, random_state=41), until=10000, random_state=41)
+burning = (np.asarray(tr.get_values("forest.cover"))[2500:] == 2).sum(axis=1).astype(float)
+r = spectrum(burning)
+m = (r.frequencies > 0.005) & (r.frequencies < 0.05)
+print(round(float(np.polyfit(np.log(r.frequencies[m]), np.log(r.power[0][m]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+-1.847
+```
+:::
+
+The branching probability of the self-organised process relaxes with one time scale. Its spectrum is close to a Lorentzian.
+
+::: {#exm-ps-sob-p}
+#### Fluctuations of $p$
+
+The probability $p$ at the starts of avalanches, with $n = 10$, relaxes in about $N/(2n) \approx 102$ avalanches by @prp-branching-soc; its spectrum is nearly flat at low frequencies, with slope $0.25$, and has a slope near $-2$ above $f \approx 0.02$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SelfOrganizedBranchingSystem
+tr = simulate(SelfOrganizedBranchingSystem(0.5, generations=10), until=150000, random_state=38)
+g, p = (np.asarray(tr.get_values(v)).ravel() for v in ("tree.g", "tree.p"))
+r = spectrum(p[g == 0][1000:])
+f, S = r.frequencies, r.power[0]
+lo, hi = (f > 0) & (f < 0.0015), (f > 0.02) & (f < 0.2)
+print(round(float(np.polyfit(np.log(f[lo]), np.log(S[lo]), 1)[0]), 2), round(float(np.polyfit(np.log(f[hi]), np.log(S[hi]), 1)[0]), 2))
+```
+
+```{.text .run-output}
+0.25 -1.92
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise derives the Lorentzian. It is a two-line integral.
+
+::: {#exr-ps-lorentzian}
+#### The Lorentzian
+
+Compute $\int_{-\infty}^\infty e^{-\lvert t\rvert/\tau}e^{-i\omega t}dt$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The two half-lines give $1/(1/\tau + i\omega) + 1/(1/\tau - i\omega) = 2(1/\tau)/(1/\tau^2 + \omega^2) = 2\tau/(1 + \omega^2\tau^2)$.
+
+## Python
+
+The integral.
+
+```{.python .run}
+import sympy as sp
+t, tau, w = sp.symbols("t tau omega", positive=True)
+half = sp.integrate(sp.exp(-t / tau - sp.I * w * t), (t, 0, sp.oo), conds="none")
+print(sp.simplify(half + sp.conjugate(half)))
+```
+
+```{.text .run-output}
+2*tau/(omega**2*tau**2 + 1)
+```
+::::
+:::
+
+The second exercise computes the spectrum of discrete white noise. It is constant.
+
+::: {#exr-ps-white}
+#### Discrete white noise
+
+For independent samples of variance $\sigma^2$, show that the two-sided density is $\sigma^2$ and the one-sided density $2\sigma^2$, and check the package at $\sigma = 3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$C(t) = \sigma^2$ at lag $0$ and $0$ otherwise, so $S = \sigma^2$ at every frequency; folding the negative frequencies onto the positive ones doubles it.
+
+## Python
+
+The mean density.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+r = spectrum(3 * np.random.default_rng(1065).normal(size=2 ** 16))
+print(round(float(r.power[0][1:-1].mean()), 2))
+```
+
+```{.text .run-output}
+17.99
+```
+::::
+:::
+
+The third exercise derives the brown spectrum. Differencing undoes the walk.
+
+::: {#exr-ps-walk}
+#### The random walk
+
+If $X_{t + 1} = X_t + \xi_t$ with white $\xi$, the differenced series is white. Show that, formally, $S_X(\omega) = S_\xi/\lvert1 - e^{-i\omega}\rvert^2 = S_\xi/(2 - 2\cos\omega)$, which behaves like $S_\xi/\omega^2$ for small $\omega$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Differencing multiplies the Fourier transform by $1 - e^{-i\omega}$, hence the spectrum by $\lvert1 - e^{-i\omega}\rvert^2 = 2 - 2\cos\omega \approx \omega^2$. The walk is not stationary, so the formula describes the spectrum
+estimated on finite segments.
+
+## Python
+
+The ratio $(2 - 2\cos\omega)/\omega^2$ at small $\omega$.
+
+```{.python .run}
+import math
+for w in (0.3, 0.03, 0.003):
+    print(w, round((2 - 2 * math.cos(w)) / w ** 2, 6))
+```
+
+```{.text .run-output}
+0.3 0.992522
+0.03 0.999925
+0.003 0.999999
+```
+::::
+:::
+
+The fourth exercise computes the corner of a Lorentzian. It marks the relaxation time.
+
+::: {#exr-ps-corner}
+#### The corner frequency
+
+Show that $S(\omega; \tau)$ falls to half its value at $\omega = 0$ at $\omega = 1/\tau$, and give $f$ for $\tau = 10$, $100$ and $1000$ steps.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1 + \omega^2\tau^2 = 2$ at $\omega = 1/\tau$, that is $f = 1/(2\pi\tau)$: $0.016$, $0.0016$ and $0.00016$.
+
+## Python
+
+The three corners.
+
+```{.python .run}
+import math
+print([round(1 / (2 * math.pi * tau), 5) for tau in (10, 100, 1000)])
+```
+
+```{.text .run-output}
+[0.01592, 0.00159, 0.00016]
+```
+::::
+:::
+
+The fifth exercise explains why the drops of the sandpile give white noise. Successive avalanches are nearly uncorrelated.
+
+::: {#exr-ps-drops}
+#### Correlation of successive avalanches
+
+Measure the correlation between the sizes of successive avalanches of the $32 \times 32$ sandpile, and relate it to the flat spectrum of @exm-ps-sandpile-drops.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A flat spectrum is equivalent to an autocovariance concentrated at lag $0$; the measured correlation at lag $1$ is close to $0$, so in slow time the avalanches are close to independent draws from $P(s)$.
+
+## Python
+
+Lag-one correlation of the topplings per drop.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.criticality import SandpileSystem
+ev = simulate(SandpileSystem((32, 32), random_state=3), until=40000, random_state=3).events
+s = np.zeros(40001)
+for e in ev:
+    s[int(e.time)] += e.size
+s = s[8000:]
+print(round(float(np.corrcoef(s[:-1], s[1:])[0, 1]), 4))
+```
+
+```{.text .run-output}
+-0.0142
+```
+::::
+:::
+
+The sixth exercise uses Downey's choice of segment length. It trades resolution for noise.
+
+::: {#exr-ps-segments}
+#### Segment length
+
+Downey uses segments of $2048$ samples [@downeyThinkComplexity2018, Ch. 8]. Give the frequency spacing for segments of $1024$ and $2048$ samples, and the number of segments that a series of $2^{16}$ samples provides.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The spacing is $1/n_{\text{seg}}$ in cycles per sample, $0.00098$ and $0.00049$; without overlap $2^{16}$ samples give $64$ and $32$ segments, and Welch's default half overlap almost doubles these. Longer segments resolve lower
+frequencies with fewer averages, so noisier estimates.
+
+## Python
+
+The package's spacing.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+r = spectrum(np.zeros(2 ** 16) + np.random.default_rng(1).normal(size=2 ** 16))
+print(float(r.frequencies[1]), 1 / 1024, 2 ** 16 // 1024, 2 ** 16 // 2048)
+```
+
+```{.text .run-output}
+0.0009765625 0.0009765625 64 32
+```
+::::
+:::
+
+The seventh exercise shows that $1/f$ noise has equal power per octave. That is its scale invariance.
+
+::: {#exr-ps-octave}
+#### Power per octave
+
+Show that $\int_f^{2f}S(f')df'$ is independent of $f$ exactly when $\beta = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\int_f^{2f}f'^{-\beta}df' = f^{1 - \beta}(2^{1 - \beta} - 1)/(1 - \beta)$ for $\beta \neq 1$, which depends on $f$, and $\ln 2$ for $\beta = 1$.
+
+## Python
+
+The octave powers for $\beta = 0.5$, $1$ and $1.5$.
+
+```{.python .run}
+from scipy.integrate import quad
+for beta in (0.5, 1.0, 1.5):
+    print(beta, [round(quad(lambda x: x ** -beta, f, 2 * f)[0], 4) for f in (0.01, 0.1)])
+```
+
+```{.text .run-output}
+0.5 [0.0828, 0.262]
+1.0 [0.6931, 0.6931]
+1.5 [5.8579, 1.8524]
+```
+::::
+:::
+
+The eighth exercise adds white noise to brown noise. The sum has no single slope.
+
+::: {#exr-ps-crossover}
+#### A crossover is not a power law
+
+For $S(\omega) = 1 + 10^{-4}/\omega^2$, compute the local slope $d\ln S/d\ln\omega$ at $\omega = 10^{-3}$, $10^{-2}$ and $10^{-1}$, and explain why a straight fit over this range would suggest pink noise.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The local slope is $-2\cdot10^{-4}\omega^{-2}/S$: near $-2$ at $10^{-3}$, $-1$ at $10^{-2}$ and near $0$ at $10^{-1}$. A single fit over the range averages these to an intermediate exponent, though no frequency range has it.
+
+## Python
+
+The local slopes.
+
+```{.python .run}
+for w in (1e-3, 1e-2, 1e-1):
+    S = 1 + 1e-4 / w ** 2
+    print(w, round(-2e-4 / w ** 2 / S, 3))
+```
+
+```{.text .run-output}
+0.001 -1.98
+0.01 -1.0
+0.1 -0.02
+```
+::::
+:::
+
+The ninth exercise reads off $\beta$ from two points. It is the slope on log-log axes.
+
+::: {#exr-ps-two-points}
+#### Slope from two points
+
+A spectrum has density $40$ at $f = 0.01$ and $1.0$ at $f = 0.1$. What is $\beta$, and is the noise pink?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\beta = \log(40/1)/\log(10) \approx 1.60$, between $0$ and $2$, so pink in Downey's sense, close to his $1.58$ for the sandpile [@downeyThinkComplexity2018, Ch. 8].
+
+## Python
+
+The slope.
+
+```{.python .run}
+import math
+print(round(math.log10(40), 3))
+```
+
+```{.text .run-output}
+1.602
+```
+::::
+:::
+
+The last exercise finds the highest frequency of a sampled series. Higher ones fold back.
+
+::: {#exr-ps-nyquist}
+#### The Nyquist frequency
+
+Show that a series sampled once per step cannot distinguish the frequencies $f$ and $1 - f$, so that spectra stop at $f = 1/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\cos(2\pi(1 - f)t) = \cos(2\pi t - 2\pi ft) = \cos(2\pi ft)$ for integer $t$, so $f$ and $1 - f$ give the same samples, and every frequency folds into $[0, 1/2]$.
+
+## Python
+
+The largest frequency of the package and the equality at integer times.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+t = np.arange(20)
+print(float(spectrum(np.random.default_rng(2).normal(size=4096)).frequencies[-1]), bool(np.allclose(np.cos(2 * np.pi * 0.3 * t), np.cos(2 * np.pi * 0.7 * t))))
+```
+
+```{.text .run-output}
+0.5 True
+```
+::::
+:::
+::::
+
+## Superposed relaxations
+
+A single relaxation time gives white noise below its corner and $1/f^2$ above. A power-law distribution of relaxation times spreads the corners over many decades and gives a power law in between.
+
+:::: {.statement-box}
+::: {#prp-lorentzian}
+#### A distribution of relaxation times
+
+Let $0 < \alpha < 2$, $0 < \tau_1 < \tau_2$, and $S(\omega) = \int_{\tau_1}^{\tau_2}\tau^{-\alpha}\,\frac{2\tau}{1 + \omega^2\tau^2}\,d\tau$, the spectrum of independent relaxations with density of relaxation times $D(\tau) \propto
+\tau^{-\alpha}$.
+
+1. As $\tau_1 \to 0$ and $\tau_2 \to \infty$, $S(\omega) \to C_\alpha\omega^{\alpha - 2}$ for every $\omega > 0$, with $C_\alpha = \pi/\sin(\pi\alpha/2)$.
+2. For fixed $\omega$, $S(\omega)\omega^{2 - \alpha} \to C_\alpha$ as $\omega\tau_1 \to 0$ and $\omega\tau_2 \to \infty$; $S(\omega) \to S(0)$ as $\omega\tau_2 \to 0$, and $S(\omega)\omega^2 \to 2\int_{\tau_1}^{\tau_2}\tau^{-\alpha - 1}d\tau$
+   as $\omega\tau_1 \to \infty$.
+3. In particular, $\alpha = 1$, relaxation times whose logarithms are uniformly distributed, gives $S(\omega) \approx \pi/\omega$, $1/f$ noise, between $1/\tau_2$ and $1/\tau_1$.
+:::
+
+::::
+
+::: {.proof}
+(1, 2) With $x = \omega\tau$, $S(\omega) = 2\omega^{\alpha - 2}\int_{\omega\tau_1}^{\omega\tau_2}\frac{x^{1 - \alpha}}{1 + x^2}dx$. The integrand behaves like $x^{1 - \alpha}$ at $0$ and $x^{-1 - \alpha}$ at infinity, both integrable for
+$0 < \alpha < 2$, so the integral converges to $\int_0^\infty x^{1 - \alpha}/(1 + x^2)dx$ as the limits go to $0$ and $\infty$. This is $\frac{\pi}{2\sin(\pi(2 - \alpha)/2)} = \frac{\pi}{2\sin(\pi\alpha/2)}$, by the
+standard integral $\int_0^\infty x^{s - 1}/(1 + x^2)dx = \pi/(2\sin(\pi s/2))$ for $0 < s < 2$; this gives $C_\alpha$, Gros's eq. 6.18 [@grosComplexAdaptiveDynamical2015, p. 191] with the constant. For $\omega\tau_2 \to 0$,
+the Lorentzians tend to $2\tau$ uniformly on $[\tau_1, \tau_2]$, and for $\omega\tau_1 \to \infty$, $\omega^2 \cdot 2\tau/(1 + \omega^2\tau^2) \to 2/\tau$ uniformly.
+
+(3) $D(\tau) \propto 1/\tau$ is the density of $\tau = e^u$ with $u$ uniform, and $C_1 = \pi$.
+:::
+
+Gros concludes that $1/f$ noise needs scale-invariant relaxation times, which a self-organised critical state would supply [@grosComplexAdaptiveDynamical2015, p. 191]. Downey's slope $1.58$ for the sandpile corresponds to $\alpha
+= 0.42$ in this picture [@downeyThinkComplexity2018, Ch. 8]; Jensen's remark shows how fragile such estimates are [@jensenComplexityScienceStudy2023, p. 357].
+
+@fig-relaxation-spectra compares one relaxation with many.
+
+![Power spectra of a single relaxation with $\tau = 100$ and of forty relaxations with relaxation times spread log-uniformly over $[1, 1000]$. The single relaxation is flat below its corner and falls with slope $-2$ above it, while the superposition follows the slope $-1$, dashed, between the corners of its fastest and slowest relaxations.](figures/relaxation_spectra.svg){#fig-relaxation-spectra width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example evaluates the limit of statement (1). A numerical integral agrees with $C_\alpha\omega^{\alpha - 2}$.
+
+::: {#exm-lz-limit}
+#### The limiting spectrum
+
+For $\alpha = 1$ and $\omega = 0.1$ the integral over $\tau \in [10^{-6}, 10^6]$ is close to $\pi/0.1 = 31.4$, and for $\alpha = 0.5$ close to $C_{0.5}\,0.1^{-1.5} = 140.5$.
+
+```{.python .run}
+import math
+from scipy.integrate import quad
+w = 0.1
+for alpha in (1.0, 0.5):
+    f = lambda u: math.exp(u) ** (1 - alpha) * 2 * math.exp(u) / (1 + (w * math.exp(u)) ** 2)
+    val = quad(f, math.log(1e-6), math.log(1e6), limit=200)[0]
+    print(alpha, round(val, 2), round(math.pi / math.sin(math.pi * alpha / 2) * w ** (alpha - 2), 2))
+```
+
+```{.text .run-output}
+1.0 31.42 31.42
+0.5 140.1 140.5
+```
+:::
+
+Superposing autoregressive series with log-uniform relaxation times gives $1/f$ noise. The package's spectrum shows the slope.
+
+::: {#exm-lz-superposed}
+#### $1/f$ noise from relaxations
+
+Forty autoregressive series of unit variance with relaxation times spread log-uniformly over $[1, 1000]$ add up to a series with log-log slope close to $-1$ between $f = 0.002$ and $0.1$.
+
+```{.python .run}
+# The relaxing series are generated with SciPy's filter; the spectrum is the package's.
+import numpy as np
+from scipy.signal import lfilter
+from skcomplex.core.analysis import spectrum
+rng = np.random.default_rng(1066)
+n = 2 ** 17
+x = np.zeros(n)
+for tau in np.exp(np.linspace(0, np.log(1000), 40)):
+    a = np.exp(-1 / tau)
+    x += lfilter([np.sqrt(1 - a * a)], [1.0, -a], rng.normal(size=n))
+r = spectrum(x)
+m = (r.frequencies > 0.002) & (r.frequencies < 0.1)
+print(round(float(np.polyfit(np.log(r.frequencies[m]), np.log(r.power[0][m]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+-1.123
+```
+:::
+
+Another $\alpha$ gives another colour. With $\alpha = 0.5$ the slope is $-1.5$.
+
+::: {#exm-lz-alpha}
+#### Choosing the colour
+
+Weighting the same relaxations by $\tau^{1 - \alpha}$, which turns the log-uniform density into $\tau^{-\alpha}$, with $\alpha = 0.5$ gives a slope close to $-1.5$.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+from skcomplex.core.analysis import spectrum
+rng = np.random.default_rng(1067)
+n = 2 ** 17
+x = np.zeros(n)
+for tau in np.exp(np.linspace(0, np.log(1000), 40)):
+    a = np.exp(-1 / tau)
+    x += np.sqrt(tau ** 0.5) * lfilter([np.sqrt(1 - a * a)], [1.0, -a], rng.normal(size=n))
+r = spectrum(x)
+m = (r.frequencies > 0.002) & (r.frequencies < 0.1)
+print(round(float(np.polyfit(np.log(r.frequencies[m]), np.log(r.power[0][m]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+-1.487
+```
+:::
+
+Outside the range of relaxation times the power law ends. Below $1/\tau_2$ the spectrum is flat, above $1/\tau_1$ it falls like $\omega^{-2}$.
+
+::: {#exm-lz-ends}
+#### The ends of the power law
+
+For $\alpha = 1$ and $\tau \in [1, 1000]$, the local slope of $S$ is near $0$ at $\omega = 10^{-5}$, near $-1$ at $\omega = 0.03$ and near $-2$ at $\omega = 100$.
+
+```{.python .run}
+import math
+from scipy.integrate import quad
+def S(w):
+    return quad(lambda u: 2 * math.exp(u) / (1 + (w * math.exp(u)) ** 2), 0, math.log(1000), limit=200)[0]
+for w in (1e-5, 0.03, 100):
+    print(w, round((math.log(S(1.01 * w)) - math.log(S(w))) / math.log(1.01), 3))
+```
+
+```{.text .run-output}
+1e-05 -0.0
+0.03 -0.998
+100 -2.0
+```
+:::
+
+Downey's exponent translates into a distribution of relaxation times. The relation is $\beta = 2 - \alpha$.
+
+::: {#exm-lz-downey}
+#### Downey's slope
+
+$\beta = 1.58$ needs $\alpha = 0.42$, and Jensen's corrected $\beta = 2$ would need $\alpha = 0$, the edge of statement (1), where $C_\alpha$ diverges.
+
+```{.python .run}
+import math
+for beta in (1.58, 1.99):
+    alpha = 2 - beta
+    print(beta, round(alpha, 2), round(math.pi / math.sin(math.pi * alpha / 2), 1))
+```
+
+```{.text .run-output}
+1.58 0.42 5.1
+1.99 0.01 200.0
+```
+:::
+
+The constant $C_\alpha$ is smallest at $\alpha = 1$. It diverges at both ends of the range.
+
+::: {#exm-lz-constant}
+#### The constant
+
+$C_\alpha$ is $\pi$ at $\alpha = 1$ and grows without bound as $\alpha \to 0$ or $2$.
+
+```{.python .run}
+import math
+print([round(math.pi / math.sin(math.pi * a / 2), 3) for a in (0.1, 0.5, 1.0, 1.5, 1.9)])
+```
+
+```{.text .run-output}
+[20.082, 4.443, 3.142, 4.443, 20.082]
+```
+:::
+
+The width of the $1/f$ range is set by the range of relaxation times. Two decades of $\tau$ give little more than a decade of $1/f$.
+
+::: {#exm-lz-width}
+#### How wide is the $1/f$ range
+
+For $\alpha = 1$ and $\tau \in [1, 100]$, the local slope is within $0.1$ of $-1$ only between $\omega \approx 0.06$ and $0.16$, less than half a decade.
+
+```{.python .run}
+import math
+import numpy as np
+from scipy.integrate import quad
+def S(w):
+    return quad(lambda u: 2 * math.exp(u) / (1 + (w * math.exp(u)) ** 2), 0, math.log(100), limit=200)[0]
+ws = np.logspace(-3, 1, 41)
+slopes = np.array([(math.log(S(1.01 * w)) - math.log(S(w))) / math.log(1.01) for w in ws])
+ok = ws[np.abs(slopes + 1) < 0.1]
+print(round(float(ok.min()), 4), round(float(ok.max()), 4))
+```
+
+```{.text .run-output}
+0.0631 0.1585
+```
+:::
+
+Discrete relaxations differ from continuous ones at high frequency. The autoregressive spectrum is flatter than the Lorentzian near the Nyquist frequency.
+
+::: {#exm-lz-discrete}
+#### Discrete and continuous
+
+For $a = 0.9$, the ratio of the package's density to $2 \times$ the Lorentzian of $\tau = -1/\ln a$, scaled to unit variance, is close to $1$ at low $f$ and departs from it near $f = 1/2$.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+from skcomplex.core.analysis import spectrum
+a = 0.9
+tau = -1 / np.log(a)
+x = lfilter([np.sqrt(1 - a * a)], [1.0, -a], np.random.default_rng(1068).normal(size=2 ** 17))
+r = spectrum(x)
+for f in (0.005, 0.05, 0.45):
+    i = int(np.argmin(np.abs(r.frequencies - f)))
+    w = 2 * np.pi * r.frequencies[i]
+    print(f, round(float(r.power[0][i] / (2 * 2 * tau / (1 + w * w * tau * tau))), 3))
+```
+
+```{.text .run-output}
+0.005 0.98
+0.05 1.02
+0.45 1.902
+```
+:::
+
+The variance of a superposition is the sum of the variances. Independent relaxations add.
+
+::: {#exm-lz-variance}
+#### Variance of the sum
+
+The superposition of @exm-lz-superposed has variance close to $40$, the number of series of unit variance; the slowest series converge slowly, so the sample variance fluctuates by a few units.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+rng = np.random.default_rng(1066)
+n = 2 ** 17
+x = np.zeros(n)
+for tau in np.exp(np.linspace(0, np.log(1000), 40)):
+    a = np.exp(-1 / tau)
+    x += lfilter([np.sqrt(1 - a * a)], [1.0, -a], rng.normal(size=n))
+print(round(float(x.var()), 2))
+```
+
+```{.text .run-output}
+39.42
+```
+:::
+
+A sandpile in fast time can be mimicked by its avalanches. Each avalanche relaxes over its duration, and the durations are heavy-tailed.
+
+::: {#exm-lz-avalanches}
+#### Avalanches as relaxations
+
+With the mean-field durations $P(T) \propto T^{-2}$ of @prp-branching-soc and each avalanche contributing in proportion to its size $T^2$, the weight of relaxation time $T$ is $T^{-2}\cdot T^2 = T^0$, $\alpha = 0$ in statement
+(1), which predicts a spectrum close to $1/f^2$. The slope $-1.14$ of @exm-ps-branching on a tree of $10$ generations is far from it: an avalanche is not a single exponential relaxation, and the heuristic is only a rough guide. With durations from $1$ to $10$ the heuristic's own local slopes, printed below, are steeper than $-1$ already at $\omega = 0.3$.
+
+```{.python .run}
+import math
+from scipy.integrate import quad
+S = lambda w: quad(lambda T: 2 * T / (1 + (w * T) ** 2), 1, 10)[0]
+print([round((math.log(S(1.01 * w)) - math.log(S(w))) / math.log(1.01), 2) for w in (0.1, 0.3, 1.0)])
+```
+
+```{.text .run-output}
+[-0.57, -1.26, -1.75]
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the substitution in the proof. It moves the frequency out of the integral.
+
+::: {#exr-lz-substitution}
+#### The substitution
+
+Verify that $\int_{\tau_1}^{\tau_2}\tau^{1 - \alpha}\frac{2}{1 + \omega^2\tau^2}d\tau = 2\omega^{\alpha - 2}\int_{\omega\tau_1}^{\omega\tau_2}\frac{x^{1 - \alpha}}{1 + x^2}dx$ numerically for $\alpha = 0.7$, $\omega = 0.3$,
+$[\tau_1, \tau_2] = [1, 50]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\tau = x/\omega$ gives $d\tau = dx/\omega$ and $\tau^{1 - \alpha} = x^{1 - \alpha}\omega^{\alpha - 1}$, so the factor is $\omega^{\alpha - 2}$.
+
+## Python
+
+Both sides.
+
+```{.python .run}
+from scipy.integrate import quad
+a, w = 0.7, 0.3
+lhs = quad(lambda t: t ** (1 - a) * 2 / (1 + (w * t) ** 2), 1, 50)[0]
+rhs = 2 * w ** (a - 2) * quad(lambda x: x ** (1 - a) / (1 + x * x), w, 50 * w)[0]
+print(round(lhs, 6), round(rhs, 6))
+```
+
+```{.text .run-output}
+13.328443 13.328443
+```
+::::
+:::
+
+The second exercise checks the standard integral at $s = 1$. It is an arctangent.
+
+::: {#exr-lz-arctan}
+#### The case $\alpha = 1$
+
+Show that $\int_0^\infty dx/(1 + x^2) = \pi/2$, which gives $C_1 = \pi$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The antiderivative is $\arctan x$, which goes from $0$ to $\pi/2$.
+
+## Python
+
+The integral.
+
+```{.python .run}
+import sympy as sp
+x = sp.symbols("x")
+print(sp.integrate(1 / (1 + x ** 2), (x, 0, sp.oo)))
+```
+
+```{.text .run-output}
+pi/2
+```
+::::
+:::
+
+The third exercise shows why $\alpha$ must lie in $(0, 2)$. Outside, one end of the integral diverges.
+
+::: {#exr-lz-range}
+#### The range of $\alpha$
+
+Show that for $\alpha \geq 2$ the limit of statement (1) is infinite because of short relaxation times, and for $\alpha \leq 0$ because of long ones.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Near $x = 0$ the integrand is $x^{1 - \alpha}$, not integrable for $\alpha \geq 2$; near infinity it is $x^{-1 - \alpha}$, not integrable for $\alpha \leq 0$. Short times correspond to small $x$ at fixed $\omega$.
+
+## Python
+
+The integral up to growing limits for $\alpha = 0$.
+
+```{.python .run}
+from scipy.integrate import quad
+for X in (1e2, 1e4, 1e6):
+    print(X, round(quad(lambda x: x / (1 + x * x), 0, X, limit=200)[0], 3))
+```
+
+```{.text .run-output}
+100.0 4.605
+10000.0 9.21
+1000000.0 13.816
+```
+::::
+:::
+
+The fourth exercise relates log-uniform relaxation times to $\alpha = 1$. It is a change of variables.
+
+::: {#exr-lz-loguniform}
+#### Log-uniform times
+
+If $\ln\tau$ is uniform on $[\ln\tau_1, \ln\tau_2]$, show that $\tau$ has density $1/(\tau\ln(\tau_2/\tau_1))$, and check by sampling.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$P(\tau \leq t) = \ln(t/\tau_1)/\ln(\tau_2/\tau_1)$, whose derivative is $1/(t\ln(\tau_2/\tau_1))$, so $D(\tau) \propto \tau^{-1}$.
+
+## Python
+
+The fraction of samples in $[10, 20]$ against $\ln 2/\ln 1000$.
+
+```{.python .run}
+import numpy as np
+tau = np.exp(np.random.default_rng(1069).uniform(0, np.log(1000), 10 ** 6))
+print(round(float(((tau >= 10) & (tau <= 20)).mean()), 4), round(float(np.log(2) / np.log(1000)), 4))
+```
+
+```{.text .run-output}
+0.1003 0.1003
+```
+::::
+:::
+
+The fifth exercise finds the range of $1/f$ for a given set of relaxations. It runs between the corners.
+
+::: {#exr-lz-corners}
+#### The corners of the range
+
+For $\tau \in [1, 1000]$, give the frequencies $f$ between which statement (2) predicts $1/f$ behaviour.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1/\tau_2 \ll \omega \ll 1/\tau_1$, so $1.6 \times 10^{-4} \ll f \ll 0.16$; @exm-lz-superposed fits inside, from $0.002$ to $0.1$, where the edges have little effect.
+
+## Python
+
+The corners in $f$.
+
+```{.python .run}
+import math
+print(round(1 / (2 * math.pi * 1000), 6), round(1 / (2 * math.pi), 4))
+```
+
+```{.text .run-output}
+0.000159 0.1592
+```
+::::
+:::
+
+The sixth exercise inverts the relation for a given colour. It needs $\beta$ between $0$ and $2$.
+
+::: {#exr-lz-invert}
+#### From $\beta$ to $\alpha$
+
+For $\beta = 0.8$, $1$ and $1.8$, give $\alpha$ and $C_\alpha$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\alpha = 2 - \beta$: $1.2$, $1$ and $0.2$, with $C_\alpha = \pi/\sin(\pi\alpha/2)$.
+
+## Python
+
+The values.
+
+```{.python .run}
+import math
+for beta in (0.8, 1.0, 1.8):
+    a = 2 - beta
+    print(beta, round(a, 2), round(math.pi / math.sin(math.pi * a / 2), 3))
+```
+
+```{.text .run-output}
+0.8 1.2 3.303
+1.0 1.0 3.142
+1.8 0.2 10.166
+```
+::::
+:::
+
+The seventh exercise puts back the eigenfrequency. The Lorentzian then peaks away from zero.
+
+::: {#exr-lz-peak}
+#### A damped oscillator
+
+Gros's Lorentzian with eigenfrequency $\omega_0$ is $\tau/(1 + \tau^2(\omega - \omega_0)^2)$ [@grosComplexAdaptiveDynamical2015, p. 190]. Find its maximum and width, and explain why $\omega_0$ can be dropped for $\omega \gg \omega_0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The maximum $\tau$ is at $\omega = \omega_0$, and it halves at $\omega = \omega_0 \pm 1/\tau$. For $\omega \gg \omega_0$, $\omega - \omega_0 \approx \omega$, and the tail is $1/(\tau\omega^2)$ either way.
+
+## Python
+
+The ratio of the two forms at large $\omega$.
+
+```{.python .run}
+tau, w0 = 10.0, 0.5
+for w in (5.0, 50.0, 500.0):
+    print(w, round((1 + tau ** 2 * w ** 2) / (1 + tau ** 2 * (w - w0) ** 2), 4))
+```
+
+```{.text .run-output}
+5.0 1.2345
+50.0 1.0203
+500.0 1.002
+```
+::::
+:::
+
+The eighth exercise estimates $\beta$ over different ranges. The estimate depends on the range.
+
+::: {#exr-lz-ranges}
+#### Fitting ranges
+
+Fit the slope of the superposition of @exm-lz-superposed over $f \in [0.0005, 0.005]$, $[0.005, 0.05]$ and $[0.05, 0.5]$, and explain the differences.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The middle range lies within the corners and gives a slope near $-1$; the lowest reaches the flat end below $1/(2\pi \cdot 1000)$ and the highest the $\omega^{-2}$ end above $1/(2\pi)$, with the discrete flattening of
+@exm-lz-discrete near $f = 1/2$.
+
+## Python
+
+The three fits.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+from skcomplex.core.analysis import spectrum
+rng = np.random.default_rng(1066)
+n = 2 ** 17
+x = np.zeros(n)
+for tau in np.exp(np.linspace(0, np.log(1000), 40)):
+    a = np.exp(-1 / tau)
+    x += lfilter([np.sqrt(1 - a * a)], [1.0, -a], rng.normal(size=n))
+r = spectrum(x)
+for lo, hi in ((0.0005, 0.005), (0.005, 0.05), (0.05, 0.5)):
+    m = (r.frequencies >= lo) & (r.frequencies <= hi)
+    print(lo, hi, round(float(np.polyfit(np.log(r.frequencies[m]), np.log(r.power[0][m]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+0.0005 0.005 -0.682
+0.005 0.05 -1.061
+0.05 0.5 -1.262
+```
+::::
+:::
+
+The ninth exercise uses few relaxation times. A handful of Lorentzians already looks like a power law.
+
+::: {#exr-lz-few}
+#### Five relaxations
+
+Superpose five relaxations with $\tau = 1, 10, 100, 1000, 10^4$ and equal weight, and compute the local slope of the exact spectrum at $\omega = 10^{-3}$, $3 \times 10^{-3}$, $10^{-2}$, $3 \times 10^{-2}$ and $0.1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One relaxation per decade is a coarse log-uniform density, yet the local slope stays within a few hundredths of $-1$ between the corners: a spectrum close to $1/f$ needs only about one relaxation time per decade.
+
+## Python
+
+The local slopes of $\sum_k2\tau_k/(1 + \omega^2\tau_k^2)$.
+
+```{.python .run}
+import numpy as np
+taus = 10.0 ** np.arange(5)
+S = lambda w: float(np.sum(2 * taus / (1 + (w * taus) ** 2)))
+for w in (1e-3, 3e-3, 1e-2, 3e-2, 0.1):
+    print(w, round((np.log(S(1.01 * w)) - np.log(S(w))) / np.log(1.01), 3))
+```
+
+```{.text .run-output}
+0.001 -0.987
+0.003 -1.014
+0.01 -1.002
+0.03 -1.024
+0.1 -1.018
+```
+::::
+:::
+
+The last exercise computes the low-frequency limit. It is the integral of $2\tau D(\tau)$.
+
+::: {#exr-lz-zero}
+#### The plateau
+
+For $\alpha = 1$ and $\tau \in [1, 1000]$, compute $S(0)$ and compare with the integral at $\omega = 10^{-6}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$S(0) = \int_1^{1000}2\,d\tau = 1998$, and at $\omega = 10^{-6}$ the Lorentzians differ from $2\tau$ by a factor $1/(1 + 10^{-6})$ at most.
+
+## Python
+
+The two values.
+
+```{.python .run}
+from scipy.integrate import quad
+print(round(quad(lambda t: 2 / (1 + (1e-6 * t) ** 2), 1, 1000)[0], 3), 1998)
+```
+
+```{.text .run-output}
+1997.999 1998
+```
+::::
+:::
+::::

@@ -1,0 +1,1044 @@
+---
+pagetitle: "Global time and Spanner"
+---
+
+# Global time and Spanner {#sec-spanner}
+
+Logical clocks order events that can affect each other through the system (@thm-logical-clocks), but not events linked outside it, such as a user who
+writes on one server and then telephones a friend who reads on another. Lamport called the resulting surprises "anomalous behavior" and showed that
+synchronised physical clocks remove them [@lamport1978time, p. 562]. Spanner builds on such clocks: it "assigns globally-meaningful commit timestamps to
+transactions, even though transactions may be distributed" [@corbett2012spanner, Sec. 1]. This section defines physical clocks, TrueTime and external
+consistency, and proves that Spanner's commit wait makes transactions externally consistent.
+
+For more on this topic, see @lamport1978time [pp. 562-563, "Physical Clocks"] and @corbett2012spanner [Secs. 3 and 4.1-4.2].
+
+## Physical clocks, TrueTime and external consistency
+
+A clock with a known error bound can say when a time has certainly passed. Spanner waits until it has, as @fig-tt-wait shows.
+
+![Commit wait: the commit timestamp is the latest end of the clock's interval when the commit request arrives, and the data become visible once the earliest
+end of a later interval passes it. With a constant uncertainty the wait is twice the uncertainty.](figures/commit_wait.svg){#fig-tt-wait width=80%}
+
+:::: {.statement-box}
+::: {#def-truetime}
+#### Physical clocks, TrueTime and external consistency
+
+1. A **physical clock** $C_i$ is a function of physical time $t$, continuous and increasing except where it is set forward. Its **drift** is bounded by
+   $\kappa$ if $|dC_i(t)/dt - 1| < \kappa$, and clocks $C_i$, $C_j$ have **skew** bounded by $\varepsilon$ if $|C_i(t) - C_j(t)| < \varepsilon$ for all $t$
+   (Lamport's conditions PC1 and PC2).
+2. The **strong clock condition** holds for a set of events, including events outside the system such as telephone calls, if $a$ happening before $b$ in
+   that set implies $C(a) < C(b)$.
+3. **TrueTime** returns, for a call at absolute time $t$, an interval $\mathrm{TT.now}() = [\mathit{earliest}, \mathit{latest}]$ with
+   $\mathit{earliest} \leq t \leq \mathit{latest}$; its **uncertainty** $\varepsilon$ is half the interval's width. $\mathrm{TT.after}(s)$ is true if $s$ has
+   certainly passed, $s < \mathit{earliest}$, and $\mathrm{TT.before}(s)$ if $s$ has certainly not arrived, $\mathit{latest} < s$.
+4. Transactions with commit timestamps $s_i$ are **externally consistent** if whenever $T_1$ commits before $T_2$ starts, in absolute time, $s_1 < s_2$.
+   Spanner's **start rule** gives a read-write transaction a commit timestamp $s \geq \mathrm{TT.now}().\mathit{latest}$, computed after its commit request
+   arrives at the coordinator; its **commit wait** keeps clients from seeing the transaction's data until $\mathrm{TT.after}(s)$ is true.
+:::
+
+::::
+
+Items 1 and 2 are Lamport's [@lamport1978time, pp. 562-563], with $\kappa$ and $\varepsilon$ in his notation. Items 3 and 4 are Spanner's: TrueTime
+"guarantees that for an invocation tt = TT.now(), tt.earliest ≤ tabs(enow) ≤ tt.latest", and external consistency means that "if the start of a transaction
+$T_2$ occurs after the commit of a transaction $T_1$, then the commit timestamp of $T_2$ must be greater than the commit timestamp of $T_1$"
+[@corbett2012spanner, Secs. 3 and 4.1.2]. Spanner calls this property equivalent to linearisability [@corbett2012spanner, Sec. 1], the strongest model
+of @def-consistency-models.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Lamport's example of anomalous behaviour is a phone call. Logical clocks cannot see it.
+
+::: {#exm-tt-phone}
+#### The telephone call
+
+A person issues request $A$ on one computer, "then telephones a friend in another city to have him issue a request B on a different computer B. It is
+quite possible for request B to receive a lower timestamp and be ordered before request A ... the system has no way of knowing that A actually preceded B"
+[@lamport1978time, p. 562]. In the photo service: a user uploads a photo, then tells a friend, whose feed read must include it.
+:::
+
+Lamport gives two ways out. The first makes the user carry the timestamp.
+
+::: {#exm-tt-two-ways}
+#### Two remedies
+
+"The person issuing request A could receive the timestamp $T_A$ of that request from the system. When issuing request B, his friend could specify that B be
+given a timestamp later than $T_A$. This gives the user the responsibility for avoiding anomalous behavior. The second approach is to construct a system of
+clocks which satisfies" the strong clock condition [@lamport1978time, p. 562]. A session token carrying the last write's timestamp is the first remedy;
+TrueTime is the second.
+:::
+
+Lamport's drift bound for ordinary clocks is about a microsecond per second. Over a day it adds up.
+
+::: {#exm-tt-crystal}
+#### Drift of a crystal clock
+
+"For typical crystal controlled clocks, $\kappa \leq 10^{-6}$" [@lamport1978time, p. 563]. Two such clocks drifting in opposite directions separate by up to
+$2 \times 10^{-6} \times 86400 = 0.17\,\mathrm{s}$ a day, so they must be resynchronised regularly to keep $\varepsilon$ small.
+
+```{.python .run}
+kappa = 1e-6
+print(f"separation per day: {2 * kappa * 86400:.3f} s, per 30 s: {2 * kappa * 30 * 1e6:.0f} microseconds")
+```
+
+```{.text .run-output}
+separation per day: 0.173 s, per 30 s: 60 microseconds
+```
+:::
+
+TrueTime's uncertainty is a sawtooth. Spanner gives its parts.
+
+::: {#exm-tt-spanner-eps}
+#### Spanner's uncertainty
+
+Between synchronisations a daemon "advertises a slowly increasing time uncertainty"; "the daemon's poll interval is currently 30 seconds, and the current
+applied drift rate is set at 200 microseconds/second, which together account for the sawtooth bounds from 0 to 6 ms. The remaining 1 ms comes from the
+communication delay to the time masters", so $\varepsilon$ varies "from about 1 to 7 ms over each poll interval" and is $4\,\mathrm{ms}$ on average
+[@corbett2012spanner, Sec. 3]. $200\,\mu\mathrm{s/s} \times 30\,\mathrm{s} = 6\,\mathrm{ms}$.
+
+```{.python .run}
+drift, poll, comm = 200e-6, 30, 1e-3
+print(f"sawtooth top {drift * poll * 1e3:.0f} ms, range {comm * 1e3:.0f}-{(comm + drift * poll) * 1e3:.0f} ms, mean {(comm + drift * poll / 2) * 1e3:.0f} ms")
+```
+
+```{.text .run-output}
+sawtooth top 6 ms, range 1-7 ms, mean 4 ms
+```
+:::
+
+TrueTime uses GPS and atomic clocks. They fail differently.
+
+::: {#exm-tt-sources}
+#### Two kinds of time reference
+
+"TrueTime uses two forms of time reference because they have different failure modes. GPS reference-source vulnerabilities include antenna and receiver
+failures, local radio interference, correlated failures ... Atomic clocks can fail in ways uncorrelated to GPS and each other, and over long periods of time
+can drift significantly due to frequency error" [@corbett2012spanner, Sec. 3].
+:::
+
+Item 3's interface is three functions. A simulated clock with known error gives them.
+
+::: {#exm-tt-interval}
+#### An interval in code
+
+A machine whose clock is $2\,\mathrm{ms}$ fast with uncertainty $\varepsilon = 4\,\mathrm{ms}$ returns intervals that still contain the true time.
+
+```{.python .run}
+true_t, offset, eps = 100.000, 0.002, 0.004
+reading = true_t + offset
+earliest, latest = reading - eps, reading + eps
+after = lambda s: s < earliest
+before = lambda s: latest < s
+print(f"[{earliest:.3f}, {latest:.3f}] contains {true_t}: {earliest <= true_t <= latest};",
+      "after(99.99):", after(99.99), "before(100.01):", before(100.01))
+```
+
+```{.text .run-output}
+[99.998, 100.006] contains 100.0: True; after(99.99): True before(100.01): True
+```
+:::
+
+Item 4 is what the phone call needs. The friend's read starts after the upload commits.
+
+::: {#exm-tt-external}
+#### External consistency for the photo feed
+
+If the upload's transaction $T_1$ commits before the friend's read transaction $T_2$ starts, external consistency gives $s_1 < s_2$, so a read at $s_2$ sees
+the photo, whichever servers are involved.
+:::
+
+Spanner also keeps timestamps increasing inside each Paxos group. Leases make it hold across leaders.
+
+::: {#exm-tt-monotonic}
+#### Timestamps within a group
+
+"Within each Paxos group, Spanner assigns timestamps to Paxos writes in monotonically increasing order, even across leaders ... This invariant is enforced
+across leaders by making use of the disjointness invariant: a leader must only assign timestamps within the interval of its leader lease"
+[@corbett2012spanner, Sec. 4.1.2]: the leases of @def-coordination, used for time.
+:::
+
+Timestamps let reads avoid locks. A read at a past timestamp sees a consistent snapshot.
+
+::: {#exm-tt-reads}
+#### Reads without locks
+
+Spanner lists "lock-free read-only transactions" and "non-blocking reads in the past" among the features TrueTime enables [@corbett2012spanner,
+Abstract and Sec. 4]: a read at timestamp $s$ returns every write with timestamp at most $s$ and none after, the snapshot of @def-transaction-isolation at a
+chosen time.
+:::
+
+A larger uncertainty makes Spanner slower, not incorrect. The paper says so directly.
+
+::: {#exm-tt-slow}
+#### Uncertainty costs time
+
+"The guarantees on Spanner's timestamps depend on the bounds that the implementation provides. If the uncertainty is large, Spanner slows down to wait out
+that uncertainty" [@corbett2012spanner, Sec. 1].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the anomaly with Lamport clocks. The clocks satisfy their condition and still misorder the requests.
+
+::: {#exr-tt-logical}
+#### Logical clocks and the phone call
+
+Server $A$ has Lamport clock $50$ and server $B$ clock $10$, with no messages between them. Request $A$ happens on $A$, then, after a phone call, request $B$ on $B$.
+What timestamps do they get, and which condition of @def-truetime fails?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$A$ gets $51$, $B$ gets $11$: $B$ is ordered first. The clock condition of @thm-logical-clocks holds, since no message relates the events; the strong
+clock condition of item 2 fails, because the phone call is outside the system.
+
+## Python
+
+The two clocks.
+
+```{.python .run}
+clock = {"A": 50, "B": 10}
+def event(s): clock[s] += 1; return clock[s]
+tA = event("A"); tB = event("B")           # B happens after A, via a phone call
+print("A:", tA, "B:", tB, "| ordered first:", "B" if tB < tA else "A")
+```
+
+```{.text .run-output}
+A: 51 B: 11 | ordered first: B
+```
+::::
+:::
+
+The second exercise turns drift into a polling interval. Skew grows twice as fast as one clock drifts.
+
+::: {#exr-tt-resync}
+#### How often to resynchronise
+
+Two clocks of drift bound $\kappa = 10^{-5}$ are reset to agree. How long until their skew can reach $1\,\mathrm{ms}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each can run up to $\kappa$ fast or slow, so their difference grows at most $2\kappa$ per second: $10^{-3}/(2 \times 10^{-5}) = 50\,\mathrm{s}$.
+
+## Python
+
+The quotient.
+
+```{.python .run}
+print(1e-3 / (2 * 1e-5), "s")
+```
+
+```{.text .run-output}
+50.0 s
+```
+::::
+:::
+
+The third exercise simulates item 3's guarantee. Readings with bounded error give intervals that always contain the true time.
+
+::: {#exr-tt-contains}
+#### Intervals that contain the time
+
+Clocks read the true time with an error uniform in $[-\varepsilon_0, \varepsilon_0]$, $\varepsilon_0 = 3\,\mathrm{ms}$. Show that intervals of half-width
+$\varepsilon_0$ always contain the true time, and that half-width $2\,\mathrm{ms}$ fails sometimes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$|reading - t| \leq \varepsilon_0$ is exactly $t \in [reading - \varepsilon_0, reading + \varepsilon_0]$. With a smaller half-width the guarantee fails whenever
+the error exceeds it, here a third of the time.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(34)
+err = rng.uniform(-3, 3, 100000)
+for half in (3, 2): print(half, "ms: contains the time", f"{(np.abs(err) <= half).mean():.3f}")
+```
+
+```{.text .run-output}
+3 ms: contains the time 1.000
+2 ms: contains the time 0.667
+```
+::::
+:::
+
+The fourth exercise classifies a timestamp against an interval. Inside the interval, neither function is true.
+
+::: {#exr-tt-after-before}
+#### After, before and neither
+
+With $\mathrm{TT.now}() = [10.000, 10.008]$, evaluate $\mathrm{TT.after}(s)$ and $\mathrm{TT.before}(s)$ for $s = 9.99$, $10.004$ and $10.02$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$9.99$: after true, before false. $10.004$: both false, the time may or may not have passed. $10.02$: after false, before true.
+
+## Python
+
+The three cases.
+
+```{.python .run}
+e, l = 10.000, 10.008
+for s in (9.99, 10.004, 10.02): print(s, "after", s < e, "before", l < s)
+```
+
+```{.text .run-output}
+9.99 after True before False
+10.004 after False before False
+10.02 after False before True
+```
+::::
+:::
+
+The fifth exercise drops commit wait. A transaction can then become visible before its timestamp.
+
+::: {#exr-tt-without-wait}
+#### External consistency without waiting
+
+A coordinator assigns $s_1 = \mathrm{TT.now}().\mathit{latest} = 10.008$ at true time $10.004$ and makes the data visible at once. A client reads it, then starts $T_2$
+on a server whose interval at true time $10.005$ is $[10.001, 10.007]$, which assigns $s_2 = 10.007$. Is item 4 violated?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Yes: $T_1$ committed (became visible) before $T_2$ started, but $s_2 = 10.007 < s_1 = 10.008$. Commit wait would have delayed $T_1$'s visibility until
+earliest exceeds $10.008$, at true time at least $10.008$, after which any $\mathit{latest}$ is larger.
+
+## Python
+
+The two timestamps.
+
+```{.python .run}
+s1, s2 = 10.008, 10.007
+print("s1 < s2:", s1 < s2)
+```
+
+```{.text .run-output}
+s1 < s2: False
+```
+::::
+:::
+
+The sixth exercise reads at a past timestamp. It needs only the versions with smaller timestamps.
+
+::: {#exr-tt-reads-past}
+#### A snapshot read
+
+A row has versions with timestamps $3$, $7$ and $12$. What does a read at $s = 10$ return, and why need it not take locks?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The version of $7$, the newest at or before $10$. By external consistency every transaction with timestamp below $10$ that will ever be visible has already
+committed once $\mathrm{TT.after}(10)$ holds, so the versions up to $10$ no longer change, and nothing needs to be locked.
+
+## Python
+
+A versioned lookup.
+
+```{.python .run}
+import bisect
+versions = [(3, "a"), (7, "b"), (12, "c")]
+ts = [t for t, _ in versions]
+print(versions[bisect.bisect_right(ts, 10) - 1])
+```
+
+```{.text .run-output}
+(7, 'b')
+```
+::::
+:::
+
+The seventh exercise breaks TrueTime's assumption. Spanner evicts such machines.
+
+::: {#exr-tt-bad-clock}
+#### A clock that drifts too fast
+
+TrueTime assumes drift at most $200\,\mu\mathrm{s/s}$. A machine drifts at $500\,\mu\mathrm{s/s}$ for $30\,\mathrm{s}$ after synchronising. By how much can its true
+error exceed the advertised uncertainty, and what does Spanner do about such machines?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It advertises $6\,\mathrm{ms}$ of drift uncertainty but may be $15\,\mathrm{ms}$ off: $9\,\mathrm{ms}$ outside its interval, breaking item 3 and hence the theorem's
+guarantee. Spanner evicts "machines that exhibit frequency excursions larger than the worst-case bound", and reports that "bad CPUs are 6 times more likely than
+bad clocks" [@corbett2012spanner, Secs. 3 and 5.3].
+
+## Python
+
+The two errors.
+
+```{.python .run}
+print("advertised", 200e-6 * 30 * 1e3, "ms; actual", 500e-6 * 30 * 1e3, "ms")
+```
+
+```{.text .run-output}
+advertised 6.0 ms; actual 15.0 ms
+```
+::::
+:::
+
+The eighth exercise reads Spanner's TrueTime measurements. Tails, not means, set the worst commit waits.
+
+::: {#exr-tt-percentiles}
+#### Uncertainty in the tail
+
+Spanner reports that "the base value of $\varepsilon$ [is] generally not a problem. However, there can be significant tail-latency issues that cause higher values
+of $\varepsilon$", and an hour-long increase when "2 time masters at a datacenter" were shut down [@corbett2012spanner, Sec. 5.3]. If commit wait is about
+$2\varepsilon$, what does a spike from $4$ to $10\,\mathrm{ms}$ do to a $15\,\mathrm{ms}$ write?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The wait grows from about $8$ to $20\,\mathrm{ms}$, so if the wait is not overlapped with replication the write grows from $15$ to about $27\,\mathrm{ms}$: correctness is
+untouched, latency follows $\varepsilon$.
+
+## Python
+
+The two latencies, without overlap.
+
+```{.python .run}
+base = 15 - 2 * 4
+for eps in (4, 10): print(eps, "ms uncertainty:", base + 2 * eps, "ms")
+```
+
+```{.text .run-output}
+4 ms uncertainty: 15 ms
+10 ms uncertainty: 27 ms
+```
+::::
+:::
+
+The ninth exercise implements the user-carried timestamp. It needs no synchronised clocks.
+
+::: {#exr-tt-user-token}
+#### Lamport's first remedy
+
+Implement Lamport's first remedy for the photo service: the upload returns its timestamp, and the friend's read must be served at a timestamp at least as
+large. Show it gives the order of the phone call even with skewed clocks.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The read carries $T_A$ and the serving server advances its clock past $T_A$ before serving, as Lamport clocks do on receiving a message
+(@thm-logical-clocks): the phone call has become a message.
+
+## Python
+
+Two servers with skewed clocks.
+
+```{.python .run}
+clock = {"A": 50, "B": 10}
+tA = clock["A"] = clock["A"] + 1
+token = tA                                    # told to the friend with the phone call
+clock["B"] = max(clock["B"], token) + 1
+print("A", tA, "B", clock["B"], "| B after A:", clock["B"] > tA)
+```
+
+```{.text .run-output}
+A 51 B 52 | B after A: True
+```
+::::
+:::
+
+The tenth exercise asks when commit wait is free. It overlaps with the Paxos round.
+
+::: {#exr-tt-wait-cost}
+#### Waiting overlapped with replication
+
+Spanner writes that "this wait is typically overlapped with Paxos communication" [@corbett2012spanner, Sec. 4.2.1], and measured a commit wait of about
+$5\,\mathrm{ms}$ and a Paxos latency of about $9\,\mathrm{ms}$ [@corbett2012spanner, Sec. 5.1]. What does the wait add to a write, with and without overlap?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Overlapped, the write takes $\max(5, 9) = 9\,\mathrm{ms}$ and the wait adds nothing; in sequence, $14\,\mathrm{ms}$. Commit wait costs latency only when it is longer than
+the replication it runs beside.
+
+## Python
+
+Both.
+
+```{.python .run}
+wait, paxos = 5, 9
+print("overlapped", max(wait, paxos), "ms; sequential", wait + paxos, "ms")
+```
+
+```{.text .run-output}
+overlapped 9 ms; sequential 14 ms
+```
+::::
+:::
+
+::::
+
+## Why commit wait gives external consistency
+
+The start rule puts the timestamp after the request's arrival, and commit wait puts the visibility after the timestamp. Together they order transactions as
+absolute time does.
+
+:::: {.statement-box}
+::: {#thm-commit-wait}
+#### Commit wait and physical clocks
+
+(a) If read-write transactions follow the start rule and commit wait of @def-truetime, and a transaction starts no earlier than its commit request can arrive
+at its coordinator, then the transactions are externally consistent.
+
+(b) If every call $\mathrm{TT.now}()$ at absolute time $t$ returns $[t - \varepsilon, t + \varepsilon]$ and the coordinator takes $s = \mathrm{TT.now}().\mathit{latest}$,
+commit wait lasts $2\varepsilon$. If calls return any intervals of half-width at most $\varepsilon_{\max}$, it lasts at most $4\varepsilon_{\max}$.
+
+(c) (Lamport) If physical clocks satisfy PC1 with $\kappa < 1$ and PC2 with $\varepsilon$, are never set back, and every relation $a \to b$ between events of
+different processes, inside or outside the system, takes at least $\mu$ of physical time, then $\varepsilon/(1 - \kappa) \leq \mu$ implies the strong clock
+condition for events of different processes.
+
+(d) (Lamport, quoted) In a strongly connected network of diameter $d$ whose processes follow his rules IR1' and IR2', in which PC1 holds and every
+$\tau$ seconds a message with unpredictable delay less than $\xi$ is sent over every arc, "PC2 is satisfied with $\varepsilon \approx d(2\kappa\tau + \xi)$ for all
+$t \gtrsim t_0 + \tau d$, where the approximations assume $\mu + \xi \ll \tau$" [@lamport1978time, p. 563]. The proof is in Lamport's appendix and is not
+reproduced here.
+:::
+
+::::
+
+*Proof.* (a) Let $T_1$ commit before $T_2$ starts, and write $t(\cdot)$ for absolute times; let $e^{\mathrm{server}}_2$ be the arrival of $T_2$'s commit request
+at its coordinator. Commit wait makes $T_1$'s data visible only once $\mathrm{TT.after}(s_1)$ holds, at some time $t$ with $s_1 < \mathit{earliest} \leq t$;
+so $s_1 < t(e^{\mathrm{commit}}_1)$. By assumption $t(e^{\mathrm{commit}}_1) < t(e^{\mathrm{start}}_2) \leq t(e^{\mathrm{server}}_2)$. By the start rule
+$s_2 \geq \mathit{latest} \geq t(e^{\mathrm{server}}_2)$ for the interval computed after $e^{\mathrm{server}}_2$. Chaining, $s_1 < s_2$. This is Spanner's
+proof [@corbett2012spanner, Sec. 4.1.2].
+
+(b) Symmetric intervals: $s = t_0 + \varepsilon$ for the call at $t_0$, and $\mathrm{TT.after}(s)$ holds at $t$ when $t - \varepsilon > s$, that is $t > t_0 + 2\varepsilon$.
+General intervals: $\mathit{latest} \leq t_0 + 2\varepsilon_{\max}$, since the interval contains $t_0$ and has width at most $2\varepsilon_{\max}$; and at time $t$,
+$\mathit{earliest} \geq t - 2\varepsilon_{\max}$, so $\mathrm{TT.after}(s)$ holds once $t - 2\varepsilon_{\max} > t_0 + 2\varepsilon_{\max}$.
+
+(c) Let $a$ occur in process $j$ at time $t$ and $b$ in process $i \neq j$ with $a \to b$, so $b$ occurs at some $t_b \geq t + \mu$. Clocks are never set back, so
+$C_i(t_b) \geq C_i(t + \mu)$, and by PC1, $C_i(t + \mu) - C_i(t) > (1 - \kappa)\mu \geq \varepsilon$. By PC2, $C_i(t) > C_j(t) - \varepsilon$. Adding,
+$C_i(t_b) > C_j(t)$, that is $C(b) > C(a)$. $\square$
+
+Part (a) needs no bound on clock error beyond TrueTime's guarantee; the error enters only the waiting time of part (b), which Spanner states as "the expected
+wait is at least $2\varepsilon$" [@corbett2012spanner, Sec. 4.2.1]. Part (c) is Lamport's "easy to deduce" step [@lamport1978time, p. 563].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a)'s proof on numbers. Each link of the chain is one rule.
+
+::: {#exm-cw-chain}
+#### The chain of inequalities
+
+$T_1$'s request arrives at true time $100.000$ with interval $[99.996, 100.004]$, so $s_1 = 100.004$; its data become visible at $100.009$, when earliest is
+$100.005$. $T_2$ starts at $100.010$, its request arrives at $100.011$ with interval $[100.008, 100.014]$, so $s_2 = 100.014 > s_1$.
+
+```{.python .run}
+s1 = 100.004; visible1 = 100.009; earliest_at_visible = 100.005
+start2, arrive2, latest2 = 100.010, 100.011, 100.014
+chain = [s1 < earliest_at_visible <= visible1, visible1 < start2 <= arrive2, arrive2 <= latest2]
+print("links hold:", chain, "| s1 < s2:", s1 < latest2)
+```
+
+```{.text .run-output}
+links hold: [True, True, True] | s1 < s2: True
+```
+:::
+
+Part (a) in many random runs. Clocks have random errors within their intervals.
+
+::: {#exm-cw-sim}
+#### Commit wait in a simulation
+
+Transactions arrive on servers whose intervals have random offsets inside them; with commit wait no pair violates item 4, without it some do.
+
+```{.python .run}
+import random
+random.seed(35)
+def interval(t, eps=0.004):
+    off = random.uniform(-eps, eps)            # the true time is somewhere in the interval
+    return t + off - eps, t + off + eps
+def run(wait):
+    bad = 0
+    for _ in range(20000):
+        t1 = random.uniform(0, 1)
+        s1 = interval(t1)[1]
+        vis = t1
+        if wait:
+            while interval(vis)[0] <= s1: vis += 0.0005
+        t2 = vis + random.uniform(0, 0.003)    # T2 starts after T1 is visible
+        s2 = interval(t2)[1]
+        bad += s2 <= s1
+    return bad
+print("violations without wait:", run(False), "| with wait:", run(True))
+```
+
+```{.text .run-output}
+violations without wait: 6725 | with wait: 0
+```
+:::
+
+Part (b) over Spanner's range of uncertainties. The wait is twice the uncertainty in the symmetric case.
+
+::: {#exm-cw-wait-eps}
+#### Commit wait against uncertainty
+
+For $\varepsilon$ from $1$ to $7\,\mathrm{ms}$ the wait runs from $2$ to $14\,\mathrm{ms}$; at the average $4\,\mathrm{ms}$ it is $8\,\mathrm{ms}$, and Spanner measured "about $5\,\mathrm{ms}$"
+[@corbett2012spanner, Sec. 5.1], less, because $\varepsilon$ is often below its average right after a poll and the measured runs were on one zone.
+
+```{.python .run}
+for eps in (1, 4, 7): print(eps, "ms ->", 2 * eps, "ms")
+```
+
+```{.text .run-output}
+1 ms -> 2 ms
+4 ms -> 8 ms
+7 ms -> 14 ms
+```
+:::
+
+Part (c) relates clock skew to the fastest relation between events. Light sets a lower bound on it.
+
+::: {#exm-cw-lamport}
+#### Lamport's condition in numbers
+
+Lamport notes that one "can always choose $\mu$ equal to the shortest distance between processes divided by the speed of light" [@lamport1978time, p. 563].
+For servers $3000\,\mathrm{km}$ apart, $\mu = 10\,\mathrm{ms}$, so clocks with skew below $10\,\mathrm{ms}$ and negligible drift already satisfy the strong clock
+condition for events related through any channel.
+
+```{.python .run}
+d, c = 3e6, 3e8
+print(f"mu = {d / c * 1e3:.0f} ms")
+```
+
+```{.text .run-output}
+mu = 10 ms
+```
+:::
+
+For the phone call, $\mu$ is human time. Part (c) is then easy to satisfy.
+
+::: {#exm-cw-human}
+#### A human in the loop
+
+Telling a friend takes seconds, so $\mu \geq 1\,\mathrm{s}$, and clocks with $\varepsilon$ of milliseconds satisfy part (c) by a wide margin; the hard case is a
+relation through a fast channel the system does not see, such as two programs talking directly.
+:::
+
+Part (d) estimates the skew a synchronisation protocol achieves. It grows with the diameter.
+
+::: {#exm-cw-theorem}
+#### Lamport's bound
+
+With $d = 3$, $\kappa = 10^{-6}$, messages every $\tau = 30\,\mathrm{s}$ and unpredictable delay $\xi = 1\,\mathrm{ms}$, $\varepsilon \approx 3(2 \times 10^{-6} \times 30 + 10^{-3})
+= 3.2\,\mathrm{ms}$.
+
+```{.python .run}
+d, kappa, tau, xi = 3, 1e-6, 30, 1e-3
+print(f"epsilon = {d * (2 * kappa * tau + xi) * 1e3:.2f} ms")
+```
+
+```{.text .run-output}
+epsilon = 3.18 ms
+```
+:::
+
+A timestamp in the future can serve as a switch-over time. Spanner uses it for schema changes.
+
+::: {#exm-cw-schema}
+#### Atomic schema changes
+
+A schema change is given a timestamp $t$ in the future; reads and writes "may proceed if their timestamps precede $t$, but they must block behind the
+schema-change transaction if their timestamps are after $t$" [@corbett2012spanner, Sec. 4.2.3]. Part (a) makes the switch the same at every server.
+:::
+
+A transaction waits, but its server does not. Others proceed during the wait.
+
+::: {#exm-cw-throughput}
+#### Waiting does not reduce throughput
+
+During commit wait the transaction holds its locks, so transactions on the same rows wait too; others are unaffected. A row written $100$ times a second
+loses $8\,\mathrm{ms}$ of each $10\,\mathrm{ms}$ slot to waiting, $80\%$, if the writes are serialised by locks.
+
+```{.python .run}
+rate, wait = 100, 0.008
+print(f"fraction of time a hot row is held in commit wait: {rate * wait:.0%}")
+```
+
+```{.text .run-output}
+fraction of time a hot row is held in commit wait: 80%
+```
+:::
+
+Part (c) forbids setting clocks back. Lamport says why.
+
+::: {#exm-cw-reverse}
+#### Setting a clock back
+
+"We assume that when a clock is reset, it is always set forward and never back. (Setting it back could cause C1 to be violated.)" [@lamport1978time, p. 563]:
+a clock set back could give a later event a smaller time on one process.
+:::
+
+Commit wait is about distributed time. On one machine a counter suffices.
+
+::: {#exm-cw-single}
+#### A single machine
+
+A single database assigns increasing commit numbers, and any transaction that starts after another commits gets a larger one: external consistency for
+free. TrueTime is needed because Spanner's coordinators are many machines without a shared counter.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the chain of part (a) exhaustively on a grid. Any interval containing the true time will do.
+
+::: {#exr-cw-proof-check}
+#### Part (a) for random intervals
+
+On a grid of times and intervals, check that whenever $T_1$ becomes visible after $\mathrm{TT.after}(s_1)$ and $T_2$'s request arrives later, $s_2 > s_1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+This is part (a)'s chain with arbitrary containing intervals; the enumeration finds no counterexample, as the proof says it cannot.
+
+## Python
+
+A grid search.
+
+```{.python .run}
+import itertools
+ok = True
+for t1, a1, b1, tv, ev, t2, a2 in itertools.product([1.0], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0], [1.5, 2.5, 3.5], [0.0, 0.5, 1.0], [2.0, 3.0, 4.0], [0.0, 0.5, 1.0]):
+    s1 = t1 + b1                       # latest at t1, with t1 in [t1 - a1, t1 + b1]
+    if not (tv - ev > s1): continue    # commit wait not yet over at tv
+    if t2 <= tv: continue
+    s2 = t2 + a2
+    ok &= s2 > s1
+print("no counterexample:", ok)
+```
+
+```{.text .run-output}
+no counterexample: True
+```
+::::
+:::
+
+The second exercise reaches part (b)'s general bound. Skewed intervals make the wait longest.
+
+::: {#exr-cw-asym}
+#### The worst wait
+
+Find intervals of half-width $\varepsilon_{\max}$ that make commit wait close to $4\varepsilon_{\max}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $t_0$ the interval is $[t_0, t_0 + 2\varepsilon_{\max}]$, so $s = t_0 + 2\varepsilon_{\max}$; later intervals are $[t - 2\varepsilon_{\max}, t]$, so earliest passes $s$
+only after $t_0 + 4\varepsilon_{\max}$. Both contain the true time.
+
+## Python
+
+The wait in that case.
+
+```{.python .run}
+eps, t0 = 0.004, 0.0
+s = t0 + 2 * eps
+t = t0
+while not (t - 2 * eps > s): t += 0.0001
+print(f"wait {t - t0:.4f} s = {(t - t0) / eps:.1f} eps")
+```
+
+```{.text .run-output}
+wait 0.0161 s = 4.0 eps
+```
+::::
+:::
+
+The third exercise checks part (c) numerically. Clocks drift and are skewed within the bounds.
+
+::: {#exr-cw-lamport-proof}
+#### Lamport's inequality
+
+Simulate two clocks with drift below $\kappa = 0.01$ and skew below $\varepsilon = 0.05$, and events related with delay $\mu = \varepsilon/(1 - \kappa)$. Check that
+$C(b) > C(a)$ in every case.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+This is part (c) with equality in its hypothesis; the simulation draws clock rates and offsets within the bounds and finds no violation.
+
+## Python
+
+Random clocks.
+
+```{.python .run}
+import random
+random.seed(36)
+kappa, eps = 0.01, 0.05
+mu = eps / (1 - kappa)
+ok, n = True, 0
+for _ in range(200000):
+    ri, rj = random.uniform(1 - kappa, 1 + kappa), random.uniform(1 - kappa, 1 + kappa)   # PC1
+    oi, oj = random.uniform(-eps, eps), random.uniform(-eps, eps)
+    t = random.uniform(0, 1)
+    if abs((oi + ri * t) - (oj + rj * t)) >= eps: continue                               # PC2 at time t
+    n += 1
+    Ca, Cb = oj + rj * t, oi + ri * (t + mu)        # a on process j at t, b on process i at t + mu
+    ok &= Cb > Ca
+print("cases", n, "| C(b) > C(a) in all:", ok)
+```
+
+```{.text .run-output}
+cases 149463 | C(b) > C(a) in all: True
+```
+::::
+:::
+
+The fourth exercise violates part (c)'s hypothesis. Two programs in one rack talk directly.
+
+::: {#exr-cw-mu-small}
+#### A fast hidden channel
+
+Two servers in one rack have skew up to $1\,\mathrm{ms}$; a program on one sends a value to a program on the other over a direct socket in $50\,\mu\mathrm{s}$,
+outside the database. Can the strong clock condition fail, and what restores it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Yes: $\mu = 50\,\mu\mathrm{s} < \varepsilon = 1\,\mathrm{ms}$, so the receiver's clock can be behind the sender's by more than the delay. Commit wait restores it
+for transactions, since it waits out the uncertainty before the data can leave; or the programs can carry timestamps, Lamport's first remedy.
+
+## Python
+
+The margin.
+
+```{.python .run}
+eps, mu = 1e-3, 50e-6
+print("condition eps/(1-kappa) <= mu:", eps <= mu)
+```
+
+```{.text .run-output}
+condition eps/(1-kappa) <= mu: False
+```
+::::
+:::
+
+The fifth exercise uses part (d)'s estimate. Skew grows linearly in the diameter.
+
+::: {#exr-cw-diameter}
+#### Larger networks, larger skew
+
+With $\kappa = 10^{-6}$, $\tau = 10\,\mathrm{s}$ and $\xi = 0.5\,\mathrm{ms}$, find Lamport's $\varepsilon$ for diameters $1$, $3$ and $10$, and the poll interval that keeps $\varepsilon$
+under $1\,\mathrm{ms}$ for $d = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\varepsilon \approx d(2 \times 10^{-5} + 5 \times 10^{-4})$: $0.52$, $1.56$ and $5.2\,\mathrm{ms}$. For $d = 1$, $2\kappa\tau + \xi < 10^{-3}$ needs $\tau < 250\,\mathrm{s}$. Hierarchies
+of time servers keep $d$ small, as TrueTime's masters and daemons do.
+
+## Python
+
+The estimates.
+
+```{.python .run}
+kappa, tau, xi = 1e-6, 10, 0.5e-3
+for d in (1, 3, 10): print(d, f"{d * (2 * kappa * tau + xi) * 1e3:.2f} ms")
+print("tau for 1 ms at d=1:", round((1e-3 - xi) / (2 * kappa)), "s")
+```
+
+```{.text .run-output}
+1 0.52 ms
+3 1.56 ms
+10 5.20 ms
+tau for 1 ms at d=1: 250 s
+```
+::::
+:::
+
+The sixth exercise bounds a hot row's write rate. Locks are held through the wait.
+
+::: {#exr-cw-hot-row}
+#### Hot rows and commit wait
+
+Writes to one row are serialised by its lock, and each holds it for its Paxos round of $9\,\mathrm{ms}$ overlapped with a commit wait of $2\varepsilon$. Find the
+row's largest write rate for $\varepsilon = 4$ and $7\,\mathrm{ms}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each write holds the lock for $\max(9, 2\varepsilon)$: $9\,\mathrm{ms}$ for $\varepsilon = 4$, $14\,\mathrm{ms}$ for $\varepsilon = 7$, so at most $111$ and $71$ writes a second.
+
+## Python
+
+The rates.
+
+```{.python .run}
+for eps in (4, 7):
+    hold = max(9, 2 * eps)
+    print(eps, f"ms: {1000 / hold:.0f} writes/s")
+```
+
+```{.text .run-output}
+4 ms: 111 writes/s
+7 ms: 71 writes/s
+```
+::::
+:::
+
+The seventh exercise looks at a read at the current time. It may have to wait too.
+
+::: {#exr-cw-read-wait}
+#### Waiting to read
+
+A read-only transaction takes $s_{\mathrm{read}} = \mathrm{TT.now}().\mathit{latest}$. Why must a replica wait before serving it, and for at most how long with uncertainty
+$\varepsilon$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The replica must have applied every write with timestamp up to $s_{\mathrm{read}}$, including those still in commit wait; a write with $s \leq s_{\mathrm{read}}$
+becomes visible within its own wait. Since $s_{\mathrm{read}}$ is at most $2\varepsilon$ ahead of the true time, waiting until $\mathrm{TT.after}(s_{\mathrm{read}})$, at
+most $4\varepsilon$ by part (b), suffices; Spanner refines this with its safe time [@corbett2012spanner, Sec. 4.1.3].
+
+## Python
+
+The bound.
+
+```{.python .run}
+for eps in (1, 4, 7): print(eps, "ms: wait at most", 4 * eps, "ms")
+```
+
+```{.text .run-output}
+1 ms: wait at most 4 ms
+4 ms: wait at most 16 ms
+7 ms: wait at most 28 ms
+```
+::::
+:::
+
+The eighth exercise sets a clock back. Part (c) and the start rule both break.
+
+::: {#exr-cw-clock-back}
+#### Why not set back
+
+A server's clock is set back by $5\,\mathrm{ms}$ after an NTP correction. Give a pair of local events whose timestamps are then reversed.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An event at reading $100.003$ and, after the reset, a later event at reading $99.999$: the second gets the smaller time on the same process, breaking even the
+ordinary clock condition, as Lamport warns (@exm-cw-reverse). Corrections must slew the clock, running it slower, instead.
+
+## Python
+
+The readings.
+
+```{.python .run}
+readings = [100.001, 100.003]
+readings.append(100.003 + 0.001 - 0.005)       # one millisecond later, after setting back 5 ms
+print([round(r, 3) for r in readings], "| monotone:", readings == sorted(readings))
+```
+
+```{.text .run-output}
+[100.001, 100.003, 99.999] | monotone: False
+```
+::::
+:::
+
+The ninth exercise combines time sources. An interval must contain both or reject one.
+
+::: {#exr-cw-two-clocks}
+#### Two masters disagree
+
+Two time masters report intervals $[10.000, 10.004]$ and $[10.006, 10.008]$. Can both be correct? What does TrueTime's daemon do with such reports?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+No: the intervals are disjoint, so at most one contains the true time. The daemon "appl[ies] a variant of Marzullo's algorithm [27] to detect and reject liars"
+[@corbett2012spanner, Sec. 3], keeping the largest set of mutually consistent intervals.
+
+## Python
+
+A consistency check.
+
+```{.python .run}
+a, b = (10.000, 10.004), (10.006, 10.008)
+print("overlap:", max(a[0], b[0]) <= min(a[1], b[1]))
+```
+
+```{.text .run-output}
+overlap: False
+```
+::::
+:::
+
+The tenth exercise prices commit wait for the photo service. It adds a few milliseconds to every upload.
+
+::: {#exr-cw-photo}
+#### Commit wait for uploads
+
+Uploads commit metadata through a Spanner-like store with $\varepsilon = 4\,\mathrm{ms}$, replication of $9\,\mathrm{ms}$ overlapped with the wait, and $694$ uploads
+a second at the peak. What does commit wait add to an upload, and how many transactions are in commit wait at once?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It adds nothing to latency, since $2\varepsilon = 8 < 9$. By Little's law (@thm-littles-law), $694 \times 0.008 = 5.6$ transactions are in commit wait on average.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+eps, paxos, lam = 0.004, 0.009, 3 * 2e7 / 86400
+print("added latency", max(0, 2 * eps - paxos) * 1e3, "ms | in commit wait on average", round(lam * 2 * eps, 1))
+```
+
+```{.text .run-output}
+added latency 0.0 ms | in commit wait on average 5.6
+```
+::::
+:::
+
+::::

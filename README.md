@@ -8,7 +8,13 @@ Long-form tutorials, published as one Quarto website:
 - Fundamentals of Machine Learning (`fundamentals-of-machine-learning/`)
 - Fundamentals of Mathematics for Machine Learning (`fundamentals-of-mathematics-for-machine-learning/`)
 
-A tutorial folder holds only its pages (`.qmd`), its cover and its figures. Everything shared is at the root:
+A tutorial folder holds only its pages (`.qmd`), its cover and its figures. Each chapter is a folder with one page per
+section: `index.qmd` holds the chapter's title, introduction and list of sections; `<section>.qmd` is a section (named
+after its `sec-` label, so `sec-metrics` is `metrics.qmd`); `exercises.qmd` holds the closing exercises; `figures/`
+is shared by the chapter's pages. New chapters start from `openspec/templates/chapter.qmd`, `section.qmd` and
+`exercises.qmd`. In the sidebar a chapter is a section entry that lists its pages in reading order.
+
+Everything shared is at the root:
 
 - `_quarto.yml`: the site, the sidebars (one per tutorial, plus the home page's) and the settings of every page.
   Each tutorial folder has a `_metadata.yml` that selects its own sidebar.
@@ -16,6 +22,9 @@ A tutorial folder holds only its pages (`.qmd`), its cover and its figures. Ever
   exercise blocks. `theme-dark.scss` sets the dark-mode colours; Quarto builds a light and a dark stylesheet from the two
   and adds a toggle to the navbar.
 - `_includes/topics.html`: the topic chips that filter the tutorials on the home page.
+- `_includes/search.html`: the navbar search, which opens Pagefind's search in a dialog (`/` or Ctrl/Cmd-K).
+- `_includes/lazy-math.html`: typesets the formulas in a collapsed box only when it is opened.
+- `_headers`: caching headers for Cloudflare Pages (shared libraries and search files for a day, private).
 - `references/references.bib`: the bibliography. Each entry's `zotero` field (and `zoteropdf` when it has a PDF) links
   it to the Zotero library.
 - `_filters/`:
@@ -27,6 +36,11 @@ A tutorial folder holds only its pages (`.qmd`), its cover and its figures. Ever
     `harvest.py` rebuilds the index from the sources; run `.venv/bin/python _filters/harvest.py` after adding,
     removing or renaming a label.
   - `interactive.lua`: the `{{< interactive name >}}` shortcode, which embeds `figures/interactive/<name>.html`.
+  - `check_content.py`: the content checker; it reads a chapter's pages as one chapter.
+  - `split_chapters.py`: splits a chapter written as one page into section pages (and updates its sidebar entry).
+  - `check_page_weight.py` and `check_links.py`: run on `_site` by the publish workflow; they fail on a page over
+    2 MB and on a broken internal link or anchor. `heading_ids.py` gives headings ids before Pagefind indexes the site,
+    so that a search result opens at its unit.
 
 The specifications and planned changes are in `openspec/`.
 
@@ -55,7 +69,7 @@ checked", and the others are still checked.
 The site uses `freeze: auto`: a full render reuses the stored results in `_freeze/` and runs code only when its source
 changed, while rendering a single page always runs its code. Render one chapter or the whole site:
 
-    quarto render fundamentals-of-theoretical-physics/classical-mechanics/index.qmd
+    quarto render fundamentals-of-theoretical-physics/classical-mechanics/lagrangian.qmd
     quarto render
 
 ## Deploy
@@ -64,9 +78,12 @@ A push to `main` renders the site on GitHub Actions and publishes it to Cloudfla
 <https://proofandcode.dev>. Every address of the site is behind a Cloudflare Access login, and only readers on the Zero
 Trust list `tutorial-readers` are let in. See `.github/workflows/publish.yml`.
 
-The search index `search.json` is larger than the 25 MiB per-file limit of Pages. The workflow uploads it to the private
-R2 bucket `tutorials-search`, and `functions/search.json.js` serves it at `/search.json` (bindings in `wrangler.toml`).
-To try the Function locally after a render:
+Search is built by Pagefind after the render and uploaded with the pages: an index in small fragments under
+`_site/pagefind/`, of which the browser fetches only what a query needs. `quarto preview` has no search; to try it
+after a render:
 
-    npx wrangler r2 object put tutorials-search/search/current.json --file _site/search.json --local
-    npx wrangler pages dev _site
+    python3 _filters/heading_ids.py _site
+    npx pagefind@1.5.2 --site _site --root-selector "main#quarto-document-content" --serve
+
+The workflow removes the `search.json` Quarto still writes, and runs `_filters/check_page_weight.py _site` and
+`_filters/check_links.py _site` before deploying.

@@ -1,0 +1,611 @@
+---
+pagetitle: "Lévy flights"
+---
+
+# Lévy flights {#sec-levy-flights}
+
+A random walk whose step lengths have a power-law tail with infinite variance is a Lévy flight, a name due to
+Mandelbrot [@thurnerIntroductionTheoryComplex2018, Sec. 2.3.2.5]. Its long jumps make it spread faster than diffusion,
+and they dominate its path: clusters of short steps joined by rare long jumps. Lévy flights and their variants are used
+to model the search paths of foraging animals and the travels of people, light in disordered media, and the transport
+of particles in turbulent flows [@grosComplexAdaptiveDynamical2015, Sec. 3.2.1; @argunSimulationComplexSystems2021, Ch.
+6]. The section defines them and works out their scaling from the generalised central limit theorem, and compares them
+with the Lévy walk, whose jumps take time, and with the continuous-time random walk, whose waiting times are heavy-tailed.
+
+For more on this topic, see @grosComplexAdaptiveDynamical2015 [Sec. 3.2.1, eq. (3.34) and Table 3.1],
+@bertinStatisticalPhysicsComplex2021 [Secs. 2.4.2-2.4.3], @thurnerIntroductionTheoryComplex2018 [Sec. 2.3.2.5] and
+@argunSimulationComplexSystems2021 [Secs. 6.1 and 6.3].
+
+## Flights with heavy-tailed jumps
+
+The definition takes jump lengths from a Pareto law and directions uniformly at random, the model of `LevyFlightSystem`.
+Thurner stresses that the jumps need not have a stable law; any power-law tail with $\mu < 2$ gives the same large-scale
+behaviour, because of the generalised central limit theorem [@thurnerIntroductionTheoryComplex2018, Sec. 2.3.2.5].
+
+:::: {.statement-box}
+::: {#def-levy-flight}
+#### Lévy flight
+
+Let $0 < \mu < 2$ and $\ell_0 > 0$. A **Lévy flight** in $\mathbb R^d$ with **tail exponent** $\mu$ is the random walk
+$\mathbf X_n = \mathbf X_0 + \sum_{i = 1}^n\ell_i\mathbf u_i$, where the lengths $\ell_i$ and the directions $\mathbf u_i$
+are independent, the $\mathbf u_i$ are uniformly distributed on the unit sphere, and the $\ell_i$ have the Pareto law
+$\mathbb P(\ell_i > l) = (l/\ell_0)^{-\mu}$ for $l \geq \ell_0$. A walk of the same form with $\mu > 2$ has steps of
+finite variance.
+:::
+
+::::
+
+The lengths have the density exponent $\alpha = \mu + 1$ of @def-heavy-tail, so $\mu$ plays the role of the index
+$\alpha_s$ of the generalised central limit theorem; Gros writes the jump density as $\propto(\Delta x)^{-1 - \beta}$
+[@grosComplexAdaptiveDynamical2015, eq. (3.34)]; his exponent $\beta$ is the $\mu$ of this tutorial.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+In one dimension a direction is a random sign. The position is then a sum of symmetric variables with tails
+$\frac12(x/\ell_0)^{-\mu}$ on each side, and the generalised central limit theorem applies.
+
+::: {#exm-levy-one-dimension}
+#### The one-dimensional flight
+
+$c_+ = c_- = \frac12\ell_0^\mu$, so $\beta_s = 0$ and $X_n/n^{1/\mu}$ converges to the symmetric stable law with index $\mu$
+and $\gamma^\mu = \ell_0^\mu\Gamma(1 - \mu)\cos\frac{\pi\mu}2$ (@thm-generalised-clt). The typical distance from the
+start grows like $n^{1/\mu}$, faster than $\sqrt n$.
+:::
+
+The difference from Brownian motion is visible at a glance. The figure shows a Lévy flight next to a walk with
+Gaussian steps of comparable typical length.
+
+::: {#exm-levy-figure}
+#### Flight and diffusion
+
+The Lévy flight explores in clusters joined by long jumps, the Brownian path fills its region evenly; this is Gros's
+Fig. 3.9 and Thurner's Fig. 2.10, recomputed with `LevyFlightSystem` and `BrownianMotionSystem`.
+
+![A two-dimensional Lévy flight with tail exponent 1.2 and a Brownian path of the same duration.](figures/levy_vs_brownian.svg){#fig-levy-vs-brownian width=90%}
+:::
+
+The scaling $n^{1/\mu}$ can be measured on an ensemble of flights. The median distance from the start is a robust
+measure, since the mean square distance is infinite.
+
+::: {#exm-levy-scaling}
+#### The typical distance
+
+For $\mu = 1.2$ the median distance should grow by $10^{1/1.2} = 6.81$ when the number of steps grows tenfold, against
+$3.16$ for diffusion [@bertinStatisticalPhysicsComplex2021, Sec. 2.4.2; @grosComplexAdaptiveDynamical2015, Table 3.1].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.soft_matter import LevyFlightSystem
+x = simulate(LevyFlightSystem(4000, mu=1.2, n_dim=2), until=1000, dt=1, random_state=1).get_values("walkers.x")
+r = np.linalg.norm(x, axis=2)
+print(round(float(np.median(r[1000]) / np.median(r[100])), 3), round(float(np.median(r[100]) / np.median(r[10])), 3))
+```
+
+```{.text .run-output}
+7.023 6.815
+```
+:::
+
+The mean square displacement of a Lévy flight is infinite, so any estimate of it from a finite run is dominated by the
+largest jump. A time average along one path, as `displacement` computes, even grows only linearly in the lag.
+
+::: {#exm-levy-msd}
+#### A misleading mean square displacement
+
+The time-averaged mean square displacement of a flight at lag $k$ is close to $k$ times the average squared jump of
+that path, a finite number that depends on the largest jump; so it grows linearly with exponent near $1$, although the
+typical distance grows like $k^{1/\mu}$. The exponent fitted by `displacement` is near $1$ for $\mu = 1.2$, while its
+diffusion coefficient is huge and changes from run to run.
+
+```{.python .run}
+from skcomplex.core.analysis import displacement
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.soft_matter import LevyFlightSystem
+for seed in (1, 2):
+    run = simulate(LevyFlightSystem(500, mu=1.2, n_dim=1), until=1000, dt=1, random_state=seed)
+    result = displacement(run)
+    print(seed, round(result.exponent, 2), f"{result.diffusion:.3g}")
+```
+
+```{.text .run-output}
+1 1.04 2.17e+04
+2 1.03 1.07e+04
+```
+:::
+
+The largest jump is of the order of the whole displacement. Bertin's Fig. 2.2 shows a path in which one jump carries
+the walker as far as all the others together.
+
+::: {#exm-levy-largest-jump}
+#### One jump carries the walk
+
+For $\mu = 0.8$ the largest of $1000$ jumps is typically a large fraction of the sum of their lengths, for $\mu = 1.8$ a
+small one, since by @exm-heavy-maximum the largest of $n$ lengths grows like $n^{1/\mu}$ while the sum grows like
+$n^{\max(1, 1/\mu)}$ [@bertinStatisticalPhysicsComplex2021, Sec. 2.4.1].
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(47)
+for mu in (0.8, 1.8):
+    l = (1 - rng.random((2000, 1000))) ** (-1 / mu)
+    print(mu, round(float(np.median(l.max(axis=1) / l.sum(axis=1))), 3))
+```
+
+```{.text .run-output}
+0.8 0.305
+1.8 0.026
+```
+:::
+
+A Lévy walk spends time on each jump, moving at constant speed. Its flights have durations with the tail
+$\tau^{-1 - \mu}$, and the mean square displacement is finite at every time and grows like $t^{3 - \mu}$ for $1 < \mu <
+2$ [@argunSimulationComplexSystems2021, Sec. 6.3].
+
+::: {#exm-levy-walk}
+#### The Lévy walk
+
+`LevyWalkSystem` with $\mu = 1.5$ (its parameter `sigma`) gives an exponent of the ensemble mean square displacement near
+$3 - 1.5 = 1.5$: superdiffusive, but slower than ballistic motion.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.soft_matter import LevyWalkSystem
+x = simulate(LevyWalkSystem(3000, sigma=1.5, n_dim=1, random_state=2), until=1000, dt=1, random_state=2).get_values("walkers.x")[:, :, 0]
+msd = (x**2).mean(axis=1)
+print(round(float(np.log(msd[1000] / msd[100]) / np.log(10)), 3))
+```
+
+```{.text .run-output}
+1.51
+```
+:::
+
+The flights of foraging animals have motivated much of the interest in Lévy statistics. Gros mentions the wandering
+albatross and human travel, Argun et al. foraging cranes.
+
+::: {#exm-levy-foraging}
+#### Foraging
+
+A searcher that does not know where food is may do better with occasional long relocations than with diffusion, which
+revisits the same places: a two-dimensional walk is recurrent (@exr-firstret-plane), and its time is wasted on returns.
+Human travel seems to follow a generalised Lévy flight with both exponents near $0.6$
+[@grosComplexAdaptiveDynamical2015, Sec. 3.2.1; @argunSimulationComplexSystems2021, Ch. 6, Fig. 6.1].
+:::
+
+Heavy-tailed waiting times have the opposite effect. A walker that jumps normally but waits a time with infinite mean
+between jumps is subdiffusive, the continuous-time random walk [@bertinStatisticalPhysicsComplex2021, Sec. 2.4.3].
+
+::: {#exm-levy-ctrw}
+#### Subdiffusion
+
+With waiting times of tail exponent $\alpha_w = 0.5$, the number of jumps up to time $t$ grows like $t^{0.5}$ and so does
+the mean square displacement (@grosComplexAdaptiveDynamical2015 [Table 3.1]; the exponent is called $\alpha$ there and
+in `ContinuousTimeRandomWalkSystem`).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.soft_matter import ContinuousTimeRandomWalkSystem
+x = simulate(ContinuousTimeRandomWalkSystem(4000, alpha=0.5, n_dim=1), until=10000, dt=10, random_state=3).get_values("walkers.x")[:, :, 0]
+msd = (x**2).mean(axis=1)
+print(round(float(np.log(msd[1000] / msd[10]) / np.log(100)), 3))
+```
+
+```{.text .run-output}
+0.538
+```
+:::
+
+Anomalous walks often break ergodicity: the time average along one path differs from the ensemble average. Argun et al.
+show it for the continuous-time random walk, whose time-averaged mean square displacement is linear in the lag even
+though the ensemble one is not.
+
+::: {#exm-levy-ergodicity}
+#### Time and ensemble averages
+
+For the walk of @exm-levy-ctrw the exponent of the time-averaged mean square displacement from `displacement` is near
+$1$, against $0.5$ for the ensemble [@argunSimulationComplexSystems2021, Sec. 6.1, eqs. (6.2)-(6.3) and Fig. 6.5].
+
+```{.python .run}
+from skcomplex.core.analysis import displacement
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.soft_matter import ContinuousTimeRandomWalkSystem
+run = simulate(ContinuousTimeRandomWalkSystem(500, alpha=0.5, n_dim=1), until=10000, dt=10, random_state=4)
+print(round(displacement(run, dt=10).exponent, 2))
+```
+
+```{.text .run-output}
+0.97
+```
+:::
+
+Whether a flight returns to its starting region depends on the tail exponent. The criterion of Gusak et al. for walks on
+the lattice $\mathbb Z$ compares the characteristic function of a step with $1$ near $u = 0$.
+
+::: {#exm-levy-recurrence}
+#### Recurrence of flights
+
+A walk on $\mathbb Z$ with symmetric steps is recurrent exactly when $\int_{-\pi}^\pi\frac{du}{1 - \varphi(u)} = \infty$
+[@gusakTheoryStochasticProcesses2010, Theorem 10.2]. For steps with tail exponent $\mu < 2$, $1 - \varphi(u) \sim
+c\lvert u\rvert^\mu$, so the integral diverges exactly for $\mu \geq 1$: flights with $\mu < 1$ escape, those with $1
+\leq \mu < 2$ return (the ninth exercise).
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise samples jump lengths by inversion and checks their tail. It is the first step of any simulation of
+a flight.
+
+::: {#exr-levy-sampling}
+#### Sampling jump lengths
+
+Show that $\ell = \ell_0r^{-1/\mu}$ with $r$ uniform on $(0, 1]$ has the Pareto law of the definition, and estimate $\mu$
+from $10^5$ samples with $\mu = 1.2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbb P(\ell > l) = \mathbb P(r < (l/\ell_0)^{-\mu}) = (l/\ell_0)^{-\mu}$ for $l \geq \ell_0$
+[@charbonneauNaturalComplexityModeling2017, eq. (C.5)]. The Hill estimate reads the exponent $\mu$ of $\bar F$
+directly.
+
+## Python
+
+The tail index of `distribution` on the samples.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import distribution
+l = (1 - np.random.default_rng(48).random(10**5)) ** (-1 / 1.2)
+print(round(distribution(l, kind="tail-index", tail=5000).tail_index, 3))
+```
+
+```{.text .run-output}
+1.197
+```
+::::
+:::
+
+The moments of the jump length fix the regime of the walk. The second exercise lists them.
+
+::: {#exr-levy-moments}
+#### Moments of the jumps
+
+Show that $\mathbb E[\ell^2] = \infty$ for $\mu \leq 2$ and $\mathbb E[\ell] = \infty$ for $\mu \leq 1$, and give $\mathbb
+E[\ell]$ for $1 < \mu$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @exr-heavy-moments with $\alpha = \mu + 1$, $\mathbb E[\ell^m] < \infty$ exactly for $m < \mu$. For $\mu > 1$,
+$\mathbb E[\ell] = \int_0^\infty\mathbb P(\ell > l)dl = \ell_0 + \int_{\ell_0}^\infty(l/\ell_0)^{-\mu}dl = \ell_0\frac\mu{\mu
+- 1}$.
+
+## Python
+
+Check on $\mu = 1.5$: the sample mean of $10^6$ lengths against $3\ell_0$.
+
+```{.python .run}
+import numpy as np
+l = (1 - np.random.default_rng(49).random(10**6)) ** (-1 / 1.5)
+print(round(float(l.mean()), 3))
+```
+
+```{.text .run-output}
+2.982
+```
+::::
+:::
+
+The scaling exponent $1/\mu$ of @exm-levy-scaling follows from the generalised central limit theorem. The third
+exercise proves it and checks it in one dimension.
+
+::: {#exr-levy-scaling}
+#### Why $n^{1/\mu}$
+
+Show that for the one-dimensional flight, $\mathbb P(\lvert X_n\rvert > xn^{1/\mu})$ converges for every $x > 0$ to a limit
+in $(0, 1)$, so the median of $\lvert X_n\rvert$ grows like $n^{1/\mu}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @exm-levy-one-dimension, $X_n/n^{1/\mu}$ converges in law to a symmetric stable $Z$ with a continuous positive
+density, so $\mathbb P(\lvert X_n\rvert > xn^{1/\mu}) \to \mathbb P(\lvert Z\rvert > x) \in (0, 1)$, and the median of
+$\lvert X_n\rvert/n^{1/\mu}$ converges to that of $\lvert Z\rvert$.
+
+## Python
+
+Check on $\mu = 1.5$: the median of $\lvert X_n\rvert/n^{2/3}$ for $n = 100, 1000, 10000$ steps of `LevyFlightSystem`.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.soft_matter import LevyFlightSystem
+x = simulate(LevyFlightSystem(3000, mu=1.5, n_dim=1), until=10000, dt=1, random_state=5).get_values("walkers.x")[:, :, 0]
+print([round(float(np.median(np.abs(x[n])) / n ** (2 / 3)), 3) for n in (100, 1000, 10000)])
+```
+
+```{.text .run-output}
+[1.721, 1.788, 1.725]
+```
+::::
+:::
+
+Gros classifies generalised walks with heavy-tailed jumps and waiting times into four regimes. The fourth exercise
+derives the scaling of each from the results of this chapter.
+
+::: {#exr-levy-regimes}
+#### Four regimes
+
+For jumps with tail exponent $\mu$ and waiting times with tail exponent $\alpha_w$, explain the typical displacement
+$\bar x \sim t^{1/2}$, $t^{1/\mu}$, $t^{\alpha_w/2}$ and $t^{\alpha_w/\mu}$ of @grosComplexAdaptiveDynamical2015 [Table
+3.1].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $\alpha_w > 1$ the mean waiting time is finite, so the number of jumps by time $t$ is of order $t$; with $\alpha_w <
+1$ it is of order $t^{\alpha_w}$, because the sum of $n$ waiting times grows like $n^{1/\alpha_w}$ (@thm-generalised-clt
+with a one-sided law). The displacement after $n$ jumps is of order $n^{1/2}$ for $\mu > 2$ and $n^{1/\mu}$ for $\mu < 2$.
+Composing the two gives the four exponents.
+
+## Python
+
+The table for $\mu \in \{3, 1.2\}$ and $\alpha_w \in \{2, 0.5\}$.
+
+```{.python .run}
+for aw in (2.0, 0.5):
+    for mu in (3.0, 1.2):
+        jumps = 1.0 if aw > 1 else aw
+        spread = 0.5 if mu > 2 else 1 / mu
+        print(f"alpha_w = {aw}, mu = {mu}: exponent {jumps * spread:.3f}")
+```
+
+```{.text .run-output}
+alpha_w = 2.0, mu = 3.0: exponent 0.500
+alpha_w = 2.0, mu = 1.2: exponent 0.833
+alpha_w = 0.5, mu = 3.0: exponent 0.250
+alpha_w = 0.5, mu = 1.2: exponent 0.417
+```
+::::
+:::
+
+In two dimensions each coordinate of a flight is itself heavy-tailed. The fifth exercise computes the tail of the
+projection of a jump on an axis.
+
+::: {#exr-levy-projection}
+#### The projected jump
+
+For a jump of length $\ell$ in a uniform direction in the plane, show that $\mathbb P(\lvert\ell\cos\theta\rvert > x) \sim
+(x/\ell_0)^{-\mu}\,\mathbb E\lvert\cos\theta\rvert^\mu$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Conditioning on $\theta$, $\mathbb P(\ell\lvert\cos\theta\rvert > x \mid \theta) = (x/(\ell_0\lvert\cos\theta\rvert))^{-\mu}$
+once $x \geq \ell_0\lvert\cos\theta\rvert$, which holds for every $\theta$ when $x \geq \ell_0$. Averaging over $\theta$
+gives exactly $(x/\ell_0)^{-\mu}\mathbb E\lvert\cos\theta\rvert^\mu$ for $x \geq \ell_0$.
+
+## Python
+
+Check on $\mu = 1.2$: the tail of the $x$ steps of `LevyFlightSystem` against the formula, with $\mathbb E\lvert\cos
+\theta\rvert^{1.2}$ computed by quadrature.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.soft_matter import LevyFlightSystem
+x = simulate(LevyFlightSystem(2000, mu=1.2, n_dim=2), until=200, dt=1, random_state=6).get_values("walkers.x")
+dx = np.abs(np.diff(x[:, :, 0], axis=0)).ravel()
+c = quad(lambda t: abs(np.cos(t)) ** 1.2, 0, 2 * np.pi)[0] / (2 * np.pi)
+print([(t, round(float(np.mean(dx > t)), 5), round(c * t**-1.2, 5)) for t in (2.0, 10.0, 50.0)])
+```
+
+```{.text .run-output}
+[(2.0, 0.26177, 0.26147), (10.0, 0.03807, 0.0379), (50.0, 0.00564, 0.00549)]
+```
+::::
+:::
+
+Real flights cannot jump arbitrarily far. The sixth exercise shows that a maximal jump length restores diffusion at
+long times, with a diffusion coefficient set by the cut-off.
+
+::: {#exr-levy-truncated}
+#### A truncated flight
+
+If the jump lengths are cut off at $L \gg \ell_0$, show that $\mathbb E[\ell^2] \approx \frac\mu{2 - \mu}\ell_0^\mu
+L^{2 - \mu}$ for $\mu < 2$, so the flight becomes diffusive on long times with a coefficient growing like $L^{2 - \mu}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbb E[\ell^2\mathbb 1_{\ell \leq L}] = \int_{\ell_0}^Ll^2\mu\ell_0^\mu l^{-\mu - 1}dl = \frac{\mu\ell_0^\mu}{2 -
+\mu}(L^{2 - \mu} - \ell_0^{2 - \mu})$. With a finite second moment the central limit theorem applies, after a number of
+steps large enough that the cut-off has been reached many times.
+
+## Python
+
+The truncated second moment against the formula for $\mu = 1.2$, $\ell_0 = 1$, $L = 10^3$.
+
+```{.python .run}
+import numpy as np
+l = (1 - np.random.default_rng(50).random(10**7)) ** (-1 / 1.2)
+l = l[l <= 1000]
+print(round(float((l**2).mean() * l.size / 10**7), 1), round(1.2 / 0.8 * (1000**0.8 - 1), 1))
+```
+
+```{.text .run-output}
+380.1 375.3
+```
+::::
+:::
+
+The share of the displacement due to the largest jump distinguishes the regimes of @exm-levy-largest-jump. The seventh
+exercise computes its limit for $\mu < 1$.
+
+::: {#exr-levy-largest-share}
+#### The largest jump for $\mu < 1$
+
+For $\mu < 1$, show that the ratio of the largest of $n$ lengths to their sum has a limit law on $(0, 1)$ that does not
+depend on $n$, while for $\mu > 1$ it tends to $0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $\mu < 1$, both the maximum and the sum are of order $n^{1/\mu}$: the maximum by @exr-gclt-max-scale and the sum by
+@thm-generalised-clt with $a_n = 0$, jointly in law, so their ratio converges in law to a variable in $(0, 1)$. For $\mu
+> 1$ the sum is of order $n$ and the maximum of order $n^{1/\mu} \ll n$.
+
+## Python
+
+The median ratio for $\mu = 0.5$ at three sample sizes.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(51)
+for n in (100, 1000, 10000):
+    l = (1 - rng.random((1000, n))) ** -2.0
+    print(n, round(float(np.median(l.max(axis=1) / l.sum(axis=1))), 3))
+```
+
+```{.text .run-output}
+100 0.608
+1000 0.585
+10000 0.645
+```
+::::
+:::
+
+The exponent $3 - \mu$ of the Lévy walk can be derived from a scaling argument. The eighth exercise gives it.
+
+::: {#exr-levy-walk-exponent}
+#### The Lévy walk exponent
+
+For a Lévy walk with speed $v$ and flight durations of tail exponent $1 < \mu < 2$, argue that the mean square
+displacement grows like $t^{3 - \mu}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Up to time $t$ no flight lasts longer than $t$, so the displacement is finite. Group the flights by duration: about
+$t\tau^{-\mu}/\mathbb E[\tau]$ flights with durations between $\tau$ and $2\tau$ start before $t$, and each moves the walker
+by about $v\tau$ in a random direction, contributing $v^2\tau^2$ to the mean square displacement. Summing over the scales
+$\tau = 2^j \leq t$ gives $\propto t\sum_j\tau^{2 - \mu}$, dominated by the largest scale because $2 - \mu > 0$: $t \cdot
+t^{2 - \mu} = t^{3 - \mu}$. The mean flight time is finite because $\mu > 1$ [@argunSimulationComplexSystems2021, Sec.
+6.3].
+
+## Python
+
+The exponent from `LevyWalkSystem` for $\mu = 1.3$ and $1.7$, against $1.7$ and $1.3$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.soft_matter import LevyWalkSystem
+for mu in (1.3, 1.7):
+    x = simulate(LevyWalkSystem(3000, sigma=mu, n_dim=1, random_state=7), until=1000, dt=1, random_state=7).get_values("walkers.x")[:, :, 0]
+    msd = (x**2).mean(axis=1)
+    print(mu, round(float(np.log(msd[1000] / msd[100]) / np.log(10)), 3), 3 - mu)
+```
+
+```{.text .run-output}
+1.3 1.587 1.7
+1.7 1.39 1.3
+```
+::::
+:::
+
+The recurrence criterion of @exm-levy-recurrence can be evaluated explicitly. The ninth exercise proves the claim of that
+example.
+
+::: {#exr-levy-recurrence}
+#### When does a flight return?
+
+Assume $1 - \varphi(u) \sim c\lvert u\rvert^\mu$ as $u \to 0$, with $\varphi(u) < 1$ for $0 < \lvert u\rvert \leq \pi$.
+Show that $\int_{-\pi}^\pi\frac{du}{1 - \varphi(u)}$ is infinite exactly when $\mu \geq 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Away from $0$ the integrand is continuous and bounded, so only a neighbourhood of $0$ matters, where it is between
+$\frac1{2c}\lvert u\rvert^{-\mu}$ and $\frac2c\lvert u\rvert^{-\mu}$; $\int_0^\varepsilon u^{-\mu}du$ is infinite exactly
+for $\mu \geq 1$. The simple symmetric walk has $1 - \varphi(u) = 1 - \cos u \sim \frac{u^2}2$, the case $\mu = 2$:
+recurrent, as @prp-first-return showed.
+
+## Python
+
+The integral cut off at $\varepsilon$, for $\mu = 0.8$ and $1.2$ with $1 - \varphi = \lvert u\rvert^\mu$: it converges
+for $\mu < 1$ and blows up as $\varepsilon \to 0$ for $\mu > 1$.
+
+```{.python .run}
+from scipy.integrate import quad
+for mu in (0.8, 1.2):
+    print(mu, [round(2 * quad(lambda u: u**-mu, eps, 3.14159)[0], 2) for eps in (1e-2, 1e-4, 1e-6)])
+```
+
+```{.text .run-output}
+0.8 [8.59, 10.99, 11.94]
+1.2 [17.17, 55.14, 150.54]
+```
+::::
+:::
+
+The last exercise compares the time-averaged and the ensemble-averaged mean square displacement of a Brownian particle,
+the ergodic reference case of @argunSimulationComplexSystems2021 [Sec. 6.1, Exercise 6.1]. It is the counterpart of the
+non-ergodic walks of @exm-levy-ergodicity.
+
+::: {#exr-levy-brownian-ergodic}
+#### An ergodic reference
+
+For overdamped Brownian particles with $k_BT = \gamma = 1$, show that both averages of the mean square displacement are
+$2t$ in one dimension, and check with `BrownianMotionSystem`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The increments over a lag $t$ are Gaussian with variance $2Dt$, $D = k_BT/\gamma = 1$, independent of the starting time,
+so the time average over one long path and the ensemble average both converge to $2t$; the process has stationary
+increments and is ergodic for them.
+
+## Python
+
+The ensemble mean square displacement at $t = 10$ and the time-averaged exponent and diffusion coefficient.
+
+```{.python .run}
+from skcomplex.core.analysis import displacement
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.soft_matter import BrownianMotionSystem
+run = simulate(BrownianMotionSystem(500, inertial=False, n_dim=1, random_state=8), until=100, dt=0.1, random_state=8)
+x = run.get_values("beads.x")[:, :, 0]
+result = displacement(run, dt=0.1)
+print(round(float(((x[100] - x[0]) ** 2).mean()), 2), round(result.exponent, 3), round(result.diffusion, 3))
+```
+
+```{.text .run-output}
+19.22 0.993 0.955
+```
+::::
+:::
+::::

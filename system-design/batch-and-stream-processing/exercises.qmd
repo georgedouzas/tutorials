@@ -1,0 +1,107 @@
+---
+pagetitle: "Batch and stream processing: exercises"
+---
+
+# Exercises {#sec-batch-and-stream-processing-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections of the chapter. The first builds the views pipeline end to end.
+
+::: {#exr-batch-and-stream-processing-int-1}
+#### Views per photo, batch and live
+
+Design daily and live view counts per photo. (a) Write the nightly job as MapReduce with a combiner and give its shuffle bound (@prp-mapreduce). (b) Schedule it in a DAG after log ingestion and give
+its duration from the critical path (@prp-dag). (c) Store the results in a fact table partitioned by day and give the bytes a weekly query reads (@prp-columnar). (d) Count today's views live with
+one-minute windows and a watermark, and state when the live counts equal the batch counts (@prp-windows).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Map emits (photo, 1), the combiner and reduce sum; the shuffle is at most $\min(P, MK)$ pairs. (b) Ingestion then the job: the run ends at the longest path, for example $40 + 30 = 70$ minutes. (c) Two
+$8$-byte columns of $7.3 \times 10^7$ daily rows for $7$ days: $8.2\,\mathrm{GB}$. (d) When the watermark's delay covers the disorder of the views; otherwise the nightly batch corrects the live counts, the
+Lambda arrangement of @def-lambda-kappa.
+
+## Python
+
+The numbers of (c).
+
+```{.python .run}
+rows_per_day, cols = 7.3e7, 2 * 8
+print(f"{7 * rows_per_day * cols / 1e9:.1f} GB for a week")
+```
+
+```{.text .run-output}
+8.2 GB for a week
+```
+::::
+:::
+
+The second exercise combines sketches with windows. Memory must not grow with the data.
+
+::: {#exr-batch-and-stream-processing-int-2}
+#### Top photos and distinct viewers in fixed memory
+
+For each hour, the product wants the top $10$ photos by views and the number of distinct viewers. (a) Size a count-min sketch for an hour's views with an error of at most $1000$ views with
+probability $0.999$ (@thm-count-min). (b) Give the registers for distinct viewers and how to get the day's count from the hours' (@prp-cardinality). (c) What part of the answer is exact?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) An hour has about $2.1 \times 10^8$ views: $\varepsilon = 4.8 \times 10^{-6}$, $w = 5.7 \times 10^5$, $d = 7$, $16\,\mathrm{MB}$, plus a heap of candidates. (b) $2^{14}$ registers, $12\,\mathrm{kB}$ per
+hour; the day's registers are the maxima of the hours' (part (b)). (c) None: the top list may err near the cut, by at most $1000$ views per photo with high probability, and the distinct count has a
+standard error of about $1.04/\sqrt{2^{14}} = 0.81\%$ (part (e)); a nightly batch can give exact values.
+
+## Python
+
+The sizes and the standard error.
+
+```{.python .run}
+import math
+N = 5e9 / 24
+eps = 1000 / N
+w, d = math.ceil(math.e / eps), math.ceil(math.log(1000))
+print(f"N {N:.2e}, w {w}, d {d}, {w * d * 4 / 1e6:.0f} MB, distinct-count standard error {1.04 / 2 ** 7:.2%}")
+```
+
+```{.text .run-output}
+N 2.08e+08, w 566309, d 7, 16 MB, distinct-count standard error 0.81%
+```
+::::
+:::
+
+The third exercise recomputes a month after a bug in the bot filter. It compares the two architectures.
+
+::: {#exr-batch-and-stream-processing-int-3}
+#### Recomputing after a bug
+
+The bot filter was wrong for $30$ days. (a) In a Lambda design, which layer is rerun, and what makes the rerun safe (@prp-dag (d), @prp-mapreduce (c))? (b) In a Kappa design, how long does the
+replay take at $10^6$ events per second against $5.8 \times 10^4$ arriving (@exr-lk-replay-time)? (c) Which outputs must be versioned so consumers see the correction (@prp-windows (d))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The batch layer, for the $30$ days; deterministic tasks that overwrite their day's partition give the same result as a correct first run. (b) About $1.8$ days to catch up. (c) The daily and
+hourly results, emitted again with a higher version so that consumers replace the old values.
+
+## Python
+
+The replay time.
+
+```{.python .run}
+lam, r = 5.8e4, 1e6
+print(f"{30 * 86400 * lam / (r - lam) / 86400:.1f} days")
+```
+
+```{.text .run-output}
+1.8 days
+```
+::::
+:::
+
+::::

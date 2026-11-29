@@ -1,0 +1,964 @@
+---
+pagetitle: "Microservices"
+---
+
+# Microservices {#sec-microservices}
+
+A microservice is a small, independently deployed service that owns its data. Gandhi: "A microservice is a single-purpose, separately deployed unit of software that does one thing really well"
+[@gandhiHeadFirstSoftware2024, Ch. 10, p. 307]. This section defines microservices with the infrastructure around them, gateways, backends for frontends, discovery, sidecars and meshes, and proves what
+synchronous calls between them cost. Boundaries are treated at the level of services; design inside a service is left to the planned Fundamentals of Software Engineering tutorial.
+
+For more on this topic, see @gandhiHeadFirstSoftware2024 [Ch. 10, pp. 307-329], @tanAcingSystemDesign2024 [Secs. 6.1-6.6 and App. A], @sinhaSystemDesignGuide2024 [Ch. 4, "Application
+gateways"], @pachecoPrinciplesSoftwareArchitecture2024 [Chs. 2 and 4] and @gilbertSoftwareArchitecturePatterns2024 [Ch. 1, "Enabling autonomous teams with autonomous services"].
+
+## Services, data ownership and the infrastructure around them
+
+Clients reach services through a gateway, services find each other through a registry, and each service keeps its data to itself. @fig-ms-layout shows the arrangement.
+
+![Microservices behind an API gateway and a backend for the mobile app; each service owns its database, and a sidecar proxy beside each service handles its network traffic.](figures/microservices.svg){#fig-ms-layout width=95%}
+
+:::: {.statement-box}
+::: {#def-microservices}
+#### Microservices and their infrastructure
+
+1. A **microservice** is a single-purpose, separately deployed service that **owns its data**: only it reads and writes its database, and other services reach the data through its interface.
+2. **Granularity** is decided by **disintegrators**, reasons to split (cohesion, code volatility, scalability, fault tolerance, access control), and **integrators**, reasons to merge (database transactions,
+   workflow between services, shared code, data dependencies).
+3. An **API gateway** is the single entry point for clients, which routes requests to services and handles cross-cutting concerns such as authentication, rate limiting and logging; a **backend for
+   frontend** (BFF) is a service dedicated to one client application.
+4. **Service discovery** finds the live instances of a service through a **service registry**. A **sidecar** is a process beside each service instance that provides functionality such as networking,
+   security or observability; a **service mesh** is a set of sidecar proxies with a control plane that configures them.
+5. Common code is shared as a **shared library**, linked into each service, or a **shared service**, called over the network. A service's **contract** is its interface, which changes compatibly
+   (@def-web-api).
+:::
+
+::::
+
+Item 1 is Gandhi's: microservices "own their own data. In other words, each microservice is the only one that can directly access its data" [@gandhiHeadFirstSoftware2024, Ch. 10, p. 308]; item 2 his
+granularity forces [@gandhiHeadFirstSoftware2024, Ch. 10, pp. 312-316]; item 3 Tan's API gateway, which "provides common functionalities to our organization's many services for centralization of
+cross-cutting concerns" [@tanAcingSystemDesign2024, Sec. 6.1, p. 123], and Sinha's application gateway [@sinhaSystemDesignGuide2024, Ch. 4, "Application gateways"]; item 4 Tan's service registry, "a
+database that keeps track of the available hosts of a service" [@tanAcingSystemDesign2024, Sec. 6.4, p. 128], and Pacheco's sidecar, "a background, long running process running outside of your
+software" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 4, "Sidecar pattern"]; item 5 Gandhi's shared library and shared service [@gandhiHeadFirstSoftware2024, Ch. 10, pp. 318-320].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Gandhi's micro refers to purpose, not size. A heart-rate monitor does one thing.
+
+::: {#exm-ms-heart}
+#### Single purpose
+
+"The prefix micro- in microservice refers not to physical size, but to what the service does. For example, a Monitor Heart Rate service is single-purpose and does one thing really well"
+[@gandhiHeadFirstSoftware2024, Ch. 10, p. 307]. The photo service's Search is single purpose; an "everything about photos" service is not.
+:::
+
+Data ownership limits the reach of schema changes. Gandhi's arithmetic is fifty services.
+
+::: {#exm-ms-own-data}
+#### Why own the data
+
+"Say you have 50 microservices, all sharing the same data. If one microservice changes the structure of its data, which the other 49 microservices are also accessing, all of those other services will need to
+change at the same time" [@gandhiHeadFirstSoftware2024, Ch. 10, p. 308], the hidden edges of @exm-cpl-hidden.
+:::
+
+Gandhi's disintegrators for the photo service. Upload and Search differ in rate and volatility.
+
+::: {#exm-ms-disintegrators}
+#### Reasons to split
+
+Search is changed weekly by its ranking team and scales with reads; Upload changes rarely and scales with writes: code volatility and scalability are disintegrators, so the two are separate services
+[@gandhiHeadFirstSoftware2024, Ch. 10, p. 313].
+:::
+
+Gandhi's integrators for the photo service. Prints and payments share a transaction.
+
+::: {#exm-ms-integrators}
+#### Reasons to merge
+
+"When requests involve multiple microservices, you can't perform a single database commit or rollback for all updates" [@gandhiHeadFirstSoftware2024, Ch. 10, p. 315]; if a print order and its payment
+must commit together, that is an integrator, against which the sagas of @def-saga are the alternative.
+:::
+
+Tan groups the gateway's functions. Security, error checking, performance and logging.
+
+::: {#exm-ms-gateway}
+#### What a gateway does
+
+Authentication, authorisation and TLS termination; request validation and deduplication; caching, rate limiting and request dispatching with bulkheads and circuit breakers; and request logging
+[@tanAcingSystemDesign2024, Secs. 6.1.1-6.1.4, pp. 123-124].
+
+```{.python .run}
+routes = {"/upload": "upload-svc", "/feed": "feed-svc", "/search": "search-svc"}
+def gateway(path, token):
+    if token != "valid": return 401, None
+    svc = next((s for prefix, s in routes.items() if path.startswith(prefix)), None)
+    return (404, None) if svc is None else (200, svc)
+print(gateway("/feed/u1", "valid"), gateway("/feed/u1", "bad"), gateway("/admin", "valid"))
+```
+
+```{.text .run-output}
+(200, 'feed-svc') (401, None) (404, None)
+```
+:::
+
+A BFF shapes responses for one client. Gilbert makes it one of three service patterns.
+
+::: {#exm-ms-bff}
+#### A backend for the mobile app
+
+Gilbert's autonomous services fall under "Backend for Frontend (BFF), External Service Gateway (ESG), or Control Service" [@gilbertSoftwareArchitecturePatterns2024, Ch. 1, "Autonomous
+services – creating bulkheads"]; the photo app's BFF returns feed pages with thumbnails sized for phones, while the web BFF returns larger images.
+:::
+
+Item 4's registry in code. Instances register, and clients pick one that is alive.
+
+::: {#exm-ms-discovery}
+#### A service registry
+
+Instances register with a heartbeat time; a lookup returns those seen in the last $10\,\mathrm{s}$, the detector of @def-failure-detector.
+
+```{.python .run}
+registry = {"feed-svc": {"10.0.0.1": 95.0, "10.0.0.2": 99.0, "10.0.0.3": 80.0}}    # last heartbeat times
+def lookup(svc, now, timeout=10): return sorted(ip for ip, t in registry[svc].items() if now - t <= timeout)
+print(lookup("feed-svc", now=100.0))
+```
+
+```{.text .run-output}
+['10.0.0.1', '10.0.0.2']
+```
+:::
+
+Tan's mesh has three planes. Proxies carry the traffic.
+
+::: {#exm-ms-mesh}
+#### A service mesh
+
+A control plane manages the proxies, a data plane of Envoy sidecars carries mesh traffic, and an observability plane logs and traces; "a service's host will be unavailable if its sidecar is unavailable,
+even if the service is up" [@tanAcingSystemDesign2024, Sec. 6.2, pp. 125-126].
+:::
+
+Gandhi weighs the two ways to share code. A library couples binaries, a service adds calls.
+
+::: {#exm-ms-shared}
+#### Shared library or shared service
+
+A shared service "is a separate microservice that contains a shared functionality that other microservices can call remotely" [@gandhiHeadFirstSoftware2024, Ch. 10, p. 320]; Pacheco warns that
+internal shared libraries cause "binary coupling", where upgrading a dependency "creates an inherent conflict" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 2, "Binary coupling"].
+:::
+
+A service exposes a small interface and a health check. The code is illustrative.
+
+::: {#exm-ms-skeleton}
+#### A service skeleton
+
+A minimal feed service with a health endpoint for the registry and the gateway; shown, not run.
+
+```{.python .illustrative}
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+@app.get("/feed/{user_id}")
+def feed(user_id: str, page: int = 0):
+    return {"user": user_id, "page": page, "items": read_feed(user_id, page)}   # reads only its own store
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise scores a split. Disintegrators against integrators.
+
+::: {#exr-ms-split-decision}
+#### Weighing the forces
+
+Should Notify be split from Upload? Notify changes often, has spiky load, and needs no transaction with Upload; it reads the uploader's name.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Disintegrators (volatility, scalability) are present, integrators weak: no shared transaction, and the data dependency is one field, passed in the event. Split, and send the name in the message rather than
+reading Upload's data.
+
+## Python
+
+A tally of the forces.
+
+```{.python .run}
+dis = {"volatility": True, "scalability": True, "fault tolerance": True, "access control": False}
+integ = {"transactions": False, "workflow": False, "shared code": False, "data dependencies": False}
+print("split" if sum(dis.values()) > sum(integ.values()) else "merge", sum(dis.values()), sum(integ.values()))
+```
+
+```{.text .run-output}
+split 3 0
+```
+::::
+:::
+
+The second exercise follows Gandhi's advice on granularity. Start coarse, then refine.
+
+::: {#exr-ms-gandhi-advice}
+#### Coarse first
+
+Gandhi's tip: "Keep them coarse-grained when you begin, Then move to fine-grained for the win!" [@gandhiHeadFirstSoftware2024, Ch. 10, p. 316]. Why is splitting later cheaper than merging later?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Splitting a service later moves code and data out of one owner; merging two services later needs both teams, two databases and their consumers to change, and Tan notes that "redeveloping services to
+change their boundaries is usually impractical" [@tanAcingSystemDesign2024, App. A, Table A.1, p. 396].
+
+## Python
+
+Teams involved in each change.
+
+```{.python .run}
+print("split one service: 1 team | merge two services: 2 teams + their consumers")
+```
+
+```{.text .run-output}
+split one service: 1 team | merge two services: 2 teams + their consumers
+```
+::::
+:::
+
+The third exercise sizes the gateway. Every request passes it.
+
+::: {#exr-ms-gateway-load}
+#### Load on the gateway
+
+At $1.74 \times 10^5$ feed reads and $694$ uploads a second at the peak, and $10^4$ requests a second per gateway instance, how many instances are needed with $30\%$ headroom?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(1.74 \times 10^5 + 694)/0.7/10^4 = 25$ instances: a gateway is a large stateless pool, Tan's "lightweight web service that consists of stateless machines" [@tanAcingSystemDesign2024, Sec. 6.1,
+p. 123].
+
+## Python
+
+The count.
+
+```{.python .run}
+import math
+print(math.ceil((1.74e5 + 694) / 0.7 / 1e4))
+```
+
+```{.text .run-output}
+25
+```
+::::
+:::
+
+The fourth exercise upgrades a library used by every service. Its afferent coupling is the cost.
+
+::: {#exr-ms-library-upgrade}
+#### Upgrading a shared library
+
+A security fix in a shared logging library must reach all $40$ services. Compare a shared library with a shared service, in deployments needed.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Library: $40$ rebuilds and deployments, one per service, which Tan notes users control, so "services may continue to run old versions that contain bugs or security problems" [@tanAcingSystemDesign2024,
+Sec. 6.1, p. 123]. Shared service: one deployment, at the cost of a network call per use.
+
+## Python
+
+The counts.
+
+```{.python .run}
+print("library: 40 deployments | service: 1 deployment")
+```
+
+```{.text .run-output}
+library: 40 deployments | service: 1 deployment
+```
+::::
+:::
+
+The fifth exercise prices a sidecar on each call. Two local hops per call.
+
+::: {#exr-ms-sidecar-cost}
+#### What a sidecar costs
+
+A call between two services passes the caller's and the callee's sidecars, each adding $0.5\,\mathrm{ms}$. For a request that makes $6$ inter-service calls in sequence, how much latency do sidecars add?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$6 \times 2 \times 0.5 = 6\,\mathrm{ms}$; Pacheco lists the overhead: "the more hops, you lose performance and gain complexity" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 4, "Sidebar: Service meshes"].
+
+## Python
+
+The sum.
+
+```{.python .run}
+print(6 * 2 * 0.5, "ms")
+```
+
+```{.text .run-output}
+6.0 ms
+```
+::::
+:::
+
+The sixth exercise follows Tan's request deduplication. The gateway remembers request identifiers.
+
+::: {#exr-ms-dedupe}
+#### Deduplication at the gateway
+
+Tan's gateway removes duplicate requests by caching "previously seen request IDs" [@tanAcingSystemDesign2024, Sec. 6.1.2, p. 124]. Implement it and say why the service behind it must still be
+idempotent.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keep recent request identifiers and drop repeats; but a duplicate can arrive after the cache entry expires, or through another gateway instance, so the service must be idempotent anyway, the end-to-end
+argument of @def-delivery-semantics.
+
+## Python
+
+A cache of identifiers.
+
+```{.python .run}
+seen = {}
+def gate(req_id, now, ttl=60):
+    if req_id in seen and now - seen[req_id] < ttl: return "duplicate dropped"
+    seen[req_id] = now; return "forwarded"
+print([gate("r1", 0), gate("r1", 5), gate("r1", 100)])
+```
+
+```{.text .run-output}
+['forwarded', 'duplicate dropped', 'forwarded']
+```
+::::
+:::
+
+The seventh exercise checks a service against its consumers' expectations. A removed field fails.
+
+::: {#exr-ms-contract-test}
+#### A contract test
+
+The feed's consumers expect fields `photo_id`, `caption` and `thumb_url`. Write a check run before each deployment that fails if a response lacks any of them.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Compare the response's fields with each consumer's expected set; extra fields pass, missing ones fail. This catches breaking changes of the contract (item 5) before they reach consumers.
+
+## Python
+
+The check.
+
+```{.python .run}
+expected = {"photo_id", "caption", "thumb_url"}
+for resp in ({"photo_id": 1, "caption": "sea", "thumb_url": "u", "likes": 3}, {"photo_id": 1, "thumb_url": "u"}):
+    missing = expected - resp.keys()
+    print("pass" if not missing else f"fail, missing {sorted(missing)}")
+```
+
+```{.text .run-output}
+pass
+fail, missing ['caption']
+```
+::::
+:::
+
+The eighth exercise lets an instance die without deregistering. The timeout bounds the damage.
+
+::: {#exr-ms-registry-stale}
+#### A stale registry entry
+
+An instance crashes at $t = 100$; heartbeats are every $3\,\mathrm{s}$ and the registry's timeout is $10\,\mathrm{s}$. For how long can clients be sent to it, and what fraction of requests fail meanwhile with four
+instances?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Until $t = 110$ at most, $10\,\mathrm{s}$ after its last heartbeat at $t \leq 100$; with round-robin over four instances a quarter of requests fail in that window, unless clients retry on another
+instance (@prp-heartbeat-detector).
+
+## Python
+
+The window.
+
+```{.python .run}
+print("window up to 10 s, failing share 1/4 =", 1 / 4)
+```
+
+```{.text .run-output}
+window up to 10 s, failing share 1/4 = 0.25
+```
+::::
+:::
+
+The ninth exercise counts client calls. A BFF aggregates them on the server side.
+
+::: {#exr-ms-bff-calls}
+#### Fewer calls with a BFF
+
+The feed page needs data from Feed, Accounts and Search. Count the client's round trips over a mobile network of $100\,\mathrm{ms}$ with and without a BFF that calls the three in parallel inside the data
+centre at $2\,\mathrm{ms}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without: three round trips, $300\,\mathrm{ms}$ if sequential. With: one round trip to the BFF and its parallel calls, about $102\,\mathrm{ms}$.
+
+## Python
+
+The latencies.
+
+```{.python .run}
+print("without BFF", 3 * 100, "ms | with BFF", 100 + 2, "ms")
+```
+
+```{.text .run-output}
+without BFF 300 ms | with BFF 102 ms
+```
+::::
+:::
+
+The tenth exercise reads Tan's warning about boundaries. A wrong split is expensive to undo.
+
+::: {#exr-ms-tan-boundaries}
+#### Boundaries that turn out wrong
+
+Tan: "Before we begin development, we first need to decide where the boundaries between the services should be, and our chosen boundaries may turn out to be wrong" [@tanAcingSystemDesign2024, App. A,
+Table A.1, p. 396]. What evidence in the dependency graph suggests that two services should be one?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Many calls between them per request (@prp-coupling (d)), shared transactions, and changes that always touch both; the merge removes their network calls and their coordination, at the cost of a larger
+service.
+
+## Python
+
+Calls per request between pairs.
+
+```{.python .run}
+calls = {("Prints", "Payments"): 6, ("Feed", "Accounts"): 1}
+print(max(calls, key=calls.get), "should be considered for merging")
+```
+
+```{.text .run-output}
+('Prints', 'Payments') should be considered for merging
+```
+::::
+:::
+
+::::
+
+## What synchronous calls cost
+
+A request that passes through several services synchronously needs all of them up, and waits for their sum or their maximum. The proposition makes both exact, with the costs of sidecars and the
+alternative of an event.
+
+:::: {.statement-box}
+::: {#prp-service-calls}
+#### Availability and latency of service calls
+
+Let a request pass an API gateway, up with probability $a_g$, and then involve $k$ services, up independently with probabilities $a_1, \dots, a_k$, which take times $t_1, \dots, t_k$; each network call
+adds a round trip $d$.
+
+(a) If the services are called one after another, the request succeeds with probability $a_g\prod_ia_i$ and takes $\sum_it_i + kd$.
+
+(b) If the gateway calls them in parallel and waits for all, it succeeds with probability $a_g\prod_ia_i$ and takes $d + \max_it_i$; for independent times, $\mathbb P(\max_it_i > x) = 1 - \prod_i
+\mathbb P(t_i \leq x)$.
+
+(c) With a sidecar of availability $s$ beside each service and the gateway, failing independently, and adding a time $h$ at each end of every call, the success probability is $a_gs\prod_i(a_is)$, and each call adds
+$2h$.
+
+(d) If instead the request only publishes an event to a broker of availability $b$ and the services consume it later, the request succeeds with probability $a_gb$, whatever $k$.
+:::
+
+::::
+
+*Proof.* (a) The request succeeds if and only if the gateway and every service are up; by independence the probability is the product, as in @prp-series-parallel-availability. The calls are made in
+sequence, each a round trip plus its service's time.
+
+(b) The success condition is the same. The gateway sends all calls at once and waits for the last reply, after one round trip and the slowest service's time. The maximum exceeds $x$ unless every $t_i \leq x$,
+which by independence has probability $\prod_i\mathbb P(t_i \leq x)$.
+
+(c) A service is usable only if it and its sidecar are up, probability $a_is$ by independence, and likewise the gateway with its sidecar; the product follows as in (a). Each call leaves through the caller's sidecar and
+enters through the callee's, adding $h$ at each.
+
+(d) The request needs only the gateway and the broker; the services' availability affects when their work is done, not whether the request succeeds. $\square$
+
+Parts (a) and (b) are why Gandhi counts "fault tolerance" against workflows between services: "if one of the microservices in the chain becomes unresponsive or unavailable, the request cannot be processed"
+[@gandhiHeadFirstSoftware2024, Ch. 10, p. 315]; part (d) is the temporal decoupling of queues and topics (@def-message-queue, @def-pubsub).
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) with services of three nines. Four in a chain lose almost half a nine.
+
+::: {#exm-svc-chain}
+#### A chain of four services
+
+With $a_g = a_i = 0.999$ and $k = 4$, the request succeeds with probability $0.995$; with $t_i = 5\,\mathrm{ms}$ and $d = 1\,\mathrm{ms}$ it takes $24\,\mathrm{ms}$.
+
+```{.python .run}
+a, k, t, d = 0.999, 4, 5, 1
+print(f"{a ** (k + 1):.4f}, {k * t + k * d} ms")
+```
+
+```{.text .run-output}
+0.9950, 24 ms
+```
+:::
+
+Part (b) for the feed page. Availability is unchanged, latency is the slowest.
+
+::: {#exm-svc-parallel}
+#### The same services in parallel
+
+Calling the four services in parallel takes $d + \max t_i = 6\,\mathrm{ms}$ with equal times; with exponential times of mean $5\,\mathrm{ms}$ the mean of the maximum is $5 H_4 = 10.4\,\mathrm{ms}$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(112)
+t = rng.exponential(5, (100000, 4))
+print(f"{1 + t.max(axis=1).mean():.1f} ms in parallel, {4 + t.sum(axis=1).mean():.1f} ms in sequence")
+```
+
+```{.text .run-output}
+11.4 ms in parallel, 24.0 ms in sequence
+```
+:::
+
+Part (b)'s tail formula. Ten services at a p99 each give a worse request p99.
+
+::: {#exm-svc-tail}
+#### The tail of a fan-out
+
+If each of $10$ services exceeds $50\,\mathrm{ms}$ with probability $0.01$, the request exceeds it with probability $1 - 0.99^{10} = 0.096$: the fan-out tail of @prp-fan-out-tail.
+
+```{.python .run}
+print(round(1 - 0.99 ** 10, 3))
+```
+
+```{.text .run-output}
+0.096
+```
+:::
+
+Part (c) with sidecars of four nines. They cost little availability.
+
+::: {#exm-svc-sidecars}
+#### Sidecars and availability
+
+With $s = 0.9999$, the four-service chain of @exm-svc-chain falls from $0.9950$ to $0.9945$; Tan's remark that a host is down when its sidecar is (@exm-ms-mesh) is part (c).
+
+```{.python .run}
+a, s, k = 0.999, 0.9999, 4
+print(f"{a ** (k + 1):.4f} -> {(a * s) ** (k + 1):.4f}")
+```
+
+```{.text .run-output}
+0.9950 -> 0.9945
+```
+:::
+
+Part (d) for the upload. The upload succeeds when the broker has the event.
+
+::: {#exm-svc-event}
+#### An event instead of calls
+
+With $a_g = 0.999$ and $b = 0.9999$, the upload succeeds with probability $0.9989$, against $0.995$ for synchronous calls to the four services; the services do their work when they can.
+
+```{.python .run}
+print(f"{0.999 * 0.9999:.4f} vs {0.999 ** 5:.4f}")
+```
+
+```{.text .run-output}
+0.9989 vs 0.9950
+```
+:::
+
+Pacheco names part (a)'s problem temporal coupling. Each service needs the next to be up.
+
+::: {#exm-svc-pacheco-temporal}
+#### Temporal coupling
+
+Temporal coupling "describes when there are dependencies between one or more systems that involve time, often observed in synchronous programming ... it affects availability"; in Pacheco's travel booking
+the hotel service calls the plane service, which calls the car service [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 3, "Temporal coupling"].
+:::
+
+Part (a) bounds the chain for a target availability. Each service costs a factor.
+
+::: {#exm-svc-k-limit}
+#### How long a chain can be
+
+For a target of $0.999$ with services of $0.9999$ and a gateway of $0.9999$, the chain can have at most $9$ services.
+
+```{.python .run}
+import math
+a, target = 0.9999, 0.999
+print(math.floor(math.log(target) / math.log(a)) - 1)
+```
+
+```{.text .run-output}
+9
+```
+:::
+
+A retry turns one failure into two chances. Part (a) with retries on transient failures.
+
+::: {#exm-svc-retries}
+#### Retries improve availability
+
+If failures are transient and independent per attempt, two attempts per call raise a service's effective availability from $0.999$ to $1 - 10^{-6}$; the chain of four then succeeds with probability
+$0.999$ apart from the gateway. The retries' cost is the load of @prp-retry-dlq.
+
+```{.python .run}
+a = 0.999
+a2 = 1 - (1 - a) ** 2
+print(f"{a2:.6f}, chain {0.999 * a2 ** 4:.5f}")
+```
+
+```{.text .run-output}
+0.999999, chain 0.99900
+```
+:::
+
+Gilbert's autonomous service owns what it needs to keep working. It is part (d) taken to its end.
+
+::: {#exm-svc-gilbert}
+#### Autonomous services
+
+"Each autonomous service owns all the resources it needs to continue to function even when other services cannot" [@gilbertSoftwareArchitecturePatterns2024, Ch. 1, "Enabling autonomous teams with
+autonomous services"]: a service that reads only its own data, kept up to date by events, has availability independent of the others for reads.
+:::
+
+In a monolith, $k$ components cost no network round trips. Availability is the single unit's.
+
+::: {#exm-svc-monolith}
+#### The same request in a monolith
+
+A monolith of availability $0.999$ serving the same request has success probability $0.999$ and no network time: Tan's "cheaper to operate and better performance" (@exm-lay-tan-monolith), at the price
+of scaling and deploying as one.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (b)'s formula. The maximum of independent times.
+
+::: {#exr-svc-proof-b}
+#### Part (b)'s tail by simulation
+
+For $k = 5$ services with exponential times of means $2, 4, 6, 8, 10\,\mathrm{ms}$, compare $\mathbb P(\max t_i > 20)$ from the formula and from a simulation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The formula is $1 - \prod_i(1 - e^{-20/m_i})$, by part (b)'s argument; the simulation agrees.
+
+## Python
+
+Both.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(113)
+m = np.array([2, 4, 6, 8, 10])
+formula = 1 - np.prod(1 - np.exp(-20 / m))
+sim = (rng.exponential(m, (200000, 5)).max(axis=1) > 20).mean()
+print(f"formula {formula:.4f}, simulated {sim:.4f}")
+```
+
+```{.text .run-output}
+formula 0.2398, simulated 0.2379
+```
+::::
+:::
+
+The second exercise rewrites Pacheco's booking chain. The gateway calls each service directly.
+
+::: {#exr-svc-chain-or-parallel}
+#### Restructuring a chain
+
+In Pacheco's chain hotel → plane → car, each takes $100\,\mathrm{ms}$ and has availability $0.995$. Compare the chain with the BFF calling the three in parallel, and with publishing three booking events.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Chain: $300\,\mathrm{ms}$ plus hops, success $0.985$. Parallel: $100\,\mathrm{ms}$ plus one round trip, success $0.985$. Events: the request succeeds with the broker's availability; the bookings complete later and may
+fail separately, which needs the saga of @def-saga.
+
+## Python
+
+The three designs.
+
+```{.python .run}
+a = 0.995
+print(f"chain 300 ms {a ** 3:.3f} | parallel 100 ms {a ** 3:.3f} | events: request {0.9999:.4f}, bookings later")
+```
+
+```{.text .run-output}
+chain 300 ms 0.985 | parallel 100 ms 0.985 | events: request 0.9999, bookings later
+```
+::::
+:::
+
+The third exercise drops independence. Services in one zone fail together.
+
+::: {#exr-svc-correlated}
+#### Correlated failures
+
+If all four services and the gateway run in one zone that is down with probability $10^{-3}$ and are otherwise up, what is the chain's availability, and why is part (a)'s product wrong here?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.999$: one failure takes all down together, so the product of five $0.999$s, $0.995$, underestimates. Independence is the key assumption of parts (a) to (d); spreading instances over zones restores it, as in
+@exr-tpc-why-group.
+
+## Python
+
+Both models.
+
+```{.python .run}
+print("correlated", 1 - 1e-3, "| independent", round(0.999 ** 5, 4))
+```
+
+```{.text .run-output}
+correlated 0.999 | independent 0.995
+```
+::::
+:::
+
+The fourth exercise sets a sidecar's availability from a target. Part (c) gives the condition.
+
+::: {#exr-svc-sidecar-budget}
+#### A sidecar's availability budget
+
+The four-service chain must keep $0.995$. With $a_g = a_i = 0.999$, what is the lowest sidecar availability $s$ allowed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(0.999\,s)^5 \geq 0.995$ gives $s \geq (0.995)^{1/5}/0.999 = 0.999998$: almost no slack is left, so nearly any sidecar failure breaks the target; the target must leave room for the infrastructure.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(f"{0.995 ** 0.2 / 0.999:.6f}")
+```
+
+```{.text .run-output}
+0.999998
+```
+::::
+:::
+
+The fifth exercise replicates the gateway. Its pool fails only if all instances do.
+
+::: {#exr-svc-gateway-spof}
+#### The gateway as a single point
+
+A gateway pool of $n$ instances each up with $0.99$, independently; how large must $n$ be for $a_g \geq 0.99999$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1 - 0.01^n \geq 0.99999$ needs $n \geq 3$: the parallel composition of @prp-series-parallel-availability, which is why gateways are pools of stateless machines.
+
+## Python
+
+The search.
+
+```{.python .run}
+n = 1
+while 1 - 0.01 ** n < 0.99999: n += 1
+print(n)
+```
+
+```{.text .run-output}
+3
+```
+::::
+:::
+
+The sixth exercise sets timeouts along a chain. Each must exceed the time of what it waits for.
+
+::: {#exr-svc-timeout}
+#### Timeouts in a chain
+
+In a chain of three services each taking up to $50\,\mathrm{ms}$ with $d = 1\,\mathrm{ms}$, what timeout must each caller set so that a healthy request is never cut off?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The last call waits $51\,\mathrm{ms}$, the middle one $102$, the first $153$: each caller's timeout must cover everything below it, by part (a). Timeouts that are equal at every level cut off healthy requests at the top.
+
+## Python
+
+The nested times.
+
+```{.python .run}
+t, d = 50, 1
+print([(3 - i) * (t + d) for i in range(3)])
+```
+
+```{.text .run-output}
+[153, 102, 51]
+```
+::::
+:::
+
+The seventh exercise mixes parts (a) and (d). Reads need the data now, writes can wait.
+
+::: {#exr-svc-mixed}
+#### Sync for reads, events for writes
+
+The feed read calls Feed and Accounts synchronously; the upload publishes an event. With all components at $0.999$ and the broker at $0.9999$, compute both success probabilities.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Read: $0.999^3 = 0.997$ (gateway, Feed, Accounts); upload: $0.999 \times 0.9999 = 0.9989$. Each request type uses the cheapest mechanism that meets its freshness.
+
+## Python
+
+Both.
+
+```{.python .run}
+print(f"read {0.999 ** 3:.4f}, upload {0.999 * 0.9999:.4f}")
+```
+
+```{.text .run-output}
+read 0.9970, upload 0.9989
+```
+::::
+:::
+
+The eighth exercise fits a chain into a budget. Round trips add up.
+
+::: {#exr-svc-hops-budget}
+#### A latency budget
+
+The feed read must take at most $50\,\mathrm{ms}$. Services take $8\,\mathrm{ms}$, round trips $2\,\mathrm{ms}$ and sidecars $0.5\,\mathrm{ms}$ per end. How many sequential services fit?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each costs $8 + 2 + 2 \times 0.5 = 11\,\mathrm{ms}$ by parts (a) and (c), so four fit ($44\,\mathrm{ms}$); a fifth needs parallel calls or a cache.
+
+## Python
+
+The count.
+
+```{.python .run}
+per = 8 + 2 + 2 * 0.5
+print(int(50 // per), per)
+```
+
+```{.text .run-output}
+4 11.0
+```
+::::
+:::
+
+The ninth exercise lets the feed show partial results. Optional services no longer count in part (a).
+
+::: {#exr-svc-degraded}
+#### Degrading instead of failing
+
+If Search is optional on the feed page, and its failure only hides suggestions, which services enter part (a)'s product?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Only the required ones: gateway, Feed and Accounts. Search's failure lowers the quality of the response, not its success; Pacheco's "UX isolation: degradation" [@pachecoPrinciplesSoftwareArchitecture2024,
+Ch. 2, "Advanced isolation"] is this design.
+
+## Python
+
+Success with and without degradation.
+
+```{.python .run}
+a = 0.999
+print(f"all required {a ** 4:.4f} | Search optional {a ** 3:.4f}")
+```
+
+```{.text .run-output}
+all required 0.9960 | Search optional 0.9970
+```
+::::
+:::
+
+The tenth exercise places retries. In a mesh they are configuration; in a library, code.
+
+::: {#exr-svc-mesh-or-library}
+#### Mesh or library for retries
+
+Retries can be implemented in a shared client library or by the mesh's sidecars. Compare where a change of retry policy must be made in each.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Library: in every service, by upgrading the library, with the binary coupling of @exm-ms-shared. Mesh: in the control plane's configuration, once, pushed to the sidecars; Pacheco presents meshes as an
+alternative to internal shared libraries for exactly such concerns [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 4, "Sidebar: Service meshes"].
+
+## Python
+
+Places to change.
+
+```{.python .run}
+print("library: 40 services | mesh: 1 configuration")
+```
+
+```{.text .run-output}
+library: 40 services | mesh: 1 configuration
+```
+::::
+:::
+
+::::

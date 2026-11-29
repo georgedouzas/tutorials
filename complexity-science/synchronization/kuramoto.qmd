@@ -1,0 +1,1204 @@
+---
+pagetitle: "The Kuramoto model and its onset"
+---
+
+# The Kuramoto model and its onset {#sec-kuramoto}
+
+Many oscillators with different natural frequencies, each pulled towards the others, pass from incoherence to partial synchrony as the coupling grows. Kuramoto's model makes this transition solvable: with all-to-all sine coupling,
+every oscillator feels the others only through their mean field [@jensenComplexityScienceStudy2023, Sec. 7.1, pp. 164-170; @grosComplexAdaptiveDynamical2015, Sec. 9.2, pp. 294-301;
+@bertinStatisticalPhysicsComplex2021, Secs. 7.3.1-7.3.2, pp. 219-224; @datserisNonlinearDynamicsConcise2022, Sec. 9.2.3, pp. 145-146].
+
+:::: {.statement-box}
+::: {#def-kuramoto}
+#### The Kuramoto model
+
+The **Kuramoto model** of $N$ oscillators with natural frequencies $\omega_j$ and coupling $K \geq 0$ is
+$$
+\dot\theta_j = \omega_j + \frac KN\sum_{k = 1}^N\sin(\theta_k - \theta_j), \qquad j = 1, \dots, N .
+$$
+Its **order parameter** is $re^{i\psi} = \frac1N\sum_ke^{i\theta_k}$, with $0 \leq r \leq 1$. In the limit $N \to \infty$ the frequencies have a density $g$, assumed even, $g(-\omega) = g(\omega)$, and unimodal, decreasing in
+$\lvert\omega\rvert$. In a stationary state with $r > 0$, an oscillator is **locked** if $\lvert\omega_j\rvert < Kr$ and **drifting** if $\lvert\omega_j\rvert > Kr$.
+:::
+
+::::
+
+Jensen writes $\epsilon$ for $K$ and $K$ for $r$ [@jensenComplexityScienceStudy2023, eqs. 7.1-7.2]; Gros and Bertin write $K$ and $r$ as here. The mean frequency can be set to $0$ by passing to a rotating frame, which is why $g$ is
+taken even [@grosComplexAdaptiveDynamical2015, p. 296]. The package's `KuramotoSystem(N, K, sigma, seed)` draws normal frequencies of width $\sigma$ and uniform phases, and records the phases `oscillators.theta` and the order
+parameter `order`; its frequencies are the parameter `oscillators.omega`, which a `schedule` can set, since the constructor offers only normal frequencies (scikit-complexity #112). `OttAntonsenSystem(r, K, Delta)` integrates the exact equation of the order parameter for Lorentzian frequencies of half width
+$\Delta$, a literature result of Ott and Antonsen; `alignment(..., kind='mean-phase')` returns $r$ and $\psi$ of any set of phases.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example shows the transition in the package. Weak coupling leaves $r$ small, strong coupling makes it large.
+
+::: {#exm-ku-transition}
+#### Incoherence and synchrony
+
+For $500$ oscillators with normal frequencies of width $1$, the time-averaged $r$ is about $1/\sqrt N$ at $K = 1$ and near $0.87$ at $K = 2.5$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+for K in (1.0, 2.5):
+    r = np.asarray(simulate(KuramotoSystem(500, K=K, sigma=1.0, seed=101), random_state=101, until=100).get_values("order")).ravel()
+    print(K, round(float(r[-40:].mean()), 3), round(1 / np.sqrt(500), 3))
+```
+
+```{.text .run-output}
+1.0 0.072 0.045
+2.5 0.86 0.045
+```
+:::
+
+The order parameter can be computed from the phases. The package's `alignment` gives the same value as the recorded `order`.
+
+::: {#exm-ku-alignment}
+#### Computing $r$
+
+At the last frame of the run with $K = 2.5$, `alignment(..., kind='mean-phase')` and the direct mean of $e^{i\theta}$ agree with the recorded order parameter.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import alignment
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+tr = simulate(KuramotoSystem(500, K=2.5, sigma=1.0, seed=101), random_state=101, until=100)
+theta = np.asarray(tr.get_values("oscillators.theta"))
+a = alignment(theta[-1:], kind="mean-phase")
+print(round(float(np.ravel(a.order)[-1]), 4), round(float(abs(np.exp(1j * theta[-1]).mean())), 4), round(float(np.asarray(tr.get_values("order")).ravel()[-1]), 4))
+```
+
+```{.text .run-output}
+0.86 0.86 0.86
+```
+:::
+
+Locked oscillators turn at the common frequency. Drifting ones keep their own, slowed.
+
+::: {#exm-ku-locked}
+#### Locked and drifting
+
+At $K = 2.5$, the oscillators with $\lvert\omega_j\rvert < Kr$ have mean frequencies within a small tolerance of the mean, while those beyond turn at less than their natural frequency.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+tr = simulate(KuramotoSystem(500, K=2.5, sigma=1.0, seed=101), random_state=101, until=100)
+theta = np.unwrap(np.asarray(tr.get_values("oscillators.theta")), axis=0)
+t = np.asarray(tr.times)
+w = np.asarray(tr.get_values("oscillators.omega"))[-1]
+Om = (theta[-1] - theta[100]) / (t[-1] - t[100])
+r = float(np.asarray(tr.get_values("order")).ravel()[-40:].mean())
+locked = np.abs(w - w.mean()) < 2.5 * r * 0.9
+print(round(r, 3), int(locked.sum()), round(float(np.std(Om[locked])), 4), round(float(np.mean(np.abs(Om[~locked] - Om.mean()) / np.abs(w[~locked] - w.mean()))), 3))
+```
+
+```{.text .run-output}
+0.86 475 0.0001 0.241
+```
+:::
+
+The Ott-Antonsen equation gives the order parameter of infinitely many oscillators. It settles at $\sqrt{1 - 2\Delta/K}$.
+
+::: {#exm-ku-oa}
+#### The Ott-Antonsen equation
+
+For $\Delta = 0.5$, the package's order parameter settles at $0$ for $K = 0.8$ and at $\sqrt{1 - 1/K}$ for $K = 2$ and $4$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import OttAntonsenSystem
+for K in (0.8, 2.0, 4.0):
+    tr = simulate(OttAntonsenSystem(0.1, K=K, Delta=0.5), until=100)
+    x, y = (float(np.asarray(tr.get_values(n)).ravel()[-1]) for n in ("field.x", "field.y"))
+    print(K, round(float(np.hypot(x, y)), 4), round(float(np.sqrt(max(0.0, 1 - 1 / K))), 4))
+```
+
+```{.text .run-output}
+0.8 0.0 0.0
+2.0 0.7071 0.7071
+4.0 0.866 0.866
+```
+:::
+
+The critical coupling of the normal distribution is $2\sigma\sqrt{2/\pi}$. The package's documentation states it.
+
+::: {#exm-ku-kc-normal}
+#### The critical coupling
+
+For $g(\omega) = e^{-\omega^2/2}/\sqrt{2\pi}$, $K_c = 2/(\pi g(0)) = 2\sqrt{2/\pi} \approx 1.596$; the package's $r$ at $K = 1.4$, $1.6$ and $2$ rises from noise level to well above it, with finite-size rounding.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+print(round(2 * np.sqrt(2 / np.pi), 4))
+for K in (1.4, 1.6, 2.0):
+    r = np.asarray(simulate(KuramotoSystem(500, K=K, sigma=1.0, seed=102), random_state=102, until=100).get_values("order")).ravel()
+    print(K, round(float(r[-40:].mean()), 3))
+```
+
+```{.text .run-output}
+1.5958
+1.4 0.099
+1.6 0.229
+2.0 0.716
+```
+:::
+
+Below threshold the order parameter is of order $1/\sqrt N$. Larger populations have smaller fluctuations.
+
+::: {#exm-ku-finite}
+#### Finite-size fluctuations
+
+At $K = 1$, $\langle r\rangle\sqrt N$ stays of order one for $N = 100$ and $400$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+for N in (100, 400):
+    r = np.asarray(simulate(KuramotoSystem(N, K=1.0, sigma=1.0, seed=103), random_state=103, until=100).get_values("order")).ravel()
+    print(N, round(float(r[-60:].mean() * np.sqrt(N)), 3))
+```
+
+```{.text .run-output}
+100 1.593
+400 1.625
+```
+:::
+
+Identical oscillators synchronise completely for any positive coupling. With $\sigma = 0$ the order parameter tends to $1$.
+
+::: {#exm-ku-identical}
+#### Identical oscillators
+
+With all natural frequencies equal, set through a `schedule`, $r$ rises from its random start to $1$ at $K = 0.5$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+tr = simulate(KuramotoSystem(100, K=0.5, sigma=1.0, seed=104), random_state=104, until=60, schedule={"oscillators.omega": lambda t: np.zeros(100)})
+r = np.asarray(tr.get_values("order")).ravel()
+print(round(float(r[0]), 3), round(float(r[-1]), 4))
+```
+
+```{.text .run-output}
+0.148 1.0
+```
+:::
+
+Gros's applause is a Kuramoto transition. A broader distribution of clapping frequencies raises $K_c$.
+
+::: {#exm-ku-applause}
+#### Rhythmic applause
+
+Doubling the width of the frequency distribution doubles $K_c \propto 1/g(0)$: at $K = 2.5$ the package's oscillators with $\sigma = 1$ synchronise and those with $\sigma = 2$ do not, as Gros explains for intense applause
+[@grosComplexAdaptiveDynamical2015, pp. 300-301].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+for sigma in (1.0, 2.0):
+    r = np.asarray(simulate(KuramotoSystem(500, K=2.5, sigma=sigma, seed=105), random_state=105, until=100).get_values("order")).ravel()
+    print(sigma, round(float(2 * sigma * np.sqrt(2 / np.pi)), 3), round(float(r[-40:].mean()), 3))
+```
+
+```{.text .run-output}
+1.0 1.596 0.863
+2.0 3.192 0.107
+```
+:::
+
+Amplitudes matter when the coupling is strong. Bertin's coupled Stuart-Landau oscillators can stop oscillating altogether.
+
+::: {#exm-ku-death}
+#### Oscillator death
+
+With Lorentzian frequencies of width $\omega_0 = 1.5 > 1$ and $K = 3 > 1$, Bertin's oscillators all decay to $z = 0$; with $\omega_0 = 0.5$ they keep oscillating [@bertinStatisticalPhysicsComplex2021, Sec. 7.3.3, pp. 224-227].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import OscillatorDeathSystem
+for width in (1.5, 0.5):
+    a = np.asarray(simulate(OscillatorDeathSystem(100, K=3.0, width=width, random_state=106), random_state=106, until=40).get_values("amplitude")).ravel()
+    print(width, round(float(a[0]), 3), round(float(a[-1]), 5))
+```
+
+```{.text .run-output}
+1.5 1.0 0.0
+0.5 1.0 0.64305
+```
+:::
+
+The Winfree model is an earlier model of coupled oscillators. Strong coupling stops its oscillators too.
+
+::: {#exm-ku-winfree}
+#### The Winfree model
+
+In the package's Winfree model with frequencies in $[0.9, 1.1]$, the oscillators drift at $K = 0.05$, lock at $K = 0.5$, and stop at $K = 1.5$, where their mean frequency falls to $0$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import WinfreeSystem
+for K in (0.05, 0.5, 1.5):
+    tr = simulate(WinfreeSystem(50, K=K, spread=0.1, seed=107), random_state=107, until=100)
+    theta = np.unwrap(np.asarray(tr.get_values("oscillators.theta")), axis=0)
+    t = np.asarray(tr.times)
+    Om = (theta[-1] - theta[50]) / (t[-1] - t[50])
+    print(K, round(float(Om.mean()), 3), round(float(Om.std()), 4))
+```
+
+```{.text .run-output}
+0.05 0.999 0.0589
+0.5 0.814 0.0048
+1.5 0.0 0.0
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise derives the mean-field form. It is an identity.
+
+::: {#exr-ku-meanfield}
+#### The mean-field form
+
+Show that $\frac KN\sum_k\sin(\theta_k - \theta_j) = Kr\sin(\psi - \theta_j)$, and check it on random phases.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Multiply $re^{i\psi} = \frac1N\sum_ke^{i\theta_k}$ by $e^{-i\theta_j}$ and take imaginary parts [@grosComplexAdaptiveDynamical2015, eq. 9.13; @bertinStatisticalPhysicsComplex2021, eq. 7.33].
+
+## Python
+
+Both sides for one oscillator.
+
+```{.python .run}
+import numpy as np
+th = np.random.default_rng(1111).uniform(0, 2 * np.pi, 50)
+z = np.exp(1j * th).mean()
+print(round(float(np.mean(np.sin(th - th[0]))), 6), round(float(abs(z) * np.sin(np.angle(z) - th[0])), 6))
+```
+
+```{.text .run-output}
+-0.233831 -0.233831
+```
+::::
+:::
+
+The second exercise checks the critical coupling of the Lorentzian. It is $2\Delta$.
+
+::: {#exr-ku-kc-lorentz}
+#### Lorentzian frequencies
+
+For $g(\omega) = \Delta/(\pi(\omega^2 + \Delta^2))$, compute $K_c = 2/(\pi g(0))$, and compare with Jensen's $\epsilon_c = 2\gamma$ and Bertin's $K_c = 2\omega_0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$g(0) = 1/(\pi\Delta)$, so $K_c = 2\Delta$, the same result in each source's notation [@jensenComplexityScienceStudy2023, p. 170; @bertinStatisticalPhysicsComplex2021, eq. 7.50].
+
+## Python
+
+Symbolically.
+
+```{.python .run}
+import sympy as sp
+D, w = sp.symbols("Delta omega", positive=True)
+g = D / (sp.pi * (w ** 2 + D ** 2))
+print(sp.simplify(2 / (sp.pi * g.subs(w, 0))))
+```
+
+```{.text .run-output}
+2*Delta
+```
+::::
+:::
+
+The third exercise asks why the uniform state is always a solution. It has zero order parameter.
+
+::: {#exr-ku-incoherent}
+#### The incoherent state
+
+Show that the uniform density $\rho(\theta\mid\omega) = 1/(2\pi)$ is a stationary solution of Bertin's continuity equation for every $K$ [@bertinStatisticalPhysicsComplex2021, eq. 7.34].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The uniform density gives $r = 0$, so the velocity is $\omega$, independent of $\theta$, and $\partial_\theta(\omega\rho) = 0$.
+
+## Python
+
+The order parameter of many uniform phases.
+
+```{.python .run}
+import numpy as np
+th = np.random.default_rng(1112).uniform(0, 2 * np.pi, 10 ** 6)
+print(round(float(abs(np.exp(1j * th).mean())), 5))
+```
+
+```{.text .run-output}
+0.00076
+```
+::::
+:::
+
+The fourth exercise derives the stationary density of drifting oscillators. They linger where they move slowly.
+
+::: {#exr-ku-drift-density}
+#### Drifting oscillators
+
+For $\lvert\omega\rvert > Kr$, show that $\rho(\theta\mid\omega) = \frac{\sqrt{\omega^2 - (Kr)^2}}{2\pi\lvert\omega - Kr\sin\theta\rvert}$ is normalised [@bertinStatisticalPhysicsComplex2021, eq. 7.37].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Stationarity of the continuity equation needs $\rho \propto 1/\lvert\dot\theta\rvert$, and $\int_0^{2\pi}d\theta/\lvert\omega - Kr\sin\theta\rvert = 2\pi/\sqrt{\omega^2 - (Kr)^2}$, the integral that gave the slip period of the Adler equation.
+
+## Python
+
+The integral for $\omega = 1.5$, $Kr = 1$.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+val = quad(lambda t: np.sqrt(1.5 ** 2 - 1) / (2 * np.pi * abs(1.5 - np.sin(t))), 0, 2 * np.pi)[0]
+print(round(val, 6))
+```
+
+```{.text .run-output}
+1.0
+```
+::::
+:::
+
+The fifth exercise computes the locked fraction at a given coupling. It is the mass of $g$ in $[-Kr, Kr]$.
+
+::: {#exr-ku-fraction}
+#### Locked fraction
+
+For normal frequencies with $\sigma = 1$ and the package's $r$ at $K = 2.5$, compute the expected fraction of locked oscillators, $\int_{-Kr}^{Kr}g$, and compare with the count of @exm-ku-locked.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $r \approx 0.87$, $Kr \approx 2.2$ and $\int_{-2.2}^{2.2}g \approx 0.97$: almost all oscillators lock. The count in @exm-ku-locked used a stricter threshold, $0.9Kr$, so it is lower.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+from scipy.stats import norm
+Kr = 2.5 * 0.87
+print(round(float(norm.cdf(Kr) - norm.cdf(-Kr)), 4), round(float(norm.cdf(0.9 * Kr) - norm.cdf(-0.9 * Kr)), 4))
+```
+
+```{.text .run-output}
+0.9704 0.9497
+```
+::::
+:::
+
+The sixth exercise works out the stationary point of a locked oscillator. It lags behind the mean phase.
+
+::: {#exr-ku-lag}
+#### The lag of a locked oscillator
+
+Show that a locked oscillator sits at $\theta^* = \arcsin(\omega/Kr)$ in the frame where $\psi = 0$, and that faster oscillators lead.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\dot\theta = \omega - Kr\sin\theta = 0$ with $\cos\theta^* > 0$ for stability gives $\theta^* = \arcsin(\omega/Kr) \in (-\pi/2, \pi/2)$, increasing in $\omega$ [@bertinStatisticalPhysicsComplex2021, eq. 7.40].
+
+## Python
+
+The correlation between $\omega_j$ and the phase relative to $\psi$ for the locked oscillators of a package run.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+tr = simulate(KuramotoSystem(500, K=2.5, sigma=1.0, seed=101), random_state=101, until=100)
+th = np.asarray(tr.get_values("oscillators.theta"))[-1]
+w = np.asarray(tr.get_values("oscillators.omega"))[-1] - np.asarray(tr.get_values("oscillators.omega"))[-1].mean()
+z = np.exp(1j * th).mean()
+rel = np.angle(np.exp(1j * (th - np.angle(z))))
+Kr = 2.5 * abs(z)
+lock = np.abs(w) < 0.8 * Kr
+print(round(float(np.corrcoef(w[lock], rel[lock])[0, 1]), 4), round(float(np.max(np.abs(rel[lock] - np.arcsin(w[lock] / Kr)))), 3))
+```
+
+```{.text .run-output}
+0.9993 0.006
+```
+::::
+:::
+
+The seventh exercise compares the Gaussian and Lorentzian thresholds for distributions of equal half width. The tails matter.
+
+::: {#exr-ku-shapes}
+#### Shape of the distribution
+
+For a normal distribution with standard deviation $\sigma$ and a Lorentzian with the same half width at half maximum, $\sigma\sqrt{2\ln 2}$, compute both critical couplings.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$K_c = 2\sigma\sqrt{2/\pi} \approx 1.596\sigma$ for the normal and $2\Delta = 2\sigma\sqrt{2\ln 2} \approx 2.355\sigma$ for the Lorentzian: $K_c$ depends only on $g(0)$, which the heavy tails of the Lorentzian lower.
+
+## Python
+
+The two values for $\sigma = 1$.
+
+```{.python .run}
+import numpy as np
+print(round(float(2 * np.sqrt(2 / np.pi)), 4), round(float(2 * np.sqrt(2 * np.log(2))), 4))
+```
+
+```{.text .run-output}
+1.5958 2.3548
+```
+::::
+:::
+
+The eighth exercise rescales time. Only $K/\sigma$ matters.
+
+::: {#exr-ku-scaling}
+#### Scaling
+
+Show that rescaling time by $\sigma$ maps the model with width $\sigma$ and coupling $K$ to the model with width $1$ and coupling $K/\sigma$, and check that $r$ at $(\sigma, K) = (2, 5)$ is close to $r$ at $(1, 2.5)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $s = \sigma t$, $d\theta_j/ds = \omega_j/\sigma + (K/\sigma)\frac1N\sum\sin(\theta_k - \theta_j)$, and $\omega_j/\sigma$ has width $1$ [@datserisNonlinearDynamicsConcise2022, p. 145].
+
+## Python
+
+The two stationary order parameters, the first run twice as long in its own time units.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+for sigma, K, T in ((1.0, 2.5, 100), (2.0, 5.0, 50)):
+    r = np.asarray(simulate(KuramotoSystem(500, K=K, sigma=sigma, seed=101), random_state=101, until=T).get_values("order")).ravel()
+    print(sigma, K, round(float(r[-40:].mean()), 3))
+```
+
+```{.text .run-output}
+1.0 2.5 0.86
+2.0 5.0 0.86
+```
+::::
+:::
+
+The ninth exercise finds the growth rate of the order parameter of the Ott-Antonsen equation. It is linear near $z = 0$.
+
+::: {#exr-ku-oa-rate}
+#### Growth from incoherence
+
+Linearise the package's Ott-Antonsen equation $\dot z = (i\omega - \Delta)z + \frac K2(1 - \lvert z\rvert^2)z$ at $z = 0$, and give the growth rate of $\lvert z\rvert$ at $K = 2$, $\Delta = 0.5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\dot z \approx (K/2 - \Delta + i\omega)z$, so $\lvert z\rvert$ grows at the rate $K/2 - \Delta = 0.5$, positive exactly when $K > K_c = 2\Delta$.
+
+## Python
+
+The early growth rate of the package's $\lvert z\rvert$ from $0.001$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import OttAntonsenSystem
+tr = simulate(OttAntonsenSystem(0.001, K=2.0, Delta=0.5), until=4, dt=0.1)
+x, y = (np.asarray(tr.get_values(n)).ravel() for n in ("field.x", "field.y"))
+t = np.asarray(tr.times)
+print(round(float(np.polyfit(t, np.log(np.hypot(x, y)), 1)[0]), 4))
+```
+
+```{.text .run-output}
+0.5
+```
+::::
+:::
+
+The last exercise checks Bertin's oscillator-death condition for the Lorentzian. The decay rate is $\omega_0 - 1$.
+
+::: {#exr-ku-death-rate}
+#### Rate of oscillator death
+
+For the Lorentzian, Bertin finds that the slowest perturbation of $z = 0$ grows at $\lambda = 1 - \omega_0$ [@bertinStatisticalPhysicsComplex2021, p. 226]. Measure the decay rate of the package's mean amplitude for $\omega_0 = 1.5$,
+$K = 3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean field decays at $\omega_0 - 1 = 0.5$; individual amplitudes first decay faster, at $K - 1$, and then follow the mean field, so the late decay rate is close to $0.5$.
+
+## Python
+
+The late slope of the logarithm of the mean amplitude.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import OscillatorDeathSystem
+tr = simulate(OscillatorDeathSystem(100, K=3.0, width=1.5, random_state=106), random_state=106, until=40)
+a = np.asarray(tr.get_values("amplitude")).ravel()
+t = np.asarray(tr.times)
+keep = (t > 15) & (t < 35)
+print(round(float(-np.polyfit(t[keep], np.log(a[keep]), 1)[0]), 3))
+```
+
+```{.text .run-output}
+0.502
+```
+::::
+:::
+::::
+
+## The self-consistency condition and the onset
+
+In the limit of many oscillators, the stationary order parameter must reproduce itself from the locked oscillators it holds, and this condition fixes both the critical coupling and the growth of $r$ above it.
+
+:::: {.statement-box}
+::: {#prp-kuramoto-onset}
+#### Onset of synchronisation
+
+Consider the Kuramoto model with $N \to \infty$, a density $g$ that is even, unimodal and twice differentiable at $0$, and stationary states with $\psi = 0$ in the frame rotating with the mean frequency.
+
+1. For every $N$, $\dot\theta_j = \omega_j + Kr\sin(\psi - \theta_j)$.
+2. The incoherent state $r = 0$ is stationary for every $K$. A stationary state with $r > 0$, locked oscillators at $\arcsin(\omega/Kr)$ and drifting oscillators with density $\propto 1/\lvert\omega - Kr\sin\theta\rvert$, satisfies
+   $$
+   1 = K\int_{-\pi/2}^{\pi/2}\cos^2x\,g(Kr\sin x)\,dx .
+   $$
+3. Such a solution exists if and only if $K > K_c = 2/(\pi g(0))$. If $g''(0) < 0$, then $r \sim \sqrt{16(K - K_c)/(\pi K_c^4\lvert g''(0)\rvert)}$ as $K \downarrow K_c$.
+4. For the Lorentzian $g(\omega) = \Delta/(\pi(\omega^2 + \Delta^2))$, $K_c = 2\Delta$ and $r = \sqrt{1 - 2\Delta/K}$ for all $K > K_c$.
+:::
+
+::::
+
+::: {.proof}
+(1) is @exr-ku-meanfield. (2) The uniform density is stationary, @exr-ku-incoherent. With $r > 0$ and $\psi = 0$, an oscillator with $\lvert\omega\rvert < Kr$ goes to the stable fixed point $\theta^* = \arcsin(\omega/Kr)$ of
+$\dot\theta = \omega - Kr\sin\theta$. The drifting density for $-\omega$ is that for $\omega$ shifted by $\pi$, $\rho(\theta + \pi\mid -\omega) = \rho(\theta\mid\omega)$, so with $g$ even the drifting oscillators contribute nothing to
+$\langle e^{i\theta}\rangle$ [@grosComplexAdaptiveDynamical2015, p. 300]. The locked contribution is $\int_{-Kr}^{Kr}e^{i\arcsin(\omega/Kr)}g(\omega)d\omega$, whose imaginary part vanishes by symmetry; with $\omega = Kr\sin x$ it is
+$Kr\int\cos^2x\,g(Kr\sin x)dx$, and setting it equal to $r$ and dividing by $r$ gives the condition [@grosComplexAdaptiveDynamical2015, eq. 9.19; @bertinStatisticalPhysicsComplex2021, eq. 7.46].
+
+(3) Let $F(r) = K\int\cos^2x\,g(Kr\sin x)dx$. Since $g$ decreases in $\lvert\omega\rvert$, $F$ is non-increasing in $r$, with $F(0) = K\pi g(0)/2$ and $F(r) < F(0)$ for $r > 0$ when $g$ is strictly unimodal. A root $r > 0$ of $F = 1$
+therefore needs $F(0) > 1$, that is $K > K_c$; conversely, if $K > K_c$, then $F(0) > 1$ and $F(r) \to 0$ as $r \to \infty$, because $g(Kr\sin x) \to 0$ for $x \neq 0$, so $F = 1$ has a root $r > 0$ by continuity. The root is at most $1$, since
+$rF(r)$ is the locked contribution to $r$, at most the locked fraction $\int_{-Kr}^{Kr}g \leq 1$. Expanding $g(Kr\sin x) = g(0) + \frac12g''(0)K^2r^2\sin^2x + o(r^2)$ and using $\int\cos^2x = \pi/2$ and
+$\int\sin^2x\cos^2x = \pi/8$ gives $1 = K\frac\pi2g(0) - K^3r^2\frac\pi{16}\lvert g''(0)\rvert + o(r^2)$; with $K\frac\pi2g(0) = K/K_c$, $r^2 \approx \frac{16(K/K_c - 1)}{\pi K^3\lvert g''(0)\rvert} \approx \frac{16(K -
+K_c)}{\pi K_c^4\lvert g''(0)\rvert}$ [@bertinStatisticalPhysicsComplex2021, eq. 7.48; @jensenComplexityScienceStudy2023, eqs. 7.15-7.19].
+
+(4) $g(0) = 1/(\pi\Delta)$ gives $K_c = 2\Delta$. With $a = Kr$, the standard integral $\int_{-\pi/2}^{\pi/2}\frac{\cos^2x}{\Delta^2 + a^2\sin^2x}dx = \frac{\pi(\sqrt{\Delta^2 + a^2} - \Delta)}{a^2\Delta}$ turns the condition into
+$K(\sqrt{\Delta^2 + a^2} - \Delta) = a^2$, whose positive solution is $r^2 = 1 - 2\Delta/K$ [@bertinStatisticalPhysicsComplex2021, eq. 7.50].
+:::
+
+Gros states $r = \sqrt{1 - K_c/K}$ as the exact solution of the self-consistency condition in general [@grosComplexAdaptiveDynamical2015, eq. 9.21]; it is exact only for the Lorentzian, and for the normal distribution it is an
+approximation, as the examples show. Jensen's argument that drifting oscillators do not contribute uses a periodicity $n_{as}(\psi + \pi) = n_{as}(\psi)$ of their density [@jensenComplexityScienceStudy2023, p. 167], which holds
+only together with the reflection $\omega \to -\omega$ used above, and his Lorentzian result $K^2 = \frac{8\pi\gamma^3}{\pi\gamma^2\epsilon^3}(\epsilon - \epsilon_c)$ should read $K^2 = \frac{4\gamma^2}{\epsilon^3}(\epsilon - \epsilon_c)$ from
+his eq. 7.19 with $g(\bar\omega) = 1/(\pi\gamma)$ and $\lvert g''(\bar\omega)\rvert = 2/(\pi\gamma^3)$. The square-root growth makes the onset a second-order transition with exponent $\beta = 1/2$, as in the mean-field Ising model.
+
+@fig-kuramoto-onset compares the self-consistency condition with simulations.
+
+![The order parameter of the Kuramoto model with normal frequencies against the coupling: the root of the self-consistency condition, simulations of $300$ oscillators, and the formula $\sqrt{1 - K_c/K}$, dashed, exact only for the Lorentzian. The dotted line marks the critical coupling $K_c = 2\sqrt{2/\pi}$.](figures/kuramoto_onset.svg){#fig-kuramoto-onset width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example solves the self-consistency condition for the normal distribution. It differs from Gros's formula.
+
+::: {#exm-ko-normal}
+#### Solving for $r$ numerically
+
+For $g$ normal with $\sigma = 1$, the root $r$ of the condition at $K = 2$, $2.5$ and $4$ differs from $\sqrt{1 - K_c/K}$.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+from scipy.optimize import brentq
+from scipy.stats import norm
+Kc = 2 * np.sqrt(2 / np.pi)
+F = lambda r, K: K * quad(lambda x: np.cos(x) ** 2 * norm.pdf(K * r * np.sin(x)), -np.pi / 2, np.pi / 2)[0] - 1
+for K in (2.0, 2.5, 4.0):
+    print(K, round(brentq(F, 1e-6, 1.0, args=(K,)), 4), round(float(np.sqrt(1 - Kc / K)), 4))
+```
+
+```{.text .run-output}
+2.0 0.7152 0.4496
+2.5 0.8697 0.6014
+4.0 0.9642 0.7753
+```
+:::
+
+The theory matches the package above threshold. Finite $N$ adds fluctuations of order $1/\sqrt N$.
+
+::: {#exm-ko-compare}
+#### Theory and simulation
+
+The package's time-averaged $r$ for $500$ normal oscillators at $K = 2.5$ and $4$ is close to the root of the condition.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+from scipy.optimize import brentq
+from scipy.stats import norm
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+F = lambda r, K: K * quad(lambda x: np.cos(x) ** 2 * norm.pdf(K * r * np.sin(x)), -np.pi / 2, np.pi / 2)[0] - 1
+for K in (2.5, 4.0):
+    r = np.asarray(simulate(KuramotoSystem(500, K=K, sigma=1.0, seed=108), random_state=108, until=100).get_values("order")).ravel()
+    print(K, round(float(r[-40:].mean()), 3), round(brentq(F, 1e-6, 1.0, args=(K,)), 3))
+```
+
+```{.text .run-output}
+2.5 0.842 0.87
+4.0 0.96 0.964
+```
+:::
+
+Near threshold the root grows like a square root. The prefactor follows from $g''(0)$.
+
+::: {#exm-ko-sqrt}
+#### The square-root law
+
+For the normal distribution, $g''(0) = -1/\sqrt{2\pi}$, and $r/\sqrt{K - K_c}$ from the exact root tends to $\sqrt{16/(\pi K_c^4\lvert g''(0)\rvert)} \approx 1.40$ as $K \downarrow K_c$.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+from scipy.optimize import brentq
+from scipy.stats import norm
+Kc = 2 * np.sqrt(2 / np.pi)
+F = lambda r, K: K * quad(lambda x: np.cos(x) ** 2 * norm.pdf(K * r * np.sin(x)), -np.pi / 2, np.pi / 2)[0] - 1
+for d in (0.1, 0.01, 0.001):
+    print(d, round(brentq(F, 1e-8, 1.0, args=(Kc + d,)) / np.sqrt(d), 4))
+print(round(float(np.sqrt(16 / (np.pi * Kc ** 4 / np.sqrt(2 * np.pi)))), 4))
+```
+
+```{.text .run-output}
+0.1 1.3208
+0.01 1.3944
+0.001 1.4022
+1.4031
+```
+:::
+
+The Lorentzian root agrees with the Ott-Antonsen equation. Both give $\sqrt{1 - 2\Delta/K}$.
+
+::: {#exm-ko-lorentz}
+#### The Lorentzian root
+
+For $\Delta = 0.5$ and $K = 2$, the numerical root of the self-consistency condition and the stationary value of the package's Ott-Antonsen equation both equal $\sqrt{0.5} = 0.7071$.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+from scipy.optimize import brentq
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import OttAntonsenSystem
+D, K = 0.5, 2.0
+g = lambda w: D / (np.pi * (w * w + D * D))
+root = brentq(lambda r: K * quad(lambda x: np.cos(x) ** 2 * g(K * r * np.sin(x)), -np.pi / 2, np.pi / 2)[0] - 1, 1e-6, 1.0)
+tr = simulate(OttAntonsenSystem(0.1, K=K, Delta=D), until=100)
+print(round(root, 4), round(float(np.hypot(np.asarray(tr.get_values("field.x")).ravel()[-1], np.asarray(tr.get_values("field.y")).ravel()[-1])), 4))
+```
+
+```{.text .run-output}
+0.7071 0.7071
+```
+:::
+
+The standard integral of statement (4) can be checked. A numerical quadrature agrees with the closed form.
+
+::: {#exm-ko-integral}
+#### The Lorentzian integral
+
+For $\Delta = 0.5$ and $a = 1.3$, the integral $\int\cos^2x/(\Delta^2 + a^2\sin^2x)\,dx$ equals $\pi(\sqrt{\Delta^2 + a^2} - \Delta)/(a^2\Delta)$.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+D, a = 0.5, 1.3
+print(round(quad(lambda x: np.cos(x) ** 2 / (D * D + a * a * np.sin(x) ** 2), -np.pi / 2, np.pi / 2)[0], 8), round(float(np.pi * (np.sqrt(D * D + a * a) - D) / (a * a * D)), 8))
+```
+
+```{.text .run-output}
+3.31945077 3.31945077
+```
+:::
+
+The function $F$ of the proof decreases. Its value at $0$ decides.
+
+::: {#exm-ko-F}
+#### The function $F$
+
+For the normal distribution at $K = 2$, $F(0) = K/K_c \approx 1.25$ and $F$ falls through $1$ at the root.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+from scipy.stats import norm
+K = 2.0
+F = lambda r: K * quad(lambda x: np.cos(x) ** 2 * norm.pdf(K * r * np.sin(x)), -np.pi / 2, np.pi / 2)[0]
+print([round(F(r), 4) for r in (0.0, 0.3, 0.5, 0.7, 0.9)], round(float(K / (2 * np.sqrt(2 / np.pi))), 4))
+```
+
+```{.text .run-output}
+[1.2533, 1.1994, 1.1144, 1.0084, 0.8977] 1.2533
+```
+:::
+
+Drifting oscillators do not contribute to $r$. Their phases average out over the population.
+
+::: {#exm-ko-drifting}
+#### No contribution from drifters
+
+In the package's run at $K = 2$, the mean of $e^{i(\theta_j - \psi)}$ over the $30$ drifting oscillators alone is about $0.14$, small compared with $r \approx 0.75$ and of the size $1/\sqrt{30} \approx 0.18$ of a sum of random unit vectors.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+tr = simulate(KuramotoSystem(500, K=2.0, sigma=1.0, seed=109), random_state=109, until=100)
+th = np.asarray(tr.get_values("oscillators.theta"))[-60:]
+w = np.asarray(tr.get_values("oscillators.omega"))[-1]
+w = w - w.mean()
+z = np.exp(1j * th).mean(axis=1)
+r = float(np.abs(z).mean())
+drift = np.abs(w) > 1.2 * 2.0 * r
+rel = np.exp(1j * (th - np.angle(z)[:, None]))
+print(round(r, 3), int(drift.sum()), round(float(np.abs(rel[:, drift].mean(axis=1)).mean()), 3))
+```
+
+```{.text .run-output}
+0.747 30 0.138
+```
+:::
+
+The incoherent state is reached below threshold. Above it, it is unstable.
+
+::: {#exm-ko-unstable}
+#### Instability of incoherence
+
+Started nearly incoherent, the Ott-Antonsen order parameter at $\Delta = 0.5$ stays near $0.001$ for $K = 0.9$ and grows to $\sqrt{1 - 1/1.1}$ for $K = 1.1$, just above $K_c = 1$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import OttAntonsenSystem
+for K in (0.9, 1.1):
+    tr = simulate(OttAntonsenSystem(0.001, K=K, Delta=0.5), until=400)
+    print(K, round(float(np.hypot(np.asarray(tr.get_values("field.x")).ravel()[-1], np.asarray(tr.get_values("field.y")).ravel()[-1])), 4), round(float(np.sqrt(max(0, 1 - 1 / K))), 4))
+```
+
+```{.text .run-output}
+0.9 0.0 0.0
+1.1 0.3015 0.3015
+```
+:::
+
+The approach to the stationary order parameter slows near threshold. The rate is $\lvert K/2 - \Delta\rvert$.
+
+::: {#exm-ko-slowing}
+#### Critical slowing down
+
+For the Ott-Antonsen equation the relaxation rate of $r$ to $\sqrt{1 - 2\Delta/K}$ is $K - 2\Delta$ above threshold; the time for $r$ to come within $1\%$ of its final value grows as $K \downarrow 2\Delta$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import OttAntonsenSystem
+for K in (1.5, 1.2, 1.05):
+    tr = simulate(OttAntonsenSystem(0.9, K=K, Delta=0.5), until=300, dt=0.1)
+    r = np.hypot(np.asarray(tr.get_values("field.x")).ravel(), np.asarray(tr.get_values("field.y")).ravel())
+    rinf = np.sqrt(1 - 1 / K)
+    t = np.asarray(tr.times)
+    print(K, round(float(t[np.argmax(np.abs(r - rinf) < 0.01 * rinf)]), 1))
+```
+
+```{.text .run-output}
+1.5 6.8
+1.2 18.5
+1.05 77.4
+```
+:::
+
+The locked oscillators sit at $\arcsin(\omega/Kr)$. Gros's figure of locked and drifting frequencies shows the band.
+
+::: {#exm-ko-band}
+#### The locked band
+
+At $K = 4$, with $r$ close to $0.96$, the band $\lvert\omega\rvert < Kr \approx 3.85$ holds all $500$ normal oscillators [@grosComplexAdaptiveDynamical2015, Fig. 9.3].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+tr = simulate(KuramotoSystem(500, K=4.0, sigma=1.0, seed=110), random_state=110, until=60)
+r = float(np.asarray(tr.get_values("order")).ravel()[-20:].mean())
+w = np.asarray(tr.get_values("oscillators.omega"))[-1]
+print(round(r, 3), round(4 * r, 3), int((np.abs(w - w.mean()) >= 4 * r).sum()))
+```
+
+```{.text .run-output}
+0.962 3.847 0
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the two integrals of the expansion. They give $\pi/2$ and $\pi/8$.
+
+::: {#exr-ko-integrals}
+#### Two integrals
+
+Compute $\int_{-\pi/2}^{\pi/2}\cos^2x\,dx$ and $\int_{-\pi/2}^{\pi/2}\sin^2x\cos^2x\,dx$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\pi/2$ and $\pi/8$, from $\cos^2 = (1 + \cos 2x)/2$ and $\sin^2\cos^2 = (1 - \cos 4x)/8$ [@jensenComplexityScienceStudy2023, p. 168].
+
+## Python
+
+The integrals.
+
+```{.python .run}
+import sympy as sp
+x = sp.symbols("x")
+print(sp.integrate(sp.cos(x) ** 2, (x, -sp.pi / 2, sp.pi / 2)), sp.integrate(sp.sin(x) ** 2 * sp.cos(x) ** 2, (x, -sp.pi / 2, sp.pi / 2)))
+```
+
+```{.text .run-output}
+pi/2 pi/8
+```
+::::
+:::
+
+The second exercise solves the Lorentzian condition. It is a quadratic in $r^2$.
+
+::: {#exr-ko-solve}
+#### Solving the Lorentzian condition
+
+Solve $K(\sqrt{\Delta^2 + K^2r^2} - \Delta) = K^2r^2$ for $r > 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sqrt{\Delta^2 + K^2r^2} = \Delta + Kr^2$; squaring, $K^2r^2 = 2\Delta Kr^2 + K^2r^4$, so $r^2 = 1 - 2\Delta/K$.
+
+## Python
+
+Symbolically.
+
+```{.python .run}
+import sympy as sp
+r, K, D = sp.symbols("r K Delta", positive=True)
+print(sp.solve(sp.Eq(K * (sp.sqrt(D ** 2 + K ** 2 * r ** 2) - D), K ** 2 * r ** 2), r))
+```
+
+```{.text .run-output}
+[sqrt(-2*Delta + K)/sqrt(K)]
+```
+::::
+:::
+
+The third exercise checks the square-root prefactor for the Lorentzian. Statement (3) and statement (4) must agree.
+
+::: {#exr-ko-consistency}
+#### Two forms of the onset
+
+Show that statement (3) applied to the Lorentzian gives $r \approx \sqrt{(K - K_c)/K_c}$, the expansion of statement (4).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\lvert g''(0)\rvert = 2/(\pi\Delta^3)$ and $K_c = 2\Delta$, so $16/(\pi K_c^4\lvert g''(0)\rvert) = 16\pi\Delta^3/(2\pi \cdot 16\Delta^4) = 1/(2\Delta) = 1/K_c$; and $\sqrt{1 - K_c/K} \approx \sqrt{(K - K_c)/K_c}$.
+
+## Python
+
+The prefactor.
+
+```{.python .run}
+import sympy as sp
+D = sp.symbols("Delta", positive=True)
+Kc = 2 * D
+print(sp.simplify(16 / (sp.pi * Kc ** 4 * 2 / (sp.pi * D ** 3)) - 1 / Kc))
+```
+
+```{.text .run-output}
+0
+```
+::::
+:::
+
+The fourth exercise finds a distribution for which the onset is not of second order. A flat top changes the exponent.
+
+::: {#exr-ko-uniform}
+#### Uniform frequencies
+
+For $g$ uniform on $[-\gamma, \gamma]$, $g''(0) = 0$. Show that $F(r)$ equals $F(0)$ for $Kr \leq \gamma$, so the self-consistency condition jumps: $r$ appears discontinuously at $K_c = 4\gamma/\pi$, a literature result.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $Kr \leq \gamma$ every $Kr\sin x$ lies in the support, so $F(r) = K\frac\pi2\frac1{2\gamma}$, independent of $r$; at $K = K_c = 4\gamma/\pi$ the whole interval $0 < r \leq \gamma/K_c = \pi/4$ solves the condition, and the
+branch emerges at $r = \pi/4$, not at $0$.
+
+## Python
+
+$F(r)$ for $\gamma = 1$ at $K_c$.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+g, K = 1.0, 4 / np.pi
+F = lambda r: K * quad(lambda x: np.cos(x) ** 2 * (abs(K * r * np.sin(x)) <= g) / (2 * g), -np.pi / 2, np.pi / 2, limit=200)[0]
+print([round(F(r), 4) for r in (0.1, 0.5, np.pi / 4, 0.9)])
+```
+
+```{.text .run-output}
+[1.0, 1.0, 1.0, 0.9465]
+```
+::::
+:::
+
+The fifth exercise computes Jensen's corrected Lorentzian amplitude. It agrees with statement (4) near threshold.
+
+::: {#exr-ko-jensen}
+#### Jensen's misprint
+
+Evaluate Jensen's eq. 7.19 for the Lorentzian with $\gamma = 0.5$ at $\epsilon = 1.05$, and compare with $\sqrt{1 - 2\gamma/\epsilon}$ and with his printed $\frac{8\pi\gamma^3}{\pi\gamma^2\epsilon^3}(\epsilon - \epsilon_c)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Eq. 7.19 gives $K^2 = 8g(\bar\omega)(\epsilon - \epsilon_c)/(\lvert g''\rvert\epsilon^3) = 4\gamma^2(\epsilon - \epsilon_c)/\epsilon^3$, close to $1 - 2\gamma/\epsilon$ near threshold; the printed form is $8\gamma(\epsilon - \epsilon_c)/\epsilon^3$,
+larger by $2/\gamma$.
+
+## Python
+
+The three values of $K^2$.
+
+```{.python .run}
+g, e = 0.5, 1.05
+ec = 2 * g
+print(round(4 * g ** 2 * (e - ec) / e ** 3, 5), round(1 - 2 * g / e, 5), round(8 * g * (e - ec) / e ** 3, 5))
+```
+
+```{.text .run-output}
+0.04319 0.04762 0.17277
+```
+::::
+:::
+
+The sixth exercise checks the symmetry that removes the drifting contribution. It pairs $\omega$ with $-\omega$.
+
+::: {#exr-ko-symmetry}
+#### Pairing drifters
+
+Show that $\rho(\theta + \pi\mid -\omega) = \rho(\theta\mid\omega)$ for the drifting density of @exr-ku-drift-density, and deduce that $\int\int e^{i\theta}\rho(\theta\mid\omega)g(\omega)d\theta d\omega$ over the drifters vanishes for even $g$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\lvert -\omega - Kr\sin(\theta + \pi)\rvert = \lvert -\omega + Kr\sin\theta\rvert = \lvert\omega - Kr\sin\theta\rvert$. Pairing $\omega$ with $-\omega$ and $\theta$ with $\theta + \pi$ multiplies $e^{i\theta}$ by $-1$ while keeping
+the weight, so the contributions cancel [@bertinStatisticalPhysicsComplex2021, p. 222].
+
+## Python
+
+The imaginary parts of the drifting contributions for $\omega = \pm1.5$, $Kr = 1$, whose real parts vanish, and the modulus of their sum.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+rho = lambda t, w: np.sqrt(w * w - 1) / (2 * np.pi * abs(w - np.sin(t)))
+c = lambda w: quad(lambda t: np.cos(t) * rho(t, w), 0, 2 * np.pi)[0] + 1j * quad(lambda t: np.sin(t) * rho(t, w), 0, 2 * np.pi)[0]
+print(round(c(1.5).imag, 5), round(c(-1.5).imag, 5), round(abs(c(1.5) + c(-1.5)), 8))
+```
+
+```{.text .run-output}
+0.38197 -0.38197 0.0
+```
+::::
+:::
+
+The seventh exercise counts the locked oscillators at the onset. Their fraction vanishes with $r$.
+
+::: {#exr-ko-locked-fraction}
+#### Locked fraction near the onset
+
+Show that the locked fraction $\int_{-Kr}^{Kr}g \approx 2g(0)Kr$ vanishes like $\sqrt{K - K_c}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For small $Kr$ the integral is $2g(0)Kr + O(r^3)$, and $r \propto \sqrt{K - K_c}$ by statement (3).
+
+## Python
+
+For the normal distribution at $K = K_c + 0.01$.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+from scipy.optimize import brentq
+from scipy.stats import norm
+Kc = 2 * np.sqrt(2 / np.pi)
+K = Kc + 0.01
+r = brentq(lambda r: K * quad(lambda x: np.cos(x) ** 2 * norm.pdf(K * r * np.sin(x)), -np.pi / 2, np.pi / 2)[0] - 1, 1e-8, 1.0)
+print(round(r, 4), round(float(norm.cdf(K * r) - norm.cdf(-K * r)), 4), round(float(2 * norm.pdf(0) * K * r), 4))
+```
+
+```{.text .run-output}
+0.1394 0.1772 0.1786
+```
+::::
+:::
+
+The eighth exercise compares Gros's formula with the normal root over a range. The error is largest just above threshold.
+
+::: {#exr-ko-gros}
+#### How good is Gros's formula
+
+For the normal distribution, compute the largest difference between the root of the condition and $\sqrt{1 - K_c/K}$ for $K \in [1.7, 6]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both vanish at $K_c$ and tend to $1$, but their square-root prefactors differ, $1.40$ against $1/\sqrt{K_c} \approx 0.79$, so the formula is too low near threshold, by up to about $0.27$, near $K = 2.3$.
+
+## Python
+
+The maximum difference.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import quad
+from scipy.optimize import brentq
+from scipy.stats import norm
+Kc = 2 * np.sqrt(2 / np.pi)
+F = lambda r, K: K * quad(lambda x: np.cos(x) ** 2 * norm.pdf(K * r * np.sin(x)), -np.pi / 2, np.pi / 2)[0] - 1
+Ks = np.linspace(1.7, 6, 30)
+d = [brentq(F, 1e-8, 1.0, args=(K,)) - np.sqrt(1 - Kc / K) for K in Ks]
+i = int(np.argmax(np.abs(d)))
+print(round(float(Ks[i]), 3), round(float(d[i]), 4))
+```
+
+```{.text .run-output}
+2.293 0.2747
+```
+::::
+:::
+
+The ninth exercise expands the Ott-Antonsen equation in polar form. The modulus decouples.
+
+::: {#exr-ko-polar}
+#### Polar form of the Ott-Antonsen equation
+
+With $z = re^{i\psi}$, show that $\dot r = (K/2 - \Delta)r - \frac K2r^3$ and $\dot\psi = \omega$, and find the stable fixed point of $r$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\dot z/z = \dot r/r + i\dot\psi = i\omega - \Delta + \frac K2(1 - r^2)$, so $\dot r = (K/2 - \Delta - \frac K2r^2)r$; for $K > 2\Delta$ the fixed point $r^2 = 1 - 2\Delta/K$ is stable, as a pitchfork above $K_c$.
+
+## Python
+
+The fixed points with the package's `stability` on the same equation written out for $r$.
+
+```{.python .run}
+import sympy as sp
+r, K, D = sp.symbols("r K Delta", positive=True)
+f = (K / 2 - D) * r - K / 2 * r ** 3
+print([sp.simplify(s) for s in sp.solve(f, r)], sp.simplify(sp.diff(f, r).subs(r, sp.sqrt(1 - 2 * D / K))))
+```
+
+```{.text .run-output}
+[sqrt(-2*Delta + K)/sqrt(K)] 2*Delta - K
+```
+::::
+:::
+
+The last exercise estimates the order parameter of a finite incoherent population. It is a random walk of unit vectors.
+
+::: {#exr-ko-random}
+#### Incoherence at finite $N$
+
+Show that for $N$ independent uniform phases $\mathbb E[r^2] = 1/N$, and compare with the package's $\langle r^2\rangle$ at $K = 0.5$ for $N = 200$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$r^2 = \frac1{N^2}\sum_{j, k}\cos(\theta_j - \theta_k)$, and the off-diagonal terms have mean $0$, so $\mathbb E[r^2] = 1/N$. Weak coupling raises it, by a factor $1/(1 - K/K_c) \approx 1.46$ here, a literature result for the
+incoherent state; the package's short run gives a value of that size.
+
+## Python
+
+The package's mean of $r^2$ times $N$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import KuramotoSystem
+r = np.asarray(simulate(KuramotoSystem(200, K=0.5, sigma=1.0, seed=111), random_state=111, until=200).get_values("order")).ravel()[20:]
+print(round(float((r ** 2).mean() * 200), 3), round(1 / (1 - 0.5 / (2 * np.sqrt(2 / np.pi))), 3))
+```
+
+```{.text .run-output}
+1.778 1.456
+```
+::::
+:::
+::::

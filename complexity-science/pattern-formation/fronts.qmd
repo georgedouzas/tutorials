@@ -1,0 +1,1287 @@
+---
+pagetitle: "Reaction-diffusion fronts"
+---
+
+# Reaction-diffusion fronts {#sec-fronts}
+
+A population that reproduces locally and spreads by random motion does not merely diffuse: it invades. Diffusion alone spreads a population like
+$\sqrt t$, but growth combined with diffusion produces a front that moves at constant speed, a ballistic expansion [@grosComplexAdaptiveDynamical2015, Sec. 4.1].
+Fisher's equation, the simplest model of this, is the starting point of the theory of pattern formation: it shows how a speed, a length and a shape are selected
+by the dynamics rather than by the initial condition. This section defines reaction-diffusion equations and their travelling fronts and proves the basic facts
+about Fisher fronts: a minimal speed, an exact solution and a sum rule.
+
+For more on this topic, see @grosComplexAdaptiveDynamical2015 [Sec. 4.1] and @downeyThinkComplexity2018 [Ch. 7, "Diffusion"].
+
+## Reaction-diffusion equations and travelling fronts
+
+Gros writes a reaction-diffusion system as $\dot\rho = R(\rho) + D\Delta\rho$, a local reaction plus diffusion; with logistic growth $R(\rho) = r\rho(1 - \rho)$ in one
+dimension it is the Fisher equation, which rescaling time and space reduces to the normal form $\dot\rho = \rho(1 - \rho) + \rho''$
+[@grosComplexAdaptiveDynamical2015, Sec. 4.1, eqs. (4.2)-(4.4)]. A front is a solution that moves without changing its shape; substituting this ansatz turns the
+partial differential equation into an ordinary one [@grosComplexAdaptiveDynamical2015, Sec. 4.1.1, eqs. (4.5)-(4.6)].
+
+:::: {.statement-box}
+::: {#def-reaction-diffusion-front}
+#### Reaction-diffusion equation and travelling front
+
+Let $R : [0, 1] \to \mathbb R$ be continuously differentiable with $R(0) = R(1) = 0$, and $D > 0$. The **reaction-diffusion equation** with reaction $R$ is
+$$
+\partial_tu = R(u) + D\,\partial_x^2u , \qquad u(x, t) \in [0, 1], \quad x \in \mathbb R .
+$$
+A **travelling front** of speed $c$ is a solution of the form $u(x, t) = U(x - ct)$ with $U \in C^2(\mathbb R)$, $0 \leq U \leq 1$, $U(z) \to 1$ as $z \to -\infty$ and
+$U(z) \to 0$ as $z \to +\infty$. With $z = x - ct$ the front satisfies the **front equation**
+$$
+DU'' + cU' + R(U) = 0 .
+$$
+The **Fisher-KPP equation** is the case $R(u) = ru(1 - u)$, and its **normal form** is $r = D = 1$.
+:::
+
+::::
+
+The front equation is a second-order ODE, or the planar flow $U' = V$, $V' = -cV - R(U)/D$ of @def-flow-map, and a front is a trajectory from the fixed point $(1, 0)$ to
+the fixed point $(0, 0)$. `FisherKPPSystem` solves the Fisher equation by finite differences on a line of sites with spacing `spacing` and zero-flux ends, starting from
+a step that fills the fraction `front` of the line; `simulate` accepts another initial profile through `initial_state`.
+@fig-fisher-front shows such a front.
+
+![The Fisher-KPP equation in normal form started from a step on the left of the line, plotted every $20$ time units, the later profiles darker. The front keeps its shape and advances at a speed close to
+$2$.](figures/fisher_front.svg){#fig-fisher-front width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Without reaction the equation is the heat equation. A localized population then spreads only like $\sqrt t$ [@grosComplexAdaptiveDynamical2015, Sec. 4.1].
+
+::: {#exm-rd-diffusion}
+#### Diffusion alone
+
+With $r = 0$ a narrow bump spreads with variance growing like $2Dt$: the width of the bump doubles when time quadruples, as for the heat kernel of
+[`def-heat-equation`](../../fundamentals-of-mathematics-for-physicists/differential-equations/pdes.qmd#def-heat-equation).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+N, h = 800, 0.25
+x = np.arange(N) * h
+u0 = np.exp(-((x - 100) ** 2))
+u = np.asarray(simulate(FisherKPPSystem(N, r=0.0, spacing=h), until=40, dt=10, initial_state={"line.u": u0}).get_values("line.u"))
+for t, row in zip(range(0, 41, 10), u):
+    w = row / row.sum()
+    print(f"t = {t}: variance {float((w * (x - 100) ** 2).sum()):.3f}, 2t + 1/2 = {2 * t + 0.5}")
+```
+
+```{.text .run-output}
+t = 0: variance 0.500, 2t + 1/2 = 0.5
+t = 10: variance 20.500, 2t + 1/2 = 20.5
+t = 20: variance 40.500, 2t + 1/2 = 40.5
+t = 30: variance 60.500, 2t + 1/2 = 60.5
+t = 40: variance 80.500, 2t + 1/2 = 80.5
+```
+:::
+
+Without diffusion every point grows logistically on its own. Where the population is positive it saturates at $1$, and where it is $0$ it stays $0$.
+
+::: {#exm-rd-logistic}
+#### Reaction alone
+
+For $D \to 0$ each point solves $\dot u = u(1 - u)$, $u(t) = u_0e^t/(1 - u_0 + u_0e^t)$. Nothing spreads: a front needs diffusion to carry the population into empty space,
+and the reaction to amplify what arrives.
+:::
+
+The package's step invades the empty line. Its speed approaches $2$, the value of the proposition below.
+
+::: {#exm-rd-front-speed}
+#### A front from a step
+
+The position of the level $u = \frac12$ is followed every $10$ time units for $200$ units on a line of $2400$ sites; the speed rises towards $2$ from below.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+N, h = 2400, 0.25
+x = np.arange(N) * h
+def position(row):
+    i = int(np.argmax(row < 0.5))
+    return x[i - 1] + (row[i - 1] - 0.5) / (row[i - 1] - row[i]) * h
+u = np.asarray(simulate(FisherKPPSystem(N, spacing=h), until=200, dt=10).get_values("line.u"))
+speeds = np.diff([position(r) for r in u]) / 10
+print("speed over successive intervals:", np.round(speeds[[0, 1, 4, 9, 19]], 3).tolist())
+```
+
+```{.text .run-output}
+speed over successive intervals: [1.451, 1.886, 1.972, 1.99, 1.998]
+```
+:::
+
+Dimensions enter only through a rescaling. The package states the front speed $2\sqrt{rD}$, the normal-form speed $2$ in the original units.
+
+::: {#exm-rd-rescaling}
+#### Speed in physical units
+
+With $t' = rt$ and $x' = x\sqrt{r/D}$ the equation becomes the normal form, so a speed $2$ in $(x', t')$ is $2\sqrt{rD}$ in $(x, t)$. For $r = 2$ and $D = 0.5$ the speed is again
+$2$, for $r = 1$ and $D = 4$ it is $4$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+N, h = 2400, 0.25
+x = np.arange(N) * h
+def position(row):
+    i = int(np.argmax(row < 0.5))
+    return x[i - 1] + (row[i - 1] - 0.5) / (row[i - 1] - row[i]) * h
+for r, D in ((2.0, 0.5), (1.0, 4.0)):
+    u = np.asarray(simulate(FisherKPPSystem(N, r=r, D=D, spacing=h), until=100, dt=10).get_values("line.u"))
+    print(f"r = {r}, D = {D}: late speed {(position(u[-1]) - position(u[-2])) / 10:.3f}, 2 sqrt(rD) = {2 * np.sqrt(r * D):.3f}")
+```
+
+```{.text .run-output}
+r = 2.0, D = 0.5: late speed 2.012, 2 sqrt(rD) = 2.000
+r = 1.0, D = 4.0: late speed 3.973, 2 sqrt(rD) = 4.000
+```
+:::
+
+The front equation is a flow in the plane. Gros computes the eigenvalues of its two fixed points [@grosComplexAdaptiveDynamical2015, Sec. 4.1.1, eqs. (4.7)-(4.8)].
+
+::: {#exm-rd-phase-plane}
+#### The fixed points of the front equation
+
+For the normal form, the Jacobian at $(0, 0)$ is $\begin{pmatrix}0 & 1\\ -1 & -c\end{pmatrix}$ with eigenvalues $\frac12(-c \pm \sqrt{c^2 - 4})$, a stable node for $c \geq 2$ and a stable
+focus for $0 < c < 2$; at $(1, 0)$ it is $\begin{pmatrix}0 & 1\\ 1 & -c\end{pmatrix}$, a saddle for every $c$.
+
+```{.python .run}
+import numpy as np
+for c in (1.0, 1.5, 2.0, 3.0):
+    print(c, np.round(np.linalg.eigvals([[0, 1], [-1, -c]]), 3).tolist(), np.round(np.linalg.eigvals([[0, 1], [1, -c]]), 3).tolist())
+```
+
+```{.text .run-output}
+1.0 [(-0.5+0.866j), (-0.5-0.866j)] [(0.618+0j), (-1.618+0j)]
+1.5 [(-0.75+0.661j), (-0.75-0.661j)] [(0.5+0j), (-2+0j)]
+2.0 [(-1+0j), (-1-0j)] [(0.414+0j), (-2.414+0j)]
+3.0 [(-0.382+0j), (-2.618+0j)] [(0.303+0j), (-3.303+0j)]
+```
+:::
+
+A localized initial population sends out two fronts. Gros's Fig. 4.1 starts from a Gaussian [@grosComplexAdaptiveDynamical2015, Sec. 4.1, Fig. 4.1].
+
+::: {#exm-rd-gaussian}
+#### Two fronts from a bump
+
+From $u(x, 0) = e^{-(x - 300)^2}$, the population fills an interval whose two ends move apart at speeds approaching $2$ each.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+N, h = 2400, 0.25
+x = np.arange(N) * h
+u = np.asarray(simulate(FisherKPPSystem(N, spacing=h), until=100, dt=10, initial_state={"line.u": np.exp(-((x - 300) ** 2))}).get_values("line.u"))
+for t in (20, 60, 100):
+    inside = x[u[t // 10] > 0.5]
+    print(f"t = {t}: occupied from {inside.min():.1f} to {inside.max():.1f}")
+```
+
+```{.text .run-output}
+t = 20: occupied from 265.8 to 334.2
+t = 60: occupied from 187.0 to 413.0
+t = 100: occupied from 107.8 to 492.2
+```
+:::
+
+The speed of a front depends on how fast the initial condition decays. Gros derives the relation between speed and tail from the linear part of the front equation
+[@grosComplexAdaptiveDynamical2015, Sec. 4.1.1, eq. (4.13)].
+
+::: {#exm-rd-tails}
+#### Speed set by the tail
+
+A tail $U \approx e^{-az}$ solves $U'' + cU' + U = 0$ when $c = a + 1/a$. Initial conditions $\min(1, e^{-a(x - 20)})$ with $a = 0.5$ and $a = 0.8$ produce fronts of speed $2.5$ and $2.05$,
+the values $a + 1/a$; with $a = 1.5$ the front slows to the minimal speed $2$, not to $a + 1/a \approx 2.17$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+N, h = 2400, 0.25
+x = np.arange(N) * h
+def position(row):
+    i = int(np.argmax(row < 0.5))
+    return x[i - 1] + (row[i - 1] - 0.5) / (row[i - 1] - row[i]) * h
+for a in (0.5, 0.8, 1.5):
+    u = np.asarray(simulate(FisherKPPSystem(N, spacing=h), until=100, dt=10, initial_state={"line.u": np.minimum(1, np.exp(-a * (x - 20)))}).get_values("line.u"))
+    print(f"a = {a}: late speed {(position(u[-1]) - position(u[-2])) / 10:.3f}, a + 1/a = {a + 1 / a:.3f}")
+```
+
+```{.text .run-output}
+a = 0.5: late speed 2.501, a + 1/a = 2.500
+a = 0.8: late speed 2.053, a + 1/a = 2.050
+a = 1.5: late speed 1.991, a + 1/a = 2.167
+```
+:::
+
+Linearising around $u = 0$ already produces the speed $2$. Gros's kernel $e^t\Phi(x, t)$ has fronts at $x = \pm2t$ [@grosComplexAdaptiveDynamical2015, Sec. 4.1.3, eq. (4.21)].
+
+::: {#exm-rd-linear-front}
+#### The linearised equation
+
+The solution of $\partial_tu = u + \partial_x^2u$ from a point mass is $e^t(4\pi t)^{-1/2}e^{-x^2/(4t)} = (4\pi t)^{-1/2}e^{-(x - 2t)(x + 2t)/(4t)}$. The position where it equals $\varepsilon = 10^{-3}$
+moves with mean speed $x/t$ that approaches $2$ from above as $t$ grows: the linearised solution runs ahead of every nonlinear front, which it bounds from above.
+
+```{.python .run}
+import numpy as np
+eps = 1e-3
+for t in (5, 20, 80, 320):
+    x = 2 * t * np.sqrt(1 - (np.log(4 * np.pi * t) / 2 + np.log(eps)) / t)
+    print(t, round(x / t, 4))
+```
+
+```{.text .run-output}
+5 2.8054
+20 2.1975
+80 2.0427
+320 2.0086
+```
+:::
+
+Other reactions give other fronts. The bistable reaction $u(1 - u)(u - \alpha)$, which declines at low density, has an exact front that the method of the next subsection finds.
+
+::: {#exm-rd-bistable}
+#### A bistable front
+
+For $R(u) = u(1 - u)(u - \alpha)$ with $0 < \alpha < \frac12$, $U(z) = 1/(1 + e^{z/\sqrt2})$ solves the front equation with $c = \sqrt2(\frac12 - \alpha)$: substituting $U' = -kU(1 - U)$ and $U'' = k^2U(1 - U)(1 - 2U)$
+with $k = 1/\sqrt2$ reduces the equation to $k^2(1 - 2U) - ck + U - \alpha = 0$, which holds identically. Unlike Fisher's front, this speed is unique, and it reverses sign at $\alpha = \frac12$.
+:::
+
+Downey implements diffusion as a cellular automaton. Each cell moves towards the average of its neighbours at a rate $r$ [@downeyThinkComplexity2018, Ch. 7, "Diffusion"].
+
+::: {#exm-rd-downey}
+#### Diffusion as a cellular automaton
+
+The update adds to each cell $r$ times the difference between the mean of its four neighbours and the cell. That difference is $h^2/4$ times the five-point Laplacian of
+@datserisNonlinearDynamicsConcise2022 [Sec. 11.1.4], so the update is an explicit Euler step of $\partial_tu = D\nabla^2u$ with $D\Delta t/h^2 = r/4$. A square of ones spreads and its total is
+conserved on the torus.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import correlate2d
+kernel = np.array([[0, 1, 0], [1, -4, 1], [0, 1, 0]]) / 4
+a = np.zeros((40, 40))
+a[18:22, 18:22] = 1
+for step in range(200):
+    a += 0.1 * correlate2d(a, kernel, mode="same", boundary="wrap")
+print(f"total {a.sum():.6f}, maximum {a.max():.4f}, spread (variance per axis) {float((a * (np.arange(40)[:, None] - 19.5) ** 2).sum() / a.sum()):.3f}")
+```
+
+```{.text .run-output}
+total 16.000000, maximum 0.2238, spread (variance per axis) 11.250
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise derives the front equation. It is the substitution of the definition.
+
+::: {#exr-rd-front-equation}
+#### The front equation
+
+Show that $u(x, t) = U(x - ct)$ solves $\partial_tu = R(u) + D\partial_x^2u$ if and only if $DU'' + cU' + R(U) = 0$, and check it numerically for the exact front of @exm-rd-bistable.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $z = x - ct$, $\partial_tu = -cU'(z)$ and $\partial_x^2u = U''(z)$, so the equation reads $-cU' = R(U) + DU''$. The computation evaluates the residual $DU'' + cU' + R(U)$ of the bistable front
+with finite differences.
+
+## Python
+
+The residual on a grid for $\alpha = 0.2$.
+
+```{.python .run}
+import numpy as np
+alpha, k = 0.2, 1 / np.sqrt(2)
+c = np.sqrt(2) * (0.5 - alpha)
+z = np.linspace(-10, 10, 4001)
+U = 1 / (1 + np.exp(k * z))
+d1, d2 = np.gradient(U, z), np.gradient(np.gradient(U, z), z)
+residual = d2 + c * d1 + U * (1 - U) * (U - alpha)
+print(f"largest residual {np.abs(residual[5:-5]).max():.2e}")
+```
+
+```{.text .run-output}
+largest residual 3.05e-07
+```
+::::
+:::
+
+The second exercise proves the reduction to the normal form. It explains the speed formula of @exm-rd-rescaling.
+
+::: {#exr-rd-normal-form}
+#### The normal form
+
+Show that $\tilde t = rt$, $\tilde x = x\sqrt{r/D}$ transforms $\partial_tu = ru(1 - u) + D\partial_x^2u$ into $\partial_{\tilde t}u = u(1 - u) + \partial_{\tilde x}^2u$, and that a front of speed $\tilde c$ in the
+new variables has speed $\tilde c\sqrt{rD}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\partial_t = r\partial_{\tilde t}$ and $\partial_x^2 = (r/D)\partial_{\tilde x}^2$, so the equation becomes $r\partial_{\tilde t}u = ru(1 - u) + r\partial_{\tilde x}^2u$; dividing by $r$ gives the normal form. A position
+$\tilde x = \tilde c\tilde t$ is $x\sqrt{r/D} = \tilde crt$, that is $x = \tilde c\sqrt{rD}\,t$.
+
+## Python
+
+The speed formula for a few values.
+
+```{.python .run}
+import numpy as np
+for r, D in ((1, 1), (2, 0.5), (1, 4), (0.25, 9)):
+    print(r, D, 2 * np.sqrt(r * D))
+```
+
+```{.text .run-output}
+1 1 2.0
+2 0.5 2.0
+1 4 4.0
+0.25 9 3.0
+```
+::::
+:::
+
+The third exercise classifies the fixed points of the front equation. It is the computation behind @exm-rd-phase-plane.
+
+::: {#exr-rd-fixed-points}
+#### Saddle and node
+
+Show that for the normal form the fixed point $(1, 0)$ of the front flow is a saddle for every $c$, and that $(0, 0)$ is a stable node for $c \geq 2$, a stable focus for $0 < c < 2$ and a center for $c = 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $(1, 0)$, $R'(1) = -1$, the Jacobian $\begin{pmatrix}0 & 1\\ 1 & -c\end{pmatrix}$ has determinant $-1 < 0$, so one eigenvalue is positive and one negative. At $(0, 0)$, $R'(0) = 1$, the Jacobian
+$\begin{pmatrix}0 & 1\\ -1 & -c\end{pmatrix}$ has trace $-c$ and determinant $1$; the discriminant $c^2 - 4$ is non-negative iff $c \geq 2$, giving real negative eigenvalues, and negative for
+$c < 2$, giving complex eigenvalues with real part $-c/2$, which vanishes for $c = 0$.
+
+## Python
+
+Classification by trace, determinant and discriminant.
+
+```{.python .run}
+import numpy as np
+for c in (0.0, 1.0, 1.99, 2.0, 2.5):
+    ev = np.linalg.eigvals([[0, 1], [-1, -c]])
+    kind = "center" if np.allclose(ev.real, 0) else "stable focus" if np.abs(ev.imag).max() > 1e-6 else "stable node"
+    print(f"c = {c}: (0, 0) is a {kind}; det at (1, 0) = {np.linalg.det([[0, 1], [1, -c]]):.1f}")
+```
+
+```{.text .run-output}
+c = 0.0: (0, 0) is a center; det at (1, 0) = -1.0
+c = 1.0: (0, 0) is a stable focus; det at (1, 0) = -1.0
+c = 1.99: (0, 0) is a stable focus; det at (1, 0) = -1.0
+c = 2.0: (0, 0) is a stable node; det at (1, 0) = -1.0
+c = 2.5: (0, 0) is a stable node; det at (1, 0) = -1.0
+```
+::::
+:::
+
+The fourth exercise solves the uniform problem. Spatially uniform solutions are the local dynamics on which fronts are built.
+
+::: {#exr-rd-uniform}
+#### Uniform solutions saturate
+
+Show that a uniform solution $u(x, t) = u(t)$ with $0 < u(0) < 1$ increases to $1$, and find the time at which it reaches $0.99$ from $u(0) = 0.01$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For uniform $u$ the diffusion term vanishes and $\dot u = u(1 - u) > 0$ on $(0, 1)$. The solution $u(t) = u_0e^t/(1 - u_0 + u_0e^t)$ increases to $1$. Solving $u(t) = 0.99$ gives
+$e^t = 0.99(1 - u_0)/(0.01u_0)$, $t = \ln(99 \cdot 99) \approx 9.19$ for $u_0 = 0.01$.
+
+## Python
+
+The time from the closed form, and from a uniform run of the package.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+print("closed form:", round(np.log(99 * 99), 3))
+u = np.asarray(simulate(FisherKPPSystem(50), until=12, dt=0.01, initial_state={"line.u": np.full(50, 0.01)}).get_values("line.u"))[:, 25]
+print("package:", round(float(np.argmax(u >= 0.99) * 0.01), 2))
+```
+
+```{.text .run-output}
+closed form: 9.19
+package: 9.2
+```
+::::
+:::
+
+The fifth exercise checks that diffusion conserves mass. Zero-flux ends keep the total population constant when there is no reaction.
+
+::: {#exr-rd-mass}
+#### Conservation of mass
+
+Show that with $R = 0$ and zero-flux boundary conditions $\partial_xu = 0$ at the ends of $[0, L]$, the total $\int_0^Lu\,dx$ is constant. Check that the package's sum of $u$ is conserved with $r = 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\frac d{dt}\int_0^Lu\,dx = D\int_0^L\partial_x^2u\,dx = D[\partial_xu]_0^L = 0$. The discrete Laplacian with reflecting ends has the same property: the fluxes between neighbours cancel in the sum.
+
+## Python
+
+The sum of a random profile over $40$ time units.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+u0 = np.random.default_rng(1).random(400)
+u = np.asarray(simulate(FisherKPPSystem(400, r=0.0), until=40, dt=10, initial_state={"line.u": u0}).get_values("line.u"))
+print("sums:", np.round(u.sum(axis=1), 8).tolist())
+```
+
+```{.text .run-output}
+sums: [194.63864649, 194.63864649, 194.63864649, 194.63864649, 194.63864649]
+```
+::::
+:::
+
+The sixth exercise works out the heat kernel. It is the kernel of Gros's linearised solution.
+
+::: {#exr-rd-heat-kernel}
+#### The heat kernel
+
+Show that $\Phi(x, t) = (4\pi t)^{-1/2}e^{-x^2/(4t)}$ solves $\partial_t\Phi = \partial_x^2\Phi$, has total mass $1$ and variance $2t$, and that $e^t\Phi$ solves $\partial_tu = u + \partial_x^2u$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\partial_t\Phi = \Phi(-\frac1{2t} + \frac{x^2}{4t^2})$ and $\partial_x^2\Phi = \Phi(-\frac1{2t} + \frac{x^2}{4t^2})$. $\Phi$ is a Gaussian density with variance $2t$, so its integral is $1$. For $u = e^t\Phi$,
+$\partial_tu = u + e^t\partial_t\Phi = u + \partial_x^2u$.
+
+## Python
+
+The two derivatives at a few points, by finite differences, and the moments by quadrature.
+
+```{.python .run}
+import numpy as np
+Phi = lambda x, t: np.exp(-x ** 2 / (4 * t)) / np.sqrt(4 * np.pi * t)
+x, t, h = np.linspace(-6, 6, 7), 1.3, 1e-4
+dt = (Phi(x, t + h) - Phi(x, t - h)) / (2 * h)
+dxx = (Phi(x + h, t) - 2 * Phi(x, t) + Phi(x - h, t)) / h ** 2
+grid = np.linspace(-40, 40, 200001)
+print("max |dt - dxx|:", f"{np.abs(dt - dxx).max():.1e}", "; mass", round(np.trapezoid(Phi(grid, t), grid), 6), "; variance", round(np.trapezoid(grid ** 2 * Phi(grid, t), grid), 6))
+```
+
+```{.text .run-output}
+max |dt - dxx|: 2.3e-09 ; mass 1.0 ; variance 2.6
+```
+::::
+:::
+
+The seventh exercise measures a front's width. The width is selected along with the speed.
+
+::: {#exr-rd-width}
+#### The width of the front
+
+Measure the distance between the levels $u = 0.9$ and $u = 0.1$ of the package's front at late times, and compare with the same distance for the exact front of the proposition below,
+$U(z) = (1 + e^{z/\sqrt6})^{-2}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $U = (1 + e^{z/\sqrt6})^{-2}$, $U = \ell$ at $z = \sqrt6\ln(\ell^{-1/2} - 1)$, so the width is $\sqrt6(\ln(0.1^{-1/2} - 1) - \ln(0.9^{-1/2} - 1)) \approx 9.03$. The package's front, which travels at speed close to $2$ rather
+than $5/\sqrt6 \approx 2.04$, has nearly the same shape, as Gros notes [@grosComplexAdaptiveDynamical2015, Sec. 4.1.1, Fig. 4.3]: its width is about $8.8$, slightly steeper, as the sum rule of
+the proposition below predicts for the slower front.
+
+## Python
+
+The levels of the package's front at $t = 100$, by interpolation.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+N, h = 2400, 0.25
+x = np.arange(N) * h
+u = np.asarray(simulate(FisherKPPSystem(N, spacing=h), until=100, dt=100).get_values("line.u"))[-1]
+level = lambda l: np.interp(l, u[::-1], x[::-1])
+exact = np.sqrt(6) * (np.log(0.1 ** -0.5 - 1) - np.log(0.9 ** -0.5 - 1))
+print(f"package width {level(0.1) - level(0.9):.3f}, exact front width {exact:.3f}")
+```
+
+```{.text .run-output}
+package width 8.825, exact front width 9.034
+```
+::::
+:::
+
+The eighth exercise checks the bistable front speed by simulation. A direct finite-difference solver is enough.
+
+::: {#exr-rd-bistable-speed}
+#### The speed of a bistable front
+
+Solve $\partial_tu = u(1 - u)(u - \alpha) + \partial_x^2u$ by explicit finite differences from a step for $\alpha = 0.25$, measure the front speed, and compare with $\sqrt2(\frac12 - \alpha)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The explicit scheme is stable for $\Delta t \leq h^2/2$; with $h = 0.25$ and $\Delta t = 0.02$ it is. The predicted speed is $\sqrt2 \cdot 0.25 \approx 0.354$, and from a step the front converges to it, the bistable front
+being unique and attracting.
+
+## Python
+
+A `ReactionDiffusionSystem` on a line with zero-flux ends, and the speed between $t = 40$ and $t = 80$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import ScipyODESolver
+from skcomplex.systems.general.dynamics import ReactionDiffusionSystem
+alpha, h, N = 0.25, 0.25, 1200
+x = np.arange(N) * h
+line = ReactionDiffusionSystem(states={"u": (x < 50).astype(float)}, parameters={"alpha": alpha}, diffusivities={"u": 1.0},
+                               equations={"u": lambda s: s.target.u * (1 - s.target.u) * (s.target.u - s.target.alpha)},
+                               shape=N, spacing=h, boundary="reflecting", element="line")
+u = simulate(line, until=80, dt=40, solver=ScipyODESolver(method="RK45")).get_values("line.u")
+position = [x[int(np.argmax(row < 0.5))] for row in u]
+print(f"measured speed {(position[2] - position[1]) / 40:.4f}, predicted {np.sqrt(2) * (0.5 - alpha):.4f}")
+```
+
+```{.text .run-output}
+measured speed 0.3563, predicted 0.3536
+```
+::::
+:::
+
+The ninth exercise derives the relation between speed and tail. It explains @exm-rd-tails.
+
+::: {#exr-rd-tail}
+#### Speed from the tail
+
+Show that $U = e^{-az}$, $a > 0$, solves the linearisation $U'' + cU' + U = 0$ of the Fisher front equation at $U = 0$ exactly when $c = a + 1/a$, and that this speed is smallest, $c = 2$, for $a = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Substituting gives $a^2 - ca + 1 = 0$, so $c = a + 1/a$ [@grosComplexAdaptiveDynamical2015, Sec. 4.1.1, eq. (4.13)]. By the inequality of arithmetic and geometric means $a + 1/a \geq 2$, with equality iff $a = 1$.
+Tails steeper than $e^{-z}$ do not set the speed, as @exm-rd-tails shows, because the front's own tail at speed $2$ is less steep.
+
+## Python
+
+The speed as a function of $a$ and its minimum.
+
+```{.python .run}
+import numpy as np
+a = np.linspace(0.2, 3, 2801)
+c = a + 1 / a
+print(f"minimum {c.min():.6f} at a = {a[c.argmin()]:.3f}")
+```
+
+```{.text .run-output}
+minimum 2.000000 at a = 1.000
+```
+::::
+:::
+
+The last exercise finds the stability limit of Downey's update. An explicit scheme is stable only for small enough steps.
+
+::: {#exr-rd-explicit-stability}
+#### Stability of the explicit scheme
+
+For the update $a \leftarrow a + r(\bar a - a)$, $\bar a$ the mean of the four neighbours, on a torus, show that the Fourier mode $e^{i(k_1m + k_2n)}$ is multiplied by $1 - r(1 - \frac12(\cos k_1 + \cos k_2))$,
+and that the update is stable for all modes iff $0 \leq r \leq 1$. Check with $r = 1.1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean of the four neighbours multiplies the mode by $\frac12(\cos k_1 + \cos k_2)$, so the update multiplies it by $g = 1 - r(1 - \frac12(\cos k_1 + \cos k_2))$. The bracket ranges over $[0, 2]$, so $g \in [1 - 2r, 1]$,
+and $\lvert g\rvert \leq 1$ for all modes iff $r \leq 1$. At $r = 1.1$ the checkerboard mode $k_1 = k_2 = \pi$ has $g = -1.2$ and grows.
+
+## Python
+
+A random field under the update with $r = 0.9$ and $r = 1.1$.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import correlate2d
+kernel = np.array([[0, 1, 0], [1, -4, 1], [0, 1, 0]]) / 4
+for r in (0.9, 1.1):
+    a = np.random.default_rng(2).random((32, 32))
+    for _ in range(100):
+        a = a + r * correlate2d(a, kernel, mode="same", boundary="wrap")
+    print(f"r = {r}: spread of the field after 100 steps {a.std():.3e}")
+```
+
+```{.text .run-output}
+r = 0.9: spread of the field after 100 steps 8.942e-03
+r = 1.1: spread of the field after 100 steps 1.211e+06
+```
+::::
+:::
+::::
+
+## Speed, shape and a sum rule
+
+Gros shows three facts about Fisher fronts: complex eigenvalues at the empty state would force a front to oscillate below zero, so the speed cannot be smaller than $2$; a front of speed
+$5/\sqrt6$ is known in closed form; and multiplying the front equation by $U'$ and integrating gives a sum rule that ties the steepness of a front to its speed
+[@grosComplexAdaptiveDynamical2015, Secs. 4.1.1-4.1.2, eqs. (4.8)-(4.17)]. The proposition makes the first argument rigorous with a comparison argument of Sturm type and proves the other two.
+
+:::: {.statement-box}
+::: {#prp-fisher-fronts}
+#### Minimal speed, exact front and sum rule
+
+Consider travelling fronts in the sense of @def-reaction-diffusion-front.
+
+(a) For the Fisher-KPP equation in normal form, every travelling front has $0 < U < 1$ and speed $c \geq 2$.
+
+(b) For $c = 5/\sqrt6$, $U(z) = (1 + e^{z/\sqrt6})^{-2}$ is a travelling front of the Fisher-KPP equation in normal form.
+
+(c) For any reaction $R$, every travelling front whose derivative tends to $0$ at $\pm\infty$ satisfies $c\int_{-\infty}^\infty U'(z)^2\,dz = \int_0^1R(u)\,du$. For the Fisher-KPP normal form,
+$\int U'^2\,dz = 1/(6c)$, and for every reaction with $\int_0^1R > 0$ the speed is positive.
+:::
+
+::::
+
+*Proof.* (a) If $U(z_0) = 0$ at some $z_0$, then $z_0$ is a minimum of $U \geq 0$ and $U'(z_0) = 0$; the front equation with the data $(U, U') = (0, 0)$ at $z_0$, which is a fixed point of the flow, has
+only the solution $U \equiv 0$, contradicting $U(-\infty) = 1$. Likewise $U < 1$, using the fixed point $(1, 0)$. Put $W(z) = e^{cz/2}U(z) > 0$. Then $W'' = e^{cz/2}(U'' + cU' + \frac{c^2}4U) =
+e^{cz/2}U(\frac{c^2}4 - 1 + U)$, so
+$$
+W'' + \kappa(z)W = 0 , \qquad \kappa(z) = 1 - \tfrac{c^2}4 - U(z) .
+$$
+Suppose $c < 2$, and let $\delta = \frac12(1 - \frac{c^2}4) > 0$. Since $U \to 0$, there is $z_1$ with $\kappa \geq \delta$ on $[z_1, \infty)$. Let $\ell = \pi/\sqrt\delta$ and $S(z) = \sin(\sqrt\delta(z - z_1))$,
+positive on $(z_1, z_1 + \ell)$ and zero at its ends. Then $(W'S - WS')' = W''S - WS'' = (\delta - \kappa)WS \leq 0$ on that interval, and integrating,
+$$
+0 \geq [W'S - WS']_{z_1}^{z_1 + \ell} = \sqrt\delta\,(W(z_1 + \ell) + W(z_1)) > 0 ,
+$$
+since $S'(z_1) = \sqrt\delta$ and $S'(z_1 + \ell) = -\sqrt\delta$. This contradiction shows $c \geq 2$.
+
+(b) Write $\phi(z) = (1 + e^{\beta z})^{-1}$ with $\beta = 1/\sqrt6$, so $\phi' = -\beta\phi(1 - \phi)$ and $U = \phi^2$. Then $U' = -2\beta\phi^2(1 - \phi)$ and $U'' = 2\beta^2\phi^2(1 - \phi)(2 - 3\phi)$. With
+$U(1 - U) = \phi^2(1 - \phi)(1 + \phi)$, the front equation divided by $\phi^2(1 - \phi)$ reads
+$$
+2\beta^2(2 - 3\phi) - 2c\beta + 1 + \phi = 0 ,
+$$
+which holds for all $\phi$ iff $6\beta^2 = 1$ and $4\beta^2 - 2c\beta + 1 = 0$, that is $\beta = 1/\sqrt6$ and $c = (1 + 4\beta^2)/(2\beta) = 5/\sqrt6$. The limits are $U(-\infty) = 1$ and $U(+\infty) = 0$, and
+$0 < U < 1$.
+
+(c) Multiply $DU'' + cU' + R(U) = 0$ by $U'$ and integrate over $\mathbb R$: $\frac D2[U'^2]_{-\infty}^\infty + c\int U'^2\,dz + \int R(U(z))U'(z)\,dz = 0$. The first term vanishes because $U' \to 0$,
+and the substitution $u = U(z)$ turns the last integral into $\int_1^0R(u)\,du$. Hence $c\int U'^2 = \int_0^1R$. For $R(u) = u(1 - u)$, $\int_0^1R = \frac16$. If $\int_0^1R > 0$, the left side must be
+positive, and $\int U'^2 > 0$ for a nonconstant $U$, so $c > 0$. $\square$
+
+Part (a) gives only a lower bound. Fronts exist for every $c \geq 2$, and Gros's linear argument, confirmed by @exm-rd-front-speed and @exm-rd-tails, shows that a localized or steep initial condition selects
+the minimal speed $2$, while slowly decaying initial tails select faster ones [@grosComplexAdaptiveDynamical2015, Sec. 4.1.3]. That the front from a step converges to the minimal front is a theorem of
+Kolmogorov, Petrovsky and Piskunov (a literature result), not proved here.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks part (b) numerically. The residual of the front equation should vanish up to discretisation error.
+
+::: {#exm-ff-exact}
+#### The exact front
+
+On a grid of spacing $0.005$, the residual $U'' + cU' + U(1 - U)$ of the exact front with $c = 5/\sqrt6 \approx 2.041$ is of the order of the finite-difference error, and $U$ decreases from $1$ to $0$.
+
+```{.python .run}
+import numpy as np
+z = np.linspace(-40, 40, 16001)
+c = 5 / np.sqrt(6)
+U = (1 + np.exp(z / np.sqrt(6))) ** -2
+d1 = np.gradient(U, z)
+d2 = np.gradient(d1, z)
+print(f"c = {c:.4f}, largest residual {np.abs(d2 + c * d1 + U * (1 - U))[5:-5].max():.1e}, U from {U[0]:.6f} to {U[-1]:.2e}, monotone {bool((np.diff(U) < 0).all())}")
+```
+
+```{.text .run-output}
+c = 2.0412, largest residual 1.4e-07, U from 1.000000 to 6.55e-15, monotone True
+```
+:::
+
+The sum rule of part (c) can be checked on the exact front. Gros carries out the integral by hand [@grosComplexAdaptiveDynamical2015, Sec. 4.1.2].
+
+::: {#exm-ff-sum-rule-exact}
+#### The sum rule for the exact front
+
+$\int U'^2\,dz$ for $U = (1 + e^{z/\sqrt6})^{-2}$ equals $1/(6c) = \sqrt6/30 \approx 0.08165$; numerical quadrature agrees.
+
+```{.python .run}
+import numpy as np
+z = np.linspace(-60, 60, 240001)
+beta = 1 / np.sqrt(6)
+phi = 1 / (1 + np.exp(beta * z))
+dU = -2 * beta * phi ** 2 * (1 - phi)
+print(f"integral {np.trapezoid(dU ** 2, z):.6f}, 1/(6c) = {np.sqrt(6) / 30:.6f}")
+```
+
+```{.text .run-output}
+integral 0.081650, 1/(6c) = 0.081650
+```
+:::
+
+The package's front obeys the sum rule too. At late times its speed is close to $2$, so $\int u_x^2\,dx$ should be close to $1/12$.
+
+::: {#exm-ff-sum-rule-package}
+#### The sum rule for a simulated front
+
+At $t = 150$ the front of `FisherKPPSystem` has $c\int u_x^2\,dx$ close to $\frac16$, with the speed measured from two late positions.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+N, h = 2400, 0.25
+x = np.arange(N) * h
+u = np.asarray(simulate(FisherKPPSystem(N, spacing=h), until=150, dt=10).get_values("line.u"))
+position = lambda row: np.interp(0.5, row[::-1], x[::-1])
+c = (position(u[-1]) - position(u[-2])) / 10
+grad = np.gradient(u[-1], h)
+print(f"speed {c:.4f}, integral of u_x^2 {np.trapezoid(grad ** 2, x):.5f}, c times it {c * np.trapezoid(grad ** 2, x):.5f}, 1/6 = {1 / 6:.5f}")
+```
+
+```{.text .run-output}
+speed 1.9954, integral of u_x^2 0.08343, c times it 0.16646, 1/6 = 0.16667
+```
+:::
+
+Below the minimal speed the trajectory of the front equation leaves the admissible region. Starting on the unstable manifold of the saddle $(1, 0)$, it spirals into $(0, 0)$ and $U$ becomes negative.
+
+::: {#exm-ff-too-slow}
+#### A front slower than $2$ fails
+
+For $c = 1.5$ the trajectory from $(1, 0)$ along its unstable direction reaches negative $U$, as part (a) requires; for $c = 2$ it stays in $[0, 1]$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import ScipyODESolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def profile(c, start, until, dt, rtol=1e-11, atol=1e-14):
+    front = DynamicalSystem(states={"U": start[0], "W": start[1]}, parameters={"c": c}, element="front",
+                            equations={"U": lambda s: s.target.W, "W": lambda s: -s.target.c * s.target.W - s.target.U * (1 - s.target.U)})
+    run = simulate(front, until=until, dt=dt, solver=ScipyODESolver(rtol=rtol, atol=atol))
+    return run.times, run.get_values("front.U"), run.get_values("front.W")
+for c in (1.5, 2.0):
+    lam = (-c + np.sqrt(c * c + 4)) / 2
+    _, U, _ = profile(c, [1 - 1e-6, -1e-6 * lam], until=80, dt=0.05, rtol=1e-10, atol=1e-30)
+    print(f"c = {c}: smallest U along the trajectory {U.min():.4f}")
+```
+
+```{.text .run-output}
+c = 1.5: smallest U along the trajectory -0.0060
+c = 2.0: smallest U along the trajectory 0.0000
+```
+:::
+
+The minimal front is found numerically by the same shooting. Gros compares it with the exact front, aligning both at $U = \frac14$ [@grosComplexAdaptiveDynamical2015, Sec. 4.1.1, Fig. 4.3].
+
+::: {#exm-ff-minimal-front}
+#### The front of speed $2$
+
+Aligned at $U = \frac14$, the numerical front of speed $2$ and the exact front of speed $2.041$ differ by at most a few hundredths anywhere.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import ScipyODESolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def profile(c, start, until, dt, rtol=1e-11, atol=1e-14):
+    front = DynamicalSystem(states={"U": start[0], "W": start[1]}, parameters={"c": c}, element="front",
+                            equations={"U": lambda s: s.target.W, "W": lambda s: -s.target.c * s.target.W - s.target.U * (1 - s.target.U)})
+    run = simulate(front, until=until, dt=dt, solver=ScipyODESolver(rtol=rtol, atol=atol))
+    return run.times, run.get_values("front.U"), run.get_values("front.W")
+c = 2.0
+lam = (-c + np.sqrt(c * c + 4)) / 2
+z, U2, _ = profile(c, [1 - 1e-8, -1e-8 * lam], until=60, dt=0.001)
+z2 = z - np.interp(0.25, U2[::-1], z[::-1])
+Ue = lambda s: (1 + np.exp(s / np.sqrt(6))) ** -2
+zs = np.linspace(-10, 20, 3001)
+diff = np.interp(zs, z2, U2) - Ue(zs - np.sqrt(6) * np.log(0.25 ** -0.5 - 1))
+print(f"largest difference {np.abs(diff).max():.4f}")
+```
+
+```{.text .run-output}
+largest difference 0.0072
+```
+:::
+
+The sum rule decides the direction of motion for bistable reactions. A reaction that favours the empty state makes the front retreat.
+
+::: {#exm-ff-direction}
+#### Which state invades
+
+For $R(u) = u(1 - u)(u - \alpha)$, $\int_0^1R = (1 - 2\alpha)/12$, positive for $\alpha < \frac12$ and negative for $\alpha > \frac12$. By part (c) the front speed has the same sign: the state $1$ invades the state $0$
+when $\alpha < \frac12$ and retreats when $\alpha > \frac12$, consistent with the exact speed $\sqrt2(\frac12 - \alpha)$ of @exm-rd-bistable.
+:::
+
+The bistable exact front also satisfies the sum rule. Its integral can be computed in closed form like that of part (b).
+
+::: {#exm-ff-bistable-sum-rule}
+#### The sum rule for the bistable front
+
+For $U = (1 + e^{z/\sqrt2})^{-1}$, $\int U'^2 = \frac1{\sqrt2}\int_0^1u(1 - u)\,du = \frac1{6\sqrt2}$, using $U' = -U(1 - U)/\sqrt2$ and the substitution $u = U$; then $c\int U'^2 = \sqrt2(\frac12 - \alpha)/(6\sqrt2) =
+(1 - 2\alpha)/12 = \int_0^1R$, as part (c) requires.
+
+```{.python .run}
+import numpy as np
+z = np.linspace(-60, 60, 240001)
+U = 1 / (1 + np.exp(z / np.sqrt(2)))
+for alpha in (0.1, 0.3):
+    c = np.sqrt(2) * (0.5 - alpha)
+    print(alpha, round(c * np.trapezoid(np.gradient(U, z) ** 2, z), 6), round((1 - 2 * alpha) / 12, 6))
+```
+
+```{.text .run-output}
+0.1 0.066667 0.066667
+0.3 0.033333 0.033333
+```
+:::
+
+Gros argues that fronts are stable by mapping perturbations to a Schrödinger problem. The potential of that problem is non-negative for $c \geq 2$ [@grosComplexAdaptiveDynamical2015, Sec. 4.1.3, eq. (4.23)].
+
+::: {#exm-ff-potential}
+#### The stability potential
+
+Perturbations $\psi(z)e^{-cz/2}e^{-\lambda t}$ of a front obey $-\psi'' + V\psi = \lambda\psi$ with $V(z) = 2U(z) + c^2/4 - 1$, to first order. Since $0 < U < 1$ by part (a), $V > c^2/4 - 1 \geq 0$ for $c \geq 2$, so $\lambda \geq 0$
+and these perturbations do not grow. For the exact front, $V$ ranges from $c^2/4 - 1 \approx 0.042$ at the leading edge to $c^2/4 + 1$ behind it.
+:::
+
+The speed $2$ is approached slowly from a step. The literature's correction, due to Bramson, puts the front at $2t - \frac32\ln t$ plus a constant, so the speed approaches $2$ like $2 - 3/(2t)$
+(a literature value).
+
+::: {#exm-ff-slow-approach}
+#### Approach to the minimal speed
+
+From a step, the measured speed of @exm-rd-front-speed is $1.89$ at $t \approx 15$ and $1.99$ at $t \approx 95$; the difference from $2$ shrinks roughly like $1/t$, the order of the literature's correction,
+although the lattice spacing of the simulation also shifts the speed slightly.
+:::
+
+Part (a) also bounds every front from the side of high speeds. Fronts with $c \geq 2$ exist and are all monotone, but only those started with slowly decaying tails are seen.
+
+::: {#exm-ff-family}
+#### A family of fronts
+
+The shooting of @exm-ff-too-slow, repeated for $c = 2, 2.5, 3, 4$, gives trajectories that stay in $[0, 1]$, up to round-off of order $10^{-32}$ near $0$, and decrease monotonically: a whole family of fronts, one per speed $c \geq 2$, of which the dynamics from
+localized initial data selects $c = 2$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import ScipyODESolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def profile(c, start, until, dt, rtol=1e-11, atol=1e-30):
+    front = DynamicalSystem(states={"U": start[0], "W": start[1]}, parameters={"c": c}, element="front",
+                            equations={"U": lambda s: s.target.W, "W": lambda s: -s.target.c * s.target.W - s.target.U * (1 - s.target.U)})
+    run = simulate(front, until=until, dt=dt, solver=ScipyODESolver(rtol=rtol, atol=atol))
+    return run.times, run.get_values("front.U"), run.get_values("front.W")
+for c in (2.0, 2.5, 3.0, 4.0):
+    lam = (-c + np.sqrt(c * c + 4)) / 2
+    _, U, _ = profile(c, [1 - 1e-8, -1e-8 * lam], until=250, dt=0.05)
+    print(f"c = {c}: U in [{U.min():.2e}, {U.max():.6f}], monotone {bool((np.diff(U) <= 1e-12).all())}")
+```
+
+```{.text .run-output}
+c = 2.0: U in [-3.03e-32, 1.000000], monotone True
+c = 2.5: U in [-5.12e-32, 1.000000], monotone True
+c = 3.0: U in [4.43e-33, 1.000000], monotone True
+c = 4.0: U in [9.99e-21, 1.000000], monotone True
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise isolates the comparison lemma of part (a). It is a version of Sturm's comparison theorem.
+
+::: {#exr-ff-comparison}
+#### The comparison lemma
+
+Let $W'' + \kappa W = 0$ with $\kappa \geq \delta > 0$ on an interval of length $\pi/\sqrt\delta$. Show that $W$ has a zero in that interval. Check it for $W'' + (1 + \frac12\sin z)W = 0$ by counting zeros on $[0, 40]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If $W > 0$ on the closed interval, the computation of the proof with $S(z) = \sin(\sqrt\delta(z - z_1))$ gives $0 \geq \sqrt\delta(W(z_1 + \ell) + W(z_1)) > 0$; if $W < 0$, apply it to $-W$. For $\kappa = 1 + \frac12\sin z
+\geq \frac12$, every interval of length $\pi\sqrt2 \approx 4.44$ contains a zero, so $[0, 40]$ contains at least $9$.
+
+## Python
+
+The zeros of a numerical solution.
+
+```{.python .run}
+import numpy as np
+from sage.all__sagemath_symbolics import sin
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import ScipyODESolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+oscillator = DynamicalSystem(states={"y": 1.0, "w": 0.0}, element="sturm",
+                             equations={"y": lambda s: s.target.w, "w": lambda s: -(1 + 0.5 * sin(s.t)) * s.target.y})
+run = simulate(oscillator, until=40, dt=0.01, solver=ScipyODESolver(rtol=1e-10))
+signs = np.sign(run.get_values("sturm.y"))
+zeros = run.times[1:][signs[1:] != signs[:-1]]
+print(len(zeros), "zeros; largest gap", round(float(np.diff(zeros).max()), 3), "<= pi sqrt 2 =", round(np.pi * np.sqrt(2), 3))
+```
+
+```{.text .run-output}
+13 zeros; largest gap 3.37 <= pi sqrt 2 = 4.443
+```
+::::
+:::
+
+The second exercise derives the exact front rather than checking it. The ansatz has two free parameters, fixed by matching coefficients.
+
+::: {#exr-ff-derive-exact}
+#### Deriving the exact front
+
+Look for fronts of the form $U = (1 + e^{\beta z})^{-2}$. Show that matching the coefficients of the front equation forces $\beta = 1/\sqrt6$ and $c = 5/\sqrt6$, and that the ansatz $U = (1 + e^{\beta z})^{-1}$ fails for the Fisher reaction.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The proof of (b) gives the identity $2\beta^2(2 - 3\phi) - 2c\beta + 1 + \phi = 0$; its $\phi$-coefficient gives $1 - 6\beta^2 = 0$, its constant $4\beta^2 - 2c\beta + 1 = 0$ [@grosComplexAdaptiveDynamical2015, Sec. 4.1.1, eq. (4.12)].
+For $U = \phi$, $U'' + cU' + U(1 - U) = \phi(1 - \phi)(\beta^2(1 - 2\phi) - c\beta + 1)$, which would require $-2\beta^2 = 0$ for the $\phi$-term: impossible with $\beta \neq 0$.
+
+## Python
+
+The two coefficient conditions solved symbolically.
+
+```{.python .run}
+import sympy as sp
+beta, c, phi = sp.symbols("beta c phi", positive=True)
+expr = sp.expand(2 * beta ** 2 * (2 - 3 * phi) - 2 * c * beta + 1 + phi)
+print(sp.solve([expr.coeff(phi, 1), expr.coeff(phi, 0)], [beta, c], dict=True))
+```
+
+```{.text .run-output}
+[{beta: sqrt(6)/6, c: 5*sqrt(6)/6}]
+```
+::::
+:::
+
+The third exercise checks the sum rule on fronts of several speeds. The steepness of a front decreases with its speed.
+
+::: {#exr-ff-sum-rule-family}
+#### Steepness against speed
+
+Compute $\int U'^2\,dz$ for the shooting fronts of @exm-ff-family with $c = 2, 2.5, 3, 4$ and compare with $1/(6c)$. Which front is steepest?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (c), $\int U'^2 = 1/(6c)$, largest for the smallest speed: the minimal front is the steepest, as Gros notes [@grosComplexAdaptiveDynamical2015, Sec. 4.1.2]. The integrals of the shooting fronts reproduce the formula.
+
+## Python
+
+The integral along each shooting trajectory, where $U' = V$ is the second component.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import ScipyODESolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def profile(c, start, until, dt, rtol=1e-11, atol=1e-14):
+    front = DynamicalSystem(states={"U": start[0], "W": start[1]}, parameters={"c": c}, element="front",
+                            equations={"U": lambda s: s.target.W, "W": lambda s: -s.target.c * s.target.W - s.target.U * (1 - s.target.U)})
+    run = simulate(front, until=until, dt=dt, solver=ScipyODESolver(rtol=rtol, atol=atol))
+    return run.times, run.get_values("front.U"), run.get_values("front.W")
+for c in (2.0, 2.5, 3.0, 4.0):
+    lam = (-c + np.sqrt(c * c + 4)) / 2
+    z, _, W = profile(c, [1 - 1e-9, -1e-9 * lam], until=120, dt=0.02)
+    print(f"c = {c}: integral {np.trapezoid(W ** 2, z):.5f}, 1/(6c) = {1 / (6 * c):.5f}")
+```
+
+```{.text .run-output}
+c = 2.0: integral 0.08333, 1/(6c) = 0.08333
+c = 2.5: integral 0.06667, 1/(6c) = 0.06667
+c = 3.0: integral 0.05556, 1/(6c) = 0.05556
+c = 4.0: integral 0.04167, 1/(6c) = 0.04167
+```
+::::
+:::
+
+The fourth exercise derives the tail of the exact front. Its decay rate and speed satisfy the relation of @exr-rd-tail.
+
+::: {#exr-ff-exact-tail}
+#### The tail of the exact front
+
+Show that $U(z) = (1 + e^{z/\sqrt6})^{-2} \sim e^{-2z/\sqrt6}$ as $z \to \infty$, and that $a = 2/\sqrt6$ satisfies $a + 1/a = 5/\sqrt6$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For large $z$, $(1 + e^{z/\sqrt6})^{-2} = e^{-2z/\sqrt6}(1 + e^{-z/\sqrt6})^{-2} \sim e^{-2z/\sqrt6}$. Then $a + 1/a = 2/\sqrt6 + \sqrt6/2 = (4 + 6)/(2\sqrt6) = 5/\sqrt6$, as Gros checks
+[@grosComplexAdaptiveDynamical2015, Sec. 4.1.1].
+
+## Python
+
+The local decay rate $-\frac d{dz}\ln U$ at large $z$.
+
+```{.python .run}
+import numpy as np
+z = np.array([20.0, 40.0, 60.0])
+rate = 2 / np.sqrt(6) * np.exp(z / np.sqrt(6)) / (1 + np.exp(z / np.sqrt(6)))
+print(np.round(rate, 6).tolist(), round(2 / np.sqrt(6), 6), round(2 / np.sqrt(6) + np.sqrt(6) / 2, 6), round(5 / np.sqrt(6), 6))
+```
+
+```{.text .run-output}
+[0.816264, 0.816497, 0.816497] 0.816497 2.041241 2.041241
+```
+::::
+:::
+
+The fifth exercise proves the bounds $0 < U < 1$ of part (a) for any reaction with the same fixed points. Only uniqueness of ODE solutions is needed.
+
+::: {#exr-ff-strict-bounds}
+#### Strict bounds
+
+Show that every travelling front of a reaction $R$ with $R(0) = R(1) = 0$ satisfies $0 < U < 1$. Why does the argument need the front to be a $C^2$ solution of an ODE with a locally Lipschitz right-hand side?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A point where $U = 0$ is an interior minimum of $U \geq 0$, so $U' = 0$ there; $(0, 0)$ is a fixed point of the flow $U' = V$, $DV' = -cV - R(U)$, and uniqueness, which holds because $R$ is
+continuously differentiable, forces $U \equiv 0$. The same applies at $U = 1$. For a reaction that is only continuous, like $R(u) = \sqrt u$ near $0$, uniqueness can fail and the argument does not apply.
+
+## Python
+
+The trajectory through $(0, 0)$ for the Fisher flow stays there.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import ScipyODESolver
+from skcomplex.systems.general.dynamics import DynamicalSystem
+def profile(c, start, until, dt, rtol=1e-11, atol=1e-14):
+    front = DynamicalSystem(states={"U": start[0], "W": start[1]}, parameters={"c": c}, element="front",
+                            equations={"U": lambda s: s.target.W, "W": lambda s: -s.target.c * s.target.W - s.target.U * (1 - s.target.U)})
+    run = simulate(front, until=until, dt=dt, solver=ScipyODESolver(rtol=rtol, atol=atol))
+    return run.times, run.get_values("front.U"), run.get_values("front.W")
+_, U, _ = profile(2.0, [0.0, 0.0], until=10, dt=0.1, rtol=1e-6, atol=1e-9)
+print("largest |U| from (0, 0):", float(abs(U).max()))
+```
+
+```{.text .run-output}
+largest |U| from (0, 0): 0.0
+```
+::::
+:::
+
+The sixth exercise studies the effect of the lattice on the measured speed. A finite-difference front need not travel at exactly $2$.
+
+::: {#exr-ff-lattice}
+#### Lattice effects on the speed
+
+Measure the speed of the package's front at $t = 100$ for spacings $0.5$, $0.25$ and $0.125$ and explain the trend.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The finite-difference Laplacian of a mode $e^{-az}$ is $(2\cosh(ah) - 2)/h^2 > a^2$, which raises the linear spreading speed slightly above $2$ for coarse lattices; the slow approach from below of
+@exm-ff-slow-approach works in the opposite direction. As $h \to 0$ the lattice correction vanishes and the measured speed tends to that of the continuum front at the same time.
+
+## Python
+
+Three spacings over the same physical domain.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+for h in (0.5, 0.25, 0.125):
+    N = int(600 / h)
+    x = np.arange(N) * h
+    u = np.asarray(simulate(FisherKPPSystem(N, spacing=h), until=100, dt=10).get_values("line.u"))
+    position = lambda row: np.interp(0.5, row[::-1], x[::-1])
+    print(f"h = {h}: speed at t = 100 {(position(u[-1]) - position(u[-2])) / 10:.4f}")
+```
+
+```{.text .run-output}
+h = 0.5: speed at t = 100 2.0048
+h = 0.25: speed at t = 100 1.9902
+h = 0.125: speed at t = 100 1.9863
+```
+::::
+:::
+
+The seventh exercise uses part (c) to decide the direction of a bistable front by simulation. A front with $\alpha > \frac12$ must retreat.
+
+::: {#exr-ff-retreat}
+#### A retreating front
+
+With the solver of @exr-rd-bistable-speed, run the bistable equation for $\alpha = 0.6$ from a step and check that the occupied region shrinks at speed $\sqrt2(\alpha - \frac12)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\int_0^1R = (1 - 2\alpha)/12 < 0$, so $c < 0$ by part (c), and the exact front gives $c = \sqrt2(\frac12 - \alpha) \approx -0.141$: the level $u = \frac12$ moves back towards the occupied side.
+
+## Python
+
+The position of the level $u = \frac12$ at $t = 40$ and $t = 120$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.core.engine.solvers import ScipyODESolver
+from skcomplex.systems.general.dynamics import ReactionDiffusionSystem
+alpha, h, N = 0.6, 0.25, 1200
+x = np.arange(N) * h
+line = ReactionDiffusionSystem(states={"u": (x < 200).astype(float)}, parameters={"alpha": alpha}, diffusivities={"u": 1.0},
+                               equations={"u": lambda s: s.target.u * (1 - s.target.u) * (s.target.u - s.target.alpha)},
+                               shape=N, spacing=h, boundary="reflecting", element="line")
+u = simulate(line, until=120, dt=40, solver=ScipyODESolver(method="RK45")).get_values("line.u")
+marks = {40: float(np.interp(0.5, u[1][::-1], x[::-1])), 120: float(np.interp(0.5, u[3][::-1], x[::-1]))}
+print(f"measured speed {(marks[120] - marks[40]) / 80:.4f}, predicted {np.sqrt(2) * (0.5 - alpha):.4f}")
+```
+
+```{.text .run-output}
+measured speed -0.1413, predicted -0.1414
+```
+::::
+:::
+
+The eighth exercise bounds the nonlinear solution by the linear one. The comparison principle for parabolic equations is a theorem of the literature; the computation tests its consequence.
+
+::: {#exr-ff-linear-bound}
+#### The linear equation as an upper bound
+
+Since $u(1 - u) \leq u$ for $u \geq 0$, the comparison principle (a literature theorem for parabolic equations) gives $u(x, t) \leq e^t(\Phi(\cdot, t) * u_0)(x)$ for solutions of the Fisher equation with $u_0 \geq 0$. Check it for a
+Gaussian bump at $t = 5$ and $t = 10$, and explain why the bound is useless behind the front.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The linear solution with growth rate $1$ dominates because the true growth rate $1 - u$ is smaller. Ahead of the front, where $u$ is small, the two are close, which is why the linear equation predicts the speed;
+behind it, the linear solution grows like $e^t$ while $u \leq 1$.
+
+## Python
+
+The nonlinear solution of the package and the linear solution, from $u_0 = e^{-(x - 150)^2}$, whose heat-kernel convolution is a Gaussian of variance $\frac12 + 2t$ with mass $\sqrt\pi$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+N, h = 1200, 0.25
+x = np.arange(N) * h
+u = np.asarray(simulate(FisherKPPSystem(N, spacing=h), until=10, dt=5, initial_state={"line.u": np.exp(-((x - 150) ** 2))}).get_values("line.u"))
+for t in (5, 10):
+    var = 0.5 + 2 * t
+    linear = np.exp(t) * np.sqrt(np.pi) * np.exp(-((x - 150) ** 2) / (2 * var)) / np.sqrt(2 * np.pi * var)
+    print(f"t = {t}: largest u - linear {float((u[t // 5] - linear).max()):.2e}; largest linear value {linear.max():.1f}")
+```
+
+```{.text .run-output}
+t = 5: largest u - linear 2.39e-08; largest linear value 32.4
+t = 10: largest u - linear 1.48e-10; largest linear value 3440.0
+```
+::::
+:::
+
+The ninth exercise computes the lowest eigenvalue of Gros's stability problem. It is the decay rate of the slowest perturbation of the shape.
+
+::: {#exr-ff-spectrum}
+#### The lowest eigenvalue
+
+Discretise $-\psi'' + V\psi$ with $V = 2U + c^2/4 - 1$ for the exact front on $[-30, 30]$ with $\psi = 0$ at the ends, and compute its lowest eigenvalues. Why are they positive, and what happens to the lowest one as the interval grows?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The operator is $-\frac{d^2}{dz^2}$ plus a potential $V > 0$, so its quadratic form $\int(\psi'^2 + V\psi^2)$ is positive and so are its eigenvalues. On the leading side $V \to c^2/4 - 1 \approx 0.042$, and as the interval grows the lowest
+eigenvalue approaches that value from above, the bottom of the continuous spectrum on the line.
+
+## Python
+
+The finite-difference matrix and its three smallest eigenvalues for two interval lengths.
+
+```{.python .run}
+import numpy as np
+c = 5 / np.sqrt(6)
+for half in (30, 60):
+    z = np.linspace(-half, half, 1201)
+    h = z[1] - z[0]
+    U = (1 + np.exp(z / np.sqrt(6))) ** -2
+    V = 2 * U + c * c / 4 - 1
+    H = np.diag(2 / h ** 2 + V) - np.diag(np.ones(len(z) - 1) / h ** 2, 1) - np.diag(np.ones(len(z) - 1) / h ** 2, -1)
+    print(f"half-length {half}: smallest eigenvalues {np.round(np.linalg.eigvalsh(H)[:3], 4).tolist()}, c^2/4 - 1 = {c * c / 4 - 1:.4f}")
+```
+
+```{.text .run-output}
+half-length 30: smallest eigenvalues [0.0544, 0.0917, 0.1514], c^2/4 - 1 = 0.0417
+half-length 60: smallest eigenvalues [0.0446, 0.0535, 0.0681], c^2/4 - 1 = 0.0417
+```
+::::
+:::
+
+The last exercise compares the speed of a front with the speed of diffusion. Ballistic invasion beats diffusive spreading at large times.
+
+::: {#exr-ff-ballistic}
+#### Ballistic against diffusive
+
+For the Gaussian bump of @exm-rd-gaussian, compare the half-width of the occupied region at $t = 20, 40, 80$ with the diffusive scale $\sqrt{2t}$ and with $2t$. Which describes it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The occupied region grows by the motion of two fronts at speed close to $2$, so its half-width is close to $2t$ minus a lag that grows slowly, while $\sqrt{2t}$ is far smaller: $6.3$, $8.9$ and $12.6$ at these times. This is
+Gros's remark that diffusion and growth together give ballistic rather than diffusive transport [@grosComplexAdaptiveDynamical2015, Sec. 4.1].
+
+## Python
+
+The half-width of the region with $u > \frac12$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.ecology import FisherKPPSystem
+N, h = 2400, 0.25
+x = np.arange(N) * h
+u = np.asarray(simulate(FisherKPPSystem(N, spacing=h), until=80, dt=20, initial_state={"line.u": np.exp(-((x - 300) ** 2))}).get_values("line.u"))
+for t in (20, 40, 80):
+    inside = x[u[t // 20] > 0.5]
+    print(f"t = {t}: half-width {(inside.max() - inside.min()) / 2:.2f}, 2t = {2 * t}, sqrt(2t) = {np.sqrt(2 * t):.2f}")
+```
+
+```{.text .run-output}
+t = 20: half-width 34.25, 2t = 40, sqrt(2t) = 6.32
+t = 40: half-width 73.25, 2t = 80, sqrt(2t) = 8.94
+t = 80: half-width 152.50, 2t = 160, sqrt(2t) = 12.65
+```
+::::
+:::
+::::

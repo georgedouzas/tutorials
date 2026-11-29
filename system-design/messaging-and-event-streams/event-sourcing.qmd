@@ -1,0 +1,1120 @@
+---
+pagetitle: "Event sourcing, CQRS and change data capture"
+---
+
+# Event sourcing, CQRS and change data capture {#sec-event-sourcing}
+
+A log that is never deleted can be the record of a system's state, not only a way of moving messages. Tan, after Davis: "the idea of event sourcing
+is that the event log is the source of truth, and all other databases are projections of the event log. Any write must first be made to the event
+log" [@tanAcingSystemDesign2024, Sec. 5.2, p. 111]. This section defines event sourcing, projections, CQRS, change data capture and the transactional
+outbox, and proves how a state is rebuilt from a log, from snapshots and from deliveries that repeat and reorder events.
+
+For more on this topic, see @tanAcingSystemDesign2024 [Secs. 5.1-5.4, pp. 110-114], @gilbertSoftwareArchitecturePatterns2024 [Ch. 4,
+"Dissecting the Event Sourcing pattern", and Ch. 5, "Dissecting the CQRS pattern" and "Leveraging change data capture"],
+@pachecoPrinciplesSoftwareArchitecture2024 [Ch. 2, "What is event sourcing?" and "Sidebar: CQRS and its relationship with ES"] and
+@reisFundamentalsDataEngineering2022 [Ch. 5, pp. 159-161].
+
+## Events as the source of truth
+
+A service that writes a database and publishes an event must not do the two separately. @fig-es-outbox shows how a single local transaction
+avoids it.
+
+![A service writes its table and an outbox row in one transaction; a relay publishes the outbox rows to a topic, and consumers build their own read
+models. Change data capture reads the database's log instead of an outbox table.](figures/outbox.svg){#fig-es-outbox width=95%}
+
+:::: {.statement-box}
+::: {#def-event-sourcing}
+#### Event sourcing, projections, CQRS and change data capture
+
+1. In **event sourcing**, the changes to the state of an entity are stored as a sequence of **events** $e_1, e_2, \dots$ in an append-only log
+   that is the source of truth, and the state is derived by applying them in order: $\Sigma_j = \operatorname{apply}(\Sigma_{j - 1}, e_j)$ from an
+   initial state $\Sigma_0$. A **snapshot** stores a state $\Sigma_k$ with its offset $k$.
+2. A **projection** (read model, materialised view) is a state derived from the log by a consumer for a particular use. **Command query
+   responsibility segregation** (CQRS) uses separate models for commands, which change data, and for queries, which read it.
+3. **Change data capture** (CDC) reads a database's transaction log and publishes each change (insert, update, delete) as an event.
+4. A **dual write** updates a database and publishes a message as two separate operations. A **transactional outbox** writes the change and an
+   outbox row in one database transaction, and a **relay** publishes the outbox rows and marks them as sent.
+:::
+
+::::
+
+Items 2 and 3 follow Gilbert, for whom CQRS "proposes the use of two different domain models, a write-optimized command model and a read-optimized
+query model" [@gilbertSoftwareArchitecturePatterns2024, Ch. 5, "Dissecting the CQRS pattern"], and Reis: "Change data capture (CDC) is a method for
+extracting each change event (insert, update, delete) that occurs in a database" [@reisFundamentalsDataEngineering2022, Ch. 5, p. 159]. The name
+of item 4's outbox is this chapter's; Liu describes the mechanism as a database whose "query to save the record and insert it into the queue is
+transactional" [@liuSystemDesignInterview2020, Ch. 5, "Database and Queue"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The oldest event-sourced system is a ledger. Pacheco starts there.
+
+::: {#exm-es-pacheco-ledger}
+#### A ledger
+
+Event sourcing is "a way to capture changes in forms of events instead of final values. Perhaps the most classic and old example would be for a
+financial ledger where you don not store the final values but each transaction movements"; and it "is not about technology, but it is really about
+data modeling. You can do event sourcing in a message queue, a database, or even appending to a file" [@pachecoPrinciplesSoftwareArchitecture2024,
+Ch. 2, "What is event sourcing?" and "Event sourcing in software"].
+:::
+
+Gilbert compares a plain table, traditional event sourcing and his system-wide form. The difference is what is lost and what is slow.
+
+::: {#exm-es-gilbert-balance}
+#### Three ways to keep a balance
+
+Storing only the balance means "we are losing information. We only retain the latest balance"; storing every transaction keeps it, but "the query
+needs to read all the transactions for an account and calculate the balance on every request"; system-wide event sourcing keeps the balance table and
+sends each change downstream as an event [@gilbertSoftwareArchitecturePatterns2024, Ch. 4, "Dissecting the Event Sourcing pattern" and
+"System-wide event sourcing"].
+:::
+
+Item 1 in a database. The events are rows and the state is a fold over them.
+
+::: {#exm-es-sqlite}
+#### A state rebuilt from a log
+
+Deposits and withdrawals are stored as events; the balance is computed by folding $\operatorname{apply}$ over them in order, and agrees with a
+`SUM` in SQL.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, account TEXT, kind TEXT, amount INT)")
+db.executemany("INSERT INTO events (account, kind, amount) VALUES (?, ?, ?)",
+               [("a", "deposit", 100), ("b", "deposit", 50), ("a", "withdraw", 30), ("a", "deposit", 5)])
+def apply(state, ev):
+    acct, kind, amt = ev
+    return {**state, acct: state.get(acct, 0) + (amt if kind == "deposit" else -amt)}
+state = {}
+for ev in db.execute("SELECT account, kind, amount FROM events ORDER BY seq"): state = apply(state, ev)
+sql = dict(db.execute("SELECT account, SUM(CASE kind WHEN 'deposit' THEN amount ELSE -amount END) FROM events GROUP BY account"))
+print(state, sql)
+```
+
+```{.text .run-output}
+{'a': 75, 'b': 50} {'a': 75, 'b': 50}
+```
+:::
+
+Tan lists both sides. The costs are replay, versioning and storage.
+
+::: {#exm-es-tan-pros}
+#### What event sourcing gives and costs
+
+It "provides a complete audit trail of all events in the system, and the ability to derive insights into the system's past states by replaying
+events", but "adds complexity ... because we must manage event stores, replay, versioning, and schema evolution. It increases storage requirements"
+[@tanAcingSystemDesign2024, Sec. 5.2, p. 112].
+:::
+
+The feed is a projection of the upload events. Writes and reads use different models.
+
+::: {#exm-es-photo-cqrs}
+#### The photo feed as a read model
+
+The command side stores each photo's metadata keyed by photo. The query side keeps, for each user, the recent photos of the users followed, built
+by a consumer of the upload topic. Both are kept by the same events; the feed cache of @def-cache-patterns can sit in front of the read model.
+:::
+
+Pacheco connects the two. Events keep the two stores in step.
+
+::: {#exm-es-pacheco-cqrs}
+#### CQRS and event sourcing together
+
+CQRS "is a software architecture where commands and queries have different models and different data stores. Event driven architectures such as
+event sourcing are typically used to keep the two data stores in sync" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 2, "Sidebar: CQRS and its
+relationship with ES"].
+:::
+
+CDC reads what the database already writes. Reis connects it to the write-ahead log.
+
+::: {#exm-es-reis-wal}
+#### Change capture from the log
+
+The database "receives write and update requests to a database table ..., storing each operation in the log before acknowledging the request", and
+"database logs are extremely useful in data engineering, especially for CDC to generate event streams from database changes"
+[@reisFundamentalsDataEngineering2022, Ch. 5, p. 161]; the log is that of the storage engines of @def-storage-engine.
+:::
+
+Tan presents CDC as the answer to dual writes. A miner tails the database's log.
+
+::: {#exm-es-tan-tailing}
+#### Transaction log tailing
+
+Transaction log tailing prevents "possible inconsistency when a process needs to write to a database and produce to Kafka. One of the two writes may
+fail"; "a process called the transaction log miner tails a database's transaction log and produces each update as an event"
+[@tanAcingSystemDesign2024, Sec. 5.3, p. 113].
+:::
+
+Liu states the dual-write problem with an order pipeline. A lost event leaves an order stuck.
+
+::: {#exm-es-liu-dbqueue}
+#### Writing a record and an event
+
+When a service writes to a database and then emits to a queue, "if the insertion into the queue fails, that order may just be stuck without ever
+getting fulfilled". Liu's options are a database whose save and enqueue are one transaction, item 4's outbox, or to "let it be" with "a background job
+that occasionally checks for unprocessed records" [@liuSystemDesignInterview2020, Ch. 5, "Database and Queue"].
+:::
+
+Gilbert uses the database's change stream to publish events. Delivery from it is at least once.
+
+::: {#exm-es-gilbert-dbfirst}
+#### Database-first event sourcing
+
+The command function writes its table; "the CDC feature of the database ... makes the database change event visible to the trigger function", which
+produces the domain event; "we are relying on the at-least-once semantics of stream processing to help guarantee that we eventually publish the domain
+events" [@gilbertSoftwareArchitecturePatterns2024, Ch. 5, "Database-first event sourcing"].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise counts the events a dual write loses. The outbox loses none.
+
+::: {#exr-es-dual-write}
+#### Dual write against outbox
+
+A service saves $10^4$ uploads; after each database commit, the publish fails with probability $10^{-3}$ and is not retried. Simulate a dual write and an
+outbox whose relay retries until it succeeds, both over `sqlite3`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The dual write loses $8$ events in the run, against ten expected: their rows exist, their events do not. With the outbox the row and the outbox entry commit together, and the
+relay retries every unsent entry, so every committed upload is published, at least once.
+
+## Python
+
+Both designs.
+
+```{.python .run}
+import random, sqlite3
+random.seed(19)
+db = sqlite3.connect(":memory:")
+db.executescript("CREATE TABLE photos (id INT); CREATE TABLE outbox (id INT, sent INT DEFAULT 0);")
+published_dual, published_outbox = set(), set()
+for i in range(10000):
+    with db: db.execute("INSERT INTO photos VALUES (?)", (i,))
+    if random.random() > 1e-3: published_dual.add(i)           # dual write: publish may fail
+    with db:                                                    # outbox: one transaction
+        db.execute("INSERT INTO outbox (id) VALUES (?)", (i,))
+while True:                                                     # relay
+    rows = db.execute("SELECT id FROM outbox WHERE sent = 0").fetchall()
+    if not rows: break
+    for (i,) in rows:
+        if random.random() > 1e-3:
+            published_outbox.add(i)
+            with db: db.execute("UPDATE outbox SET sent = 1 WHERE id = ?", (i,))
+print("lost by dual write:", 10000 - len(published_dual), "| lost by outbox:", 10000 - len(published_outbox))
+```
+
+```{.text .run-output}
+lost by dual write: 8 | lost by outbox: 0
+```
+::::
+:::
+
+The second exercise shows a subtler failure of dual writes. Two requests can commit and publish in different orders.
+
+::: {#exr-es-dual-order}
+#### Dual writes reorder
+
+Two caption edits $A$ then $B$ commit in this order, but $B$'s publish overtakes $A$'s. What do the table and a read model fed by the events hold? Does
+an outbox help?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The table holds $B$ and the read model $A$, for ever. An outbox relay that publishes in commit order, or CDC, which reads the log in commit order,
+publishes $A$ then $B$; with versions (@prp-idempotent-consumer (d)) even a reordered publish ends right.
+
+## Python
+
+Both orders.
+
+```{.python .run}
+commits = ["A", "B"]
+publishes = ["B", "A"]
+table = commits[-1]; read_model = publishes[-1]
+print("table:", table, "| read model:", read_model)
+```
+
+```{.text .run-output}
+table: B | read model: A
+```
+::::
+:::
+
+The third exercise crashes the relay. It republishes what it published but did not mark.
+
+::: {#exr-es-relay-dupes}
+#### The relay duplicates
+
+The relay publishes an outbox row and crashes before marking it sent. What happens on restart, and what must consumers do?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It publishes the row again: the outbox gives at least once, like effect-before-acknowledgement in @prp-idempotent-consumer (a). Consumers deduplicate by
+the outbox row's identifier, a key that is the same in both copies (@prp-idempotent-consumer (b)). Tan says the same of log miners (@exm-idc-tan-cdc).
+
+## Python
+
+A crash between publish and mark.
+
+```{.python .run}
+outbox = [{"id": 1, "sent": False}]
+topic = []
+for crash in (True, False):
+    for row in outbox:
+        if row["sent"]: continue
+        topic.append(row["id"])
+        if crash: break
+        row["sent"] = True
+print("published:", topic, "| after deduplication:", sorted(set(topic)))
+```
+
+```{.text .run-output}
+published: [1, 1] | after deduplication: [1]
+```
+::::
+:::
+
+The fourth exercise checks a design in Pacheco against item 4. It is a dual write.
+
+::: {#exr-es-pacheco-dual}
+#### A dual write in a source
+
+Pacheco suggests that for CQRS "your application can dual write to the MySQL database and a Kafka Topic" [@pachecoPrinciplesSoftwareArchitecture2024,
+Ch. 8, "Kafka and CQRS / ES"]. What can go wrong, and what would you use instead?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Everything of @exr-es-dual-write and @exr-es-dual-order: a lost publish leaves the query side without the change for ever, and reordered publishes
+leave it with an old value. An outbox or CDC (@exm-es-tan-tailing) publishes every committed change in commit order, at least once.
+
+## Python
+
+The failure count from the first exercise, with a publish failure rate of $10^{-4}$ over a day of uploads.
+
+```{.python .run}
+print("expected lost events per day:", 2e7 * 1e-4)
+```
+
+```{.text .run-output}
+expected lost events per day: 2000.0
+```
+::::
+:::
+
+The fifth exercise examines a comparison in Tan. Both deliver through a log to consumers.
+
+::: {#exr-es-tan-latency}
+#### Is CDC faster than event sourcing?
+
+Tan writes that "CDC ensures consistency and lower latency than event sourcing. Each request is processed in near real time, unlike in event sourcing
+where a request can stay in the log for some time before a subscriber processes it" [@tanAcingSystemDesign2024, Sec. 5.3, p. 113]. Is the comparison
+sound?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Not as a general claim. CDC also publishes to a stream that consumers read when they can, so its delay is the consumer's lag, as in event sourcing; both
+are asynchronous, and neither makes downstream stores consistent at once. What differs is the source of truth, a table or the log (Tan's Table 5.1). A
+command side that reads its own table answers its own writes at once, which may be what Tan means.
+
+## Python
+
+Delay of a change through a stream with a consumer lag of $5000$ messages at $694$ per second, the same for both designs.
+
+```{.python .run}
+lag, rate = 5000, 3 * 2e7 / 86400
+print(f"delay through either stream: {lag / rate:.1f} s")
+```
+
+```{.text .run-output}
+delay through either stream: 7.2 s
+```
+::::
+:::
+
+The sixth exercise uses Tan's table. Event sourcing and CDC differ in their source of truth.
+
+::: {#exr-es-truth}
+#### Where the truth is
+
+Tan's Table 5.1 gives event sourcing's source of truth as "the log, or events published to the log", and CDC's as "a database in the publisher service.
+The published events are not the source of truth" [@tanAcingSystemDesign2024, Sec. 5.4, Table 5.1, p. 114]. Classify: the photo service writes
+metadata rows and a CDC stream feeds search; the like service appends like events and computes counts from them.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The metadata is CDC: the table is the truth, the stream a copy. The likes are event sourcing: the log is the truth, the counts a projection. If the two
+disagree, the metadata table wins in the first, the log in the second.
+
+## Python
+
+The classification.
+
+```{.python .run}
+designs = {"metadata + CDC to search": "table", "like events -> counts": "log"}
+for d, truth in designs.items(): print(f"{d:28s} source of truth: {truth}")
+```
+
+```{.text .run-output}
+metadata + CDC to search     source of truth: table
+like events -> counts        source of truth: log
+```
+::::
+:::
+
+The seventh exercise meets Tan's versioning cost. Old events lack a field that new code expects.
+
+::: {#exr-es-upcast}
+#### Old events, new code
+
+Upload events of version $1$ have no `visibility` field; version $2$ adds it. Rebuild a projection of public photos from a log of both.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Translate old events when reading them, an upcaster that supplies the default `public` for version $1$; the log itself is never rewritten, so the
+translation must live in the code for as long as the old events are retained.
+
+## Python
+
+An upcaster.
+
+```{.python .run}
+log = [{"v": 1, "photo": "p1"}, {"v": 2, "photo": "p2", "visibility": "private"}, {"v": 2, "photo": "p3", "visibility": "public"}]
+def upcast(e): return e if e["v"] == 2 else {**e, "v": 2, "visibility": "public"}
+print([e["photo"] for e in map(upcast, log) if e["visibility"] == "public"])
+```
+
+```{.text .run-output}
+['p1', 'p3']
+```
+::::
+:::
+
+The eighth exercise compares the size of the log and of the state. The log grows for ever.
+
+::: {#exr-es-storage}
+#### A log of likes
+
+Users like $10$ photos a day each, $U = 10^8$, with events of $50$ bytes. Find the log's growth per year, and the size of the state, a count per photo,
+for $7.3 \times 10^9$ photos a year at $8$ bytes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10^9$ events a day, $50\,\mathrm{GB}$ a day, $18\,\mathrm{TB}$ a year; the counts take $58\,\mathrm{GB}$ a year of photos. Tan's "increases storage requirements" is a
+factor of about $300$ here.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+log_year = 1e8 * 10 * 50 * 365
+state_year = 2e7 * 365 * 8
+print(f"log {log_year / 1e12:.1f} TB/year, state {state_year / 1e9:.0f} GB/year, ratio {log_year / state_year:.0f}")
+```
+
+```{.text .run-output}
+log 18.2 TB/year, state 58 GB/year, ratio 312
+```
+::::
+:::
+
+The ninth exercise compares the granularity of CDC with that of domain events. One upload changes three tables.
+
+::: {#exr-es-granularity}
+#### Rows or domain events
+
+An upload inserts a photo row, a caption row and increments the owner's photo count. What does a CDC stream publish, and what does a domain event
+publish? Tan's table: "Individual database level changes" against "Fine-grained events that represent specific actions" [@tanAcingSystemDesign2024,
+Sec. 5.4, Table 5.1, p. 114].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+CDC publishes three row changes, which a consumer must recognise as one upload, for example by the transaction identifier; Gilbert's enrichment step
+accumulates related rows before acting [@gilbertSoftwareArchitecturePatterns2024, Ch. 7, "Enriching data"]. A domain event says "photo uploaded"
+once, with what the consumers need.
+
+## Python
+
+Both streams for one upload.
+
+```{.python .run}
+cdc = [("insert", "photos", {"id": "p9"}), ("insert", "captions", {"photo": "p9"}), ("update", "users", {"id": "u1", "photos": 12})]
+domain = [("PhotoUploaded", {"photo": "p9", "owner": "u1", "caption": "sea"})]
+print(len(cdc), "CDC events |", len(domain), "domain event")
+```
+
+```{.text .run-output}
+3 CDC events | 1 domain event
+```
+::::
+:::
+
+The tenth exercise renames a field. Consumers break although no interface changed.
+
+::: {#exr-es-contract}
+#### Events are a contract
+
+Pacheco: "The data itself is the contract; even though it does not come with a swagger definition or get published via an API gateway, the data is just
+as critical ... we call them hidden contracts" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 2, "Event sourcing in software"]. The upload service renames
+`owner` to `user_id` in its events. What happens to the feed projection, and how should the change be made?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The projection fails on every new event, a poison message for each (@def-failure-handling). The change should be additive: publish both fields for a
+while, move the consumers, then drop the old field, as for any interface.
+
+## Python
+
+The consumer before and after the rename.
+
+```{.python .run}
+def project(e):
+    try: return e["owner"]
+    except KeyError: return "error: no field 'owner'"
+print(project({"photo": "p1", "owner": "u1"}), "|", project({"photo": "p2", "user_id": "u1"}), "|",
+      project({"photo": "p3", "owner": "u1", "user_id": "u1"}))
+```
+
+```{.text .run-output}
+u1 | error: no field 'owner' | u1
+```
+::::
+:::
+
+::::
+
+## Rebuilding state from a log
+
+A state derived from a log can be derived again, from the start or from a snapshot, by anyone. The proposition says when the result is the same,
+including when deliveries repeat and reorder events.
+
+:::: {.statement-box}
+::: {#prp-replay}
+#### Replay, snapshots and ordered application
+
+Let $\operatorname{apply}$ map a state and an event to a state, and let $\Sigma_j = \operatorname{apply}(\Sigma_{j - 1}, e_j)$ for the events
+$e_1, e_2, \dots$ of a log, from an initial state $\Sigma_0$.
+
+(a) For $0 \leq k \leq n$, applying $e_{k + 1}, \dots, e_n$ in order to the snapshot $\Sigma_k$ gives $\Sigma_n$.
+
+(b) A consumer that applies the events in offset order, each once, from $\Sigma_0$ or from a snapshot, holds $\Sigma_j$ when it has applied $e_j$. So
+projections built with the same deterministic $\operatorname{apply}$ agree at equal offsets, and a projection $n - j$ events behind the log's end
+$n$ holds the state $\Sigma_j$.
+
+(c) Let each event carry its offset, and let a consumer keep, with its state, the offset $j$ of the last event applied and a buffer. An arriving $e_i$
+is ignored if $i \leq j$, buffered if $i > j + 1$, and if $i = j + 1$ it is applied, followed by the buffered $e_{j + 2}, e_{j + 3}, \dots$ as long as
+they are present. For any finite sequence of deliveries containing each of $e_1, \dots, e_n$ at least once, in any order and with any duplicates, the
+consumer ends in $\Sigma_n$.
+
+(d) Applying $r$ events per unit time, a rebuild takes $n/r$ from $\Sigma_0$, and, with snapshots after every $k$ events, at most $(k - 1)/r$ after
+loading the latest snapshot.
+:::
+
+::::
+
+*Proof.* (a) By induction on $n - k$. If $n = k$ there is nothing to apply. Otherwise, by induction, applying $e_{k + 1}, \dots, e_{n - 1}$ to
+$\Sigma_k$ gives $\Sigma_{n - 1}$, and applying $e_n$ then gives $\operatorname{apply}(\Sigma_{n - 1}, e_n) = \Sigma_n$.
+
+(b) By (a) with $k = 0$ or $k$ the snapshot's offset, applied to the prefix up to $j$. Two consumers with the same deterministic $\operatorname{apply}$
+compute the same function of the same prefix.
+
+(c) Call $p$ the largest index such that $e_1, \dots, e_p$ have all been delivered. By induction on the deliveries, the consumer's offset is $j = p$, its
+state is $\Sigma_p$, and its buffer holds the delivered events with index above $p$. Initially $p = 0$ with an empty buffer. When $e_i$ arrives: if
+$i \leq j$, nothing changes, and neither does $p$. If $i > j + 1$, $e_{j + 1}$ is still undelivered, by the definition of $p$, so $p$ is unchanged and
+$e_i$ joins the buffer as required. If $i = j + 1$, the new $p$ is the end of the run $j + 1, j + 2, \dots$ of delivered indices, all of which except
+$j + 1$ are in the buffer; the consumer applies exactly that run in order, reaching $\Sigma_p$ by (a), and the rest of the buffer stays above $p$.
+When all of $e_1, \dots, e_n$ have been delivered, $p \geq n$, so the consumer has applied up to at least $e_n$; since no event beyond $n$ was delivered,
+$p = n$ and the state is $\Sigma_n$.
+
+(d) From $\Sigma_0$ all $n$ events are applied. With snapshots at offsets $k, 2k, \dots$, the latest is at $k\lfloor n/k \rfloor$, and by (a) the
+$n - k\lfloor n/k \rfloor \leq k - 1$ events after it complete the rebuild. $\square$
+
+Part (c) combines the deduplication of @prp-idempotent-consumer (b), with the offset as the key, with the order of @prp-consumer-group (b), restored
+by the buffer. It is what lets a projection survive at-least-once delivery, resubmissions from a dead-letter queue and replays.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) on a counter. The snapshot and the tail give the same state as the whole log.
+
+::: {#exm-rp-snapshot}
+#### A snapshot shortens the replay
+
+A log of $10^5$ increments of random size is folded from the start and from a snapshot at $90\,000$.
+
+```{.python .run}
+import random
+random.seed(20)
+events = [random.randint(1, 9) for _ in range(100000)]
+apply = lambda s, e: s + e
+full = 0
+for e in events: full = apply(full, e)
+snap = 0
+for e in events[:90000]: snap = apply(snap, e)
+tail = snap
+for e in events[90000:]: tail = apply(tail, e)
+print(full, tail, full == tail)
+```
+
+```{.text .run-output}
+499671 499671 True
+```
+:::
+
+A projection can be dropped and rebuilt. Part (b) says it comes back the same.
+
+::: {#exm-rp-sqlite}
+#### Rebuilding a read model
+
+A table of photos per user, kept live from upload events, is dropped and rebuilt from the event log in `sqlite3`; the two agree.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.executescript("CREATE TABLE events (seq INTEGER PRIMARY KEY, user TEXT, photo TEXT);"
+                 "CREATE TABLE per_user (user TEXT PRIMARY KEY, n INT);")
+def apply(user):
+    db.execute("INSERT INTO per_user VALUES (?, 1) ON CONFLICT(user) DO UPDATE SET n = n + 1", (user,))
+for i, user in enumerate(["u1", "u2", "u1", "u3", "u1"]):
+    db.execute("INSERT INTO events (user, photo) VALUES (?, ?)", (user, f"p{i}")); apply(user)
+live = db.execute("SELECT * FROM per_user ORDER BY user").fetchall()
+db.execute("DELETE FROM per_user")
+for (user,) in db.execute("SELECT user FROM events ORDER BY seq").fetchall(): apply(user)
+print(live == db.execute("SELECT * FROM per_user ORDER BY user").fetchall(), live)
+```
+
+```{.text .run-output}
+True [('u1', 3), ('u2', 1), ('u3', 1)]
+```
+:::
+
+Part (c) on a log delivered with duplicates in random order. The final state is always the log's.
+
+::: {#exm-rp-guard}
+#### Ordered application under shuffling
+
+Twenty caption edits, each delivered once or twice, are shuffled; the consumer of part (c) always ends with the state of the log, a naive one rarely.
+
+```{.python .run}
+import random
+random.seed(21)
+events = [(i, f"caption {i}") for i in range(1, 21)]
+right = naive_right = 0
+for _ in range(500):
+    seq = events + random.sample(events, 8); random.shuffle(seq)
+    j, state, buf = 0, None, {}
+    for i, v in seq:
+        if i <= j: continue
+        buf[i] = v
+        while j + 1 in buf: j += 1; state = buf.pop(j)
+    right += state == "caption 20"; naive_right += seq[-1][1] == "caption 20"
+print("ordered consumer right:", right, "/ 500 | naive:", naive_right, "/ 500")
+```
+
+```{.text .run-output}
+ordered consumer right: 500 / 500 | naive: 20 / 500
+```
+:::
+
+Gilbert names part (d)'s remedy and its cost. A snapshot is one more component.
+
+::: {#exm-rp-gilbert-snapshots}
+#### Snapshots in Gilbert
+
+With traditional event sourcing, "as the number of transactions grows, the performance will suffer. Taking snapshots is a common solution to this
+performance issue, but snapshotting adds complexity because it adds a component to the design" [@gilbertSoftwareArchitecturePatterns2024, Ch. 4,
+"Dissecting the Event Sourcing pattern"].
+:::
+
+Part (d) for the upload log. Daily snapshots cut the rebuild from hours to minutes.
+
+::: {#exm-rp-rebuild-time}
+#### Rebuilding a year of uploads
+
+A year of uploads is $7.3 \times 10^9$ events; at $10^5$ per second a full rebuild takes $20$ hours, and with daily snapshots at most $200\,\mathrm{s}$.
+
+```{.python .run}
+n, r, k = 2e7 * 365, 1e5, 2e7
+print(f"full {n / r / 3600:.0f} h, from a daily snapshot at most {(k - 1) / r:.0f} s")
+```
+
+```{.text .run-output}
+full 20 h, from a daily snapshot at most 200 s
+```
+:::
+
+Gilbert keeps events for ever so that they can be replayed. Part (b) is why the replay is trustworthy.
+
+::: {#exm-rp-seed}
+#### Repairing and seeding services
+
+Events are stored "in an event lake in perpetuity ... When things go wrong, we can replay these events to repair broken services. We can also replay the
+events to seed a new service or to investigate a hypothesis" [@gilbertSoftwareArchitecturePatterns2024, Ch. 1, "Events as first-class citizens"].
+:::
+
+Tan names the cost that part (d) measures. Without snapshots it grows linearly.
+
+::: {#exm-rp-tan-cost}
+#### Replay grows with the log
+
+"Event replay becomes more costly and time-consuming as the logs grow" [@tanAcingSystemDesign2024, Sec. 5.2, p. 112]: $n/r$, with $n$ the length of the
+log.
+:::
+
+Replay from the start needs the start. Retention must be unlimited.
+
+::: {#exm-rp-retention}
+#### A log kept for ever
+
+For a log to be the source of truth it must keep every event: Tan notes that "we can choose to set the retention period to infinite and use Kafka as a
+database" [@tanAcingSystemDesign2024, Sec. 4.6.3, Table 4.1, p. 97]. With a retention of $7$ days, part (a) still allows a rebuild from a snapshot younger
+than a week.
+:::
+
+Part (b) needs the same function in every rebuild. An apply that reads the clock is not one.
+
+::: {#exm-rp-nondeterministic}
+#### A non-deterministic apply
+
+An $\operatorname{apply}$ that marks a photo "new" if it was uploaded less than a day before the current time gives different projections when rebuilt at
+different times; storing the event's own time and comparing with it at query time restores part (b).
+
+```{.python .run}
+events = [("p1", 10.0), ("p2", 30.0)]                # (photo, upload time in hours)
+def rebuild(now):
+    return {p: (now - t < 24) for p, t in events}   # depends on the time of the rebuild
+print("rebuilt at 31 h:", rebuild(31.0), "| at 40 h:", rebuild(40.0))
+```
+
+```{.text .run-output}
+rebuilt at 31 h: {'p1': True, 'p2': True} | at 40 h: {'p1': False, 'p2': True}
+```
+:::
+
+Part (b) turns lag into staleness. The feed must be at most five seconds behind.
+
+::: {#exm-rp-freshness}
+#### A read model and the freshness requirement
+
+The feed projection reads a partition receiving $10.8$ uploads per second; to meet the $5\,\mathrm{s}$ freshness requirement its lag must stay under
+$54$ events, so its consumer must keep up with every burst (@prp-backlog).
+
+```{.python .run}
+rate = 3 * 2e7 / 86400 / 64
+print(f"largest allowed lag: {5 * rate:.0f} events")
+```
+
+```{.text .run-output}
+largest allowed lag: 54 events
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) for every snapshot offset. The proof's induction is the loop.
+
+::: {#exr-rp-fold}
+#### Part (a) by machine
+
+Prove part (a) for $\operatorname{apply}(s, e) = 2s + e \bmod 97$, which is neither commutative nor idempotent, by checking every $k$ for a log of
+$200$ events.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Part (a)'s proof uses nothing about $\operatorname{apply}$, so it holds for this one; the check computes each $\Sigma_k$ and continues it to $n$.
+
+## Python
+
+All $201$ snapshots.
+
+```{.python .run}
+import random
+random.seed(22)
+events = [random.randrange(97) for _ in range(200)]
+apply = lambda s, e: (2 * s + e) % 97
+prefix = [0]
+for e in events: prefix.append(apply(prefix[-1], e))
+ok = True
+for k in range(201):
+    s = prefix[k]
+    for e in events[k:]: s = apply(s, e)
+    ok &= s == prefix[-1]
+print("all snapshots give the final state:", ok)
+```
+
+```{.text .run-output}
+all snapshots give the final state: True
+```
+::::
+:::
+
+The second exercise sets $k$ from a rebuild target. Part (d) gives the bound.
+
+::: {#exr-rp-interval}
+#### Choosing the snapshot interval
+
+The upload projection must be rebuilt in at most a minute at $10^5$ events per second. How often must snapshots be taken, in events and in time at the mean
+rate?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(k - 1)/r \leq 60$ gives $k \leq 6 \times 10^6 + 1$, one snapshot every $6 \times 10^6$ events, about every $7.2$ hours at $231$ per second, to which the
+time to load the snapshot is added.
+
+## Python
+
+The bound.
+
+```{.python .run}
+r, target, rate = 1e5, 60, 2e7 / 86400
+k = int(r * target) + 1
+print(f"k <= {k}, every {k / rate / 3600:.1f} h")
+```
+
+```{.text .run-output}
+k <= 6000001, every 7.2 h
+```
+::::
+:::
+
+The third exercise applies two events out of order. Part (c)'s buffer puts them back.
+
+::: {#exr-rp-order}
+#### Order matters
+
+Event $1$ sets a photo's caption, event $2$ deletes the photo. Delivered as $2, 1$, what does a naive consumer hold, and what does part (c)'s?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The naive consumer deletes the photo and then gives it a caption, resurrecting it; part (c)'s buffers event $2$, applies $1$ then $2$, and ends with no
+photo.
+
+## Python
+
+Both consumers.
+
+```{.python .run}
+def apply(s, e):
+    kind = e[1]
+    return None if kind == "delete" else {"caption": "sea"}
+seq = [(2, "delete"), (1, "caption")]
+naive = {"caption": "old"}
+for e in seq: naive = apply(naive, e)
+j, state, buf = 0, {"caption": "old"}, {}
+for e in seq:
+    if e[0] <= j: continue
+    buf[e[0]] = e
+    while j + 1 in buf: j += 1; state = apply(state, buf.pop(j))
+print("naive:", naive, "| ordered:", state)
+```
+
+```{.text .run-output}
+naive: {'caption': 'sea'} | ordered: None
+```
+::::
+:::
+
+The fourth exercise loses one event. Part (c)'s consumer stops and waits.
+
+::: {#exr-rp-gap}
+#### A missing event
+
+Events $1$ to $10$ are delivered except $4$. What does part (c)'s consumer hold, and how can it recover?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It applies $1$ to $3$ and buffers $5$ to $10$: it holds $\Sigma_3$ and waits, which is visible as a non-empty buffer. Since the log is the source of truth,
+it can read offset $4$ from the log again, replay, and then apply the buffer.
+
+## Python
+
+The consumer with a gap, then the fetch.
+
+```{.python .run}
+log = {i: i for i in range(1, 11)}
+j, state, buf = 0, 0, {}
+def deliver(i):
+    global j, state
+    if i <= j: return
+    buf[i] = log[i]
+    while j + 1 in buf: j += 1; state += buf.pop(j)
+for i in [1, 2, 3, 5, 6, 7, 8, 9, 10]: deliver(i)
+print("offset", j, "buffered", sorted(buf))
+deliver(4)
+print("after fetching 4: offset", j, "state", state)
+```
+
+```{.text .run-output}
+offset 3 buffered [5, 6, 7, 8, 9, 10]
+after fetching 4: offset 10 state 55
+```
+::::
+:::
+
+The fifth exercise bounds part (c)'s buffer. It depends on how far events are displaced.
+
+::: {#exr-rp-buffer-size}
+#### How large the buffer grows
+
+If every event arrives at most $d$ positions after its place in the log, how many events can the buffer hold? Check by simulation with $d = 5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An event $e_i$ is buffered only while $e_{j + 1}$ with $j + 1 < i$ is missing; with displacement at most $d$, the missing event arrives within $d$ positions,
+so at most $d$ events wait behind it. The run finds a largest buffer of at most $5$.
+
+## Python
+
+Random bounded displacements.
+
+```{.python .run}
+import random
+random.seed(23)
+d, worst = 5, 0
+for _ in range(500):
+    keys = [i + random.uniform(0, d) for i in range(1, 201)]
+    seq = [i for _, i in sorted(zip(keys, range(1, 201)))]
+    j, buf = 0, set()
+    for i in seq:
+        if i > j + 1: buf.add(i); worst = max(worst, len(buf))
+        elif i == j + 1:
+            j += 1
+            while j + 1 in buf: buf.discard(j + 1); j += 1
+print("largest buffer:", worst)
+```
+
+```{.text .run-output}
+largest buffer: 4
+```
+::::
+:::
+
+The sixth exercise builds two read models from one log. Each is a function of the log.
+
+::: {#exr-rp-two-projections}
+#### Two projections of one log
+
+From the upload log, build the count of photos per user and the latest photo per user. Rebuild both and check that they are reproduced.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each is part (b) with its own $\operatorname{apply}$; rebuilding computes the same functions of the same events, so both come back unchanged.
+
+## Python
+
+Both projections, twice.
+
+```{.python .run}
+log = [("u1", "p1"), ("u2", "p2"), ("u1", "p3")]
+def counts(log):
+    s = {}
+    for u, _ in log: s[u] = s.get(u, 0) + 1
+    return s
+def latest(log):
+    s = {}
+    for u, p in log: s[u] = p
+    return s
+print(counts(log), latest(log), counts(log) == counts(list(log)) and latest(log) == latest(list(log)))
+```
+
+```{.text .run-output}
+{'u1': 2, 'u2': 1} {'u1': 'p3', 'u2': 'p2'} True
+```
+::::
+:::
+
+The seventh exercise drops the buffer for commuting events. Deduplication is still needed.
+
+::: {#exr-rp-commutative}
+#### When order does not matter
+
+Like events, "add (user, photo) to the set", are applied by a consumer without a buffer. Show that any delivery order gives $\Sigma_n$, and that a counter
+"add 1" does not survive duplicates.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Set additions are idempotent and commute, so @prp-idempotent-consumer (c) gives $\Sigma_n$ in any order without part (c)'s buffer. Increments commute but are
+not idempotent: they need part (c)'s offset check, or the keys of @prp-idempotent-consumer (b).
+
+## Python
+
+Shuffled duplicated deliveries.
+
+```{.python .run}
+import random
+random.seed(24)
+events = [("u%d" % i, "x") for i in range(10)]
+seq = events + random.sample(events, 4); random.shuffle(seq)
+print("set size", len(set(seq)), "| counter", len(seq), "| true", len(events))
+```
+
+```{.text .run-output}
+set size 10 | counter 14 | true 10
+```
+::::
+:::
+
+The eighth exercise takes a snapshot carelessly. The state and the offset must match.
+
+::: {#exr-rp-snapshot-atomic}
+#### A snapshot and its offset
+
+A consumer copies its state, applies one more event, then records its offset as the snapshot's. What does a rebuild from this snapshot give?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The snapshot holds $\Sigma_j$ labelled $j + 1$, so the rebuild skips $e_{j + 1}$ and ends in the wrong state for any $\operatorname{apply}$ where $e_{j + 1}$
+matters. Part (a) needs $\Sigma_k$ stored with $k$, taken together, as in one transaction.
+
+## Python
+
+A careless snapshot of a sum.
+
+```{.python .run}
+events = [1, 2, 3, 4, 5]
+state, j = 0, 0
+for e in events[:2]: state += e; j += 1
+snap_state = state                 # copied ...
+state += events[j]; j += 1         # ... one more event is applied ...
+snap_offset = j                    # ... then the offset is recorded
+rebuilt = snap_state + sum(events[snap_offset:])
+print("rebuilt", rebuilt, "| correct", sum(events))
+```
+
+```{.text .run-output}
+rebuilt 12 | correct 15
+```
+::::
+:::
+
+The ninth exercise replays after a bug fix. The projection changes, which is the point.
+
+::: {#exr-rp-bugfix}
+#### Replaying with fixed code
+
+The feed projection wrongly dropped private photos of friends. After the fix, it is rebuilt from the log. What changes, and what does part (b) say about
+the old and new projections?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The rebuilt projection includes the photos that the old code dropped. Part (b) holds for each $\operatorname{apply}$ separately: the old and new projections
+are each reproducible, and they differ because the functions differ. This is Kafka's rewind "after the error is fixed" (@exm-plog-rewind).
+
+## Python
+
+Old and new apply.
+
+```{.python .run}
+log = [("p1", "public", False), ("p2", "private", True), ("p3", "private", False)]   # (photo, visibility, by a friend)
+old = [p for p, vis, friend in log if vis == "public"]
+new = [p for p, vis, friend in log if vis == "public" or friend]
+print("old", old, "| new", new)
+```
+
+```{.text .run-output}
+old ['p1'] | new ['p1', 'p2']
+```
+::::
+:::
+
+The tenth exercise stores part (c)'s offset in the database. One transaction holds the state and the offset.
+
+::: {#exr-rp-sqlite-offset}
+#### The offset in the same transaction
+
+A consumer applies events to a `sqlite3` table and stores the last applied offset in the same transaction. Crash it after a transaction and between
+two, replay from the beginning, and show the final state is right.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each event's effect and the offset commit together, so after any crash the stored offset matches the state; on replay the consumer skips events up to the
+stored offset (part (c)) and applies the rest once.
+
+## Python
+
+A crash and a full replay.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:", isolation_level=None)
+db.executescript("CREATE TABLE st (k TEXT PRIMARY KEY, v INT); INSERT INTO st VALUES ('sum', 0), ('offset', 0);")
+log = list(range(1, 11))
+def consume(stop=None):
+    for i, e in enumerate(log, start=1):
+        if i == stop: return                        # crash before event i
+        db.execute("BEGIN")
+        if i > db.execute("SELECT v FROM st WHERE k = 'offset'").fetchone()[0]:
+            db.execute("UPDATE st SET v = v + ? WHERE k = 'sum'", (e,))
+            db.execute("UPDATE st SET v = ? WHERE k = 'offset'", (i,))
+        db.execute("COMMIT")
+consume(stop=7); consume()
+print(dict(db.execute("SELECT * FROM st")), "| correct sum", sum(log))
+```
+
+```{.text .run-output}
+{'sum': 55, 'offset': 10} | correct sum 55
+```
+::::
+:::
+
+::::

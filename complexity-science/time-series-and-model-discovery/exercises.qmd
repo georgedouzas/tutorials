@@ -1,0 +1,156 @@
+---
+pagetitle: "Time series and model discovery: exercises"
+---
+
+# Exercises {#sec-time-series-and-model-discovery-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections. The first analyses one unknown series from start to finish.
+
+::: {#exr-time-series-and-model-discovery-int-1}
+#### An unknown series
+
+You are given $5000$ samples of the Hénon $x$ with $5\%$ measurement noise and told nothing else. Embed it, test it against amplitude-adjusted surrogates with the nearest-neighbour prediction error, estimate its largest exponent,
+and say what you can conclude.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The false-neighbour criterion is blurred by the noise: $43\%$ of neighbours count as false at $d = 2$, where the clean series has none (@exm-de-henon, @exm-dm-noisy). The one-step prediction error of the data, $0.11$ of the spread,
+is far below that of every surrogate, at least $1.0$, which rejects a transformed linear Gaussian process (@def-surrogate-test); and Rosenstein's estimate, $0.52$, lies above the literature value $0.42$ (@exr-sp-henon), the noise
+adding separation. Together they point to low-dimensional chaos with measurement noise, though the surrogate test alone only excludes the null (@exr-st-meaning).
+
+## Python
+
+The share of false neighbours at $d = 2$, the prediction errors and the exponent.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding, lyapunov
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import HenonMapSystem
+rng = np.random.default_rng(2701)
+w = np.ravel(simulate(HenonMapSystem(x=0.0, y=0.0), until=5099).get_values("map.x"))[100:]
+w = w + 0.05 * w.std() * rng.normal(size=w.size)
+def ft(s):
+    X = np.fft.rfft(s - s.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(s)) + s.mean()
+def aaft(s):
+    g = np.sort(rng.normal(size=len(s)))[np.argsort(np.argsort(s))]
+    return np.sort(s)[np.argsort(np.argsort(ft(g)))]
+def err(s):
+    v = np.column_stack([s[:-2], s[1:-1]])
+    L = len(v) // 2
+    idx = cKDTree(v[:L]).query(v[L:], k=4)[1]
+    return float(np.sqrt(np.mean((s[2:][:L][idx].mean(axis=1) - s[2:][L:]) ** 2)) / s.std())
+fnn = float(embedding(w, kind="false-nearest-neighbors", delay=1, max_dimension=3).false_neighbors[1])
+sur = [err(aaft(w)) for _ in range(19)]
+lam = float(lyapunov(w, kind="largest", dimension=2, delay=1, trajectory_length=8).largest_exponent[0])
+print(round(fnn, 3), round(err(w), 3), round(min(sur), 3), round(lam, 3))
+```
+
+```{.text .run-output}
+0.431 0.112 1.007 0.517
+```
+::::
+:::
+
+The second exercise compares three ways of finding the direction of a coupling. They answer different questions.
+
+::: {#exr-time-series-and-model-discovery-int-2}
+#### Three readings of one coupling
+
+For the two-species maps of @exm-cm-species, compute the transfer entropies in both directions in $8$ quantile bins, the cross-map skills in both directions, and the coefficients of a sparse regression of $y_{t+1}$ on monomials of
+$(x_t, y_t)$ of degree $2$. Do they agree?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+All three find $x \to y$: the transfer entropy from $x$ to $y$ is the larger (@def-mutual-transfer), the embedding of $y$ estimates $x$ and not the reverse (@prp-cross-mapping), and the regression finds the term $x_ty_t$ with
+coefficient $-0.1$ in the equation of $y$ and nothing of $y$ in the equation of $x$ (@prp-equations-from-data). The first measures predictive information, the second shared state, the third the equations themselves, which only the
+last names.
+
+## Python
+
+The three readings.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import information
+x, y = np.empty(3000), np.empty(3000)
+x[0], y[0] = 0.4, 0.2
+for t in range(2999):
+    x[t + 1] = x[t] * (3.8 - 3.8 * x[t])
+    y[t + 1] = y[t] * (3.5 - 3.5 * y[t] - 0.1 * x[t])
+T = information(np.column_stack([x, y]), kind="transfer", symbols="quantiles", bins=8).information
+def skill(a, b):
+    v = np.column_stack([a[:-1], a[1:]])
+    t = b[1:]
+    dist, idx = cKDTree(v).query(v, k=8)
+    psi = np.array([np.dot((u := np.exp(-dist[i][np.abs(idx[i] - i) > 2][:3] / dist[i][np.abs(idx[i] - i) > 2][0])) / u.sum(), t[idx[i][np.abs(idx[i] - i) > 2][:3]]) for i in range(len(v))])
+    return round(float(np.corrcoef(psi, t)[0, 1]), 3)
+Theta = np.column_stack([np.ones(2999), x[:-1], y[:-1], x[:-1] ** 2, x[:-1] * y[:-1], y[:-1] ** 2])
+xi = np.linalg.lstsq(Theta, y[1:], rcond=None)[0]
+for _ in range(5):
+    small = np.abs(xi) < 0.05
+    xi[small] = 0
+    xi[~small] = np.linalg.lstsq(Theta[:, ~small], y[1:], rcond=None)[0]
+print(round(float(T[0, 1]), 3), round(float(T[1, 0]), 3), skill(y, x), skill(x, y), np.round(xi, 4))
+```
+
+```{.text .run-output}
+0.667 0.038 0.991 -0.033 [ 0.   0.   3.5  0.  -0.1 -3.5]
+```
+::::
+:::
+
+The third exercise asks whether a noisy series is better described by a deterministic or a stochastic model. Both kinds of identification are tried.
+
+::: {#exr-time-series-and-model-discovery-int-3}
+#### Deterministic or stochastic
+
+For the double-well series of @exr-ed-double-well, fit the package's sparse identification with a cubic library and the Kramers-Moyal drift, and explain which description fits the data.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Sparse identification differentiates the series by finite differences, which for a diffusion are dominated by the noise, of size $\sqrt{2D/\delta t}$ per unit time against a drift of order $1$; here it keeps no term at all and
+its validation error is $1$, no better than a constant. The Kramers-Moyal drift recovers $x - x^3$ (@exr-ed-double-well) and its diffusion the noise strength $0.30$ (@prp-equations-from-data). A series that switches between wells at random needs the stochastic description: no deterministic one-dimensional flow can cross a
+fixed point.
+
+## Python
+
+The terms of the sparse fit, its validation error, and the Kramers-Moyal diffusion in the wells.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import kramers_moyal, sparse_identification
+rng = np.random.default_rng(2504)
+n, dt = 200000, 0.01
+x = np.empty(n)
+x[0] = 1.0
+xi = rng.normal(size=n) * np.sqrt(2 * 0.3 * dt)
+for t in range(n - 1):
+    x[t + 1] = x[t] + (x[t] - x[t] ** 3) * dt + xi[t]
+s = sparse_identification(x[:, None], dt=dt, degree=3, threshold=0.05)
+km = kramers_moyal(x, dt=dt, bins=30)
+pos, di = np.asarray(km.positions), np.asarray(km.diffusion)
+print(dict(zip(s.features, np.round(s.coefficients[0], 3))), f"{s.validation_error:.2e}", round(float(np.mean(di[np.abs(np.abs(pos) - 1) < 0.3])), 3))
+```
+
+```{.text .run-output}
+{'1': np.float64(0.0), 'v_0': np.float64(0.0), 'v_0^2': np.float64(0.0), 'v_0^3': np.float64(0.0)} 1.00e+00 0.301
+```
+::::
+:::
+::::

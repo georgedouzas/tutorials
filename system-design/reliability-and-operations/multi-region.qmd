@@ -1,0 +1,991 @@
+---
+pagetitle: "Multi-region deployment and recovery"
+---
+
+# Multi-region deployment and recovery {#sec-multi-region}
+
+A region is the largest failure domain most systems plan for. Gilbert: a major regional disruption "is not a matter of if but of when. In my experience, this happens about every 2 to 3
+years or so" [@gilbertSoftwareArchitecturePatterns2024, Ch. 9, "Regional disruptions"]. This section defines zones, regions, regional topologies, failover, recovery objectives, backups
+and $N + k$ capacity, building on the replication and failover of @def-leader-follower and the failure detectors of @def-failure-detector, and proves what regions buy in availability
+and capacity and what a failover costs in data and time.
+
+For more on this topic, see @gilbertSoftwareArchitecturePatterns2024 [Ch. 9], @SystemDesignInterview2021 [Ch. 1, "Data centers"; Ch. 6, "Handling data center outage"],
+@reisFundamentalsDataEngineering2022 [Ch. 3, "Principle 2: Plan for Failure", p. 79; App. B, pp. 399-401] and @beyer2016site [Ch. 22].
+
+## Zones, regions, topologies and recovery objectives
+
+Regions contain zones, and a deployment chooses how many of each to span and how traffic moves when one fails. @fig-mrg-topology shows the photo service in two regions.
+
+![The photo service in two regions, each spanning three zones. Users are routed to the nearest healthy region; data is replicated between regions, and a regional health check tells the router when to fail over.](figures/multi_region.svg){#fig-mrg-topology width=95%}
+
+:::: {.statement-box}
+::: {#def-multi-region}
+#### Zones, regions, regional topologies, failover, recovery objectives and backups
+
+1. An **availability zone** is the smallest unit of a cloud's network topology visible to its customers, with power and other resources independent of other zones'. A **region** is a
+   collection of two or more zones in one geographic area. Zones and regions are failure domains (@def-slo (1)); a failure that takes down several of them together is **correlated**.
+2. In a **primary-secondary** topology users are served by one region and **fail over** to another when it fails: the secondary is **cold** if it must be brought up by hand, **hot** if its
+   services run and its data is replicated in near real time. In an **active-active** topology several regions serve users at once, usually the nearest by latency or location, and each can
+   take the others' users.
+3. A **regional health check** decides whether a region can serve, from the health of the services it depends on there, and a router stops sending traffic to an unhealthy region.
+4. The **recovery time objective** (RTO) is the longest acceptable outage; the **recovery point objective** (RPO) is the largest acceptable loss of data, measured as the length of time whose
+   acknowledged writes may be lost.
+5. A **backup** is a copy of data kept apart from it, from which it can be restored; **disaster recovery** is the restoration of service and data after the loss of a site.
+6. A service is provisioned **$N + k$** if it can carry its peak load with any $k$ of its units (hosts, clusters, zones or regions) lost.
+:::
+
+::::
+
+Item 1 is Reis's: "The availability zone is the smallest unit of network topology that public clouds make visible to customers", "A region is a collection of two or more availability zones",
+"The resources of separate availability zones are independent so that a local power outage doesn't take down multiple availability zones", and regional failures are "an example of correlated
+failure" [@reisFundamentalsDataEngineering2022, App. B, pp. 400-401]. Item 2 is Gilbert's topologies: primary/secondary failover "usually involves manual intervention, so it is more correct
+to call this a primary/cold-secondary topology", while in primary/hot-secondary "We are deploying all our services in both regions, and they are ready to go because we are replicating the data
+in near real time"; active/active balances users "using latency-based routing" [@gilbertSoftwareArchitecturePatterns2024, Ch. 9, "Choosing a regional topology"]. Xu routes users with geoDNS
+and, "In the event of any significant data center outage, we direct all traffic to a healthy data center" [@SystemDesignInterview2021, Ch. 1, "Data centers"]. Item 3 is Gilbert's: "If any one of
+these cloud services is unhealthy in a region, then we want to stop routing all traffic to that region" [@gilbertSoftwareArchitecturePatterns2024, Ch. 9, "Regional health checks"]. Item 4 is
+Reis's: the RTO is "The maximum acceptable time for a service or system outage", the RPO "refers to the maximum acceptable data loss" [@reisFundamentalsDataEngineering2022, Ch. 3, p. 79];
+measuring the RPO in time is the usual convention, not stated there. Item 5 follows Reis's "back up your data regularly, both for disaster recovery and continuity of business operations ...
+test the restoration of your data backups on a regular basis" [@reisFundamentalsDataEngineering2022, Ch. 10, pp. 372-373]. Item 6 is the SRE book's "N + 2" [@beyer2016site, Ch. 22,
+"Preventing Server Overload"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 1's zones as failure domains. Spreading the feed over three zones bounds a zone fault.
+
+::: {#exm-mrg-zones}
+#### Zones for the feed
+
+With $40$ feed hosts spread over three zones, a zone's power failure takes $13$ or $14$ hosts; the other two zones must carry the load, so each zone is provisioned for half the peak, $N + 1$ in
+zones (item 6).
+
+```{.python .run}
+hosts = [14, 13, 13]
+print(max(hosts), "lost at most; remaining", 40 - max(hosts))
+```
+
+```{.text .run-output}
+14 lost at most; remaining 26
+```
+:::
+
+Item 2 in Xu's setup. Traffic is split, then moved.
+
+::: {#exm-mrg-xu}
+#### Xu's two data centers
+
+Users are "geoDNS-routed ... to the closest data center, with a split traffic of x% in US-East and (100 – x)% in US-West"; when US-West is offline, "100% of the traffic is routed to data center 1
+(US-East)" [@SystemDesignInterview2021, Ch. 1, "Data centers"]. Xu names three challenges: traffic redirection, data synchronisation, and test and deployment at every location.
+:::
+
+Item 2's two secondaries differ in recovery time. The hot one costs more and recovers faster.
+
+::: {#exm-mrg-hot-cold}
+#### Hot and cold secondaries
+
+A cold secondary restored from last night's backup has an RTO of hours and an RPO of up to a day; a hot secondary with replication lag under a second and automated failover has an RTO of minutes
+and an RPO of seconds.
+:::
+
+Gilbert's caution about item 2's active-active. Two regions can update the same record.
+
+::: {#exm-mrg-active-active-conflict}
+#### Concurrency in active-active
+
+"If multiple regions update the same data concurrently then one region could overwrite the updates of another" [@gilbertSoftwareArchitecturePatterns2024, Ch. 9, "Active/active"]. For the
+photo service, a user's own photos are written in one region at a time, but a shared album edited from two continents needs the conflict handling of multi-leader replication.
+:::
+
+Gilbert's own outage. A single-region system can only wait.
+
+::: {#exm-mrg-s3-2017}
+#### A region without a secondary
+
+During the 2017 S3 disruption Gilbert's system ran only in us-east-1: "There was nothing for us to fix and it would have taken too long to scramble and stand up everything in the us-west-2
+region. All we could do was sit back and wait" [@gilbertSoftwareArchitecturePatterns2024, Ch. 9, "Regional disruptions"].
+:::
+
+Item 4 for uploads and the feed. Uploads cannot be lost; the feed can be rebuilt.
+
+::: {#exm-mrg-rpo-rto}
+#### Objectives for the photo service
+
+Uploads: RPO $0$ for acknowledged photos, which requires the write to be stored in a second region before the acknowledgement; RTO $15$ minutes. Feed caches: RPO irrelevant, since they are
+derived; RTO $5$ minutes. Reis: "An RTO of one day might be fine for an internal reporting system. A website outage of just five minutes could have a significant adverse business impact on an
+online retailer" [@reisFundamentalsDataEngineering2022, Ch. 3, p. 79].
+:::
+
+Gilbert's query path keeps answering during a regional failure. Caches at each layer serve stale data.
+
+::: {#exm-mrg-query-failover}
+#### Serving stale data during failover
+
+The client's cache, then the CDN with `cache-control: max-age=5, stale-while-revalidate=300`, then the other region: "Cached data, even if it is stale, is better than no data, provided the
+application is transparent with the users about the age of the data" [@gilbertSoftwareArchitecturePatterns2024, Ch. 9, "Query failover"].
+:::
+
+The SRE book's capacity rule. Six clusters for a peak of four.
+
+::: {#exm-mrg-n-plus-k}
+#### Item 6 for clusters
+
+Peak $19\,000$ requests a second, $5000$ per cluster: four clusters carry the peak, six give $N + 2$ [@beyer2016site, Ch. 22].
+
+```{.python .run}
+import math
+N = math.ceil(19000 / 5000); print(N, N + 2)
+```
+
+```{.text .run-output}
+4 6
+```
+:::
+
+Item 5's backups are only as good as their restores. Reis insists on testing them.
+
+::: {#exm-mrg-backup-test}
+#### A backup that has never been restored
+
+A nightly snapshot that has never been restored may be incomplete or corrupt; a monthly restore into a scratch environment, followed by the audit of @exm-obs-audit, measures both its correctness
+and the time a real restore takes, which bounds the RTO of a cold recovery.
+:::
+
+Item 3 tests services, not machines. One failing dependency marks the region unhealthy.
+
+::: {#exm-mrg-health-check}
+#### A regional health check
+
+Every $10\,\mathrm{s}$ the check writes and reads a test record in the region's database, publishes and consumes a test event, and invokes a test function; if any fails three times in a row, the
+region is marked unhealthy and the router moves its users. Gilbert: "If any of the necessary resources are unusable then we flag the entire region as unhealthy"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 9].
+
+```{.python .run}
+checks = {"db write/read": True, "event": True, "function": False}
+print("healthy" if all(checks.values()) else "unhealthy: " + ", ".join(k for k, v in checks.items() if not v))
+```
+
+```{.text .run-output}
+unhealthy: function
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise chooses item 2's topology for two services. Concurrency decides.
+
+::: {#exr-mrg-topology-choice}
+#### Choosing a topology
+
+Choose a topology for (i) the feed, read-mostly with per-user data, (ii) a print-order service that decrements a shared stock of paper.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) Active-active with latency-based routing: users' data does not conflict across regions. (ii) Primary/hot-secondary, or active-active with the stock owned by one region: concurrent decrements
+in two regions would oversell, Gilbert's inventory example of contention [@gilbertSoftwareArchitecturePatterns2024, Ch. 9, "Active/active"].
+
+## Python
+
+The decision.
+
+```{.python .run}
+print({"feed": "active-active", "print orders": "primary/hot-secondary"})
+```
+
+```{.text .run-output}
+{'feed': 'active-active', 'print orders': 'primary/hot-secondary'}
+```
+::::
+:::
+
+The second exercise relates item 4 to replication. Asynchronous replication loses its lag.
+
+::: {#exr-mrg-rpo-lag}
+#### RPO from replication lag
+
+Upload metadata replicates asynchronously to the second region with a lag of at most $2\,\mathrm{s}$. With $694$ uploads a second at the peak, how many acknowledged uploads can a regional failure lose,
+and what RPO does that meet (@prp-failover-loss (c))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Up to the uploads acknowledged in the last $2\,\mathrm{s}$, about $1400$; the RPO is $2\,\mathrm{s}$, not $0$. Asynchronous replication is the $k = 0$ case of @prp-failover-loss (c): every acknowledged
+entry beyond the promoted prefix is lost.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(694 * 2)
+```
+
+```{.text .run-output}
+1388
+```
+::::
+:::
+
+The third exercise sizes zones for $N + 1$. Each surviving zone must carry its share of the lost one.
+
+::: {#exr-mrg-n-plus-one-zones}
+#### Capacity per zone
+
+The feed's peak is $1.2 \times 10^4$ requests a second and a host serves $400$. How many hosts per zone for three zones at $N + 1$, and what is the utilisation at the peak with all zones up?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Any two zones must carry the peak, $12\,000/400 = 30$ hosts, so $15$ per zone and $45$ in all; utilisation $12\,000/(45 \times 400) = 67\%$.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+import math
+per_zone = math.ceil(12000 / 400 / 2)
+print(per_zone, 3 * per_zone, round(12000 / (3 * per_zone * 400), 3))
+```
+
+```{.text .run-output}
+15 45 0.667
+```
+::::
+:::
+
+The fourth exercise times a DNS failover. Clients keep cached answers for the TTL.
+
+::: {#exr-mrg-dns-ttl}
+#### DNS and failover time
+
+Failover changes the DNS record of the feed's endpoint. With a TTL of $300\,\mathrm{s}$ and detection in $30\,\mathrm{s}$, how long until all clients move, and how can it be faster?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Up to $330\,\mathrm{s}$, as cached answers expire; a lower TTL (say $30\,\mathrm{s}$) or a global anycast or CDN endpoint that routes to regions behind it (Gilbert's "CDN plus API Gateway" options
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 9, "Configuring regional routing"]) cuts it to tens of seconds.
+
+## Python
+
+The worst case.
+
+```{.python .run}
+for ttl in (300, 30): print(ttl, 30 + ttl)
+```
+
+```{.text .run-output}
+300 330
+30 60
+```
+::::
+:::
+
+The fifth exercise computes a cold recovery's RTO. Restore bandwidth bounds it.
+
+::: {#exr-mrg-restore-time}
+#### Restore time as RTO
+
+Restoring $40\,\mathrm{TB}$ of photo metadata and thumbnails from backup at $2\,\mathrm{GB/s}$: how long, and what RTO can a cold secondary promise?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$4 \times 10^{13}/(2 \times 10^9) = 2 \times 10^4\,\mathrm{s}$, $5.6$ hours, plus starting services: an RTO of about six hours, which only a hot secondary can beat.
+
+## Python
+
+The time.
+
+```{.python .run}
+print(round(40e12 / 2e9 / 3600, 2), "hours")
+```
+
+```{.text .run-output}
+5.56 hours
+```
+::::
+:::
+
+The sixth exercise questions independence. Reis notes regional failures share causes.
+
+::: {#exr-mrg-correlated}
+#### Correlated regional failures
+
+Reis: "the regional failures we've observed have generally resulted from code or configuration problems occurring at the regional level" [@reisFundamentalsDataEngineering2022, App. B, p. 401].
+What does this imply for deploying a change to two regions?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Deploy to one region at a time and wait: a bad change pushed to both at once is a correlated failure of the whole system. Gilbert's regional canary deployments do exactly this
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 11, "Regional canary deployments"].
+
+## Python
+
+Probability both regions fail from one bad push, simultaneous and staggered with a $90\\%$ chance of catching it in the first.
+
+```{.python .run}
+p_bad = 0.01
+print(p_bad, round(p_bad * 0.1, 4))
+```
+
+```{.text .run-output}
+0.01 0.001
+```
+::::
+:::
+
+The seventh exercise handles writes during a regional failure. Gilbert keeps them on the client.
+
+::: {#exr-mrg-command-failover}
+#### Commands during a failover
+
+During a regional disruption, uploads to the failed region return $5xx$. How does Gilbert's command failover avoid losing them?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The client stores the user's input locally, marks it PENDING, and retries against the healthy region; "we do not want to burden the users with waiting and retrying the commands"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 9, "Command failover"]. Idempotency keys make the retries safe (@exr-ftol-idempotent-retry).
+
+## Python
+
+Uploads buffered on clients during a $3$-minute failover at the peak.
+
+```{.python .run}
+print(694 * 180)
+```
+
+```{.text .run-output}
+124920
+```
+::::
+:::
+
+The eighth exercise prices item 2's topologies. A hot secondary doubles some costs.
+
+::: {#exr-mrg-cost}
+#### The cost of a second region
+
+The photo service spends $\$100\,000$ a month on compute and $\$60\,000$ on storage in one region. Estimate a hot secondary and an active-active pair at $N + 1$ regions.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Hot secondary: compute able to take the whole load ($+\$100\,000$) and a full copy of storage ($+\$60\,000$), plus replication traffic. Active-active at $N + 1$ with two regions: each must carry the
+whole peak, so the same; with three regions each carries half, compute $1.5$ times the original. Egress between regions is charged (Reis App. B, "Data Egress Charges").
+
+## Python
+
+The totals.
+
+```{.python .run}
+c, s = 100000, 60000
+print({"one region": c + s, "hot secondary / two active": 2 * c + 2 * s, "three active, N+1": 1.5 * c + 3 * s})
+```
+
+```{.text .run-output}
+{'one region': 160000, 'hot secondary / two active': 320000, 'three active, N+1': 330000.0}
+```
+::::
+:::
+
+The ninth exercise runs a nightly job in an active-active system. It must run once.
+
+::: {#exr-mrg-cron}
+#### Scheduled jobs in two regions
+
+The nightly upload audit must run exactly once per night across two active regions. How?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Run it in both regions but make it idempotent per night (a job record keyed by date, written once with a conditional insert), or let one region own it and the other take over if the owner's job
+record is missing after a deadline. Gilbert relies on "replication and idempotence" for multi-regional cron jobs [@gilbertSoftwareArchitecturePatterns2024, Ch. 9].
+
+## Python
+
+A conditional insert.
+
+```{.python .run}
+runs = {}
+def claim(night, region): return runs.setdefault(night, region) == region
+print(claim("2026-11-28", "eu"), claim("2026-11-28", "us"))
+```
+
+```{.text .run-output}
+True False
+```
+::::
+:::
+
+The tenth exercise plans a drill. A failover that is never tested may not work.
+
+::: {#exr-mrg-dr-drill}
+#### A disaster-recovery drill
+
+Plan a quarterly regional failover drill for the feed and say what it measures.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Drain one region's traffic to the other during a low-traffic hour, with a kill switch to return; measure the time to detect, to reroute, and to recover latency, the budget spent, and any data not
+replicated. It is a chaos experiment at the region scale (@def-safe-change (6)), Chaos Kong's scale in Netflix's tools.
+
+## Python
+
+The drill's budget spend for a $5$-minute partial disruption of $10\\%$ of requests.
+
+```{.python .run}
+print(round(0.1 * 5 / (0.001 * 43200), 4))
+```
+
+```{.text .run-output}
+0.0116
+```
+::::
+:::
+
+::::
+
+## What regions buy and what failover costs
+
+Regions multiply availability only if their failures are independent, and they absorb a loss only if the survivors have room. The proposition makes both conditions exact and prices a failover in
+lost writes and in time.
+
+:::: {.statement-box}
+::: {#prp-regions}
+#### Availability, capacity and failover of regions
+
+(a) Let $n$ regions each be up independently with probability $a$, any one able to serve all users, and let a correlated event, independent of the regions, take all of them down with probability $c$.
+Then the service is up with probability $(1 - c)\bigl(1 - (1 - a)^n\bigr) \leq 1 - c$.
+
+(b) Let the peak load be $L$ and each of $n$ units carry at most $C$. The service carries the peak with any $k$ units lost if and only if $(n - k)C \geq L$, so the fewest units for $N + k$ are $\lceil
+L/C\rceil + k$. If the load is spread evenly and one unit of $n$ is lost, each survivor's load rises from $L/n$ to $L/(n - 1)$, beyond its capacity if and only if the utilisation $u = L/(nC)$
+exceeds $(n - 1)/n$.
+
+(c) Let writes be acknowledged at rate $\lambda_w$ and replicated to another region with a lag of at most $\ell$. A failover to that region loses at most the writes acknowledged during the last $\ell$
+before the failure, $\lambda_w\ell$ on average, and meets an RPO of $\ell$; with replication completed before acknowledgement it loses none.
+
+(d) Let a region's failure be detected within $\theta_d$, traffic moved within a further $\theta_r$, and the new region serve normally within a further $\theta_w$. The outage of the failed region's
+users lasts at most $\theta_d + \theta_r + \theta_w$; if they are the fraction $1/n$ of requests and fail throughout, it spends at most $(\theta_d + \theta_r + \theta_w)/(n(1 - A^*)\Delta)$ of an error
+budget.
+:::
+
+::::
+
+*Proof.* (a) The service is up when the correlated event does not occur and at least one region is up; by independence this has probability $(1 - c)$ times that of a parallel system,
+@prp-series-parallel-availability (b), which is $1 - (1 - a)^n \leq 1$.
+
+(b) With $k$ units lost, the remaining capacity is $(n - k)C$, which carries $L$ if and only if $(n - k)C \geq L$, that is $n \geq L/C + k$; the smallest integer is $\lceil L/C\rceil + k$. Evenly spread,
+each unit carries $L/n$; after a loss, $L/(n - 1)$, which exceeds $C$ if and only if $L/(nC) > (n - 1)/n$.
+
+(c) A write acknowledged at least $\ell$ before the failure has reached the other region, by the bound on the lag; only those acknowledged in the last $\ell$ may be missing there, and the promoted
+region's state lacks exactly the missing ones, as in @prp-failover-loss (b). Their expected number is $\lambda_w\ell$. If every write reaches the other region before it is acknowledged, none is
+missing, the case $k \geq 1$ of @prp-failover-loss (c).
+
+(d) The three phases follow each other and bound the time until the users are served again. Their requests during that time number at most $(\theta_d + \theta_r + \theta_w)N/(n\Delta)$, each spending
+$1/((1 - A^*)N)$ of the budget. $\square$
+
+Part (a) is why a second region helps only as much as the correlated causes allow: with $c = 10^{-4}$, no number of regions gives more than four nines. Part (b) is the SRE book's cluster A going from
+$1000$ to $1200$ requests a second when B fails [@beyer2016site, Ch. 22, "Server Overload"]. Parts (c) and (d) turn the objectives of item 4 into engineering: the RPO is a replication lag, the RTO a sum of
+detection, routing and warm-up.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Two regions at three nines each. Correlation caps the gain.
+
+::: {#exm-rgn-two-regions}
+#### Part (a) for two regions
+
+With $a = 0.999$ and $n = 2$: $1 - 10^{-6}$ without correlation; with $c = 10^{-4}$, $0.9999$; a third region adds almost nothing.
+
+```{.python .run}
+a, c = 0.999, 1e-4
+for n in (1, 2, 3): print(n, 1 - (1 - a) ** n, round((1 - c) * (1 - (1 - a) ** n), 7))
+```
+
+```{.text .run-output}
+1 0.999 0.9989001
+2 0.999999 0.999899
+3 0.999999999 0.9999
+```
+:::
+
+Two clusters sharing $1200$ requests a second. Losing one overloads the other.
+
+::: {#exm-rgn-cluster-a}
+#### Part (b) for the SRE book's clusters
+
+Cluster A handles $1000$, B $200$, and A breaks at about $1000$: when B fails, A receives $1200$ [@beyer2016site, Ch. 22]. In part (b)'s terms the service was not $N + 1$: one unit cannot carry the
+load.
+
+```{.python .run}
+L, C = 1200, 1000
+print("N+1 possible with 2 units:", (2 - 1) * C >= L)
+```
+
+```{.text .run-output}
+N+1 possible with 2 units: False
+```
+:::
+
+A unit's peak utilisation must stay below $(n - 1)/n$. More units allow higher utilisation.
+
+::: {#exm-rgn-utilisation}
+#### Part (b)'s utilisation threshold
+
+With $n = 2$ the threshold is $50\%$, with $n = 3$ it is $67\%$, with $n = 10$ it is $90\%$: many small units waste less spare capacity than a few large ones.
+
+```{.python .run}
+for n in (2, 3, 10): print(n, round((n - 1) / n, 3))
+```
+
+```{.text .run-output}
+2 0.5
+3 0.667
+10 0.9
+```
+:::
+
+Asynchronous and synchronous replication of upload metadata. The trade is a cross-region round trip.
+
+::: {#exm-rgn-rpo}
+#### Part (c) for uploads
+
+With $\ell = 2\,\mathrm{s}$ at $694$ uploads a second, a failover may lose about $1400$ acknowledged uploads; synchronous replication to a region $80\,\mathrm{ms}$ away loses none and adds about
+$80\,\mathrm{ms}$ to each upload's acknowledgement.
+
+```{.python .run}
+print(694 * 2, "lost at most | +80 ms per upload with synchronous replication")
+```
+
+```{.text .run-output}
+1388 lost at most | +80 ms per upload with synchronous replication
+```
+:::
+
+The feed's failover phases. Detection, routing and warm-up add up.
+
+::: {#exm-rgn-rto}
+#### Part (d) for the feed
+
+Detection $30\,\mathrm{s}$ (three failed health checks at $10\,\mathrm{s}$), routing $60\,\mathrm{s}$, warm-up of caches $120\,\mathrm{s}$: $3.5$ minutes. With two active regions, half the requests fail meanwhile:
+$3.5 \times 60/(2 \times 0.001 \times 43\,200) = 2.4\%$ of the month's budget.
+
+```{.python .run}
+t = 30 + 60 + 120
+print(t / 60, round(t / (2 * 0.001 * 43200 * 60) * 60, 4))
+```
+
+```{.text .run-output}
+3.5 2.4306
+```
+:::
+
+Part (d)'s $\\theta_d$ comes from the failure detectors of the replication chapter. Faster detection risks false failovers.
+
+::: {#exm-rgn-detect}
+#### Detection from heartbeats
+
+A heartbeat detector with timeout $\theta$ and delivery delay at most $D$ suspects a crashed region within $D + \theta$ (@prp-heartbeat-detector (a)); with heartbeats every $1\,\mathrm{s}$, $\theta = 5\,\mathrm{s}$ and
+loss probability $0.01$, a live region is falsely suspected at a given time with probability at most $0.01^4$ (@prp-heartbeat-detector (b), $k = 4$ with $D \leq 1\,\mathrm{s}$).
+
+```{.python .run}
+print(0.01 ** 4)
+```
+
+```{.text .run-output}
+1e-08
+```
+:::
+
+A region that takes over cold caches serves slowly at first. Warm-up can dominate the RTO.
+
+::: {#exm-rgn-warm}
+#### Part (d)'s warm-up
+
+If the surviving region's feed cache had a hit ratio of $0.9$ for its own users and $0$ for the newcomers, its database receives the newcomers' full load until their entries are cached; the SRE book
+warns of "Slow Startup and Cold Caching" as a cause of cascading failure [@beyer2016site, Ch. 22].
+:::
+
+Spreading the feed over more regions lowers the spare capacity each needs. Three regions at $N + 1$ need half as much spare as two.
+
+::: {#exm-rgn-many-regions}
+#### Part (b) for regions
+
+With peak $L$ and $n$ regions at $N + 1$, each must carry $L/(n - 1)$: $L$ for $n = 2$, $L/2$ for $n = 3$, $L/4$ for $n = 5$; total provisioned capacity $nL/(n - 1)$: $2L$, $1.5L$, $1.25L$.
+
+```{.python .run}
+for n in (2, 3, 5): print(n, round(1 / (n - 1), 3), round(n / (n - 1), 3))
+```
+
+```{.text .run-output}
+2 1.0 2.0
+3 0.5 1.5
+5 0.25 1.25
+```
+:::
+
+Zones fail more independently of each other than they seem to, until a region-wide fault. Correlation lives at the next level up.
+
+::: {#exm-rgn-zones-vs-regions}
+#### Part (a) for zones and regions
+
+Three zones at $a = 0.999$ give $1 - 10^{-9}$ in isolation, but a region-level fault with $c = 10^{-3}$ a month caps them at $0.999$; two regions with independent region-level faults lift the cap to about
+$1 - 10^{-6}$, if no global correlated event remains.
+
+```{.python .run}
+zones = 1 - 0.001 ** 3
+region = (1 - 1e-3) * zones
+print(round(region, 6), round(1 - (1 - region) ** 2, 9))
+```
+
+```{.text .run-output}
+0.999 0.999999
+```
+:::
+
+Part (d) per region. Active-active halves the spend of a regional outage.
+
+::: {#exm-rgn-budget-region}
+#### A regional failure and the budget
+
+A $10$-minute regional outage spends $10/(0.001 \times 43\,200) = 23\%$ of a monthly $99.9\%$ budget for a single-region service, $11.6\%$ with two active regions that fail over in that time, and
+$7.7\%$ with three.
+
+```{.python .run}
+for n in (1, 2, 3): print(n, round(10 / (n * 0.001 * 43200), 4))
+```
+
+```{.text .run-output}
+1 0.2315
+2 0.1157
+3 0.0772
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise drops the independence of regions. @prp-series-parallel-availability (d) still gives a bound.
+
+::: {#exr-rgn-proof-a-dependent}
+#### Part (a) without independence
+
+Show that whatever the dependence between regions, the service is up with probability at least $(1 - c)\max_ia_i$ when the correlated event is independent of them, and at most $1 - c$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Given that the correlated event does not occur, the service is a parallel system of the regions, up with probability at least $\max_ia_i$ by @prp-series-parallel-availability (d), and at most $1$;
+multiplying by $1 - c$ gives both bounds.
+
+## Python
+
+Perfectly dependent regions.
+
+```{.python .run}
+a, c = 0.999, 1e-4
+print(round((1 - c) * a, 6), "lower bound, attained when regions fail together")
+```
+
+```{.text .run-output}
+0.9989 lower bound, attained when regions fail together
+```
+::::
+:::
+
+The second exercise applies part (b). Two losses must be survivable.
+
+::: {#exr-rgn-size-units}
+#### Units for $N + 2$
+
+The upload path's peak is $694$ uploads a second and a worker pool in one zone handles $300$. How many zones' pools for $N + 2$, and what is each pool's peak utilisation?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\lceil 694/300\rceil + 2 = 5$; each runs at $694/(5 \times 300) = 46\%$, below part (b)'s threshold $(5 - 1)/5 = 80\%$ for a single loss.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+import math
+n = math.ceil(694 / 300) + 2
+print(n, round(694 / (n * 300), 3))
+```
+
+```{.text .run-output}
+5 0.463
+```
+::::
+:::
+
+The third exercise chains part (b). Each loss raises the load on the rest.
+
+::: {#exr-rgn-cascade}
+#### A cascade across regions
+
+Four regions each at utilisation $0.8$. One fails. Show that the others are overloaded, and that if overload makes another fail, the cascade takes all.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (b)'s threshold for $n = 4$ is $0.75 < 0.8$: the three survivors run at $0.8 \times 4/3 = 1.07$. If one of them fails, the two left run at $1.6$, and so on: positive feedback, a cascading failure
+(@def-fault-tolerance (6)). Shedding (@def-overload (5)) keeps each survivor at $1$ and breaks the chain.
+
+## Python
+
+The sequence.
+
+```{.python .run}
+u, n = 0.8, 4
+while n > 1: n -= 1; u = u * (n + 1) / n; print(n, round(u, 3))
+```
+
+```{.text .run-output}
+3 1.067
+2 1.6
+1 3.2
+```
+::::
+:::
+
+The fourth exercise checks part (c)'s worst case. A burst just before the failure loses more than the average.
+
+::: {#exr-rgn-proof-c-burst}
+#### Part (c) with a burst
+
+Show that the loss of part (c) is at most the number of writes acknowledged in the last $\ell$, which can exceed $\lambda_w\ell$, and bound it with the peak rate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The writes possibly lost are those acknowledged in $(t_f - \ell, t_f]$, whatever their number; the average rate gives the mean, and a burst at rate $\lambda_{\max}$ gives at most $\lambda_{\max}\ell$. The RPO
+of $\ell$ holds in time units regardless.
+
+## Python
+
+Mean and peak losses for uploads.
+
+```{.python .run}
+print(231 * 2, 694 * 2)
+```
+
+```{.text .run-output}
+462 1388
+```
+::::
+:::
+
+The fifth exercise budgets part (d)'s phases. The target fixes what each may take.
+
+::: {#exr-rgn-rto-target}
+#### Meeting an RTO
+
+The feed's RTO is $5$ minutes. Detection takes $30\,\mathrm{s}$ and warm-up $120\,\mathrm{s}$; what DNS TTL can routing use (@exr-mrg-dns-ttl)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$300 - 30 - 120 = 150\,\mathrm{s}$ for routing: a TTL of at most $150\,\mathrm{s}$, or routing behind a global endpoint.
+
+## Python
+
+The remainder.
+
+```{.python .run}
+print(300 - 30 - 120)
+```
+
+```{.text .run-output}
+150
+```
+::::
+:::
+
+The sixth exercise estimates part (a)'s $c$ from history. Global incidents are the correlated events.
+
+::: {#exr-rgn-c-estimate}
+#### Estimating the correlated term
+
+Over two years the photo service had two global incidents of $40$ minutes each, from configuration pushed everywhere. Estimate $c$ as a fraction of time and the resulting cap on availability.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$80$ minutes in $1.05 \times 10^6$: $c \approx 7.6 \times 10^{-5}$, a cap of $99.992\%$ whatever the number of regions; the remedy is staged pushes (@exr-mrg-correlated), not more regions.
+
+## Python
+
+The estimate.
+
+```{.python .run}
+c = 80 / (2 * 365 * 24 * 60)
+print(f"{c:.1e}", round(1 - c, 6))
+```
+
+```{.text .run-output}
+7.6e-05 0.999924
+```
+::::
+:::
+
+The seventh exercise prices part (c)'s zero loss. Each write waits for the farthest replica.
+
+::: {#exr-rgn-sync-latency}
+#### Synchronous replication's price
+
+If uploads replicate synchronously to a region with round trip $80\,\mathrm{ms}$, what happens to the upload's p99 latency of $400\,\mathrm{ms}$, and to the upload path's availability if the remote region
+must be up (@prp-series-parallel-availability (a))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It becomes about $480\,\mathrm{ms}$, and the write path depends on both regions: availability $a^2$ instead of $a$, unless writes may fall back to asynchronous replication when the remote region is down,
+which reopens the RPO.
+
+## Python
+
+The availabilities.
+
+```{.python .run}
+a = 0.9995
+print(a, round(a * a, 7))
+```
+
+```{.text .run-output}
+0.9995 0.9990003
+```
+::::
+:::
+
+The eighth exercise generalises part (b) to unequal shares. The largest region's loss is the test.
+
+::: {#exr-rgn-active-share}
+#### Unequal regions
+
+Regions carry $50\%$, $30\%$ and $20\%$ of the peak $L$, each with capacity $0.6L$. Which single loss can be absorbed, if its load is spread in proportion to spare capacity?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Spare capacities are $0.1L$, $0.3L$ and $0.4L$. Losing the $50\%$ region moves $0.5L$ onto spares of $0.3L + 0.4L = 0.7L$; losing the $30\%$ region moves $0.3L$ onto $0.5L$; losing the $20\%$
+region moves $0.2L$ onto $0.4L$. Every single loss is absorbed, each with $0.2L$ to spare.
+
+## Python
+
+The checks.
+
+```{.python .run}
+share, cap = [0.5, 0.3, 0.2], 0.6
+for i in range(3):
+    spare = sum(cap - share[j] for j in range(3) if j != i); print(share[i], round(spare, 2), round(spare - share[i], 2))
+```
+
+```{.text .run-output}
+0.5 0.7 0.2
+0.3 0.5 0.2
+0.2 0.4 0.2
+```
+::::
+:::
+
+The ninth exercise compares part (d)'s spend with the budget. Two regions halve each outage's cost.
+
+::: {#exr-rgn-budget-choice}
+#### One region or two
+
+A region suffers three $20$-minute disruptions a year. Compare the yearly spend of a $99.95\%$ budget for one region and for two active regions failing over in $4$ minutes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One region: $60$ minutes against a yearly budget of $0.0005 \times 525\,600 = 263$ minutes, $23\%$. Two regions: $3 \times 4/2 = 6$ minutes, $2.3\%$.
+
+## Python
+
+The spends.
+
+```{.python .run}
+B = 0.0005 * 525600
+print(round(60 / B, 3), round(3 * 4 / 2 / B, 4))
+```
+
+```{.text .run-output}
+0.228 0.0228
+```
+::::
+:::
+
+The tenth exercise sets RPO and RTO per data set. Each design follows from its objectives.
+
+::: {#exr-rgn-objectives}
+#### Objectives for three data sets
+
+Set RPO and RTO for (i) photos, (ii) the feed cache, (iii) daily analytics, and the replication each requires (part (c)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) RPO $0$, RTO $15$ minutes: synchronous cross-region replication of acknowledged uploads and a hot secondary. (ii) RPO irrelevant, RTO $5$ minutes: rebuilt from the database, warmed by traffic.
+(iii) RPO one day, RTO one day: nightly backups restored to a cold secondary.
+
+## Python
+
+The table.
+
+```{.python .run}
+print({"photos": ("0", "15 min", "sync"), "feed cache": ("n/a", "5 min", "rebuild"), "analytics": ("1 day", "1 day", "backup")})
+```
+
+```{.text .run-output}
+{'photos': ('0', '15 min', 'sync'), 'feed cache': ('n/a', '5 min', 'rebuild'), 'analytics': ('1 day', '1 day', 'backup')}
+```
+::::
+:::
+
+::::

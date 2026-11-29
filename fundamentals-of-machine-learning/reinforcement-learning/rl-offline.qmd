@@ -1,0 +1,347 @@
+---
+pagetitle: "Offline Reinforcement Learning"
+---
+
+# Offline Reinforcement Learning {#sec-rl-offline}
+
+Offline reinforcement learning (also called batch RL) represents a paradigm shift in how we think about RL. Traditional RL
+algorithms like DQN (@sec-advanced-rl) and policy gradients require continuous interaction with the environment—millions of steps
+for Atari games, potentially dangerous or expensive in real-world applications. Offline RL asks: can we learn optimal policies
+from fixed datasets collected by previous policies, without any additional environment interaction [@prudencioSurveyOfflineReinforcement2024, Secs. I, II-C, pp. 1--4]?
+
+## The offline problem
+
+For applications of offline RL and for distributional shift, see @prudencioSurveyOfflineReinforcement2024 [Sec. II-C, p. 4].
+
+**Why Offline RL Matters:** Consider these scenarios:
+
+1. **Healthcare:** We have years of patient treatment records (states: symptoms, actions: treatments, rewards: outcomes). We want
+to learn better treatment policies, but we cannot experiment on patients.
+
+2. **Autonomous Driving:** Companies have petabytes of driving data from human drivers and test vehicles. Training policies
+through trial-and-error on real roads is dangerous and expensive.
+
+3. **Robotics:** A robot has collected data through random exploration or human demonstrations. We want to extract an optimal
+policy without risking damage to the robot or environment.
+
+4. **Recommendation Systems:** We have logs of user interactions (states: user history, actions: recommendations, rewards:
+clicks/purchases). We want to improve recommendations without A/B testing every policy.
+
+In all these cases, we have data but cannot easily collect more. This is the offline RL setting
+[@hongUniformSamplingOffline2023, Sec. 2, eq. 1].
+
+:::: {.statement-box}
+::: {#def-rl-offline-rl-problem}
+#### Offline RL problem
+
+**Problem Setting:** Given a fixed dataset $\mathcal{D} = \{(s_i, a_i, r_i, s_i')\}_{i=1}^N$ collected by one or more behavior
+policies $b$, learn a policy $\pi$ that maximizes expected return:
+
+$$J(\pi) = \mathbb{E}_{S_0,\, A_t \sim \pi,\, S_{t+1} \sim P}\left[\sum_{t=0}^\infty \gamma^t R_{t+1}\right]$$
+
+without any additional environment interaction during training.
+:::
+
+::::
+
+**The Fundamental Challenge: Distributional Shift**
+
+The core difficulty in offline RL is distributional shift. The learned policy $\pi$ may visit states or take actions not
+well-represented in $\mathcal{D}$. When we query the Q-function at these out-of-distribution (OOD) state-action pairs, we get
+unreliable estimates [@hongUniformSamplingOffline2023, Sec. 2, p. 3].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A dataset of cautious drivers is the running example of this section. It shows how a Q-function trained on the data has nothing
+to say about actions the data never contains.
+
+::: {#exm-rl-offline-yellow-light}
+#### Concrete example: yellow lights
+
+Suppose we're learning to drive from a dataset of cautious human drivers who always brake at yellow lights.
+Our Q-function learns: - $Q(\text{yellow light, brake}) = 10$ (safe, observed many times) - $Q(\text{yellow light, accelerate}) =
+???$ (never observed, Q-function guesses)
+
+If the Q-function overestimates the value of accelerating (perhaps due to extrapolation error), the learned policy might
+dangerously accelerate through yellow lights—a behavior never seen in the training data!
+:::
+::::
+
+This is fundamentally different from supervised learning (@sec-supervised-learning) where we only evaluate the model on the
+training distribution. In RL, the policy changes the distribution of states we visit, creating a feedback loop that can amplify
+errors.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The yellow-light example can be made precise with a regression fit. The reader shows that the data of @def-rl-offline-rl-problem
+leave the value of an unseen action undetermined.
+
+::: {#exr-rl-offline-unidentified}
+#### Unseen actions are not identified
+
+A dataset contains only transitions with action $a_1$ in state $s$. A tabular Q-function is fitted by minimizing $\sum_i (y_i -
+Q(s_i, a_i))^2$ over all tables. Show that every value of $Q(s, a_2)$ gives the same loss, and explain the consequence for the
+greedy policy.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+The loss involves $Q$ only at pairs $(s_i, a_i)$ in the data, and $(s, a_2)$ is not among them, so $Q(s, a_2)$ does not appear in
+it. Any value, including an arbitrarily large one left by initialization or by generalization in a function approximator,
+minimizes the loss equally well, and a greedy policy $\arg\max_a Q(s, a)$ may then select $a_2$ on the strength of a number the
+data never constrained.
+:::
+::::
+
+**Three Key Challenges:**
+
+1. **Distributional Shift:** Learned policy $\pi$ may visit states $s \sim \mu_\pi$ where $\mu_\pi(s) \neq \mu_b(s)$, leading
+to extrapolation errors in value estimation.
+
+2. **Overestimation Bias:** Q-learning's $\max_a Q(s,a)$ operator amplifies errors for OOD actions. If we overestimate some OOD
+action, we'll select it, leading to poor performance.
+
+3. **Limited Coverage:** Dataset may not cover all relevant state-action pairs. Unlike online RL where exploration fills gaps,
+offline RL must work with what it has.
+
+**Taxonomy of Offline RL Approaches:**
+
+1. **Policy Constraint Methods:** Keep learned policy close to behavior policy 2. **Conservative Value Estimation:** Learn
+pessimistic Q-functions that underestimate OOD actions 3. **Model-Based Methods:** Learn dynamics model, use uncertainty to avoid
+OOD regions 4. **Hybrid Methods:** Combine multiple strategies
+
+## Batch Constrained Q-Learning (BCQ)
+
+BCQ, one of the first successful offline RL algorithms, takes a direct approach: only select actions that are likely under the
+behavior policy.
+
+For more on this topic, see @prudencioSurveyOfflineReinforcement2024 [Secs. III-A, IV-A, eq. 16, pp. 5, 8--9].
+
+**Core Idea:** If an action $a$ has low probability under $b(a \mid s)$, it's probably not in our dataset. Don't select it!
+
+:::: {.statement-box}
+::: {#def-rl-batch-constraint}
+#### Batch constraint
+
+Restrict learned policy to stay close to behavior policy:
+
+$$\pi^* = \arg\max_{\pi} \mathbb{E}_{s \sim \mathcal{D}, a \sim \pi}[Q(s,a)] \quad \text{s.t.} \quad D(\pi, b) \leq
+\varepsilon$$
+
+where $D$ measures policy divergence (e.g., KL divergence, maximum mean discrepancy).
+:::
+
+::::
+
+**BCQ for Discrete Actions:** Learn a generative model $\hat{b}_{\boldsymbol{\omega}}(a \mid s)$ that estimates $b(a \mid s)$, then select actions with
+high probability:
+
+$$\pi(s) = \arg\max_{a: \hat{b}_{\boldsymbol{\omega}}(a \mid s) > \tau} \hat{q}(s,a,\boldsymbol{\theta})$$
+
+where $\tau$ is a threshold (e.g., $\tau = 0.1$). This filters out actions unlikely to be in the dataset.
+
+**BCQ for Continuous Actions:** Use a generative model (VAE) to sample actions similar to those in $\mathcal{D}$:
+
+1. Train VAE to model behavior policy: $a \sim \hat{b}_{\boldsymbol{\omega}}(\cdot \mid s)$
+2. Sample $N$ actions from VAE: $\{a_i\}_{i=1}^N \sim \hat{b}_{\boldsymbol{\omega}}(\cdot \mid s)$
+3.
+Apply small perturbations: $\tilde{a}_i = a_i + \xi_{\boldsymbol{\phi}}(s, a_i)$ where $\xi_{\boldsymbol{\phi}}$ is a learned perturbation network 4. Select
+action with highest Q-value: $\pi(s) = \arg\max_i \hat{q}(s, \tilde{a}_i, \boldsymbol{\theta})$
+
+**Intuition:** The VAE ensures we stay near the data distribution, while the perturbation network allows small improvements. It's
+like saying "do something similar to what's in the dataset, but slightly better."
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The yellow-light dataset shows the constraint at work. BCQ never considers the action the data lacks, and improves only within
+the range of observed behavior.
+
+::: {#exm-rl-bcq-driving}
+#### BCQ in the driving scenario
+
+In the driving scenario, BCQ would: - Learn that "brake at yellow" is common in the dataset - Never consider
+"accelerate at yellow" because it's OOD - Might learn to brake slightly earlier or smoother (small perturbation)
+:::
+::::
+
+The discrete version of the constraint is a filter followed by a maximum. The exercise applies it to numbers in which the
+unconstrained choice would be an OOD action.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+Discrete BCQ implements @def-rl-batch-constraint by thresholding the estimated behavior probabilities. The reader compares the
+constrained and unconstrained choices.
+
+::: {#exr-rl-bcq-discrete}
+#### Discrete BCQ by hand
+
+In a state $s$ with three actions, $\hat{b}_{\boldsymbol{\omega}}(\cdot \mid s) = (0.6, 0.35, 0.05)$ and $\hat{q}(s, \cdot, \boldsymbol{\theta}) = (3, 5, 9)$. Which action does
+BCQ select with $\tau = 0.1$, and which would the greedy policy select?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+Only $a_1$ and $a_2$ pass the threshold $\hat{b}_{\boldsymbol{\omega}} > 0.1$, and among them $\hat{q}$ is largest for $a_2$, so BCQ selects $a_2$.
+The greedy policy would select $a_3$, whose high value of $9$ rests on an action that appears in about $5\%$ of the data and may
+well be an extrapolation error.
+:::
+::::
+
+## Conservative Q-Learning (CQL)
+
+CQL takes a different approach: instead of constraining the policy, learn a conservative Q-function that underestimates values for
+OOD actions.
+
+For more on this topic, see @prudencioSurveyOfflineReinforcement2024 [Sec. IV-C, eqs. 27--28, p. 11].
+
+**Core Idea:** If we're uncertain about an action's value, assume it's bad. This pessimism prevents the policy from exploiting
+overestimated OOD actions.
+
+:::: {.statement-box}
+::: {#def-rl-cql-objective}
+#### CQL objective
+
+Minimize Q-values for OOD actions while maintaining Bellman consistency on the dataset:
+
+$$\min_Q \alpha \underbrace{\mathbb{E}_{s \sim \mathcal{D}}\left[\log \sum_a \exp(Q(s,a)) - \mathbb{E}_{a \sim
+b}[Q(s,a)]\right]}_{\text{Conservatism penalty}} + \underbrace{\frac{1}{2}\mathbb{E}_{(s,a,s') \sim \mathcal{D}}[(Q(s,a) -
+T^\pi Q(s,a))^2]}_{\text{Bellman error}}$$
+:::
+
+::::
+
+**Understanding the Terms:**
+
+1. **First term:** Penalizes high Q-values for all actions (the $\log \sum_a \exp(Q(s,a))$ term) while encouraging high Q-values
+for dataset actions (the $-\mathbb{E}_{a \sim b}[Q(s,a)]$ term). Net effect: push down Q-values for OOD actions.
+
+2. **Second term:** Standard Bellman error ensuring Q-function is accurate on the dataset (see @sec-rl-value-functions-bellman for
+Bellman equations).
+
+**Continuous Action CQL:** For continuous actions, replace the sum with an expectation over the current policy:
+
+$$\min_Q \alpha \left(\mathbb{E}_{s \sim \mathcal{D}, a \sim \pi(s)}[Q(s,a)] - \mathbb{E}_{s,a \sim \mathcal{D}}[Q(s,a)]\right) +
+\frac{1}{2}\mathbb{E}_{\mathcal{D}}[(Q - T^\pi Q)^2]$$
+
+**Intuition:** CQL is like a pessimistic advisor. When you ask "should I try this new action?", it responds "probably not—stick
+with what we know works." This conservatism prevents catastrophic failures from overestimated OOD actions.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+In the yellow-light scenario, CQL changes the numbers rather than the set of allowed actions. The OOD action keeps a value, but a
+deliberately low one.
+
+::: {#exm-rl-cql-driving}
+#### CQL in the driving scenario
+
+In driving: - $Q(\text{yellow, brake}) = 10$ (observed, accurate) - $Q(\text{yellow, accelerate}) = -5$ (OOD,
+conservatively underestimated) - Policy chooses brake, avoiding the risky OOD action
+:::
+::::
+
+**Comparison to BCQ:** - **BCQ:** Hard constraint—never select OOD actions - **CQL:** Soft constraint—OOD actions have low
+Q-values, unlikely to be selected - **CQL advantage:** Can still select OOD actions if they're clearly better (e.g., if dataset is
+very suboptimal)
+
+How strongly the penalty pushes depends on the gap between the data action and the OOD action. The exercise computes the penalty
+and its gradient in a two-action state.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The conservatism penalty of @def-rl-cql-objective is a log-sum-exp minus a data average. The reader evaluates it and its gradient
+in a two-action state.
+
+::: {#exr-rl-cql-penalty}
+#### The conservatism penalty
+
+In a state with $Q(s, a_1) = 10$, $Q(s, a_2) = 2$ and data containing only $a_1$, compute the penalty $\log \sum_a e^{Q(s,a)} -
+Q(s, a_1)$ and its partial derivatives with respect to $Q(s, a_1)$ and $Q(s, a_2)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+The penalty is $\log(e^{10} + e^{2}) - 10 = \log(1 + e^{-8}) \approx 3.35 \times 10^{-4}$. Its derivative with respect to $Q(s,
+a)$ is the softmax weight $p(a) = e^{Q(s,a)}/\sum_{a'} e^{Q(s,a')}$ minus the data frequency: $p(a_1) - 1 = -p(a_2) \approx
+-3.35 \times 10^{-4}$ and $p(a_2) - 0 \approx 3.35 \times 10^{-4}$. Minimizing therefore raises the data action and lowers the
+OOD action, and the push vanishes once the OOD value is far below the data value.
+:::
+::::
+
+## Implicit Q-Learning (IQL)
+
+IQL offers an elegant solution: avoid querying Q-values at OOD actions entirely during training.
+
+For more on this topic, see @prudencioSurveyOfflineReinforcement2024 [Sec. IV-F, eqs. 41--42, p. 13].
+
+**Core Idea:** Standard Q-learning requires $\max_a Q(s,a)$, which queries all actions including OOD ones. IQL learns the value
+function $V(s)$ directly using expectile regression, avoiding the problematic max operator.
+
+**Expectile Regression:** Instead of learning $V(s) = \max_a Q(s,a)$ (which requires OOD queries), learn:
+
+$$V(s) \approx \mathbb{E}_{a \sim b}[Q(s,a)]$$
+
+but weighted toward high-value actions using asymmetric loss:
+
+:::: {.statement-box}
+::: {#def-rl-expectile-loss}
+#### Expectile loss
+
+$$\ell_\tau(u) = |\tau - \mathbb 1[u < 0]|u^2$$
+
+where $\tau \in (0.5, 1)$ (typically 0.7-0.9) controls the asymmetry.
+:::
+
+::::
+
+This loss penalizes negative errors more when $\tau > 0.5$,
+causing $V(s)$ to track upper quantiles of the Q-value distribution. Here the error is read as $V(s) - Q(s, a)$, so a negative
+error is a value that falls below the Q-value.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+In IQL the loss is applied to $u = Q(s, a) - V(s)$. Evaluating it at two symmetric residuals shows the asymmetry that pulls $V$
+upward.
+
+::: {#exm-rl-expectile-asymmetry}
+#### An asymmetric square
+
+With $\tau = 0.9$: $\ell_\tau(1) = 0.9$ and $\ell_\tau(-1) = 0.1$. A value $V(s)$ one unit below $Q(s, a)$ costs nine times as much as
+one unit above, so the minimizing $V(s)$ lies above the mean of the $Q$-values.
+:::
+::::
+
+**Training:** 1. Learn Q-function: $\hat{q}(s,a,\boldsymbol{\theta}) \approx r + \gamma \hat{v}(s',\boldsymbol{\psi})$ (standard TD learning) 2. Learn value function:
+$\hat{v}(s,\boldsymbol{\psi})$ via expectile regression on $\hat{q}(s,a,\boldsymbol{\theta})$ for $(s,a) \in \mathcal{D}$
+3. Extract policy: $\pi(a \mid s) \propto
+\exp\left(\frac{Q(s,a) - V(s)}{\beta}\right)$
+
+**Why This Works:** By only evaluating $Q(s,a)$ for $(s,a)$ pairs in the dataset, IQL never queries OOD actions during training.
+The policy extraction step uses advantage weighting to prefer actions with $Q(s,a) > V(s)$.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The minimizer of the expected loss of @def-rl-expectile-loss is the $\tau$-expectile. The reader computes it for a two-point
+distribution and compares it with the mean.
+
+::: {#exr-rl-expectile-two-points}
+#### The 0.9-expectile of two values
+
+Find the $v$ minimizing $\frac12 \ell_\tau(0 - v) + \frac12 \ell_\tau(1 - v)$ for $\tau = 0.9$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+For $v \in (0, 1)$, $0 - v < 0$ has weight $0.1$ and $1 - v > 0$ has weight $0.9$, so the objective is $\frac12[0.1 v^2 + 0.9(1 -
+v)^2]$, with derivative $0.1 v - 0.9(1 - v)$, zero at $v = 0.9$. The minimizer is $0.9$, well above the mean $0.5$; as $\tau \to
+1$ it tends to the maximum $1$.
+:::
+::::
+
+**Intuition:** IQL is like learning from demonstrations. Instead of asking "what's the best possible action?" (which might be
+OOD), it asks "among the actions in my dataset, which ones led to above-average outcomes?"
+
+**Advantages:** - Simple and stable (no adversarial training or complex constraints) - Works well even with suboptimal datasets -
+Computationally efficient
+
+This approach connects to the bias-variance trade-off discussed in @sec-learning-theory: IQL accepts higher bias (not finding the
+true optimal policy) to reduce variance (avoiding unreliable OOD estimates).
+
+## Practical Considerations
+
+**Dataset Quality:** - **Expert Data:** High-quality demonstrations enable strong performance - **Mixed Data:** Combination of
+expert and suboptimal data - **Random Data:** Exploratory data with broad coverage
+
+**Evaluation:** - **In-Distribution Performance:** Performance on states similar to $\mathcal{D}$
+- **Out-of-Distribution
+Robustness:** Generalization to novel states - **Safety:** Avoiding catastrophic failures during deployment
+
+**Applications:** - Robotics with expensive real-world interaction - Healthcare with historical patient data - Autonomous driving
+with logged trajectories - Recommendation systems with user interaction logs

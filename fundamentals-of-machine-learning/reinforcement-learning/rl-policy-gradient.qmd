@@ -1,0 +1,396 @@
+---
+pagetitle: "Policy Gradient Methods"
+---
+
+# Policy Gradient Methods {#sec-rl-policy-gradient}
+
+Policy gradient methods directly parameterize and optimize the policy, rather than deriving it from a value function. This
+approach has several advantages: it can handle continuous action spaces, learn stochastic policies, and provide better convergence
+guarantees. Policy gradient methods form the foundation of modern deep reinforcement learning algorithms.
+
+## The policy gradient theorem
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Secs. 13.2--13.3, eq. 13.5, pp. 324--328], @zhao2025rl [Sec. 9.3, Thm. 9.1, p. 198], @aggarwalNeuralNetworksDeep2023 [Sec. 11.6.2, eq. 11.25, p. 409] and @zai2020deeprl [Ch. 4, pp. 90--108].
+
+**Policy Parameterization:** Represent the policy as a parameterized function:
+
+$$\pi(a \mid s;\boldsymbol{\theta}): \mathcal{S} \times \mathcal{A} \to [0,1]$$
+
+where $\boldsymbol{\theta} \in \mathbb{R}^d$ are the policy parameters. Common parameterizations include:
+
+1. **Softmax for discrete actions:** $$\pi(a \mid s;\boldsymbol{\theta}) = \frac{\exp(\boldsymbol{\phi}(s,a)^\top\boldsymbol{\theta})}{\sum_{a'}
+   \exp(\boldsymbol{\phi}(s,a')^\top\boldsymbol{\theta})}$$
+
+2. **Gaussian for continuous actions:** $$\pi(a \mid s;\boldsymbol{\theta}) = \mathcal{N}(a \mid \mu_{\boldsymbol{\theta}}(s),
+   \sigma_{\boldsymbol{\theta}}^2(s))$$ where both mean and variance can be parameterized by neural networks.
+
+**Objective Function:** The goal is to maximize the expected return:
+
+$$J(\boldsymbol{\theta}) = \mathbb{E}_{\tau \sim \pi_{\boldsymbol{\theta}}}[G_0] = \mathbb{E}_{\tau \sim
+\pi_{\boldsymbol{\theta}}}\left[\sum_{t=0}^\infty \gamma^t R_{t+1}\right]$$
+
+where $\tau = (S_0, A_0, R_1, S_1, A_1, \ldots)$ is a trajectory sampled by following policy $\pi_{\boldsymbol{\theta}}$.
+
+For episodic tasks, we can write:
+
+$$J(\boldsymbol{\theta}) = \mathbb{E}_{s_0}[v_{\pi_{\boldsymbol{\theta}}}(s_0)]$$
+
+For continuing tasks with a stationary distribution $\mu_{\pi_{\boldsymbol{\theta}}}(s)$:
+
+$$J(\boldsymbol{\theta}) = \sum_s \mu_{\pi_{\boldsymbol{\theta}}}(s) \sum_a \pi(a \mid s;\boldsymbol{\theta}) r(s,a)$$
+
+**The Policy Gradient Theorem:** The fundamental result that enables policy gradient methods is the policy gradient theorem, which
+provides a formula for the gradient of the objective.
+
+:::: {.statement-box}
+::: {#thm-rl-policy-gradient}
+#### Policy gradient theorem
+
+$$\nabla_{\boldsymbol{\theta}} J(\boldsymbol{\theta}) = \mathbb{E}_{\pi_{\boldsymbol{\theta}}}\left[\nabla_{\boldsymbol{\theta}}
+\log \pi(a \mid s;\boldsymbol{\theta}) \, q_{\pi_{\boldsymbol{\theta}}}(s,a)\right]$$
+:::
+
+::::
+
+This remarkable result shows that we can compute the gradient without differentiating through the environment dynamics or the
+reward function.
+
+**Proof Sketch:** For episodic tasks:
+
+\begin{align*} \nabla_{\boldsymbol{\theta}} J(\boldsymbol{\theta}) &= \nabla_{\boldsymbol{\theta}} \mathbb{E}_{\tau \sim
+\pi_{\boldsymbol{\theta}}}[G_0] \\ &= \nabla_{\boldsymbol{\theta}} \int p(\tau;\boldsymbol{\theta}) G(\tau) d\tau \\ &= \int
+\nabla_{\boldsymbol{\theta}} p(\tau;\boldsymbol{\theta}) G(\tau) d\tau \\ &= \int p(\tau;\boldsymbol{\theta})
+\nabla_{\boldsymbol{\theta}} \log p(\tau;\boldsymbol{\theta}) G(\tau) d\tau \\ &= \mathbb{E}_{\tau \sim
+\pi_{\boldsymbol{\theta}}}[\nabla_{\boldsymbol{\theta}} \log p(\tau;\boldsymbol{\theta}) G(\tau)] \end{align*}
+
+The trajectory probability is:
+
+$$p(\tau;\boldsymbol{\theta}) = p(s_0) \prod_{t=0}^{T-1} \pi(a_t \mid s_t;\boldsymbol{\theta}) P(s_{t+1} \mid s_t,a_t)$$
+
+Taking the log and gradient:
+
+$$\nabla_{\boldsymbol{\theta}} \log p(\tau;\boldsymbol{\theta}) = \sum_{t=0}^{T-1} \nabla_{\boldsymbol{\theta}} \log
+\pi(a_t \mid s_t;\boldsymbol{\theta})$$
+
+Note that the environment dynamics cancel out! Substituting back and using the definition of Q-values yields the policy gradient
+theorem.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The theorem needs the score $\nabla_{\boldsymbol\theta} \log \pi$, and for the softmax parameterization it has a simple form. The
+example computes it.
+
+::: {#exm-rl-softmax-score}
+#### Score of the softmax policy
+
+For $\pi(a \mid s; \boldsymbol\theta) \propto \exp(\boldsymbol{\phi}(s, a)^\top \boldsymbol\theta)$, $\log \pi(a \mid s; \boldsymbol\theta) =
+\boldsymbol{\phi}(s, a)^\top \boldsymbol\theta - \log \sum_{a'} \exp(\boldsymbol{\phi}(s, a')^\top \boldsymbol\theta)$, so $\nabla_{\boldsymbol\theta} \log \pi(a
+\mid s; \boldsymbol\theta) = \boldsymbol{\phi}(s, a) - \sum_{a'} \pi(a' \mid s; \boldsymbol\theta) \boldsymbol{\phi}(s, a')$: the feature of the chosen
+action minus its average under the policy.
+:::
+::::
+
+A two-armed bandit is an MDP with one state and episodes of length one, so the theorem can be checked against a direct
+derivative. The exercise does this.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+In a bandit, $q_\pi(s, a)$ is just the reward of the arm, and @thm-rl-policy-gradient can be compared with differentiating
+$J(\theta)$ by hand. The reader carries out both computations.
+
+::: {#exr-rl-policy-gradient-bandit}
+#### Policy gradient for a two-armed bandit
+
+Arm $1$ pays $r_1$ and arm $2$ pays $r_2$; the policy picks arm $1$ with probability $\sigma(\theta) = 1/(1 + e^{-\theta})$.
+Compute $J'(\theta)$ directly and from the theorem.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$J(\theta) = \sigma r_1 + (1 - \sigma) r_2$ and $\sigma' = \sigma(1 - \sigma)$, so $J'(\theta) = \sigma(1-\sigma)(r_1 - r_2)$.
+From the theorem, $\frac{d}{d\theta} \log \sigma = 1 - \sigma$ and $\frac{d}{d\theta} \log(1 - \sigma) = -\sigma$, so
+$\mathbb{E}[\nabla \log \pi \, q] = \sigma(1 - \sigma) r_1 + (1 - \sigma)(-\sigma) r_2 = \sigma(1-\sigma)(r_1 - r_2)$.
+:::
+::::
+
+**REINFORCE Algorithm:** The simplest policy gradient algorithm uses Monte Carlo sampling to estimate the gradient:
+
+$$\nabla_{\boldsymbol{\theta}} J(\boldsymbol{\theta}) \approx \frac{1}{N}\sum_{i=1}^N \sum_{t=0}^{T-1}
+\nabla_{\boldsymbol{\theta}} \log \pi(a_t^{(i)} \mid s_t^{(i)};\boldsymbol{\theta}) G_t^{(i)}$$
+
+The update rule is:
+
+$$\boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t + \alpha \nabla_{\boldsymbol{\theta}} \log \pi(A_t \mid S_t;\boldsymbol{\theta}_t)
+G_t$$
+
+**Algorithm (REINFORCE):** ``` Input: Differentiable policy π(a|s;θ) Parameters: Step size α, discount γ Initialize: Policy
+parameters θ arbitrarily
+
+For each episode: Generate episode S₀,A₀,R₁,...,Sₜ following π(·|·;θ) For each step t = 0,1,...,T-1: G ← Σ_{k=t+1}^T γ^{k-t-1} R_k
+    θ ← θ + αγ^t G ∇_θ log π(A_t|S_t;θ) ```
+
+**Intuition:** REINFORCE increases the probability of actions that led to high returns and decreases the probability of actions
+that led to low returns. The magnitude of the update is proportional to the return.
+
+## Baselines and advantages
+
+**Variance Problem:** REINFORCE has high variance because: 1. Returns $G_t$ can vary significantly across episodes 2. The gradient
+estimate is noisy 3. Slow convergence and instability
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Sec. 13.4, pp. 329--330],
+@aggarwalNeuralNetworksDeep2023 [Sec. 11.6.2, p. 410] and @zhao2025rl [Sec. 10.2.1, pp. 217--220].
+
+**Baseline Reduction:** Subtract a baseline $b(s)$ from the return to reduce variance without introducing bias. The proposition
+below states that the gradient is unchanged.
+
+:::: {.statement-box}
+::: {#prp-rl-baseline-unbiased}
+#### Baselines do not bias the policy gradient
+
+For any baseline $b(s)$ that does not depend on the action,
+
+$$\nabla_{\boldsymbol{\theta}} J(\boldsymbol{\theta}) = \mathbb{E}_{\pi_{\boldsymbol{\theta}}}\left[\nabla_{\boldsymbol{\theta}}
+\log \pi(a \mid s;\boldsymbol{\theta}) (q_{\pi_{\boldsymbol{\theta}}}(s,a) - b(s))\right]$$
+:::
+
+::::
+
+**Proof of Unbiasedness:** The baseline doesn't introduce bias because:
+
+\begin{align*} \mathbb{E}_{a \sim \pi}[\nabla_{\boldsymbol{\theta}} \log \pi(a \mid s;\boldsymbol{\theta}) b(s)] &= b(s) \sum_a
+\pi(a \mid s;\boldsymbol{\theta}) \nabla_{\boldsymbol{\theta}} \log \pi(a \mid s;\boldsymbol{\theta}) \\ &= b(s) \sum_a
+\nabla_{\boldsymbol{\theta}} \pi(a \mid s;\boldsymbol{\theta}) \\ &= b(s) \nabla_{\boldsymbol{\theta}} \sum_a
+\pi(a \mid s;\boldsymbol{\theta}) \\ &= b(s) \nabla_{\boldsymbol{\theta}} 1 = 0 \end{align*}
+
+**Optimal Baseline:** The baseline that minimizes variance is:
+
+$$b^*(s) = \frac{\mathbb{E}[\|\nabla_{\boldsymbol{\theta}} \log \pi(a \mid s;\boldsymbol{\theta})\|^2
+q_{\pi}(s,a)]}{\mathbb{E}[\|\nabla_{\boldsymbol{\theta}} \log \pi(a \mid s;\boldsymbol{\theta})\|^2]}$$
+
+In practice, we use $b(s) = v_{\pi_{\boldsymbol{\theta}}}(s)$, which is close to optimal and easy to learn.
+
+**Advantage Function:** Using the value function as baseline gives the advantage:
+
+$$a_\pi(s,a) = q_{\pi}(s,a) - v_{\pi}(s)$$
+
+The advantage measures how much better action $a$ is compared to the average action in state $s$. This significantly reduces
+variance while maintaining the correct gradient direction.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The two-armed bandit of @exr-rl-policy-gradient-bandit makes the variance reduction visible. With the value as baseline, the
+single-sample gradient estimates become much less spread out.
+
+::: {#exm-rl-baseline-bandit}
+#### A baseline for the bandit
+
+Take $\theta = 0$ ($\sigma = \frac12$), $r_1 = 11$, $r_2 = 9$. Without baseline, the single-sample estimate $\nabla \log \pi \cdot
+r$ is $\frac12 \cdot 11 = 5.5$ or $-\frac12 \cdot 9 = -4.5$, each with probability $\frac12$: mean $0.5$, variance $25$. With $b =
+v = 10$ it is $\frac12 \cdot 1 = 0.5$ or $-\frac12 \cdot (-1) = 0.5$: the same mean $0.5 = \sigma(1-\sigma)(r_1 - r_2)$ and
+variance $0$.
+:::
+::::
+
+The exercise verifies the unbiasedness of @prp-rl-baseline-unbiased by direct computation in the bandit. Any constant baseline
+works.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The proof of @prp-rl-baseline-unbiased is general; in the bandit it reduces to one line. The reader writes that line.
+
+::: {#exr-rl-baseline-bandit-unbiased}
+#### Constant baselines in the bandit
+
+In the bandit of @exr-rl-policy-gradient-bandit, show that $\mathbb{E}[\nabla_\theta \log \pi(a; \theta) \, b] = 0$ for every
+constant $b$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\mathbb{E}[\nabla_\theta \log \pi \, b] = \sigma(1 - \sigma) b + (1 - \sigma)(-\sigma) b = 0$.
+:::
+::::
+
+**REINFORCE with Baseline:** ``` Initialize: Policy parameters θ, value function parameters w
+
+For each episode: Generate episode following π(·|·;θ) For each step t: G ← Σ_{k=t+1}^T γ^{k-t-1} R_k δ ← G - V(S_t;w) w ← w + α_w
+    δ ∇_w V(S_t;w) θ ← θ + α_θ γ^t δ ∇_θ log π(A_t|S_t;θ) ```
+
+## Natural, compatible and deterministic gradients
+
+The plain gradient depends on how the policy is parameterized, it needs the true action values, and it is defined only for
+stochastic policies. The three statements of this unit address each of these points in turn.
+
+For the deterministic policy gradient, see @zhao2025rl [Sec. 10.4, Thm. 10.2, p. 228].
+
+**Natural Policy Gradient:** Standard gradient descent can be inefficient in the policy parameter space because the
+parameterization affects the geometry. The natural gradient accounts for the curvature of the policy space
+[@kakade2001npg, Sec. 2, eqs. 2--4, p. 2]:
+
+:::: {.statement-box}
+::: {#def-rl-natural-policy-gradient}
+#### Natural policy gradient
+
+$$\tilde{\nabla}_{\boldsymbol{\theta}} J(\boldsymbol{\theta}) = F(\boldsymbol{\theta})^{-1} \nabla_{\boldsymbol{\theta}}
+J(\boldsymbol{\theta})$$
+
+where $F(\boldsymbol{\theta})$ is the Fisher information matrix:
+
+$$F(\boldsymbol{\theta}) = \mathbb{E}_{s \sim \mu_\pi, a \sim \pi}[\nabla_{\boldsymbol{\theta}} \log \pi(a \mid s;\boldsymbol{\theta})
+\nabla_{\boldsymbol{\theta}} \log \pi(a \mid s;\boldsymbol{\theta})^\top]$$
+:::
+
+::::
+
+The natural gradient is invariant to reparameterization and often converges faster
+[@kakade2001npg, Sec. 2, p. 2; Sec. 5, pp. 5--7]. Both effects are visible in the
+two-armed bandit, where the Fisher information is a single number.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+For the sigmoid bandit policy the Fisher information is a number. Dividing by it removes the factor that makes the plain gradient
+vanish when the policy is nearly deterministic.
+
+::: {#exm-rl-natural-gradient-bandit}
+#### Natural gradient for the bandit
+
+In @exr-rl-policy-gradient-bandit the score is $1 - \sigma$ with probability $\sigma$ and $-\sigma$ with probability $1 - \sigma$,
+so $F = \sigma(1-\sigma)^2 + (1-\sigma)\sigma^2 = \sigma(1 - \sigma)$. The natural gradient is $\frac{\sigma(1-\sigma)(r_1 -
+r_2)}{\sigma(1-\sigma)} = r_1 - r_2$, which does not shrink as $\sigma \to 0$ or $1$, unlike the plain gradient.
+:::
+::::
+
+The invariance claim can be checked on the simplest reparameterization, a rescaling of a single parameter. The exercise does so.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The text after @def-rl-natural-policy-gradient asserts invariance under reparameterization. The reader proves it for a linear
+rescaling $\theta = c\eta$.
+
+::: {#exr-rl-natural-gradient-invariance}
+#### Invariance under rescaling
+
+Let $\theta = c\eta$ with $c \neq 0$ and a single parameter. Show that a natural-gradient step $\Delta \eta = \alpha
+F_\eta^{-1} \partial_\eta J$ corresponds to the step $\Delta\theta = \alpha F_\theta^{-1} \partial_\theta J$, whereas the plain
+gradient step does not.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\partial_\eta J = c\, \partial_\theta J$ and $\partial_\eta \log \pi = c\, \partial_\theta \log \pi$, so $F_\eta = c^2 F_\theta$.
+Then $\Delta\eta = \alpha \frac{c\, \partial_\theta J}{c^2 F_\theta}$ and $\Delta\theta = c \Delta \eta = \alpha F_\theta^{-1}
+\partial_\theta J$. A plain step gives $\Delta\theta = c \cdot \alpha c\, \partial_\theta J = c^2 \alpha\, \partial_\theta J$,
+which depends on $c$.
+:::
+::::
+
+**Compatible Function Approximation:** In practice $q_{\pi}$ is replaced by a learned approximation $\hat{q}$. The theorem below
+gives conditions under which this substitution is exact [@sutton2000policygradient, Sec. 2, Thm. 2, eqs. 3--5, p. 1060].
+
+:::: {.statement-box}
+::: {#thm-rl-compatible-function-approximation}
+#### Compatible function approximation
+
+For the policy gradient theorem to hold with function approximation, the value function
+approximation must satisfy:
+
+1. $\nabla_{\mathbf{w}} \hat{q}(s,a, \mathbf{w}) = \nabla_{\boldsymbol{\theta}} \log \pi(a \mid s;\boldsymbol{\theta})$
+2. $\mathbf{w}$
+minimizes the mean squared error
+:::
+
+::::
+
+This ensures that using $\hat{q}$ instead of $q_{\pi}$ doesn't bias the gradient. Condition 1 is restrictive, and the
+example shows what it means for the softmax policy.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Condition 1 fixes the form of the approximator up to a function of the state. For the softmax policy it gives linear features of a
+specific kind [@sutton2000policygradient, Sec. 3, pp. 1060--1061].
+
+::: {#exm-rl-compatible-softmax}
+#### Compatible features for the softmax policy
+
+By @exm-rl-softmax-score, condition 1 holds for $\hat q(s, a, \mathbf{w}) = \mathbf{w}^\top\left(\boldsymbol{\phi}(s, a) - \sum_{a'} \pi(a' \mid
+s) \boldsymbol{\phi}(s, a')\right)$, a linear function of the centered features.
+:::
+::::
+
+The compatible approximator has a structural property that explains why it is really an approximation of the advantage
+[@sutton2000policygradient, Sec. 3, p. 1061]. The
+exercise proves it.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+An approximator satisfying condition 1 of @thm-rl-compatible-function-approximation with $\hat q = \mathbf{w}^\top
+\nabla_{\boldsymbol\theta} \log \pi$ averages to zero over actions. The reader proves this.
+
+::: {#exr-rl-compatible-zero-mean}
+#### Compatible approximators have mean zero
+
+Show that $\sum_a \pi(a \mid s; \boldsymbol\theta) \, \mathbf{w}^\top \nabla_{\boldsymbol\theta} \log \pi(a \mid s;
+\boldsymbol\theta) = 0$, and conclude that $\hat q$ approximates $a_\pi$ rather than $q_\pi$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\sum_a \pi \nabla \log \pi = \sum_a \nabla \pi = \nabla \sum_a \pi = 0$, as in the proof of @prp-rl-baseline-unbiased; multiply
+by $\mathbf{w}^\top$. A function with zero policy-average can fit $q_\pi$ only up to its policy-average $v_\pi$, so it approximates
+$q_\pi - v_\pi = a_\pi$ (@def-rl-advantage-function).
+:::
+::::
+
+**Deterministic Policy Gradient (DPG):** For continuous actions, we can use a deterministic policy $\pi_{\boldsymbol{\theta}}(s)$
+and compute its gradient from the critic's action gradient. The theorem below gives the formula, which needs no integral over
+actions.
+
+:::: {.statement-box}
+::: {#thm-rl-deterministic-policy-gradient}
+#### Deterministic policy gradient
+
+$$\nabla_{\boldsymbol{\theta}} J(\boldsymbol{\theta}) = \mathbb{E}_{s \sim \mu_{\pi_{\boldsymbol{\theta}}}}[\nabla_{\boldsymbol{\theta}}
+\pi_{\boldsymbol{\theta}}(s) \nabla_a q_{\pi_{\boldsymbol{\theta}}}(s,a)\big|_{a=\pi_{\boldsymbol{\theta}}(s)}]$$
+:::
+
+::::
+
+This is the foundation for DDPG and TD3. The chain rule is visible in the formula: the critic says in which direction the action
+should move, and the actor's Jacobian translates that into a direction for the parameters.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A one-dimensional problem with a quadratic critic shows the formula at work. The gradient vanishes exactly at the policy that picks
+the critic's best action.
+
+::: {#exm-rl-dpg-quadratic}
+#### A linear policy and a quadratic critic
+
+Let $\pi_\theta(s) = \theta s$ and $Q(s, a) = -(a - 2s)^2$. Then $\nabla_a Q = -2(a - 2s)$, and $\nabla_\theta J = \mathbb{E}[s
+\cdot (-2)(\theta s - 2s)] = -2(\theta - 2)\mathbb{E}[s^2]$, which is zero at $\theta = 2$, the policy $a = 2s$ that maximizes $Q$
+in every state.
+:::
+::::
+
+Following this gradient is how the actor of DDPG is trained. The exercise iterates the ascent on the example and finds where it
+converges.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The gradient of @thm-rl-deterministic-policy-gradient drives gradient ascent on $\theta$. The reader performs steps on the example
+and finds their fixed point.
+
+::: {#exr-rl-dpg-ascent}
+#### Gradient ascent on the deterministic policy
+
+In @exm-rl-dpg-quadratic with $\mathbb{E}[s^2] = 1$ and step size $\alpha = 0.25$, start at $\theta_0 = 0$ and compute $\theta_1$,
+$\theta_2$, and the limit.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\theta_{k+1} = \theta_k + 0.25 \cdot (-2)(\theta_k - 2) = \theta_k - 0.5(\theta_k - 2)$, so $\theta_{k+1} - 2 = 0.5(\theta_k -
+2)$. Hence $\theta_1 = 1$, $\theta_2 = 1.5$, and $\theta_k = 2 - 2 \cdot 0.5^k \to 2$.
+:::
+::::
+
+**Advantages of Policy Gradient Methods:** 1. **Continuous actions:** Natural handling of continuous action spaces 2. **Stochastic
+policies:** Can learn inherently stochastic policies 3. **Convergence guarantees:** Guaranteed to converge to local optimum 4.
+**Effective in high dimensions:** Works well with function approximation 5. **Direct optimization:** Optimizes the objective
+directly
+
+**Disadvantages:** 1. **High variance:** Gradient estimates can be very noisy 2. **Sample inefficiency:** Requires many samples 3.
+**Local optima:** Can get stuck in local optima 4. **Sensitive to step size:** Requires careful tuning 5. **On-policy:** Standard
+formulation requires on-policy samples
+
+**Practical Tips:** 1. **Normalize advantages:** Standardize advantages to zero mean, unit variance 2. **Entropy regularization:**
+Add entropy bonus to encourage exploration 3. **Gradient clipping:** Clip gradients to prevent large updates 4. **Learning rate
+scheduling:** Decay learning rate over time 5. **Multiple epochs:** Reuse data for multiple gradient steps (with care)
+
+Policy gradient methods provide a principled approach to policy optimization and form the basis for state-of-the-art algorithms
+like PPO and SAC [@zhao2025rl, Ch. 9, pp. 191--214].

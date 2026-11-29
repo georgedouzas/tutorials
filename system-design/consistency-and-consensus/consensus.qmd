@@ -1,0 +1,977 @@
+---
+pagetitle: "Consensus"
+---
+
+# Consensus {#sec-consensus}
+
+Choosing a leader, committing the next entry of a replicated log and granting a lock are the same problem: several processes must agree on one value although some of
+them may crash and messages may be slow. Burrows, introducing Chubby, puts it plainly: "readers familiar with distributed computing will recognize the election of a primary
+among peers as an instance of the distributed consensus problem", and it must be solved "using asynchronous communication" because real networks "allow packets to be lost,
+delayed, and reordered" [@burrows2006chubby, Sec. 1]. This section defines consensus and the replicated state machine it serves, proves that majority quorums tolerate fewer
+than half of the processes crashing and no more, and states the impossibility result of Fischer, Lynch and Paterson.
+
+For more on this topic, see @fischer1985impossibility [Secs. 1-3], @ongaro2014search [Secs. 2-3], @lamport2001paxos [Sec. 2.1] and @sinhaSystemDesignGuide2024 [Ch. 3,
+"FLP impossibility theorem"].
+
+## The problem and its use
+
+Consensus is specified by three properties, one of liveness and two of safety. The replicated state machine is what it is for.
+
+:::: {.statement-box}
+::: {#def-consensus}
+#### Consensus and replicated state machines
+
+1. In the **consensus** problem each of $n$ processes may **propose** a value and each may **decide** a value, at most once. A solution guarantees **agreement** (no two processes
+   decide different values), **validity** (a decided value was proposed) and **termination** (every process that does not fail eventually decides).
+2. Processes fail by **crashing** (stopping), at most $f$ of them; a **quorum** is a set of processes whose responses suffice for a step of the protocol. In the **asynchronous** model
+   message delays and processing speeds are unbounded; in the **partially synchronous** model they are bounded after some unknown time.
+3. A **replicated state machine** runs copies of one deterministic state machine on several servers, each executing the commands of its copy of a **replicated log** in order; consensus
+   on the command in each position of the log makes all copies execute the same commands in the same order.
+:::
+
+::::
+
+Lamport states the same three properties as "only a value that has been proposed may be chosen, only a single value is chosen, and a process never learns that a value has been chosen
+unless it actually has been", with the liveness goal "that some proposed value is eventually chosen" [@lamport2001paxos, Sec. 2.1]; Ongaro and Ousterhout describe item 3: "each log contains
+the same commands in the same order, so each state machine processes the same sequence of commands. Since the state machines are deterministic, each computes the same state and the same
+sequence of outputs" [@ongaro2014search, Sec. 2].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Electing a leader is consensus on its identity. Chubby is built for it.
+
+::: {#exm-cons-leader}
+#### Electing a primary
+
+The value agreed on is a process identifier: every process proposes itself, and agreement ensures that all processes accept the same primary. Before Chubby, Google systems used "ad hoc
+methods for primary election ... or required operator intervention (when correctness was essential)" [@burrows2006chubby, Sec. 1].
+:::
+
+A replicated log needs one consensus per slot. Each slot holds one command.
+
+::: {#exm-cons-log-slots}
+#### One instance per slot
+
+The run decides the commands of slots $1$ to $3$ by independent "consensus" calls (here a fixed rule standing in for an algorithm) and applies them on three replicas; equal logs give equal
+states.
+
+```{.python .run}
+proposals = {1: ["set x=1", "set x=2"], 2: ["incr x"], 3: ["set y=5", "incr x"]}
+decide = lambda vals: min(vals)                   # any deterministic agreement stands in here
+log = [decide(proposals[s]) for s in sorted(proposals)]
+def run(log):
+    st = {"x": 0, "y": 0}
+    for c in log:
+        k, v = c.split()[0], c.split()[1]
+        if k == "set": var, val = v.split("="); st[var] = int(val)
+        else: st[v] += 1
+    return st
+print("log", log, "| states equal:", run(log) == run(list(log)) == run(log[:]), run(log))
+```
+
+```{.text .run-output}
+log ['set x=1', 'incr x', 'incr x'] | states equal: True {'x': 3, 'y': 0}
+```
+:::
+
+Validity rules out trivial solutions. Deciding a constant satisfies agreement and termination.
+
+::: {#exm-cons-trivial}
+#### Why validity is needed
+
+A protocol in which every process decides $0$ at once satisfies agreement and termination; it fails validity whenever all processes propose $1$. Validity forces the decision to depend on the
+proposals, which is what makes the problem hard.
+:::
+
+A typical consensus cluster has five members. Ongaro and Ousterhout give the arithmetic.
+
+::: {#exm-cons-five}
+#### Five servers
+
+Practical consensus algorithms "are fully functional (available) as long as any majority of the servers are operational and can communicate with each other and with clients. Thus, a typical
+cluster of five servers can tolerate the failure of any two servers" [@ongaro2014search, Sec. 3]. Chubby uses "a small set of servers (typically five)" [@burrows2006chubby, Sec. 2.2].
+:::
+
+Safety must not depend on timing. Only progress may.
+
+::: {#exm-cons-timing}
+#### Safety without timing
+
+Practical algorithms "do not depend on timing to ensure the consistency of the logs: faulty clocks and extreme message delays can, at worst, cause availability problems" [@ongaro2014search,
+Sec. 3]. Agreement and validity hold in the asynchronous model; termination is obtained with timeouts in the partially synchronous one.
+:::
+
+A slow process and a crashed one look alike. That is the root of the difficulty.
+
+::: {#exm-cons-slow-crashed}
+#### Slow or crashed
+
+Sinha: "in an asynchronous system, processes have no way to differentiate between a slow process and a crashed process. A live process may appear dead to other processes due to long message
+delays" [@sinhaSystemDesignGuide2024, Ch. 3, "FLP impossibility theorem"]. A process that waits for everyone may wait forever; one that does not may decide without a vote that matters.
+:::
+
+GFS's master log is a replicated state machine. Its replicas are written synchronously.
+
+::: {#exm-cons-gfs}
+#### The GFS master as a state machine
+
+The master "recovers its file system state by replaying the operation log" [@ghemawat2003google, Sec. 2.6.3], a deterministic state machine fed by a log. GFS sidesteps consensus by having one
+master append and waiting for all log replicas; electing a new master is left to "monitoring infrastructure outside GFS" (Sec. 5.1.3).
+:::
+
+Majority voting alone is not consensus. Crashes break it.
+
+::: {#exm-cons-voting}
+#### A naive vote
+
+Each process sends its proposal to all and decides the majority value of the votes it receives. If one of four processes crashes after sending its vote to some processes only, two processes can
+see different multisets of votes, $\{0, 0, 1\}$ and $\{0, 1, 1\}$, and decide differently.
+:::
+
+The FLP model is precise. Its admissible runs allow one fault.
+
+::: {#exm-cons-flp-model}
+#### The FLP model
+
+"A process p is nonfaulty in a run provided that it takes infinitely many steps, and it is faulty otherwise. A run is admissible provided that at most one process is faulty and that all messages sent
+to nonfaulty processes are eventually received" [@fischer1985impossibility, Sec. 2, p. 377]. Messages are never lost, only delayed, which makes the impossibility result stronger.
+:::
+
+The photo service's metadata leader needs consensus. Failover was manual before.
+
+::: {#exm-cons-photo}
+#### The photo service
+
+The failover of @prp-failover-loss assumed someone chooses the follower to promote. With a consensus group of five servers electing the leader and committing the log, the choice is automatic and two
+servers may fail.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise breaks the naive vote by simulation. A crash during sending is enough.
+
+::: {#exr-cons-voting}
+#### Breaking the vote
+
+Simulate the naive vote of @exm-cons-voting with four processes proposing $0, 0, 1, 1$, in which one process crashes after sending its vote to a random subset, and count the runs in which two
+processes decide differently. Ties are broken towards $0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Survivors that received the crashed process's vote see four votes, others three; their majorities can differ, violating agreement. Waiting for all four votes would avoid it and wait forever after
+the crash, violating termination.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import random
+random.seed(7)
+bad = 0
+for _ in range(10_000):
+    props = [0, 0, 1, 1]; crashed = random.randrange(4)
+    reached = {p for p in range(4) if p != crashed and random.random() < 0.5}
+    decisions = set()
+    for p in range(4):
+        if p == crashed: continue
+        votes = [props[q] for q in range(4) if q != crashed or p in reached]
+        decisions.add(int(sum(votes) * 2 > len(votes)))
+    bad += len(decisions) > 1
+print(f"runs violating agreement: {bad / 1e4:.3f}")
+```
+
+```{.text .run-output}
+runs violating agreement: 0.387
+```
+::::
+:::
+
+The second exercise shows why determinism matters in item 3. A random command splits the replicas.
+
+::: {#exr-cons-determinism}
+#### A nondeterministic command
+
+Add a command "set x to a random number" to the log of @exm-cons-log-slots, run it on three replicas with independent generators, and propose a fix.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The replicas diverge although their logs are equal. The leader should draw the random number and put the value in the log entry ("set x = 0.42"), so the logged command is deterministic, as in
+@exr-fl-effects.
+
+## Python
+
+Three replicas.
+
+```{.python .run}
+import random
+states = []
+for seed in (1, 2, 3):
+    rng = random.Random(seed); states.append(round(rng.random(), 3))
+print("replica values:", states, "| logging the value instead:", [0.42] * 3)
+```
+
+```{.text .run-output}
+replica values: [0.134, 0.956, 0.238] | logging the value instead: [0.42, 0.42, 0.42]
+```
+::::
+:::
+
+The third exercise corrects Sinha's reading of FLP. It is not a design triangle.
+
+::: {#exr-cons-sinha-triangle}
+#### The FLP "triangle"
+
+Sinha writes that FLP shows "it is impossible to simultaneously achieve all three of the desirable properties in an asynchronous distributed system, such as fault tolerance, agreement, and
+termination. We can design systems that can only achieve two of these properties" [@sinhaSystemDesignGuide2024, Ch. 3]. Using the FLP model of @exm-cons-flp-model, say what the result requires
+of an algorithm and why practical algorithms still terminate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The result concerns deterministic protocols that must decide in *every* admissible run of the asynchronous model; it shows that some run never decides. Practical algorithms keep agreement and
+validity always and terminate in the runs that occur once delays are bounded (partial synchrony, timeouts) or with probability one (randomisation). They do not give up a property as a design
+choice; they give up termination only in pathological schedules.
+
+## Python
+
+A deterministic toy that decides only when it hears from all, against an adversary that delays one process forever.
+
+```{.python .run}
+heard = {1, 2}                                  # process 3 is slow, not crashed: its message never arrives in time
+print("decided:", len(heard) == 3, "(the run is admissible if process 3's message arrives eventually, after the end of this prefix)")
+```
+
+```{.text .run-output}
+decided: False (the run is admissible if process 3's message arrives eventually, after the end of this prefix)
+```
+::::
+:::
+
+The fourth exercise finds the smallest cluster for a target. Majorities set the answer.
+
+::: {#exr-cons-size}
+#### How many servers
+
+How many servers does a majority-quorum cluster need to tolerate $f = 1, 2, 3$ crashes, and how many acknowledgements does each step wait for?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2f + 1$ servers, $3$, $5$ and $7$, each step waiting for $f + 1$: $2$, $3$ and $4$. An even number adds a server without adding tolerance.
+
+## Python
+
+The table.
+
+```{.python .run}
+for f in (1, 2, 3):
+    print(f"f = {f}: n = {2 * f + 1}, quorum {f + 1}")
+```
+
+```{.text .run-output}
+f = 1: n = 3, quorum 2
+f = 2: n = 5, quorum 3
+f = 3: n = 7, quorum 4
+```
+::::
+:::
+
+The fifth exercise counts the log positions for the photo service. Every metadata write is a slot.
+
+::: {#exr-cons-slots}
+#### Slots per second
+
+The metadata leader commits $2000$ writes per second through consensus. How many consensus instances per day is that, and what is gained by batching $50$ writes per log entry?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1.7 \times 10^8$ instances a day; batching makes $3.5 \times 10^6$, each one round to a majority, at the cost of waiting for a batch to fill (here $25\,\mathrm{ms}$).
+
+## Python
+
+The counts.
+
+```{.python .run}
+print(f"{2000 * 86_400:.2e} instances, batched {2000 * 86_400 / 50:.2e}, batch fill time {50 / 2000 * 1e3:.0f} ms")
+```
+
+```{.text .run-output}
+1.73e+08 instances, batched 3.46e+06, batch fill time 25 ms
+```
+::::
+:::
+
+The sixth exercise shows that a quorum of all processes gives agreement but not termination. One crash blocks it.
+
+::: {#exr-cons-all}
+#### Waiting for everyone
+
+A protocol decides the minimum proposal after receiving proposals from all $n$ processes. Prove that it satisfies agreement and validity, and that a single crash prevents termination.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every deciding process has the same set of proposals, so the same minimum, which was proposed. If one process crashes before sending, the others wait forever.
+
+## Python
+
+Two runs.
+
+```{.python .run}
+props = {1: 5, 2: 3, 3: 8}
+for crashed in (None, 3):
+    received = {p: v for p, v in props.items() if p != crashed}
+    print(f"crashed {crashed}: decision {min(received.values()) if len(received) == 3 else 'none (still waiting)'}")
+```
+
+```{.text .run-output}
+crashed None: decision 3
+crashed 3: decision none (still waiting)
+```
+::::
+:::
+
+The seventh exercise proves that consensus implies a replicated log. Induction over slots.
+
+::: {#exr-cons-rsm}
+#### From consensus to identical states
+
+Prove that if consensus decides the command of every log slot and every replica applies the decided commands in slot order, all replicas that have applied slots $1, \dots, j$ are in the same state.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By agreement, all replicas apply the same command in each slot. Starting from the same state and applying the same deterministic commands in the same order, they reach the same state after each slot,
+by induction on $j$, the argument of @prp-failover-loss (a).
+
+## Python
+
+Three replicas applying the decided log.
+
+```{.python .run}
+log = [("x", 1), ("y", 2), ("x", 3)]
+reps = [{} for _ in range(3)]
+for slot, (k, v) in enumerate(log):
+    for r in reps: r[k] = v
+print("states equal:", all(r == reps[0] for r in reps), reps[0])
+```
+
+```{.text .run-output}
+states equal: True {'x': 3, 'y': 2}
+```
+::::
+:::
+
+The eighth exercise measures the latency of a majority step. The $(f+1)$-th fastest reply sets it.
+
+::: {#exr-cons-latency}
+#### The cost of a majority
+
+A leader with four peers at round-trip times $0.5, 0.6, 20, 25\,\mathrm{ms}$ waits for a majority of five including itself. Find the commit latency, and with the two nearby peers down.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The leader counts itself and needs two peers: the second-fastest, $0.6\,\mathrm{ms}$. With the near peers down it needs both far ones, $25\,\mathrm{ms}$: placement determines latency, as in
+@exr-lin-read-cost.
+
+## Python
+
+The order statistics.
+
+```{.python .run}
+peers = [0.5, 0.6, 20, 25]
+print("commit latency", sorted(peers)[1], "ms; near peers down:", sorted(peers[2:])[1], "ms")
+```
+
+```{.text .run-output}
+commit latency 0.6 ms; near peers down: 25 ms
+```
+::::
+:::
+
+The ninth exercise relates FLP to the CAP proof. Both use indistinguishability.
+
+::: {#exr-cons-indist}
+#### Two impossibility proofs
+
+Both the CAP proof and FLP rest on executions that some process cannot tell apart. Name the two executions in the CAP proof, and say which pair of situations a process cannot tell apart in the FLP
+model of @exm-cons-flp-model.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In CAP, $G_2$ cannot tell $\alpha$ (write then read) from $\alpha_2$ (read alone), because all messages between the groups are lost. In FLP, a process cannot tell a crashed process from one whose
+messages are merely delayed, since admissible runs deliver every message eventually but at no bounded time.
+
+## Python
+
+The two pairs.
+
+```{.python .run}
+print({"CAP": ("write in G1 then read in G2", "read in G2 alone"), "FLP": ("process crashed", "process slow")})
+```
+
+```{.text .run-output}
+{'CAP': ('write in G1 then read in G2', 'read in G2 alone'), 'FLP': ('process crashed', 'process slow')}
+```
+::::
+:::
+
+The tenth exercise designs the consensus group for the photo service. Five servers in three zones.
+
+::: {#exr-cons-zones}
+#### Placing the group
+
+Place five consensus servers in three availability zones so that the loss of any one zone leaves a majority, and check all placements of the form $(a, b, c)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A zone loss leaves $5 - \max(a, b, c)$ servers, which must be at least $3$: so no zone may hold more than two, and $(2, 2, 1)$ is the only shape. Losing two zones can leave only one or two servers,
+and then the group stops, as it must.
+
+## Python
+
+All placements.
+
+```{.python .run}
+ok = [(a, b, 5 - a - b) for a in range(6) for b in range(6 - a) if 5 - max(a, b, 5 - a - b) >= 3 and a >= b >= 5 - a - b]
+print(ok)
+```
+
+```{.text .run-output}
+[(2, 2, 1)]
+```
+::::
+:::
+::::
+
+## Quorums and the limit of crash tolerance
+
+Every consensus algorithm in this chapter takes its steps with majorities. The proposition shows that majorities are exactly right: they intersect, and with $n \leq 2f$ no quorum rule that tolerates $f$
+crashes can keep agreement.
+
+:::: {.statement-box}
+::: {#prp-consensus-quorums}
+#### Majority quorums and crash tolerance
+
+Let $n$ processes be subject to at most $f$ crashes.
+
+(a) Any two sets of more than $n/2$ processes intersect; more generally $|A \cap B| \geq |A| + |B| - n$.
+
+(b) A majority of processes remains available after $f$ crashes if and only if $n \geq 2f + 1$.
+
+(c) In the asynchronous model, if $n \leq 2f$, no protocol in which a process decides after hearing from some $n - f$ processes, including itself, can guarantee agreement and validity.
+
+(d) (Quoted from @fischer1985impossibility [Sec. 3, Theorem 1].) "No consensus protocol is totally correct in spite of one fault": in the asynchronous model, every deterministic protocol that satisfies
+agreement and allows both decisions has an admissible run with at most one faulty process in which no process decides.
+:::
+
+::::
+
+*Proof.* (a) $|A \cup B| \leq n$ and $|A \cup B| = |A| + |B| - |A \cap B|$; with $|A|, |B| > n/2$ the bound is positive.
+
+(b) After $f$ crashes $n - f$ processes remain, and $n - f > n/2$ exactly when $n > 2f$.
+
+(c) With $n \leq 2f$, split the processes into $A$ of size $n - f$ and $B$ of size $f \geq n - f$, and let every process of $A$ propose $0$ and every process of $B$ propose $1$. Consider a run in which
+all messages between $A$ and $B$ are delayed for a long time. The processes of $A$ hear from $n - f$ processes, those of $A$, so they decide; they cannot tell this run from the run in which every process of $B$ crashed at the start
+(which has $f$ faults). In that run only $0$ was proposed by a process that took any step, and the protocol must decide (termination) a proposed value (validity), so it decides $0$. The processes
+of $A$ receive the same messages in both runs, so they decide $0$ here too. Symmetrically, $B$ contains at least $n - f$
+processes, which decide $1$ in the same run. Agreement fails.
+
+(d) is quoted. $\square$
+
+Part (c) is the counting behind every majority protocol, and part (d) is why those protocols rely on timeouts for termination while keeping agreement without them: Lamport notes that "a reliable
+algorithm for electing a proposer must use either randomness or real time—for example, by using timeouts. However, safety is ensured regardless" [@lamport2001paxos, Sec. 2.4].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) with five processes. Two majorities share at least one.
+
+::: {#exm-mq-five}
+#### Five processes
+
+Majorities of $3$ out of $5$ share at least $3 + 3 - 5 = 1$ process; the run lists the minimum overlap over all pairs.
+
+```{.python .run}
+from itertools import combinations
+print(min(len(set(a) & set(b)) for a in combinations(range(5), 3) for b in combinations(range(5), 3)))
+```
+
+```{.text .run-output}
+1
+```
+:::
+
+An even cluster adds cost, not tolerance. Part (b) shows it.
+
+::: {#exm-mq-even}
+#### Four servers
+
+With $n = 4$, part (b) gives $f \leq 1$, the same as $n = 3$; the quorum grows from $2$ to $3$, so each step waits for one more server and a $2/2$ split stops both halves.
+:::
+
+Part (c) on four processes with $f = 2$. The two halves decide differently.
+
+::: {#exm-mq-split}
+#### A split decision
+
+With $n = 4$, $f = 2$, $A = \{1, 2\}$ proposing $0$ and $B = \{3, 4\}$ proposing $1$, a protocol that decides after hearing from $n - f = 2$ processes lets each half decide its own value when the
+halves are cut off.
+
+```{.python .run}
+props = {1: 0, 2: 0, 3: 1, 4: 1}
+halves = [{1, 2}, {3, 4}]
+decisions = {p: min(props[q] for q in half) for half in halves for p in half}     # each decides from its own half
+print("decisions:", decisions, "| agreement:", len(set(decisions.values())) == 1)
+```
+
+```{.text .run-output}
+decisions: {1: 0, 2: 0, 3: 1, 4: 1} | agreement: False
+```
+:::
+
+Part (d) concerns deterministic protocols. Randomised ones escape.
+
+::: {#exm-mq-random}
+#### Randomisation
+
+FLP's theorem is about protocols whose steps are determined by their state and messages. Protocols that flip coins can decide with probability one in every admissible run; Sinha lists "using probabilistic
+algorithms" among the ways around the result [@sinhaSystemDesignGuide2024, Ch. 3].
+:::
+
+Part (d) also does not say that consensus usually fails. The bad runs are rare.
+
+::: {#exm-mq-rare}
+#### A possibility, not a likelihood
+
+FLP shows that "every protocol for this problem has the possibility of nontermination, even with only one faulty process" [@fischer1985impossibility, Abstract]. The run that never decides requires the
+adversary to deliver messages in a precise order forever; with timeouts and randomised waits it is not seen in practice.
+:::
+
+Ongaro and Ousterhout's five servers satisfy part (b) with $f = 2$. Seven tolerate three.
+
+::: {#exm-mq-sizes}
+#### Cluster sizes
+
+$n = 5$ tolerates $f = 2$ with quorums of $3$; $n = 7$ tolerates $3$ with quorums of $4$; each extra pair of servers adds one tolerated failure and one more acknowledgement per step.
+
+```{.python .run}
+for n in range(3, 10):
+    print(f"n = {n}: tolerates {(n - 1) // 2}, quorum {n // 2 + 1}")
+```
+
+```{.text .run-output}
+n = 3: tolerates 1, quorum 2
+n = 4: tolerates 1, quorum 3
+n = 5: tolerates 2, quorum 3
+n = 6: tolerates 2, quorum 4
+n = 7: tolerates 3, quorum 4
+n = 8: tolerates 3, quorum 5
+n = 9: tolerates 4, quorum 5
+```
+:::
+
+Majorities are not the only intersecting quorums. Part (a) allows unequal sizes.
+
+::: {#exm-mq-unequal}
+#### Quorums of different sizes
+
+With $n = 5$, every set of $4$ meets every set of $2$, since $4 + 2 - 5 = 1$. A protocol whose rare step (leader change) uses $4$ and whose frequent step uses $2$ would tolerate only one crash during leader
+changes but make frequent steps faster, the same trade as $R$ and $W$ in @thm-quorum-intersection.
+:::
+
+Part (c) uses validity. Without it a constant decision would do.
+
+::: {#exm-mq-validity}
+#### Where validity enters
+
+In the proof, $A$'s processes decide $0$ because in the indistinguishable run where $B$ crashed, $0$ is the only value proposed by a live process they hear from. A protocol allowed to decide a fixed value would
+escape, which is @exm-cons-trivial.
+:::
+
+Part (b) also bounds availability. A majority must be up.
+
+::: {#exm-mq-availability}
+#### Availability of a majority
+
+With each of five servers up with probability $0.99$, a majority is up with probability $\sum_{j \geq 3}\binom5j 0.99^j 0.01^{5-j} = 0.99999$, by @prp-series-parallel-availability.
+
+```{.python .run}
+from math import comb
+print(f"{sum(comb(5, j) * 0.99**j * 0.01**(5 - j) for j in range(3, 6)):.6f}")
+```
+
+```{.text .run-output}
+0.999990
+```
+:::
+
+Chubby uses a lease to make leadership safe between elections. Part (a) underlies it.
+
+::: {#exm-mq-chubby}
+#### A master elected by majority
+
+Chubby's "master must obtain votes from a majority of the replicas, plus promises that those replicas will not elect a different master for an interval of a few seconds" [@burrows2006chubby, Sec. 2.2]: by part
+(a), two masters elected in overlapping intervals would need two majorities, which share a replica that promised not to.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves the general intersection bound. It is inclusion and exclusion.
+
+::: {#exr-mq-bound}
+#### The overlap bound
+
+Prove $|A \cap B| \geq |A| + |B| - n$ for subsets of an $n$-set, and deduce that $q$-quorums intersect if and only if $q > n/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$|A| + |B| = |A \cup B| + |A \cap B| \leq n + |A \cap B|$. If $q > n/2$, $2q - n > 0$. If $q \leq n/2$, take $A$ and $B$ disjoint sets of size $q$, which exist since $2q \leq n$.
+
+## Python
+
+The minimum overlap for each $q$ with $n = 6$.
+
+```{.python .run}
+from itertools import combinations
+n = 6
+for q in range(1, 7):
+    print(q, min(len(set(a) & set(b)) for a in combinations(range(n), q) for b in combinations(range(n), q)))
+```
+
+```{.text .run-output}
+1 0
+2 0
+3 0
+4 2
+5 4
+6 6
+```
+::::
+:::
+
+The second exercise simulates part (c) with delays. Agreement fails in a fraction of runs.
+
+::: {#exr-mq-simulate}
+#### Deciding on $n - f$
+
+Four processes propose $0, 0, 1, 1$ and decide the minimum of the first $n - f = 2$ proposals they receive (their own first), with random delays. Estimate how often agreement fails, and repeat with $n = 5$,
+$f = 2$ (proposals $0, 0, 1, 1, 1$, deciding on the first three).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $n = 4$ a process can hear only from its own side, and agreement fails often. With $n = 5$ any two sets of three intersect, so any two processes share a proposal, yet the minimum rule still
+disagrees in some runs: intersection is necessary for agreement, not sufficient. A protocol must use the shared process to carry what one step learned into the next.
+
+## Python
+
+The two cases.
+
+```{.python .run}
+import random
+random.seed(8)
+def run(props, k):
+    n = len(props); decisions = set()
+    for p in range(n):
+        order = [p] + sorted((q for q in range(n) if q != p), key=lambda q: random.random())
+        decisions.add(min(props[q] for q in order[:k]))
+    return len(decisions) > 1
+print("n = 4, decide on 2:", sum(run([0, 0, 1, 1], 2) for _ in range(10_000)) / 1e4)
+print("n = 5, decide on 3:", sum(run([0, 0, 1, 1, 1], 3) for _ in range(10_000)) / 1e4)
+```
+
+```{.text .run-output}
+n = 4, decide on 2: 0.5501
+n = 5, decide on 3: 0.4247
+```
+::::
+:::
+
+The third exercise rules out split brain with majorities. Two leaders need two majorities.
+
+::: {#exr-mq-split-brain}
+#### No two leaders in one round
+
+If a leader for round $r$ needs votes from a majority and each process votes at most once per round, prove that at most one leader is elected per round.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Two leaders for round $r$ would have two majorities of votes, which share a process by part (a), and that process voted twice in round $r$: a contradiction.
+
+## Python
+
+A search over all vote assignments for five processes and two candidates.
+
+```{.python .run}
+from itertools import product
+both = sum(1 for votes in product((None, "A", "B"), repeat=5) if votes.count("A") >= 3 and votes.count("B") >= 3)
+print("assignments electing both:", both)
+```
+
+```{.text .run-output}
+assignments electing both: 0
+```
+::::
+:::
+
+The fourth exercise compares five and seven servers. Tolerance against latency.
+
+::: {#exr-mq-five-seven}
+#### Five or seven
+
+Servers acknowledge after independent exponential times of mean $2\,\mathrm{ms}$ and are up with probability $0.995$. Compare five and seven servers by mean step latency (the quorum-th fastest of the peers
+plus the leader) and by the probability that a majority is up.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With five, the leader needs $2$ of $4$ peers: mean $2(1/4 + 1/3) = 1.17\,\mathrm{ms}$; with seven, $3$ of $6$: $2(1/6 + 1/5 + 1/4) = 1.23\,\mathrm{ms}$. Availability rises from $0.9999988$ to
+$0.99999998$. Seven costs little latency and buys two orders of magnitude of availability.
+
+## Python
+
+Both measures.
+
+```{.python .run}
+from math import comb
+for n in (5, 7):
+    need = n // 2; peers = n - 1
+    lat = 2 * sum(1 / j for j in range(peers, peers - need, -1))
+    avail = sum(comb(n, j) * 0.995**j * 0.005**(n - j) for j in range(n // 2 + 1, n + 1))
+    print(f"n = {n}: mean step latency {lat:.2f} ms, majority up {avail:.10f}")
+```
+
+```{.text .run-output}
+n = 5: mean step latency 1.17 ms, majority up 0.9999987594
+n = 7: mean step latency 1.23 ms, majority up 0.9999999784
+```
+::::
+:::
+
+The fifth exercise checks part (b) against Ongaro and Ousterhout's figure. Two of five.
+
+::: {#exr-mq-check-five}
+#### Two of five
+
+Verify that every set of three of five servers is a majority after any two fail, and that some set of three fails to be available after three fail.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+After two failures three servers remain, a majority; after three only two, and no majority exists, as part (b) says for $f = 3 > (5 - 1)/2$.
+
+## Python
+
+All failure sets.
+
+```{.python .run}
+from itertools import combinations
+for f in (2, 3):
+    print(f"f = {f}:", all(5 - len(F) >= 3 for F in combinations(range(5), f)))
+```
+
+```{.text .run-output}
+f = 2: True
+f = 3: False
+```
+::::
+:::
+
+The sixth exercise explains why FLP does not contradict Chubby. Clocks are the difference.
+
+::: {#exr-mq-chubby-flp}
+#### Clocks and FLP
+
+Burrows writes that Paxos-style consensus "maintains safety without timing assumptions, but clocks must be introduced to ensure liveness; this overcomes the impossibility result of Fischer et al."
+[@burrows2006chubby, Sec. 1]. Which hypothesis of part (d) do clocks remove?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The asynchronous model: with clocks and timeouts, a process can stop waiting for a silent process and act, and once delays are bounded the protocol terminates. Agreement does not use the clocks, so a wrong
+timeout costs time, not correctness.
+
+## Python
+
+A timeout lets a process proceed without the slow one.
+
+```{.python .run}
+timeout, heard_at = 1.0, {1: 0.1, 2: 0.2, 3: float("inf")}
+acted = [p for p, t in heard_at.items() if t <= timeout]
+print("proceeds with", acted, "after", timeout, "s")
+```
+
+```{.text .run-output}
+proceeds with [1, 2] after 1.0 s
+```
+::::
+:::
+
+The seventh exercise counts the availability of quorum sizes. Larger quorums need more live servers.
+
+::: {#exr-mq-unequal-avail}
+#### Unequal quorums
+
+For $n = 5$ and servers up with probability $0.99$, compute the probability that a quorum of size $q$ is available, for $q = 2, \dots, 5$, and relate to @exm-mq-unequal.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sum_{j \geq q}\binom5j 0.99^j 0.01^{5-j}$: near $1$ for $q = 2$, $0.99999$ for $3$, $0.999$ for $4$ and $0.95$ for $5$. Large quorums for rare steps cost little availability on average but fail when several
+servers are down at once.
+
+## Python
+
+The values.
+
+```{.python .run}
+from math import comb
+for q in range(2, 6):
+    print(q, f"{sum(comb(5, j) * 0.99**j * 0.01**(5 - j) for j in range(q, 6)):.8f}")
+```
+
+```{.text .run-output}
+2 0.99999995
+3 0.99999015
+4 0.99901985
+5 0.95099005
+```
+::::
+:::
+
+The eighth exercise clarifies "partially correct" in FLP. Two conditions.
+
+::: {#exr-mq-partially-correct}
+#### Partially correct
+
+FLP call a protocol partially correct if "(1) No accessible configuration has more than one decision value. (2) For each $v \in \{0, 1\}$, some accessible configuration has decision value $v$"
+[@fischer1985impossibility, Sec. 2, p. 377]. Relate the two conditions to agreement and validity of @def-consensus.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(1) is agreement. (2) is weaker than validity: it only rules out protocols that always decide the same value, such as @exm-cons-trivial; any protocol satisfying validity satisfies (2), since all-$0$ and
+all-$1$ proposals force each value. The theorem is stronger for assuming less.
+
+## Python
+
+The trivial protocol fails (2).
+
+```{.python .run}
+decisions = {props: 0 for props in ((0, 0, 0), (1, 1, 1), (0, 1, 1))}
+print("values reachable:", set(decisions.values()), "-> condition (2) needs both 0 and 1")
+```
+
+```{.text .run-output}
+values reachable: {0} -> condition (2) needs both 0 and 1
+```
+::::
+:::
+
+The ninth exercise shows that a majority after crashes is not enough for termination in the asynchronous model. Part (d) in a small case.
+
+::: {#exr-mq-async-wait}
+#### Waiting on a majority is not enough
+
+A protocol waits for a majority's messages before each step. In the asynchronous model, describe a schedule in which, with no crash at all, it never completes a step.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Delay every message to each process until after some other event that changes the round, for example a competing proposer's newer round, so that each process receives the majority's replies for an
+abandoned round. Two proposers that keep starting newer rounds, each preempting the other, are such a schedule; part (d) says some such schedule exists for every deterministic protocol.
+
+## Python
+
+Two proposers alternately preempting each other.
+
+```{.python .run}
+rounds, owner = [], "p"
+for k in range(6):
+    rounds.append((k + 1, owner)); owner = "q" if owner == "p" else "p"
+print("rounds started, none completed:", rounds)
+```
+
+```{.text .run-output}
+rounds started, none completed: [(1, 'p'), (2, 'q'), (3, 'p'), (4, 'q'), (5, 'p'), (6, 'q')]
+```
+::::
+:::
+
+The tenth exercise asks what $f$ means for the photo service's five servers in three zones. Zones fail together.
+
+::: {#exr-mq-zones}
+#### Correlated failures
+
+Part (b) assumes at most $f$ crashes. With the placement $(2, 2, 1)$ of @exr-cons-zones, what is the largest number of simultaneous server crashes the group always survives, and which pattern of three crashes
+it does not?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Any two crashes, as part (b) says. Three crashes kill it whatever the pattern; a zone outage of a two-server zone is two crashes and survivable, but a two-server zone plus one more server is three. Zones turn
+independent failures into correlated ones, which the count $f$ must cover.
+
+## Python
+
+All three-crash patterns leave two servers.
+
+```{.python .run}
+from itertools import combinations
+servers = ["a1", "a2", "b1", "b2", "c1"]
+print("three-crash patterns survived:", sum(5 - 3 >= 3 for _ in combinations(servers, 3)))
+```
+
+```{.text .run-output}
+three-crash patterns survived: 0
+```
+::::
+:::
+::::

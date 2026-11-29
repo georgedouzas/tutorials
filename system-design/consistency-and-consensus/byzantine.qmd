@@ -1,0 +1,487 @@
+---
+pagetitle: "Byzantine faults"
+---
+
+# Byzantine faults {#sec-byzantine}
+
+Every algorithm of the chapter assumes that a failed process stops. Lamport states the assumption: "we use the customary asynchronous, non-Byzantine model" [@lamport2001paxos, Sec. 2.1], and Raft is safe
+"under all non-Byzantine conditions" [@ongaro2014search, Sec. 3]. A process that lies, sends different values to different peers, or corrupts its state breaks them. Sinha introduces the problem through the
+Byzantine generals, who "must agree upon a common plan of action", while "some of the generals could be traitors who can confuse the loyal generals" [@sinhaSystemDesignGuide2024, Ch. 3, "BGP"]. This section, a
+short one since such faults are rare inside one organisation's data centres, defines Byzantine faults and the quorums that tolerate them.
+
+For more on this topic, see @sinhaSystemDesignGuide2024 [Ch. 3, "BGP", "The Byzantine fault" and "Byzantine fault tolerance"] and @fischer1985impossibility [Sec. 1].
+
+## Faulty processes that may lie
+
+A Byzantine process may do anything a correct one could not. Tolerating $f$ of them needs more replicas than tolerating $f$ crashes, because a quorum may now contain liars.
+
+:::: {.statement-box}
+::: {#def-byzantine}
+#### Byzantine faults and Byzantine quorums
+
+1. A process has a **Byzantine fault** if it deviates arbitrarily from its protocol: it may send wrong values, send different values to different processes (**equivocate**), or stay silent. A protocol is
+   **Byzantine fault tolerant** (BFT) for $f$ if it meets its specification whenever at most $f$ processes are Byzantine.
+2. A **Byzantine quorum system** for $n$ processes and $f$ faults uses quorums of size $q$ such that any two quorums share at least $f + 1$ processes, hence at least one correct process, and a quorum can be formed from
+   correct processes alone: $2q - n \geq f + 1$ and $q \leq n - f$.
+3. A value reported by a set of processes is **vouched for** if at least $f + 1$ of them report it, so that at least one correct process does.
+:::
+
+::::
+
+Item 2's two conditions together require $n \geq 3f + 1$, the bound Sinha attributes to the earliest solution: "the protocol only works if less than a third of the nodes are faulty" [@sinhaSystemDesignGuide2024, Ch. 3,
+"Byzantine fault tolerance"]; with $n = 3f + 1$ the quorums have $2f + 1$ members.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Four replicas tolerate one Byzantine fault. Quorums of three share two.
+
+::: {#exm-byz-four}
+#### Four replicas
+
+With $n = 4$ and $f = 1$, quorums of $q = 3$ satisfy $2 \cdot 3 - 4 = 2 \geq f + 1$ and $3 \leq n - f$; the run checks all pairs.
+
+```{.python .run}
+from itertools import combinations
+qs = list(combinations(range(4), 3))
+print("minimum overlap of two quorums:", min(len(set(a) & set(b)) for a in qs for b in qs))
+```
+
+```{.text .run-output}
+minimum overlap of two quorums: 2
+```
+:::
+
+A crash-tolerant quorum fails against liars. One liar in the overlap suffices.
+
+::: {#exm-byz-majority-fails}
+#### Majorities are not enough
+
+With three replicas and majorities of two, two majorities share one replica; if that replica is Byzantine, it can tell one quorum "x was written" and the other "nothing was written", and the two quorums decide differently.
+:::
+
+Equivocation is the characteristic fault. It is invisible to each receiver alone.
+
+::: {#exm-byz-equivocation}
+#### Equivocation
+
+A Byzantine general tells one loyal general "attack" and another "retreat". Each receiver sees a well-formed message; only by comparing what they received can the loyal generals detect the lie, which costs messages
+among them.
+:::
+
+Sinha lists voting with a two-thirds threshold. It matches item 2.
+
+::: {#exm-byz-two-thirds}
+#### Two-thirds voting
+
+"If a threshold of votes is reached (for example, a 2/3 majority), then that plan is chosen. Traitorous generals can cast faulty votes, but so long as less than 1/3 of generals are traitors, the loyal generals can still
+reach a consensus" [@sinhaSystemDesignGuide2024, Ch. 3].
+:::
+
+Item 3 turns a quorum's replies into a trustworthy value. $f + 1$ matching replies are needed.
+
+::: {#exm-byz-vouch}
+#### Vouched-for values
+
+A client reads from a quorum of $3$ of $4$ replicas with $f = 1$: if two replies match, one of them is from a correct replica, and the value is vouched for; one reply alone could be a lie.
+
+```{.python .run}
+replies = {"r1": "v2", "r2": "v2", "r3": "forged"}
+from collections import Counter
+value, count = Counter(replies.values()).most_common(1)[0]
+print("vouched for:", value if count >= 2 else None)
+```
+
+```{.text .run-output}
+vouched for: v2
+```
+:::
+
+Byzantine faults are not only malice. Corruption counts.
+
+::: {#exm-byz-corruption}
+#### Faults without an adversary
+
+"Byzantine faults can include a variety of issues, such as software bugs, hardware failures, or malicious attacks, which can result in a node failing in arbitrary ways" [@sinhaSystemDesignGuide2024, Ch. 3, "The Byzantine
+fault"]. A disk that returns flipped bits is a Byzantine component; checksums, with which GFS chunkservers "detect corrupted replicas through checksum verification" [@ghemawat2003google, Sec. 5.1.2], turn many such faults into detectable crashes.
+:::
+
+The synchronous Byzantine problem is solvable. FLP contrasts it with the asynchronous one.
+
+::: {#exm-byz-flp}
+#### Synchronous Byzantine agreement
+
+FLP's abstract notes that "by way of contrast, solutions are known for the synchronous case, the 'Byzantine Generals' problem" [@fischer1985impossibility, Abstract]: with bounded delays, agreement despite liars is possible,
+while asynchronously even one crash defeats deterministic consensus (@prp-consensus-quorums (d)).
+:::
+
+Lamport's learners rely on non-Byzantine acceptors. One learner can tell another.
+
+::: {#exm-byz-learners}
+#### Trusting a learner
+
+"The assumption of non-Byzantine failures makes it easy for one learner to find out from another learner that a value has been accepted" [@lamport2001paxos, Sec. 2.3]. With Byzantine learners, a learner would need $f + 1$
+matching reports, item 3.
+:::
+
+The cost of Byzantine tolerance is replicas and messages. All-to-all exchange is quadratic.
+
+::: {#exm-byz-cost}
+#### The cost
+
+Tolerating one fault takes $3$ replicas against crashes and $4$ against Byzantine faults; two faults take $5$ against $7$. Sinha notes that the early protocol "requires every node to communicate with every other node,
+resulting in high computational and communication overheads" [@sinhaSystemDesignGuide2024, Ch. 3].
+
+```{.python .run}
+for f in (1, 2, 3):
+    print(f"f = {f}: crash {2 * f + 1} replicas, Byzantine {3 * f + 1}, all-to-all messages {(3 * f + 1) * 3 * f}")
+```
+
+```{.text .run-output}
+f = 1: crash 3 replicas, Byzantine 4, all-to-all messages 12
+f = 2: crash 5 replicas, Byzantine 7, all-to-all messages 42
+f = 3: crash 7 replicas, Byzantine 10, all-to-all messages 90
+```
+:::
+
+Inside a data centre, crash tolerance is the norm. The photo service is the case.
+
+::: {#exm-byz-photo}
+#### The photo service
+
+The metadata cluster runs in data centres operated by one organisation, on servers that fail by crashing far more often than they lie, and with checksums on stored data; crash-tolerant consensus with $2f + 1$ servers suffices,
+and Byzantine tolerance would cost $f$ extra servers and much more traffic for a rare fault.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise derives $n \geq 3f + 1$ from item 2. Two inequalities.
+
+::: {#exr-byz-bound}
+#### Why three times plus one
+
+Prove that the two conditions of item 2 can hold together only if $n \geq 3f + 1$, and that $n = 3f + 1$ with $q = 2f + 1$ satisfies them.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+From $2q \geq n + f + 1$ and $q \leq n - f$: $n + f + 1 \leq 2(n - f)$, so $n \geq 3f + 1$. With $n = 3f + 1$ and $q = 2f + 1$: $2q - n = f + 1$ and $q = n - f$.
+
+## Python
+
+The smallest $n$ for each $f$ by search.
+
+```{.python .run}
+for f in range(1, 5):
+    n = next(n for n in range(1, 30) if any(2 * q - n >= f + 1 and q <= n - f for q in range(1, n + 1)))
+    print(f"f = {f}: smallest n = {n}")
+```
+
+```{.text .run-output}
+f = 1: smallest n = 4
+f = 2: smallest n = 7
+f = 3: smallest n = 10
+f = 4: smallest n = 13
+```
+::::
+:::
+
+The second exercise corrects Sinha's two bounds. They contradict each other.
+
+::: {#exr-byz-sinha-bounds}
+#### Which bound
+
+Sinha requires that "the loyal generals must be able to tolerate up to f traitors, where f < (n-1)/2", and later that "the protocol only works if less than a third of the nodes are faulty" [@sinhaSystemDesignGuide2024, Ch. 3].
+Compare the two for $n = 7$ and say which item 2 supports.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$f < (n - 1)/2$ allows $f = 2$ for $n = 7$ (and is the crash bound $n \geq 2f + 1$ in another form, nearly); "less than a third" allows $f = 2$ for $n = 7$ as well, but for $n = 6$ the first allows $2$ and the second only $1$.
+Item 2 requires $n \geq 3f + 1$, the second: $f = 2$ needs $7$ replicas.
+
+## Python
+
+The two bounds for several $n$.
+
+```{.python .run}
+for n in range(4, 11):
+    first = max(f for f in range(n) if f < (n - 1) / 2); second = (n - 1) // 3
+    print(f"n = {n:2d}: f < (n-1)/2 gives {first}, n >= 3f + 1 gives {second}")
+```
+
+```{.text .run-output}
+n =  4: f < (n-1)/2 gives 1, n >= 3f + 1 gives 1
+n =  5: f < (n-1)/2 gives 1, n >= 3f + 1 gives 1
+n =  6: f < (n-1)/2 gives 2, n >= 3f + 1 gives 1
+n =  7: f < (n-1)/2 gives 2, n >= 3f + 1 gives 2
+n =  8: f < (n-1)/2 gives 3, n >= 3f + 1 gives 2
+n =  9: f < (n-1)/2 gives 3, n >= 3f + 1 gives 2
+n = 10: f < (n-1)/2 gives 4, n >= 3f + 1 gives 3
+```
+::::
+:::
+
+The third exercise shows that three generals cannot tolerate one traitor by quorums. A quorum argument.
+
+::: {#exr-byz-three}
+#### Three generals, one traitor
+
+With $n = 3$ and $f = 1$, show that no quorum size satisfies item 2, and describe the equivocation that splits the two loyal generals.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$q \leq n - f = 2$ and $2q - 3 \geq 2$ would need $q \geq 2.5$. The traitor tells loyal general A "attack" and B "retreat" while A and B each hear one honest and one forged report and cannot tell which is which.
+
+## Python
+
+The search.
+
+```{.python .run}
+n, f = 3, 1
+print("valid quorum sizes:", [q for q in range(1, n + 1) if 2 * q - n >= f + 1 and q <= n - f])
+```
+
+```{.text .run-output}
+valid quorum sizes: []
+```
+::::
+:::
+
+The fourth exercise checks the vouching rule against forged replies. A forger can contribute at most $f$.
+
+::: {#exr-byz-vouch-proof}
+#### Vouching is safe
+
+Prove that among the replies of a quorum, a value reported by at least $f + 1$ processes was reported by a correct process, and that with $q = 2f + 1$ replies from a quorum at least one value is vouched for if all correct processes
+hold the same value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+At most $f$ processes are Byzantine, so $f + 1$ reports include a correct one. A quorum of $2f + 1$ contains at least $f + 1$ correct processes, which report the same value, so it is vouched for.
+
+## Python
+
+Random forgeries by $f = 2$ of $5$ replying processes.
+
+```{.python .run}
+import random
+from collections import Counter
+random.seed(15)
+f, ok = 2, True
+for _ in range(10_000):
+    replies = ["v"] * 3 + [random.choice(["x", "y", "v"]) for _ in range(f)]
+    vouched = {val for val, c in Counter(replies).items() if c >= f + 1}
+    ok &= vouched == {"v"}
+print("only the correct value is ever vouched for:", ok)
+```
+
+```{.text .run-output}
+only the correct value is ever vouched for: True
+```
+::::
+:::
+
+The fifth exercise measures the extra hardware. Replicas for crash and Byzantine tolerance.
+
+::: {#exr-byz-replicas}
+#### Extra replicas
+
+For $f = 1, 2, 3$, compute the replicas and quorum sizes for crash and Byzantine tolerance, and the ratio of replicas.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Crash: $2f + 1$ with quorums $f + 1$; Byzantine: $3f + 1$ with quorums $2f + 1$. The ratio $(3f + 1)/(2f + 1)$ is $1.33$, $1.4$ and $1.43$, approaching $1.5$.
+
+## Python
+
+The table.
+
+```{.python .run}
+for f in (1, 2, 3):
+    print(f"f = {f}: crash {2 * f + 1} (q {f + 1}), Byzantine {3 * f + 1} (q {2 * f + 1}), ratio {(3 * f + 1) / (2 * f + 1):.2f}")
+```
+
+```{.text .run-output}
+f = 1: crash 3 (q 2), Byzantine 4 (q 3), ratio 1.33
+f = 2: crash 5 (q 3), Byzantine 7 (q 5), ratio 1.40
+f = 3: crash 7 (q 4), Byzantine 10 (q 7), ratio 1.43
+```
+::::
+:::
+
+The sixth exercise simulates a Byzantine acceptor in majority Paxos-style voting. Majorities are not safe.
+
+::: {#exr-byz-liar}
+#### A liar in the overlap
+
+Three replicas decide a value when a majority reports accepting it. One replica is Byzantine and reports "accepted $x$" to one observer and "accepted $y$" to another; the two correct replicas accepted $x$ and $y$ respectively.
+Show that the two observers decide differently.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Observer 1 hears $x$ from the correct replica 1 and from the liar: a majority for $x$. Observer 2 hears $y$ from replica 2 and from the liar: a majority for $y$. The quorums of two share only the liar, so item 2's condition of
+$f + 1 = 2$ shared processes fails.
+
+## Python
+
+The two observers.
+
+```{.python .run}
+from collections import Counter
+obs1 = {"r1": "x", "liar": "x"}; obs2 = {"r2": "y", "liar": "y"}
+decide = lambda rep: Counter(rep.values()).most_common(1)[0][0]
+print("observer 1 decides", decide(obs1), "| observer 2 decides", decide(obs2))
+```
+
+```{.text .run-output}
+observer 1 decides x | observer 2 decides y
+```
+::::
+:::
+
+The seventh exercise detects corruption with checksums. A Byzantine disk becomes a crashed one.
+
+::: {#exr-byz-checksum}
+#### Checksums
+
+A replica stores blocks with a CRC-32 checksum. Flip a random bit in $10^4$ blocks and count how many corruptions the checksum detects; what does the replica do with a detected one?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+CRC-32 detects every single-bit error, so all are detected. The replica reports the block as missing (a crash-like fault) and fetches it from another replica, which crash-tolerant replication handles.
+
+## Python
+
+The experiment.
+
+```{.python .run}
+import zlib, random
+random.seed(16)
+detected = 0
+for _ in range(10_000):
+    block = bytearray(random.randbytes(512)); crc = zlib.crc32(block)
+    i = random.randrange(512 * 8); block[i // 8] ^= 1 << (i % 8)
+    detected += zlib.crc32(block) != crc
+print("single-bit corruptions detected:", detected, "of 10000")
+```
+
+```{.text .run-output}
+single-bit corruptions detected: 10000 of 10000
+```
+::::
+:::
+
+The eighth exercise counts the messages of all-to-all voting. Quadratic growth.
+
+::: {#exr-byz-messages}
+#### All-to-all
+
+In one round where each of $n$ processes sends its value to every other, how many messages are sent for $n = 4$, $10$ and $100$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$n(n - 1)$: $12$, $90$ and $9900$ per round, against $2(n - 1)$ for a leader that collects and redistributes; Byzantine protocols need the all-to-all exchanges to catch equivocation.
+
+## Python
+
+The counts.
+
+```{.python .run}
+print({n: n * (n - 1) for n in (4, 10, 100)})
+```
+
+```{.text .run-output}
+{4: 12, 10: 90, 100: 9900}
+```
+::::
+:::
+
+The ninth exercise relates Byzantine quorums to the quorum intersection of the previous chapter. The overlap must be larger.
+
+::: {#exr-byz-rw}
+#### Read and write quorums
+
+For a register replicated on $n$ servers with $f$ Byzantine, a read must vouch for the latest value. Using @thm-quorum-intersection's counting, find the condition on $R$ and $W$ that makes every read and write quorum share $2f + 1$
+servers (so that $f + 1$ correct servers holding the write are among the readers), and evaluate for $n = 7$, $f = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$R + W - n \geq 2f + 1$: of the shared servers at most $f$ lie, leaving $f + 1$ correct ones that stored the write, enough to vouch for it. With $n = 7$, $f = 2$: $R + W \geq 12$, and with both at most $n - f = 5$, impossible; so a
+register with this simple rule needs $n \geq 4f + 1$ ($9$ servers, $R = W = 7$), or signed values, which forgers cannot fake, so that one correct reply suffices.
+
+## Python
+
+The search for $n = 7$ and $n = 9$.
+
+```{.python .run}
+f = 2
+for n in (7, 9):
+    ok = [(R, W) for R in range(1, n + 1) for W in range(1, n + 1) if R + W - n >= 2 * f + 1 and R <= n - f and W <= n - f]
+    print(f"n = {n}: valid (R, W): {ok}")
+```
+
+```{.text .run-output}
+n = 7: valid (R, W): []
+n = 9: valid (R, W): [(7, 7)]
+```
+::::
+:::
+
+The tenth exercise decides whether the photo service needs BFT. Threat model first.
+
+::: {#exr-byz-photo}
+#### Does the photo service need BFT
+
+List the faults the metadata cluster must survive and say which are crashes, which are Byzantine but made detectable, and which would need BFT.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Server and zone outages, process crashes and network partitions are crashes, handled by $2f + 1$ consensus. Disk corruption and memory errors are Byzantine but made detectable by checksums and ECC, so they become crashes. A
+compromised server or a buggy release that writes wrong data consistently would need BFT, or more often authentication, auditing and staged rollouts, which are cheaper for an organisation that runs all its servers.
+
+## Python
+
+The classification.
+
+```{.python .run}
+faults = {"server crash": "crash", "partition": "crash", "disk bit flip": "Byzantine, detectable", "compromised server": "needs BFT or other defences"}
+for k, v in faults.items():
+    print(f"{k:20s} {v}")
+```
+
+```{.text .run-output}
+server crash         crash
+partition            crash
+disk bit flip        Byzantine, detectable
+compromised server   needs BFT or other defences
+```
+::::
+:::
+::::

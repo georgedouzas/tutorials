@@ -205,6 +205,102 @@ def read_raised(tut):
     return chapters, exceptions
 
 
+# ---------------------------------------------------------------------------------------------------- split chapters
+# A chapter is its index.qmd plus the section pages listed under it in the sidebar (openspec/changes/site-performance):
+# the checks read them as one text, the section pages' headings moved back down one level, so the rules about "##"
+# sections and "###" units apply unchanged. Each page starts with a marker line, which is how --update writes the
+# text back to the pages.
+PAGE_MARK = "<!-- check_content page: "
+_FRONT = re.compile(r"^---\n(.*?)\n---\n", re.S)
+
+
+def _outside(lines):
+    """True for lines outside code fences and ::: divs."""
+    out, fence, depth = [], None, 0
+    for line in lines:
+        m = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fence:
+            out.append(False)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not line.strip()[len(m.group(1)):].strip():
+                fence = None
+        elif m:
+            fence = m.group(1)
+            out.append(False)
+        elif re.match(r"^\s*:{3,}\s*$", line):
+            depth = max(depth - 1, 0)
+            out.append(False)
+        elif re.match(r"^\s*:{3,}\s*\S", line):
+            depth += 1
+            out.append(False)
+        else:
+            out.append(depth == 0)
+    return out
+
+
+def _shift(lines, down):
+    mask = _outside(lines)
+    if down:
+        return ["#" + l if m and re.match(r"^#{1,5} ", l) else l for l, m in zip(lines, mask)]
+    return [l[1:] if m and re.match(r"^#{2,6} ", l) else l for l, m in zip(lines, mask)]
+
+
+def section_pages(tut, ch):
+    """The section pages of a chapter, in sidebar order (empty for a chapter that is one page)."""
+    found = []
+    for line in open(os.path.join(ROOT, "_quarto.yml"), encoding="utf-8"):
+        m = re.search(re.escape(f"{tut}/{ch}/") + r"([A-Za-z0-9_-]+)\.qmd", line)
+        if m and m.group(1) != "index" and m.group(1) not in found:
+            found.append(m.group(1))
+    return found
+
+
+class Chapter:
+    """The text of a chapter across its pages, with line numbers mapped back to the page they come from."""
+
+    def __init__(self, tut, ch):
+        self.dir = os.path.join(ROOT, tut, ch)
+        self.segments = []  # (page file name, first text line of the page, line offset to add, front matter)
+        index = open(os.path.join(self.dir, "index.qmd"), encoding="utf-8").read().split("\n")
+        lines = list(index)
+        self.segments.append(("index.qmd", 0, 0, None))
+        for name in section_pages(tut, ch):
+            text = open(os.path.join(self.dir, name + ".qmd"), encoding="utf-8").read()
+            m = _FRONT.match(text)
+            front = m.group(0) if m else ""
+            body = text[len(front):].split("\n")
+            lines.append(PAGE_MARK + name + ".qmd -->")
+            start = len(lines)
+            self.segments.append((name + ".qmd", start, front.count("\n") - start, front))
+            lines += _shift(body, down=True)
+        self.lines = lines
+        self.text = "\n".join(lines)
+
+    def where(self, finding):
+        """'<page>:<line>: message' for a finding written as '<line>: message' against the whole text."""
+        m = re.match(r"^(\d+):(.*)$", finding, re.S)
+        if not m or len(self.segments) == 1:
+            return f"index.qmd:{finding}"
+        n = int(m.group(1))
+        name, _, offset, _ = [s for s in self.segments if s[1] <= n][-1] if n >= self.segments[1][1] else self.segments[0]
+        return f"{name}:{n + offset}:{m.group(2)}"
+
+    def write(self, lines):
+        """Write possibly edited text back to the pages."""
+        if len(self.segments) == 1:
+            open(os.path.join(self.dir, "index.qmd"), "w", encoding="utf-8").write("\n".join(lines))
+            return
+        parts, cur = {"index.qmd": []}, "index.qmd"
+        for line in lines:
+            if line.startswith(PAGE_MARK):
+                cur = line[len(PAGE_MARK):-len(" -->")]
+                parts[cur] = []
+            else:
+                parts[cur].append(line)
+        for name, _, _, front in self.segments:
+            body = parts[name] if front is None else _shift(parts[name], down=False)
+            open(os.path.join(self.dir, name), "w", encoding="utf-8").write((front or "") + "\n".join(body))
+
+
 def chapters_of(tut):
     d = os.path.join(ROOT, tut)
     return sorted(c for c in os.listdir(d) if os.path.isfile(os.path.join(d, c, "index.qmd")))
@@ -469,7 +565,7 @@ def run_sage(blocks):
     return run_blocks(blocks, SAGE_PROFILE, ["sage", "-python"])
 
 
-def check_code(path, lines, update, p, argv):
+def check_code(path, lines, update, p, argv, write=None):
     pairs = code_pairs(lines, p)
     if not pairs:
         return [], False
@@ -491,7 +587,10 @@ def check_code(path, lines, update, p, argv):
             else:
                 findings.append(f"{a}: {lang} output differs from the recorded output")
     if changed:
-        open(path, "w", encoding="utf-8").write("\n".join(lines))  # lines came from text.split("\n")
+        if write:
+            write(lines)
+        else:
+            open(path, "w", encoding="utf-8").write("\n".join(lines))  # lines came from text.split("\n")
     return sorted(findings, key=lambda f: int(f.split(":")[0])), changed
 
 
@@ -658,10 +757,9 @@ def label_positions(tut):
     """label -> (chapter rank, line index) over the tutorial's chapters in sidebar order."""
     pos = {}
     for rank, ch in enumerate(sidebar_order(tut)):
-        path = os.path.join(ROOT, tut, ch, "index.qmd")
-        if not os.path.exists(path):
+        if not os.path.exists(os.path.join(ROOT, tut, ch, "index.qmd")):
             continue
-        lines = open(path, encoding="utf-8").read().split("\n")
+        lines = Chapter(tut, ch).lines
         mask = code_mask(lines)
         for i, l in enumerate(lines):
             if not mask[i]:
@@ -727,8 +825,9 @@ def check_tutorial(tut, named, flags):
     for ch in chapters:
         chdir = os.path.join(ROOT, tut, ch)
         path = os.path.join(chdir, "index.qmd")
-        text = open(path, encoding="utf-8").read()
-        lines = text.split("\n")
+        chapter = Chapter(tut, ch)
+        text = chapter.text
+        lines = list(chapter.lines)
         mask = code_mask(lines)
         is_raised = ch in raised
         findings = []
@@ -744,11 +843,11 @@ def check_tutorial(tut, named, flags):
             if run and code_pairs(lines, p):
                 argv = tools.runner()
                 if argv is not None:
-                    f, _ = check_code(path, lines, "--update" in flags, p, argv)
+                    f, _ = check_code(path, lines, "--update" in flags, p, argv, chapter.write)
                     findings += f
         findings += caption_findings(text)
         for f in findings:
-            print(f"{tut}/{ch}/index.qmd:{f}")
+            print(f"{tut}/{ch}/{chapter.where(f)}")
         total += len(findings)
         if "--backlog" in flags and stats:
             e, x = sum(b[1] for b in backlog), sum(b[2] for b in backlog)
@@ -768,9 +867,9 @@ def main(argv):
             if not os.path.isdir(os.path.join(ROOT, tut)):
                 continue
             for ch in chapters_of(tut):
-                text = open(os.path.join(ROOT, tut, ch, "index.qmd"), encoding="utf-8").read()
-                for f in caption_findings(text):
-                    print(f"{tut}/{ch}/index.qmd:{f}")
+                chapter = Chapter(tut, ch)
+                for f in caption_findings(chapter.text):
+                    print(f"{tut}/{ch}/{chapter.where(f)}")
                     total += 1
         print(f"{total} caption finding(s)")
         return 1 if total else 0

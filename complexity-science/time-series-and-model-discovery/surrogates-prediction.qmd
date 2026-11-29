@@ -1,0 +1,1320 @@
+---
+pagetitle: "Surrogates and prediction"
+---
+
+# Surrogates and prediction {#sec-surrogates-prediction}
+
+A series that looks noisy may come from a low-dimensional deterministic system, and a series that looks structured may be linear noise. Surrogate data turn the question into a test: build fake series that keep what a null hypothesis
+says matters, and see whether a statistic of the data stands out [@datserisNonlinearDynamicsConcise2022, Sec. 7.4, pp. 113-116]. Prediction from neighbours in the delay space gives such a statistic and, through the growth of its
+error, the largest Lyapunov exponent [@datserisNonlinearDynamicsConcise2022, Secs. 6.4.1-6.4.2, pp. 98-99].
+
+:::: {.statement-box}
+::: {#def-surrogate-test}
+#### Surrogate tests, nearest-neighbour prediction and the divergence of neighbours
+
+Let $w_1, \dots, w_N$ be a series and $q$ a statistic of series.
+
+1. A **surrogate** is a series generated from $w$ to satisfy a null hypothesis: a **shuffle surrogate** permutes the samples at random (null: independent identically distributed values); a **Fourier surrogate** keeps the moduli of the
+   discrete Fourier transform of $w$ and draws its phases uniformly at random (null: a linear Gaussian process); an **amplitude-adjusted Fourier surrogate** applies a Fourier surrogate to Gaussian values ranked like $w$ and then
+   gives the result the values of $w$ in its own rank order (null: a monotone transformation of a linear Gaussian process).
+2. For $n$ surrogates $s^{(1)}, \dots, s^{(n)}$, the **rank test** rejects the null at level $\alpha$ when the **$p$-value** $p = (1 + \#\{k : q(s^{(k)}) \geq q(w)\})/(n + 1)$ is at most $\alpha$.
+3. The **nearest-neighbour prediction** of $w$ at horizon $h$ from the delay vector $\mathbf v_i$ is the mean of $w_{j+(d-1)\tau+h}$ over the $k$ nearest neighbours $\mathbf v_j$ of $\mathbf v_i$ in a library of earlier vectors.
+4. The **divergence curve** is $\xi_n = \langle\ln\lVert\mathbf v_{i+n} - \mathbf v_{\mathrm{nn}(i)+n}\rVert\rangle_i$, averaged over the pairs of nearest neighbours separated in time by more than a Theiler window, and **Rosenstein's estimate** of the
+   largest exponent is the slope of $\xi_n$ against $n\,\delta t$ in its linear range.
+:::
+
+::::
+
+Datseris and Parlitz describe the Fourier and amplitude-adjusted surrogates, their null hypotheses and the rank of the data among the surrogates, and test a noisy Rössler series and an ARMA series with Takens' best estimator of the
+dimension [@datserisNonlinearDynamicsConcise2022, pp. 113-116]; they also suggest the time-irreversibility statistic $a = \frac1N\sum(w_{n+1} - w_n)^3$. The package's `surrogate_test(source, analysis=..., attribute=...)` runs
+an analysis on shuffle surrogates and returns the `value`, the `surrogates` and the `p_value`, and `lyapunov(..., kind='largest')` is Rosenstein's estimate, with `skip` steps left out of the fit and `trajectory_length` steps fitted.
+The package has no Fourier or amplitude-adjusted surrogates and no nearest-neighbour prediction, so the code below writes both (scikit-complexity #124 and #125).
+
+![A surrogate test of the Rössler $x$ with $10\%$ measurement noise. The error of a nearest-neighbour prediction one time unit ahead is far smaller for the data than for any of $99$ amplitude-adjusted surrogates, which share the data's values and nearly its spectrum.](figures/surrogate_test.svg){#fig-surrogate-test width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example tests the logistic map against shuffled copies. Its delayed mutual information stands out.
+
+::: {#exm-st-shuffle}
+#### Chaos is not white noise
+
+The mutual information of $x_n$ and $x_{n+1}$ of the logistic map at $r = 4$, in $8$ bins, is far above that of every one of $99$ shuffle surrogates from the package, so $p = 0.01$, the smallest possible.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import bind_analysis, information, surrogate_test
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=3000).get_values("map.x"))
+pair = np.column_stack([z[:-1], z[1:]])
+mi = bind_analysis(information, kind="total-correlation", symbols="bins", bins=8)
+t = surrogate_test(pair, analysis=mi, attribute="information", n=99, alternative="greater", random_state=2201)
+print(round(float(t.value), 3), round(float(np.max(t.surrogates)), 3), t.p_value)
+```
+
+```{.text .run-output}
+1.56 0.019 0.01
+```
+:::
+
+Noise is not rejected. Its statistic lies among those of the surrogates.
+
+::: {#exm-st-noise}
+#### Noise passes
+
+For independent uniform values the same test gives a $p$-value far from $0$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import bind_analysis, information, surrogate_test
+u = np.random.default_rng(2202).random(3000)
+mi = bind_analysis(information, kind="total-correlation", symbols="bins", bins=8)
+t = surrogate_test(np.column_stack([u[:-1], u[1:]]), analysis=mi, attribute="information", n=99, alternative="greater", random_state=2203)
+print(round(float(t.value), 4), t.p_value)
+```
+
+```{.text .run-output}
+0.0106 0.69
+```
+:::
+
+Shuffling also destroys linear correlation. An autoregression is rejected by a shuffle test, but not by a Fourier test.
+
+::: {#exm-st-ar}
+#### Linear noise and the right null
+
+For $w_n = 0.9w_{n-1} + \varepsilon_n$, the lag-one autocorrelation, $0.905$, rejects the shuffle null, since shuffling destroys it, but equals that of every one of $99$ Fourier surrogates to three decimals: they keep the spectrum and hence the autocorrelation.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+rng = np.random.default_rng(2204)
+w = lfilter([1.0], [1.0, -0.9], rng.normal(size=4096))
+def ft(x):
+    X = np.fft.rfft(x - x.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(x)) + x.mean()
+ac = lambda x: float(np.corrcoef(x[:-1], x[1:])[0, 1])
+sh = [ac(rng.permutation(w)) for _ in range(99)]
+fs = [ac(ft(w)) for _ in range(99)]
+print(round(ac(w), 3), round(max(sh), 3), round(min(fs), 3), round(max(fs), 3))
+```
+
+```{.text .run-output}
+0.905 0.035 0.905 0.905
+```
+:::
+
+Amplitude-adjusted surrogates keep the values exactly. Only their order changes.
+
+::: {#exm-st-aaft}
+#### Keeping the values
+
+An amplitude-adjusted surrogate of the logistic series has exactly its sorted values, with a power spectrum close to that of the data.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+rng = np.random.default_rng(2205)
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=4095).get_values("map.x"))
+def ft(x):
+    X = np.fft.rfft(x - x.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(x)) + x.mean()
+def aaft(x):
+    g = np.sort(rng.normal(size=len(x)))[np.argsort(np.argsort(x))]
+    return np.sort(x)[np.argsort(np.argsort(ft(g)))]
+s = aaft(z)
+P, Q = np.abs(np.fft.rfft(z - z.mean())) ** 2, np.abs(np.fft.rfft(s - s.mean())) ** 2
+print(bool(np.array_equal(np.sort(s), np.sort(z))), round(float(np.corrcoef(np.log(P[1:]), np.log(Q[1:]))[0, 1]), 3))
+```
+
+```{.text .run-output}
+True 0.665
+```
+:::
+
+Gros notes that the logistic map never decreases twice in a row. That pattern is a statistic no linear process can match.
+
+::: {#exm-st-gros}
+#### Two decreases in a row
+
+For the logistic map at $r = 3.9$ the share of two consecutive decreases is $0$, Gros's $p_{--}$ [@grosComplexAdaptiveDynamical2015, eq. 5.18 and Fig. 5.3, p. 151], while every amplitude-adjusted surrogate shows such pairs, so the null of a
+transformed linear process is rejected.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+rng = np.random.default_rng(2206)
+z = np.ravel(simulate(LogisticMapSystem(0.6, r=3.9), until=4095).get_values("map.x"))
+def ft(x):
+    X = np.fft.rfft(x - x.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(x)) + x.mean()
+def aaft(x):
+    g = np.sort(rng.normal(size=len(x)))[np.argsort(np.argsort(x))]
+    return np.sort(x)[np.argsort(np.argsort(ft(g)))]
+pmm = lambda x: float(np.mean((np.diff(x)[1:] < 0) & (np.diff(x)[:-1] < 0)))
+print(pmm(z), round(min(pmm(aaft(z)) for _ in range(19)), 3))
+```
+
+```{.text .run-output}
+0.0 0.132
+```
+:::
+
+Neighbours in the delay space predict the next value. For a map the prediction is nearly exact.
+
+::: {#exm-st-predict-map}
+#### Predicting the logistic map
+
+From $2000$ samples of the logistic map, predicting the next $500$ values one step ahead from the $4$ nearest neighbours of $(x_n, x_{n+1})$ gives a root mean square error of order $10^{-3}$, against a spread of $0.35$.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=2600).get_values("map.x"))
+v = np.asarray(embedding(z, kind="delay", delay=1, dimension=2).points)
+lib, fut = v[:1999], z[2:2001]
+idx = cKDTree(lib).query(v[2000:2500], k=4)[1]
+pred = fut[idx].mean(axis=1)
+print(round(float(np.sqrt(np.mean((pred - z[2002:2502]) ** 2))), 5), round(float(z.std()), 3))
+```
+
+```{.text .run-output}
+0.00168 0.349
+```
+:::
+
+Noise cannot be predicted from neighbours. The error equals the spread of the series.
+
+::: {#exm-st-predict-noise}
+#### Predicting noise
+
+The same predictor on uniform noise has an error close to $\sqrt{1/12 + 1/(12k)} \approx 0.32$ for $k = 4$ neighbours, worse than predicting the mean, $0.29$.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+u = np.random.default_rng(2207).random(2600)
+v = np.asarray(embedding(u, kind="delay", delay=1, dimension=2).points)
+idx = cKDTree(v[:1999]).query(v[2000:2500], k=4)[1]
+pred = u[2:2001][idx].mean(axis=1)
+print(round(float(np.sqrt(np.mean((pred - u[2002:2502]) ** 2))), 3), round(float(np.sqrt(1 / 12 + 1 / 48)), 3), round(float(u.std()), 3))
+```
+
+```{.text .run-output}
+0.335 0.323 0.292
+```
+:::
+
+Chaos limits the horizon. The prediction error of the Lorenz $x$ grows with the horizon.
+
+::: {#exm-st-horizon}
+#### Error against horizon
+
+Predicting the Lorenz $x$, sampled every $0.05$, from $5$ neighbours in three delay coordinates, the root mean square error grows from about $0.02$ of the spread at one step to a large fraction of it after $40$ steps, two time
+units.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+x = np.ravel(simulate(LorenzSystem(), until=400, dt=0.05).get_values("lorenz.x"))[200:]
+v = np.asarray(embedding(x, kind="delay", delay=3, dimension=3).points)
+L, T = 5000, 300
+tree = cKDTree(v[:L])
+idx = tree.query(v[L:L + T], k=5)[1]
+for h in (1, 5, 10, 20, 40):
+    pred = x[np.minimum(idx + 6 + h, len(x) - 1)].mean(axis=1)
+    true = x[L + 6 + h:L + T + 6 + h]
+    print(h, round(float(np.sqrt(np.mean((pred - true) ** 2)) / x.std()), 3))
+```
+
+```{.text .run-output}
+1 0.026
+5 0.055
+10 0.157
+20 0.298
+40 0.646
+```
+:::
+
+The divergence curve of neighbours rises linearly. Its slope is the exponent.
+
+::: {#exm-st-xi}
+#### The divergence curve
+
+For the logistic map, $\xi_n$ computed by hand from nearest neighbours rises by about $\ln 2 \approx 0.69$ per step until it saturates, and the package's estimate agrees.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import lyapunov
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=5000).get_values("map.x"))[100:]
+pts = z[:-10, None]
+d, j = cKDTree(pts).query(pts, k=10)
+nn = np.array([jj[np.abs(jj - i) > 5][0] for i, jj in enumerate(j)])
+i = np.arange(len(nn))
+ok = nn < len(z) - 10
+xi = [float(np.mean(np.log(np.abs(z[i[ok] + n] - z[nn[ok] + n]) + 1e-300))) for n in range(8)]
+print(np.round(np.diff(xi), 2), np.round(lyapunov(z, kind="largest", dimension=1, delay=1, trajectory_length=6).largest_exponent, 3))
+```
+
+```{.text .run-output}
+[0.69 0.69 0.69 0.69 0.7  0.7  0.7 ] [0.694]
+```
+:::
+
+For a flow the fit must skip the first steps. Neighbours first align with the unstable direction.
+
+::: {#exm-st-rosenstein}
+#### The Lorenz exponent
+
+Rosenstein's estimate from the Lorenz $x$, sampled every $0.05$, with $10$ steps skipped and $40$ fitted, is close to the literature value $0.906$; fitting from the start gives a larger slope.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import lyapunov
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+x = np.ravel(simulate(LorenzSystem(), until=400, dt=0.05).get_values("lorenz.x"))[200:]
+for skip, length in ((10, 40), (0, 30)):
+    l = lyapunov(x, kind="largest", dimension=5, delay=3, trajectory_length=length, min_separation=20, skip=skip, dt=0.05)
+    print(skip, length, round(float(l.largest_exponent[0]), 3))
+```
+
+```{.text .run-output}
+10 40 0.881
+0 30 1.14
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the smallest $p$-value of a rank test. It depends only on the number of surrogates.
+
+::: {#exr-st-smallest}
+#### The smallest $p$-value
+
+Show that the smallest $p$-value of the rank test with $n$ surrogates is $1/(n + 1)$, so that a test at level $0.05$ needs $n \geq 19$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The count in the definition is at least $0$, so $p \geq 1/(n + 1)$, reached when the data beat every surrogate; $1/(n + 1) \leq 0.05$ iff $n \geq 19$.
+
+## Python
+
+The bound for three $n$.
+
+```{.python .run}
+print([round(1 / (n + 1), 4) for n in (19, 99, 999)])
+```
+
+```{.text .run-output}
+[0.05, 0.01, 0.001]
+```
+::::
+:::
+
+The second exercise checks that a Fourier surrogate is real. The phases must be antisymmetric.
+
+::: {#exr-st-real}
+#### A real surrogate
+
+Explain why drawing the phases of the real Fourier transform `rfft` and inverting with `irfft` gives a real series, and why the phase of the zero frequency is kept at $0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+`irfft` assumes the conjugate symmetry $X_{N-k} = \overline{X_k}$ of a real series, so the result is real; the zero-frequency coefficient is the sum of the series, and keeping it real keeps the mean, as does the Nyquist term for even
+$N$.
+
+## Python
+
+The imaginary part of the full inverse transform of a surrogate's spectrum.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2208)
+x = rng.normal(size=256)
+X = np.fft.rfft(x)
+ph = rng.uniform(0, 2 * np.pi, len(X))
+ph[0] = ph[-1] = 0.0
+Y = np.abs(X) * np.exp(1j * ph)
+full = np.concatenate([Y, np.conj(Y[-2:0:-1])])
+print(float(np.max(np.abs(np.fft.ifft(full).imag))) < 1e-12)
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The third exercise uses the time-irreversibility statistic. Linear Gaussian processes are reversible.
+
+::: {#exr-st-irreversibility}
+#### Irreversibility
+
+Compute Datseris and Parlitz's $a = \frac1N\sum(w_{n+1} - w_n)^3$ for the logistic map and for the autoregression of @exm-st-ar, both scaled to unit variance, and compare with Fourier surrogates.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A stationary Gaussian process has the same law forwards and backwards, so the odd moment $a$ of its increments has mean $0$, and Fourier surrogates, being such processes, have $a \approx 0$; the logistic map rises slowly and falls fast,
+or the reverse, and gives $a$ far from $0$ [@datserisNonlinearDynamicsConcise2022, p. 114].
+
+## Python
+
+$a$ for the data and the largest $\lvert a\rvert$ over $19$ Fourier surrogates.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+rng = np.random.default_rng(2209)
+def ft(x):
+    X = np.fft.rfft(x - x.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(x)) + x.mean()
+a = lambda x: float(np.mean(np.diff((x - x.mean()) / x.std()) ** 3))
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=4095).get_values("map.x"))
+w = lfilter([1.0], [1.0, -0.9], rng.normal(size=4096))
+for s in (z, w):
+    print(round(a(s), 3), round(max(abs(a(ft(s))) for _ in range(19)), 3))
+```
+
+```{.text .run-output}
+-2.157 0.258
+0.005 0.007
+```
+::::
+:::
+
+The fourth exercise asks what a rejection means. It says only what the series is not.
+
+::: {#exr-st-meaning}
+#### What a rejection says
+
+The logistic series rejects the null of a linear Gaussian process. Explain why this does not prove chaos.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A rejection excludes the null hypothesis, not every alternative: non-Gaussian noise, nonstationarity or a nonlinear stochastic process could also cause it; surrogate methods "only tell you what it can't be"
+[@datserisNonlinearDynamicsConcise2022, p. 114].
+
+## Python
+
+A non-Gaussian but independent series, exponential noise, is rejected by the Fourier null through its skewed values, though it has no dynamics.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2210)
+e = rng.exponential(size=4096)
+def ft(x):
+    X = np.fft.rfft(x - x.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(x)) + x.mean()
+skew = lambda x: float(np.mean(((x - x.mean()) / x.std()) ** 3))
+print(round(skew(e), 3), round(max(abs(skew(ft(e))) for _ in range(19)), 3))
+```
+
+```{.text .run-output}
+2.131 0.075
+```
+::::
+:::
+
+The fifth exercise chooses the number of neighbours of the predictor. Few neighbours are noisy, many are biased.
+
+::: {#exr-st-neighbours}
+#### How many neighbours
+
+Compare the one-step error of @exm-st-predict-map for $k = 1, 4, 32$ neighbours, and explain the trade-off.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One neighbour copies one future, with its own deviation; many neighbours reach far along the attractor, where the map differs, and the mean is biased. For this noise-free map the bias dominates at once and one neighbour is
+best; with noisy data, averaging a few neighbours reduces the noise and wins.
+
+## Python
+
+The three errors.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=2600).get_values("map.x"))
+v = np.asarray(embedding(z, kind="delay", delay=1, dimension=2).points)
+tree = cKDTree(v[:1999])
+for k in (1, 4, 32):
+    idx = tree.query(v[2000:2500], k=k)[1].reshape(500, -1)
+    print(k, round(float(np.sqrt(np.mean((z[2:2001][idx].mean(axis=1) - z[2002:2502]) ** 2))), 5))
+```
+
+```{.text .run-output}
+1 0.00152
+4 0.00168
+32 0.00384
+```
+::::
+:::
+
+The sixth exercise shows why the library must precede the predictions. Using the future is cheating.
+
+::: {#exr-st-library}
+#### An honest library
+
+Why must the library of @exm-st-predict-map stop before the points predicted, and what error would a library that includes them give?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A point in the library is its own nearest neighbour, at distance $0$, and its known future would be returned exactly: the error would be $0$ for $k = 1$, a meaningless test.
+
+## Python
+
+The in-sample error with $k = 1$.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=2600).get_values("map.x"))
+v = np.asarray(embedding(z, kind="delay", delay=1, dimension=2).points)[:2500]
+idx = cKDTree(v).query(v[2000:2400], k=1)[1]
+print(float(np.max(np.abs(z[idx + 2] - z[2002:2402]))))
+```
+
+```{.text .run-output}
+0.0
+```
+::::
+:::
+
+The seventh exercise compares the surrogate null hypotheses. Each keeps different properties.
+
+::: {#exr-st-what-kept}
+#### What each surrogate keeps
+
+List what the shuffle, Fourier and amplitude-adjusted surrogates keep exactly, and check it for the logistic series.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Shuffle: the values, not the spectrum; Fourier: the spectrum, not the values; amplitude-adjusted: the values exactly and the spectrum approximately. The next proposition proves the exact parts.
+
+## Python
+
+Equality of sorted values and of periodograms for one surrogate of each kind.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+rng = np.random.default_rng(2211)
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=1023).get_values("map.x"))
+def ft(x):
+    X = np.fft.rfft(x - x.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(x)) + x.mean()
+def aaft(x):
+    g = np.sort(rng.normal(size=len(x)))[np.argsort(np.argsort(x))]
+    return np.sort(x)[np.argsort(np.argsort(ft(g)))]
+per = lambda x: np.abs(np.fft.rfft(x - x.mean()))
+for s in (rng.permutation(z), ft(z), aaft(z)):
+    print(bool(np.allclose(np.sort(s), np.sort(z))), bool(np.allclose(per(s), per(z))))
+```
+
+```{.text .run-output}
+True False
+False True
+True False
+```
+::::
+:::
+
+The eighth exercise reads the exponent from a forecast. The error doubles at a fixed rate.
+
+::: {#exr-st-doubling}
+#### Error doubling
+
+For the logistic map at $r = 4$, how many steps does a prediction error of $10^{-3}$ take to reach $0.1$, and why does nearest-neighbour prediction fail beyond?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $\lambda = \ln 2$ the error doubles per step: $\log_2(100) \approx 6.6$ steps. Beyond, the error is of the size of the attractor and the neighbours' futures are spread over it.
+
+## Python
+
+The number of doublings.
+
+```{.python .run}
+import numpy as np
+print(round(float(np.log(0.1 / 1e-3) / np.log(2)), 2))
+```
+
+```{.text .run-output}
+6.64
+```
+::::
+:::
+
+The ninth exercise asks why the divergence curve saturates. Distances are bounded by the attractor.
+
+::: {#exr-st-saturation}
+#### Saturation
+
+Explain why $\xi_n$ stops growing, and at about which value for the logistic map.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Once neighbours have separated by the size of the attractor, their distance is that of two independent points; for two independent points of the arcsine law the mean of $\ln\lvert x - y\rvert$ is a fixed number, about $-1.4$.
+
+## Python
+
+The mean log distance of independent pairs from a long orbit.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=40000).get_values("map.x"))
+print(round(float(np.mean(np.log(np.abs(z[:20000] - z[20000:40000]) + 1e-300))), 3))
+```
+
+```{.text .run-output}
+-1.394
+```
+::::
+:::
+
+The last exercise tests the Rössler system as Datseris and Parlitz do. A nonlinear statistic rejects the linear null.
+
+::: {#exr-st-rossler}
+#### Rössler against its surrogates
+
+For the Rössler $x$ sampled every $0.1$ with $10\%$ measurement noise, compare the error of a nearest-neighbour prediction one time unit ahead with that of $19$ amplitude-adjusted surrogates
+[@datserisNonlinearDynamicsConcise2022, Fig. 7.5].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Datseris and Parlitz reject the linear null with Takens' best estimator. The prediction error is another nonlinear statistic: the deterministic data are predicted with an error of about $0.2$ of their spread, the surrogates,
+which share their spectrum and values, only with $0.55$ or more. The irreversibility statistic of @exr-st-irreversibility, by contrast, does not separate them at this sampling and noise.
+
+## Python
+
+The error for the data and its range over the surrogates, the test of @fig-surrogate-test with fewer surrogates.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import RosslerSystem
+rng = np.random.default_rng(2212)
+x = np.ravel(simulate(RosslerSystem(), until=614.3, dt=0.1).get_values("rossler.x"))[2000:]
+x = x + 0.1 * x.std() * rng.normal(size=x.size)
+def ft(s):
+    X = np.fft.rfft(s - s.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(s)) + s.mean()
+def aaft(s):
+    g = np.sort(rng.normal(size=len(s)))[np.argsort(np.argsort(s))]
+    return np.sort(s)[np.argsort(np.argsort(ft(g)))]
+def err(s, tau=15, h=10):
+    n = len(s) - 2 * tau - h
+    v = np.column_stack([s[:n], s[tau:n + tau], s[2 * tau:n + 2 * tau]])
+    fut = s[2 * tau + h:2 * tau + h + n]
+    L = n // 2
+    idx = cKDTree(v[:L]).query(v[L:], k=5)[1]
+    return float(np.sqrt(np.mean((fut[:L][idx].mean(axis=1) - fut[L:]) ** 2)) / s.std())
+sur = [err(aaft(x)) for _ in range(19)]
+print(round(err(x), 4), round(min(sur), 4), round(max(sur), 4))
+```
+
+```{.text .run-output}
+0.1984 0.548 0.7491
+```
+::::
+:::
+::::
+
+## What surrogates preserve and how predictions fail
+
+The surrogates keep exactly what their null hypotheses name, the rank test has the level it claims, and the error of a prediction from neighbours grows at the rate of the largest Lyapunov exponent.
+
+:::: {.statement-box}
+::: {#prp-surrogates}
+#### Exactness of surrogates and growth of prediction errors
+
+1. A shuffle surrogate has the same values as $w$; a Fourier surrogate has exactly the periodogram $\lvert\hat w_k\rvert^2$ and the mean of $w$; an amplitude-adjusted surrogate has exactly the values of $w$.
+2. If the data and the $n$ surrogates are exchangeable under the null and their statistics have no ties, then the $p$-value of the rank test is uniform on $\{1/(n + 1), \dots, 1\}$, so the test rejects with probability
+   $\lfloor\alpha(n + 1)\rfloor/(n + 1) \leq \alpha$.
+3. For a map with an exponent $\lambda > 0$ along which errors grow, an error $\delta$ in the state grows to about $\delta e^{\lambda h}$ after $h$ steps, so a prediction from neighbours at distance $\delta$ keeps an error below
+   $\Delta$ for about $h^* = \ln(\Delta/\delta)/\lambda$ steps.
+4. For independent identically distributed values with variance $\sigma^2$, the mean of $k$ values drawn independently of the target has mean square error $\sigma^2(1 + 1/k)$, so no predictor from the past beats the mean.
+:::
+
+::::
+
+::: {.proof}
+(1) Permutations keep the values. A Fourier surrogate is the inverse transform of $\lvert\hat w_k\rvert e^{i\phi_k}$, whose transform has moduli $\lvert\hat w_k\rvert$; the zero-frequency term, the sum, is kept. The last step of the
+amplitude-adjusted surrogate assigns the sorted values of $w$ to the ranks of a series, a permutation of the values of $w$.
+
+(2) Exchangeability makes each of the $(n + 1)!$ orderings of the statistics equally likely, so the rank of the data among the $n + 1$ values is uniform; the $p$-value is that rank, counted from the top, divided by $n + 1$.
+
+(3) Linearising the map along the orbit, a small error is multiplied by the product of the derivatives, which grows like $e^{\lambda h}$ by the definition of the exponent (@def-lyapunov-spectrum); setting $\delta e^{\lambda h} = \Delta$
+gives $h^*$.
+
+(4) The target $X$ is independent of the $k$ values $Y_j$, so $\mathbb E(X - \bar Y)^2 = \operatorname{Var}X + \operatorname{Var}\bar Y = \sigma^2 + \sigma^2/k$; any function of the past is independent of $X$, and the mean square error is
+smallest for the constant $\mathbb E X$, with value $\sigma^2$.
+:::
+
+Statement (2) is why the rank test needs no model of the statistic's distribution. Statement (3) is the prediction horizon of chaos: shrinking the initial error tenfold buys only $\ln 10/\lambda$ steps. Datseris and Parlitz fit
+$\xi_n \approx \xi_0 + n\lambda\,\delta t$ until it saturates by folding [@datserisNonlinearDynamicsConcise2022, p. 99].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks the periodogram of a Fourier surrogate. It equals that of the data.
+
+::: {#exm-sp-periodogram}
+#### The periodogram is kept
+
+For the Lorenz $x$, a Fourier surrogate's periodogram equals the data's up to rounding, statement (1).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+rng = np.random.default_rng(2213)
+x = np.ravel(simulate(LorenzSystem(), until=204.75, dt=0.05).get_values("lorenz.x"))[:4096]
+X = np.fft.rfft(x - x.mean())
+ph = rng.uniform(0, 2 * np.pi, len(X))
+ph[0] = ph[-1] = 0.0
+s = np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(x)) + x.mean()
+print(bool(np.allclose(np.abs(np.fft.rfft(s - s.mean())), np.abs(X))), round(float(s.mean() - x.mean()), 12))
+```
+
+```{.text .run-output}
+True 0.0
+```
+:::
+
+The rank test has the level it claims. Under the null, $5\%$ of tests reject at level $0.05$.
+
+::: {#exm-sp-level}
+#### The level of the test
+
+Over $400$ package shuffle tests with $19$ surrogates on independent data, the share with $p \leq 0.05$ is close to $1/20$, statement (2).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import bind_analysis, information, surrogate_test
+rng = np.random.default_rng(2214)
+mi = bind_analysis(information, kind="total-correlation", symbols="bins", bins=4)
+ps = []
+for k in range(400):
+    u = rng.random(300)
+    ps.append(surrogate_test(np.column_stack([u[:-1], u[1:]]), analysis=mi, attribute="information", n=19, alternative="greater", random_state=k).p_value)
+print(round(float(np.mean(np.array(ps) <= 0.05)), 3))
+```
+
+```{.text .run-output}
+0.048
+```
+:::
+
+The surrogate distribution is the yardstick. Its spread shows how unusual the data are.
+
+::: {#exm-sp-zscore}
+#### How far outside
+
+For the logistic map of @exm-st-shuffle, the data's mutual information lies more than a hundred standard deviations of the surrogate distribution above its mean.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import bind_analysis, information, surrogate_test
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=3000).get_values("map.x"))
+mi = bind_analysis(information, kind="total-correlation", symbols="bins", bins=8)
+t = surrogate_test(np.column_stack([z[:-1], z[1:]]), analysis=mi, attribute="information", n=99, alternative="greater", random_state=2215)
+s = np.asarray(t.surrogates)
+print(round(float((t.value - s.mean()) / s.std()), 1))
+```
+
+```{.text .run-output}
+638.7
+```
+:::
+
+The Fourier null fits a linear process. Datseris and Parlitz's ARMA series is not rejected.
+
+::: {#exm-sp-arma}
+#### An ARMA series
+
+For the ARMA model with $\phi = (1.625, -0.284, -0.355)$ and $\theta = -0.96$ of Datseris and Parlitz's eq. 7.6, the time-irreversibility statistic lies inside the range of $19$ Fourier surrogates
+[@datserisNonlinearDynamicsConcise2022, p. 115].
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+rng = np.random.default_rng(2216)
+w = lfilter([1.0, -0.96], [1.0, -1.625, 0.284, 0.355], rng.normal(size=4096))
+def ft(x):
+    X = np.fft.rfft(x - x.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(x)) + x.mean()
+a = lambda x: float(np.mean(np.diff((x - x.mean()) / x.std()) ** 3))
+sur = [a(ft(w)) for _ in range(19)]
+print(round(a(w), 4), round(min(sur), 4), round(max(sur), 4))
+```
+
+```{.text .run-output}
+0.0005 -0.0004 0.0005
+```
+:::
+
+The horizon of statement (3) can be measured. The error of the logistic predictor doubles each step.
+
+::: {#exm-sp-growth}
+#### Error growth
+
+Iterating the one-step nearest-neighbour predictor of the logistic map, the error grows by a factor close to $2$ per step, $e^{\ln 2}$, statement (3).
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=12000).get_values("map.x"))
+lib, nxt = z[:9999, None], z[1:10000]
+tree = cKDTree(lib)
+starts = z[10000:10400]
+err = np.zeros((400, 8))
+for k, x0 in enumerate(starts):
+    p = x0
+    for h in range(8):
+        p = float(nxt[tree.query([p], k=3)[1]].mean())
+        err[k, h] = abs(p - z[10000 + k + h + 1])
+m = np.exp(np.mean(np.log(err + 1e-12), axis=0))
+print(np.round(m[1:6] / m[:5], 2))
+```
+
+```{.text .run-output}
+[2.54 2.11 2.06 2.03 2.05]
+```
+:::
+
+A tenfold better start buys little time. The horizon grows only logarithmically.
+
+::: {#exm-sp-horizon}
+#### Buying time
+
+For the Lorenz exponent $0.906$, reducing the initial error from $10^{-2}$ to $10^{-3}$ of the attractor size lengthens the horizon by $\ln 10/0.906 \approx 2.5$ time units, whatever the starting error.
+
+```{.python .run}
+import numpy as np
+h = lambda d: np.log(1 / d) / 0.906
+print(round(float(h(1e-3) - h(1e-2)), 3), round(float(h(1e-6) - h(1e-5)), 3))
+```
+
+```{.text .run-output}
+2.541 2.541
+```
+:::
+
+Noise is predicted by its mean. The neighbour predictor does worse, statement (4).
+
+::: {#exm-sp-noise}
+#### The mean wins
+
+For Gaussian noise of variance $1$, the $k$-neighbour predictor has mean square error close to $1 + 1/k$ for $k = 1, 4, 16$.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+g = np.random.default_rng(2217).normal(size=6000)
+v = np.column_stack([g[:-2], g[1:-1]])
+tree = cKDTree(v[:4000])
+for k in (1, 4, 16):
+    idx = tree.query(v[4000:5900], k=k)[1].reshape(1900, -1)
+    print(k, round(float(np.mean((g[2:4002][idx].mean(axis=1) - g[4002:5902]) ** 2)), 3), round(1 + 1 / k, 3))
+```
+
+```{.text .run-output}
+1 2.034 2.0
+4 1.254 1.25
+16 1.065 1.062
+```
+:::
+
+Prediction skill separates chaos from noise. Skill falls with the horizon for chaos and is absent for noise.
+
+::: {#exm-sp-skill}
+#### Skill against horizon
+
+The correlation between predictions and outcomes of the logistic map stays near $1$ for several steps and then collapses, here between $10$ and $15$ steps for a library of $4000$ values, the signature of chaos that Sugihara and
+May use in the literature; for noise it is about $0$ at every horizon.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=6000).get_values("map.x"))
+u = np.random.default_rng(2218).random(6001)
+for s in (z, u):
+    tree = cKDTree(s[:4000, None])
+    idx = tree.query(s[4000:5000, None], k=4)[1]
+    print([round(float(np.corrcoef(s[np.minimum(idx + h, 3999 + h)].mean(axis=1), s[4000 + h:5000 + h])[0, 1]), 2) for h in (1, 6, 10, 15)])
+```
+
+```{.text .run-output}
+[1.0, 1.0, 0.66, -0.05]
+[0.04, -0.03, 0.06, 0.01]
+```
+:::
+
+Exchangeability can fail. Shuffling a correlated series against itself breaks the null of the test.
+
+::: {#exm-sp-exchangeable}
+#### When the null is not exchangeable
+
+For the autoregression of @exm-st-ar, a shuffle test of its lag-one mutual information rejects at every run: the data are not exchangeable with their shuffles, and statement (2) does not apply to the hypothesis "linear noise".
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+from skcomplex.core.analysis import bind_analysis, information, surrogate_test
+w = lfilter([1.0], [1.0, -0.9], np.random.default_rng(2219).normal(size=3000))
+mi = bind_analysis(information, kind="total-correlation", estimator="gaussian")
+t = surrogate_test(np.column_stack([w[:-1], w[1:]]), analysis=mi, attribute="information", n=99, alternative="greater", random_state=2220)
+print(round(float(t.value), 3), t.p_value)
+```
+
+```{.text .run-output}
+1.114 0.01
+```
+:::
+
+The divergence curve of a noisy series has no linear range. A fitted slope can still look like an exponent.
+
+::: {#exm-sp-noisy-lyap}
+#### Exponents from noise
+
+For uniform noise, the package's Rosenstein estimate is about $0.67$, close to the logistic map's $\ln 2$, although noise is not chaotic: neighbours separate in one step to the size of the set, there is no linear range to fit,
+and the number says nothing about chaos. A positive slope is evidence of chaos only together with a linear range and a test against surrogates.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import lyapunov
+u = np.random.default_rng(2221).random(5000)
+print(np.round(lyapunov(u, kind="largest", dimension=2, delay=1, trajectory_length=6).largest_exponent, 3))
+```
+
+```{.text .run-output}
+[0.674]
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves that a Fourier surrogate keeps the autocorrelation. It is the Wiener-Khinchin theorem.
+
+::: {#exr-sp-autocorrelation}
+#### The autocorrelation is kept
+
+Show that the circular autocorrelation $\sum_nw_nw_{n+k \bmod N}$ is the inverse transform of $\lvert\hat w\rvert^2$, so a Fourier surrogate has the circular autocorrelation of the data.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The transform of a circular correlation is the product $\hat w\overline{\hat w} = \lvert\hat w\rvert^2$, the discrete Wiener-Khinchin theorem; statement (1) keeps $\lvert\hat w\rvert^2$.
+
+## Python
+
+The two circular autocorrelations at lags $1$ to $3$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2222)
+x = rng.normal(size=512)
+X = np.fft.rfft(x)
+ph = rng.uniform(0, 2 * np.pi, len(X))
+ph[0] = ph[-1] = 0.0
+s = np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=512)
+cc = lambda y: [round(float(np.dot(y, np.roll(y, -k))), 6) for k in (1, 2, 3)]
+print(cc(x) == cc(s))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The second exercise proves the uniformity of the rank. Exchangeable values have uniform ranks.
+
+::: {#exr-sp-rank}
+#### Uniform ranks
+
+Verify statement (2) by simulation: draw $20$ independent normal values, call the first the data, and tabulate its rank over $20000$ trials.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $20$ values are exchangeable, so each of the $20$ ranks has probability $1/20$.
+
+## Python
+
+The smallest and largest relative frequency of the ranks.
+
+```{.python .run}
+import numpy as np
+v = np.random.default_rng(2223).normal(size=(20000, 20))
+r = (v[:, 1:] >= v[:, :1]).sum(axis=1)
+f = np.bincount(r, minlength=20) / 20000
+print(round(float(f.min()), 4), round(float(f.max()), 4))
+```
+
+```{.text .run-output}
+0.0468 0.0525
+```
+::::
+:::
+
+The third exercise computes the horizon for Lorenz. It is a few time units.
+
+::: {#exr-sp-lorenz-horizon}
+#### The Lorenz horizon
+
+With $\lambda = 0.906$, how long does an error of $10^{-3}$ of the attractor size take to reach the attractor size?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\ln(10^3)/0.906 \approx 7.6$ time units, statement (3); @exm-st-horizon, starting from neighbours much farther apart, loses its skill sooner.
+
+## Python
+
+The number.
+
+```{.python .run}
+import numpy as np
+print(round(float(np.log(1e3) / 0.906), 2))
+```
+
+```{.text .run-output}
+7.62
+```
+::::
+:::
+
+The fourth exercise shows that an amplitude-adjusted surrogate's spectrum is only approximately kept. The final reordering changes it.
+
+::: {#exr-sp-aaft-spectrum}
+#### The spectrum of an amplitude-adjusted surrogate
+
+Measure how far the periodogram of an amplitude-adjusted surrogate of the logistic series is from that of the data, and explain the source of the difference.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The last step replaces the values of a Gaussian series by those of $w$ in rank order, a nonlinear change that alters the spectrum; iterating the two steps, the iterative variant of the literature, reduces the difference.
+
+## Python
+
+The relative difference of the total power above frequency zero, and the correlation of the log periodograms.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+rng = np.random.default_rng(2224)
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=4095).get_values("map.x"))
+def ft(x):
+    X = np.fft.rfft(x - x.mean())
+    ph = rng.uniform(0, 2 * np.pi, len(X))
+    ph[0] = ph[-1] = 0.0
+    return np.fft.irfft(np.abs(X) * np.exp(1j * ph), n=len(x)) + x.mean()
+def aaft(x):
+    g = np.sort(rng.normal(size=len(x)))[np.argsort(np.argsort(x))]
+    return np.sort(x)[np.argsort(np.argsort(ft(g)))]
+s = aaft(z)
+P, Q = np.abs(np.fft.rfft(z - z.mean())[1:]) ** 2, np.abs(np.fft.rfft(s - s.mean())[1:]) ** 2
+print(round(float(abs(Q.sum() - P.sum()) / P.sum()), 4), round(float(np.corrcoef(np.log(P), np.log(Q))[0, 1]), 3))
+```
+
+```{.text .run-output}
+0.0001 0.642
+```
+::::
+:::
+
+The fifth exercise asks why a one-sided test is used for the mutual information. Dependence only raises it.
+
+::: {#exr-sp-one-sided}
+#### One-sided or two-sided
+
+Why do @exm-st-shuffle and @exm-sp-level use `alternative='greater'`?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Under the null the mutual information is near its bias, and any dependence raises it (@prp-mutual-transfer); values far below the surrogates are not evidence against independence.
+
+## Python
+
+Both $p$-values of @exm-st-shuffle are $0.01$ here, since the data lie far above all the surrogates.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import bind_analysis, information, surrogate_test
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=3000).get_values("map.x"))
+mi = bind_analysis(information, kind="total-correlation", symbols="bins", bins=8)
+pair = np.column_stack([z[:-1], z[1:]])
+print([surrogate_test(pair, analysis=mi, attribute="information", n=99, alternative=a, random_state=2201).p_value for a in ("greater", "two-sided")])
+```
+
+```{.text .run-output}
+[0.01, 0.01]
+```
+::::
+:::
+
+The sixth exercise relates statement (3) to the mean diagonal length of @sec-recurrences. Both measure the time neighbours stay close.
+
+::: {#exr-sp-diagonals}
+#### Horizon and diagonals
+
+Explain why the prediction horizon of statement (3) and the mean diagonal length of a recurrence plot (@def-recurrence) both scale like $1/\lambda$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both count the steps during which two stretches of trajectory starting close together stay within a threshold, $\ln(\Delta/\delta)/\lambda$ by statement (3), as in @exr-rq-lines.
+
+## Python
+
+For the tent map $x \mapsto \mu\min(x, 1 - x)$ with exponent $\ln\mu$, the mean diagonal length at a fixed rate falls as $\mu$ grows.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import recurrence
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import TentMapSystem
+for mu in (1.5, 1.8, 1.99):
+    s = np.ravel(simulate(TentMapSystem(0.3, mu=mu), until=2000).get_values("map.x"))[100:]
+    print(mu, round(float(recurrence(s[:, None], rate=0.03).mean_diagonal), 2))
+```
+
+```{.text .run-output}
+1.5 4.09
+1.8 3.29
+1.99 3.05
+```
+::::
+:::
+
+The seventh exercise proves statement (4) for the mean predictor. It is the bias-variance split.
+
+::: {#exr-sp-mean}
+#### The best constant
+
+Show that $\mathbb E(X - c)^2$ is smallest at $c = \mathbb EX$, with value $\operatorname{Var}X$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbb E(X - c)^2 = \operatorname{Var}X + (\mathbb EX - c)^2$.
+
+## Python
+
+The mean square error over a grid of constants for exponential values of variance $1$.
+
+```{.python .run}
+import numpy as np
+x = np.random.default_rng(2225).exponential(size=100000)
+c = np.linspace(0, 2, 201)
+m = [float(np.mean((x - ci) ** 2)) for ci in c]
+print(round(float(c[int(np.argmin(m))]), 2), round(min(m), 3))
+```
+
+```{.text .run-output}
+1.0 1.001
+```
+::::
+:::
+
+The eighth exercise asks why Fourier surrogates of a series with a strong trend are misleading. The transform assumes periodicity.
+
+::: {#exr-sp-trend}
+#### End effects
+
+Explain why a series whose first and last values differ much gives Fourier surrogates with spurious high frequencies, and how matching the end points, a literature fix, helps.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The discrete transform treats the series as periodic, so a jump between the end and the start adds power at all frequencies, which the surrogates spread through the series; choosing a stretch whose ends nearly match removes the
+jump.
+
+## Python
+
+The share of power in the upper half of frequencies for a ramp, against a sinusoid with matching ends.
+
+```{.python .run}
+import numpy as np
+n = np.arange(1024)
+for s in (n / 1024.0, np.sin(2 * np.pi * 4 * n / 1024)):
+    P = np.abs(np.fft.rfft(s - s.mean())) ** 2
+    print(round(float(P[256:].sum() / P[1:].sum()), 5))
+```
+
+```{.text .run-output}
+0.00187
+0.0
+```
+::::
+:::
+
+The ninth exercise checks the iterated-predictor horizon for the Hénon map. Its exponent is smaller.
+
+::: {#exr-sp-henon}
+#### The Hénon horizon
+
+The largest exponent of the Hénon map is about $0.42$, a literature value. How many steps does an error take to grow a hundredfold, and does the package's Rosenstein estimate on the $x$ series agree with $0.42$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\ln 100/0.42 \approx 11$ steps, against about $6.6$ for the logistic map; the estimate from two delay coordinates is close to $0.42$.
+
+## Python
+
+The horizon and the estimate.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import lyapunov
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import HenonMapSystem
+hx = np.ravel(simulate(HenonMapSystem(x=0.0, y=0.0), until=5000).get_values("map.x"))[100:]
+print(round(float(np.log(100) / 0.42), 2), np.round(lyapunov(hx, kind="largest", dimension=2, delay=1, trajectory_length=8).largest_exponent, 3))
+```
+
+```{.text .run-output}
+10.96 [0.413]
+```
+::::
+:::
+
+The last exercise shows that surrogate tests need enough data. Short series lose power.
+
+::: {#exr-sp-power}
+#### Power
+
+Repeat @exm-st-shuffle with $15$, $10$ and $6$ samples of the logistic map instead of $3000$, and explain the result.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With a handful of pairs in $64$ cells, the plug-in mutual information is dominated by its bias for the data and the surrogates alike (@exr-en-bias); the parabola still concentrates $14$ pairs enough to reject, but with
+$9$ or $5$ pairs the data no longer stand out: the test loses power.
+
+## Python
+
+The $p$-values.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import bind_analysis, information, surrogate_test
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+mi = bind_analysis(information, kind="total-correlation", symbols="bins", bins=8)
+for N in (15, 10, 6):
+    z = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=N).get_values("map.x"))
+    print(N, surrogate_test(np.column_stack([z[:-1], z[1:]]), analysis=mi, attribute="information", n=99, alternative="greater", random_state=2226).p_value)
+```
+
+```{.text .run-output}
+15 0.01
+10 0.09
+6 1.0
+```
+::::
+:::
+::::

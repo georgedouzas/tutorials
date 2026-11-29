@@ -1,0 +1,1249 @@
+---
+pagetitle: "Load balancing"
+---
+
+# Load balancing {#sec-load-balancing}
+
+One server is a single point of failure and has a fixed capacity. Xu's remedy is the first component he adds to the
+single-server design: "A load balancer evenly distributes incoming traffic among web servers that are defined in a
+load-balanced set" [@SystemDesignInterview2021, Ch. 1, "Load balancer"], and Tan notes that "every horizontally scaled
+service uses a load balancer" [@tanAcingSystemDesign2024, Sec. 3.1.2, p. 57]. A load balancer is an intermediary in the
+sense of @def-request-path. This section defines what it does, at which layer, by which rules and with which checks of
+its servers, and then proves how evenly the two simplest rules, round robin and random choice, spread requests. The
+stronger rules that look at the servers' loads are compared by simulation, and the classical result on two random
+choices is quoted.
+
+For more on this topic, see @sinhaSystemDesignGuide2024 [Ch. 4, "Load balancers"], @tanAcingSystemDesign2024
+[Sec. 3.1.2], @SystemDesignInterview2021 [Ch. 1], @liuSystemDesignInterview2020 [Ch. 5, "Service Discovery and Request
+Routing"] and @mitzenmacher2001power [Sec. 1].
+
+## Load balancers
+
+Sinha and Chopra describe a load balancer by where it is placed, which layer it reads, which algorithm it applies and
+how it learns which servers are healthy [@sinhaSystemDesignGuide2024, Ch. 4, "Load balancers"]. The definition keeps
+these four parts and adds the global level, which chooses a data centre before a local balancer chooses a server.
+
+:::: {.statement-box}
+::: {#def-load-balancer}
+#### Load balancer
+
+A **load balancer** for a **pool** of servers $1, \dots, n$ is an intermediary that receives the requests addressed to
+one service address and forwards each to one server of the pool.
+
+1. (**Layer**) A **layer-4** balancer decides once per TCP connection, from the addresses and ports of its first
+   packets, and forwards the connection's bytes unread. A **layer-7** balancer terminates the connection (and usually
+   TLS), reads each HTTP request and decides per request, from its method, path, header fields or cookies.
+2. (**Assignment rule**) The server for the next request (or connection) is chosen by a rule. **Static** rules ignore
+   the servers' state: **round robin** takes servers $1, 2, \dots, n, 1, 2, \dots$ in turn; **weighted round robin**
+   gives server $j$ a share $w_j/\sum_iw_i$ of the requests; **random** choice picks a server uniformly at random;
+   **hashing** picks server $g(x) \bmod n + 1$ for a hash $g$ of a request attribute $x$ (the client's address, a cookie,
+   the URL). **Dynamic** rules use the state: **least connections** picks a server with the fewest requests in
+   progress, and the **power of $d$ choices** picks $d$ servers at random and sends the request to the one of them with
+   the fewest requests in progress.
+3. (**Health checks**) The balancer probes each server every $\Delta_h$ seconds and forwards only to servers it marks
+   healthy; a server is marked down after $k$ consecutive failed probes and up again after a given number of successes.
+4. (**Global load balancing**) Before any local balancer, a **global** balancer chooses the data centre, by the answer
+   of DNS (@exm-net-geodns) or by anycast routing (@exm-net-anycast), using the health and capacity of the data centres.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's first use of a load balancer shows the two benefits at once: more capacity and no single server whose failure
+stops the service.
+
+::: {#exm-lb-xu-pool}
+#### Two web servers behind one address
+
+In Xu's design "users connect to the public IP of the load balancer directly", servers are reached only by private
+addresses, and "if server 1 goes offline, all the traffic will be routed to server 2"; to grow, "you only need to add
+more servers to the web server pool" [@SystemDesignInterview2021, Ch. 1, "Load balancer"]. The pool is $\{1, 2\}$, the
+service address is the balancer's public address, and the failover is the health check of item 3.
+:::
+
+Load balancers are not only at the entrance. Sinha and Chopra place them between any two tiers.
+
+::: {#exm-lb-placement}
+#### Where balancers sit
+
+Load balancers can be placed "between clients and frontend servers, between different tiers of a multi-tier system,
+and potentially between any two services with multiple instances" [@sinhaSystemDesignGuide2024, Ch. 4, "Placing load
+balancers"]. In the photo service of @fig-three-tier one balancer spreads client requests over the $146$ application
+servers, and the application servers' calls to the cache and database replicas are spread by another, so that each tier
+"can be scaled independently".
+:::
+
+The two layers of item 1 differ in what they can see. Tan lists what a layer-7 balancer can do that a layer-4 one cannot.
+
+::: {#exm-lb-l4-l7}
+#### Layer 4 against layer 7
+
+A layer-4 balancer "makes routing decisions based on address information extracted from the first few packets in the
+TCP stream and does not inspect the contents of other packets"; a layer-7 balancer can route "based on a packet's
+contents" and can reject a request: "it can return 401 if a specified authentication header is absent"
+[@tanAcingSystemDesign2024, Sec. 3.1.2, pp. 57-58]. Sinha and Chopra add that layer-4 balancers "tend to be faster since
+they operate at a lower level" [@sinhaSystemDesignGuide2024, Ch. 4, "Load balancing at different layers of the Open
+Systems Interconnection (OSI) model"]. Sending `/upload` and `/feed` to different pools needs layer 7.
+:::
+
+A layer-7 balancer must decrypt to read the request. Where it does so is a security decision as well as a performance
+one.
+
+::: {#exm-lb-tls-termination}
+#### TLS termination
+
+With TLS termination "there is no encryption/decryption overhead between data center hosts", but "if our application
+requires traffic within our data center to be encrypted (i.e., encryption in transit), we will not do TLS termination"
+[@tanAcingSystemDesign2024, Sec. 3.1.2, p. 58]; in practice the balancer then opens a second TLS connection to the
+server. Either way the client's handshakes of @prp-net-round-trips end at the balancer, which is usually closer to the
+client than the servers are.
+:::
+
+Weights express unequal capacities. A pool that mixes machine sizes needs them, or the small machines saturate first.
+
+::: {#exm-lb-weighted}
+#### Weights for a mixed pool
+
+A feed pool has two servers of capacity $2000$ requests per second and one of $4000$. Weights $1 : 1 : 2$ send a quarter,
+a quarter and a half of the requests to them, so all three reach the same fraction of their capacity together; with
+plain round robin the small servers are full when the pool carries $6000$ requests per second, three quarters of its
+capacity of $8000$.
+:::
+
+Least connections responds to requests of unequal cost. Sinha and Chopra say why it helps.
+
+::: {#exm-lb-least-connections}
+#### Least connections
+
+Least connections "helps distribute load more evenly among servers, especially when some requests take longer to serve",
+at the price that "the load balancer must track the number of connections to each server"
+[@sinhaSystemDesignGuide2024, Ch. 4, "Load balancer algorithms"]. A server stuck on a slow request keeps a high count and
+receives no new requests until it finishes, which round robin cannot notice.
+:::
+
+Health checks take time to notice a failure. The time, multiplied by the request rate, is the number of requests that
+fail meanwhile.
+
+::: {#exm-lb-health-checks}
+#### Detecting a dead server
+
+With probes every $\Delta_h = 5\,\mathrm{s}$ and $k = 3$ failures to mark a server down, a server that dies just after a
+successful probe is detected after up to $15\,\mathrm{s}$. During that time it receives its share of the feed's peak,
+$1.74 \times 10^5/146 = 1192$ requests per second, and about $1.8 \times 10^4$ requests fail. Retrying such requests on
+another server hides the failure from users, which is safe for reads.
+:::
+
+Global load balancing is the first decision of the path. @fig-lb-topology shows it above two data centres, each with
+layer-4 and layer-7 balancers.
+
+::: {#exm-lb-gslb}
+#### Global and local balancing
+
+Global balancing "distributes traffic across data centers in different geographical regions", and "the local load
+balancers report health and capacity information to the GSLB" [@sinhaSystemDesignGuide2024, Ch. 4, "Global and local
+load balancing"]. Done through DNS it is coarse: "the small 512-byte size of DNS packets means DNS cannot include all
+possible server IP addresses", clients pick arbitrarily among the addresses returned, and "recovery through DNS can be
+slow due to caching" [@sinhaSystemDesignGuide2024, Ch. 4, "DNS and GSLB"]; the limit is that of RFC 1035, "UDP messages
+512 octets or less" [@rfc1035, Sec. 2.3.4].
+
+![Global load balancing chooses a data centre; in each, layer-4 balancers spread connections over layer-7 balancers,
+which spread requests over the application servers.](figures/lb_topology.svg){#fig-lb-topology width=75%}
+:::
+
+Large deployments stack the layers. Sinha and Chopra describe four tiers.
+
+::: {#exm-lb-tiers}
+#### Tiers of balancing
+
+"Tier 0 uses the DNS system to switch between multiple IP addresses", tier 1 uses routers that split traffic by address
+or round robin, "Tier 2 uses Layer 4 load balancers to make sure that all pieces of data related to a single online
+activity go to the same next-level load balancer", and tier 3 uses layer-7 balancers that check the servers' health
+[@sinhaSystemDesignGuide2024, Ch. 4, "Deployment of load balancers"]. In @fig-lb-topology tier 0 is the global
+balancer, tier 2 the layer-4 boxes and tier 3 the layer-7 boxes; each tier can grow without the others noticing.
+:::
+
+A software balancer is configured by a short file. The configuration below is illustrative: it would need a running
+server and is not run.
+
+::: {#exm-lb-nginx}
+#### A balancer's configuration
+
+Tan names HAProxy and NGINX as "the most common" software balancers [@tanAcingSystemDesign2024, Sec. 3.1.2, p. 57]. A
+configuration for the feed pool of @exm-lb-weighted states the layer (an HTTP server that terminates TLS), the rule
+(least connections), the weights and a passive health check that stops using a server after three failures within
+$15\,\mathrm{s}$:
+
+```{.code .illustrative}
+# Illustrative: an nginx configuration for a layer-7 balancer; not run, no recorded output.
+upstream feed {
+    least_conn;
+    server 10.0.1.11:8080 weight=1 max_fails=3 fail_timeout=15s;
+    server 10.0.1.12:8080 weight=1 max_fails=3 fail_timeout=15s;
+    server 10.0.1.13:8080 weight=2 max_fails=3 fail_timeout=15s;
+}
+server {
+    listen 443 ssl;
+    server_name photos.example.com;
+    ssl_certificate     /etc/nginx/tls/photos.crt;
+    ssl_certificate_key /etc/nginx/tls/photos.key;
+    location /feed   { proxy_pass http://feed; }
+    location /upload { proxy_pass http://upload; }
+}
+```
+
+The two `location` blocks are layer-7 routing by path; a layer-4 balancer could not separate them.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise implements weighted round robin so that heavy servers do not receive their requests in bursts. It
+uses the "smooth" variant, which interleaves.
+
+::: {#exr-lb-smooth-wrr}
+#### Smooth weighted round robin
+
+Each server $j$ has a weight $w_j$ and a counter $c_j$, initially $0$. For each request every counter is increased by its
+weight, the server with the largest counter is chosen (the first in case of ties), and its counter is decreased by $W =
+\sum_jw_j$. For weights $(5, 1, 1)$ list the first $14$ choices and the counts per server. How does the sequence differ
+from sending five requests in a row to the first server?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The counters always sum to $0$ after a choice, since $W$ is added and $W$ subtracted. The rule chooses `a a b a c a a`
+and then repeats, so every block of seven requests carries five to the first server and one to each other, as the
+weights ask, but the heavy server never receives more than two in a row and the light servers are served in the middle
+of the block rather than after a burst of five.
+
+## Python
+
+The rule for $(5, 1, 1)$.
+
+```{.python .run}
+weights = {"a": 5, "b": 1, "c": 1}
+counter = {k: 0 for k in weights}
+total, choices = sum(weights.values()), []
+for _ in range(14):
+    for k in counter:
+        counter[k] += weights[k]
+    best = max(counter, key=lambda k: counter[k])           # first maximum in case of ties
+    counter[best] -= total
+    choices.append(best)
+print(" ".join(choices))
+print({k: choices.count(k) for k in weights})
+```
+
+```{.text .run-output}
+a a b a c a a a a b a c a a
+{'a': 10, 'b': 2, 'c': 2}
+```
+::::
+:::
+
+The second exercise shows the weakness of hashing modulo the pool size. Adding one server moves almost every key.
+
+::: {#exr-lb-modulo-rehash}
+#### Adding a server under modular hashing
+
+A balancer sends each client to server $g(x) \bmod n$ (numbering servers from $0$), where $g(x)$ is uniformly
+distributed on $\{0, 1, \dots, L - 1\}$ and $L$ is a multiple of $n(n + 1)$. Prove that when the pool grows from $n$ to $n
++ 1$ servers, a client keeps its server with probability exactly $1/(n + 1)$. What fraction of clients moves when the
+feed pool grows from $146$ to $147$ servers?
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Both residues are periodic with period $n(n + 1)$, so it suffices to count the values $v \in \{0, \dots, n(n + 1) - 1\}$
+with $v \bmod n = v \bmod (n + 1)$. Write $v = q(n + 1) + r$ with $0 \leq r \leq n$ and $0 \leq q \leq n - 1$. Then $v
+\bmod (n + 1) = r$ and $v \equiv q + r \pmod n$. If $q \geq 1$, then $1 \leq q \leq n - 1$ and $q + r \not\equiv r
+\pmod n$, so the residues differ. If $q = 0$, then $v = r$, and $v \bmod n = r$ exactly when $r < n$. The values that keep
+their server are $0, 1, \dots, n - 1$: $n$ of the $n(n + 1)$, a fraction $1/(n + 1)$. Growing from $146$ to $147$ servers
+moves $146/147 = 99.3\%$ of the clients.
+
+## Python
+
+The fraction from the proof, and the fraction of $10^5$ hashed client identifiers that change server.
+
+```{.python .run}
+import hashlib
+n = 146
+keys = [f"client-{i}" for i in range(100_000)]
+g = [int.from_bytes(hashlib.sha256(k.encode()).digest()[:8], "big") for k in keys]
+stay = sum(v % n == v % (n + 1) for v in g) / len(g)
+print(f"predicted stay {1 / (n + 1):.4f}, observed {stay:.4f}; moved {1 - stay:.1%}")
+```
+
+```{.text .run-output}
+predicted stay 0.0068, observed 0.0067; moved 99.3%
+```
+::::
+:::
+
+The third exercise chooses the number of failed probes. Fewer failures detect dead servers faster but also mark healthy
+servers down after a few lost probes.
+
+::: {#exr-lb-probe-count}
+#### How many failed probes?
+
+Probes are sent every $\Delta_h = 2\,\mathrm{s}$ with a timeout of $1\,\mathrm{s}$, and each probe of a healthy server is
+lost independently with probability $0.01$. For $k = 1, 2, 3, 4$ give the worst-case time to detect a dead server, the
+requests it receives meanwhile at $1192$ per second, and the expected number of times per day that a healthy server is
+wrongly marked down, approximating that number by the number of probes per day times $0.01^k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A server that dies just after a successful probe fails the next $k$ probes, the last of which times out
+$(k - 1)\Delta_h + \Delta_h + 1 = 2k + 1$ seconds later. A healthy server is marked down when $k$ consecutive probes
+are lost; there are $43\,200$ probes a day, so about $43\,200 \times 0.01^k$ false alarms: $432$ for $k = 1$, $4.3$ for
+$k = 2$, $0.043$ for $k = 3$ (one every $23$ days) and $0.0004$ for $k = 4$. The usual choice $k = 3$ costs $7\,\mathrm{s}$
+and about $8300$ failed requests per dead server.
+
+## Python
+
+The trade-off as a table.
+
+```{.python .run}
+interval, timeout, rate, loss = 2, 1, 1192, 0.01
+probes_per_day = 86400 // interval
+for k in (1, 2, 3, 4):
+    detect = k * interval + timeout
+    print(f"k = {k}: detection <= {detect} s, failed requests ~ {detect * rate:6,}, "
+          f"false alarms per day ~ {probes_per_day * loss**k:.4g}")
+```
+
+```{.text .run-output}
+k = 1: detection <= 3 s, failed requests ~  3,576, false alarms per day ~ 432
+k = 2: detection <= 5 s, failed requests ~  5,960, false alarms per day ~ 4.32
+k = 3: detection <= 7 s, failed requests ~  8,344, false alarms per day ~ 0.0432
+k = 4: detection <= 9 s, failed requests ~ 10,728, false alarms per day ~ 0.000432
+```
+::::
+:::
+
+The fourth exercise sizes a pool so that it survives the loss of servers at peak. It reuses the capacity of
+@exm-load-servers.
+
+::: {#exr-lb-pool-headroom}
+#### A pool that survives failures
+
+With $\mu = 2000$ requests per second per server, $\rho_{\max} = 0.6$ and the feed's peak of $1.74 \times 10^5$ requests
+per second, @exm-load-servers needed $146$ servers. How many are needed if the pool must stay within $\rho_{\max}$ with
+one, two or five servers down, and how many must a balancer's health checks remove before the remaining servers are
+fully loaded?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Surviving $f$ failures within $\rho_{\max}$ needs $146 + f$ servers: $147$, $148$, $151$. With $146$ servers, full load
+is $1.743 \times 10^5/2000 = 87.2$, that is $88$ servers, so the pool tolerates the loss of $58$ servers before it is
+saturated, though it leaves its utilisation target after the first.
+
+## Python
+
+The counts.
+
+```{.python .run}
+from math import ceil
+peak, mu, rho = 3 * 1e8 * 50 / 86400 + 694, 2000, 0.6      # feed and uploads at peak, as in the previous chapter
+base = ceil(peak / (rho * mu))
+print("base pool:", base, "| with f down:", {f: base + f for f in (1, 2, 5)})
+print("servers that can fail before saturation:", base - ceil(peak / mu))
+```
+
+```{.text .run-output}
+base pool: 146 | with f down: {1: 147, 2: 148, 5: 151}
+servers that can fail before saturation: 58
+```
+::::
+:::
+
+The fifth exercise shows a failure of hashing by client address. Many users can share one address.
+
+::: {#exr-lb-nat-hash}
+#### One address, many users
+
+A layer-4 balancer hashes the client's IP address over the $146$ feed servers. One mobile carrier's gateway puts $5\%$
+of all feed traffic behind a single address, and the rest comes from addresses that each carry a negligible share. What
+fraction of the traffic does the server of that address receive, and how many times the mean is it? What attribute
+would spread the load?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The rest, $95\%$, spreads evenly, $0.95/146$ per server. The unlucky server receives $0.05 + 0.95/146 = 5.65\%$ of the
+traffic, $8.2$ times the mean of $1/146 = 0.68\%$; at peak that is $9800$ requests per second, five times its capacity.
+Hashing a per-user attribute, such as a session cookie at layer 7, spreads the gateway's users over all servers.
+
+## Python
+
+The share of the hot server.
+
+```{.python .run}
+n, hot = 146, 0.05
+share = hot + (1 - hot) / n
+print(f"hot server: {share:.2%} of traffic, {share * n:.1f} x the mean, {share * 1.74e5:,.0f} requests/s at peak")
+```
+
+```{.text .run-output}
+hot server: 5.65% of traffic, 8.2 x the mean, 9,832 requests/s at peak
+```
+::::
+:::
+
+The sixth exercise quantifies the uneven demand that Sinha and Chopra blame on DNS round robin. Large resolvers pin
+many clients to one address.
+
+::: {#exr-lb-dns-round-robin}
+#### DNS round robin with uneven resolvers
+
+A name has three addresses, returned in rotated order, and each resolver caches one order for the whole TTL, during which
+its clients use the first address. Resolver A serves $40\%$ of the users, B $30\%$, and the remaining $30\%$ use many
+small resolvers whose orders are spread evenly. During one TTL, A received the order starting with address 1 and B the
+order starting with address 2. Give the share of each address.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Address 1 receives A's $40\%$ and a third of the small resolvers' $30\%$: $50\%$. Address 2 receives $30\% + 10\% =
+40\%$, and address 3 only $10\%$. The balancing is as uneven as the resolvers' sizes, which is what Sinha and Chopra
+mean by "uneven demand from different ISPs" [@sinhaSystemDesignGuide2024, Ch. 4, "DNS and GSLB"].
+
+## Python
+
+The shares.
+
+```{.python .run}
+share = {1: 0.0, 2: 0.0, 3: 0.0}
+share[1] += 0.40
+share[2] += 0.30
+for address in share:
+    share[address] += 0.30 / 3
+print({a: f"{s:.0%}" for a, s in share.items()})
+```
+
+```{.text .run-output}
+{1: '50%', 2: '40%', 3: '10%'}
+```
+::::
+:::
+
+The seventh exercise compares round robin and least connections on requests of two sizes. Round robin balances counts,
+not work.
+
+::: {#exr-lb-rr-vs-lc}
+#### Long and short requests
+
+Requests arrive every $300\,\mathrm{ms}$ and alternate between long ($1\,\mathrm{s}$ of work) and short ($10\,\mathrm{ms}$)
+at two servers, each of which works on its requests one at a time in arrival order. Simulate $60\,\mathrm{s}$ with round
+robin and with least connections (a tie goes to the first server), and give the largest number of requests in progress at
+one server and the mean response time.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The pool receives $1.01\,\mathrm{s}$ of work every $0.6\,\mathrm{s}$, $1.68\,\mathrm{s}$ per second, less than the
+$2\,\mathrm{s}$ per second the two servers can do. With two servers and alternating requests, round robin sends every
+long request to the first server, which receives $1\,\mathrm{s}$ of work every $0.6\,\mathrm{s}$: it is overloaded, its
+backlog grows without bound, and the mean response time grows with the length of the run, while the second server is
+almost idle. Least connections sends each request to the server with fewer requests in progress, so the long requests
+are shared, and the backlog stays at a few requests.
+
+## Python
+
+A small event simulation of the two rules.
+
+```{.python .run}
+from collections import deque
+def run(rule, seconds=60.0):
+    free, pending, worst, total, rr = [0.0, 0.0], [deque(), deque()], 0, 0.0, 0
+    arrivals = [(i * 0.3, 1.0 if i % 2 == 0 else 0.01) for i in range(int(seconds / 0.3))]
+    for t, work in arrivals:
+        for q in pending:
+            while q and q[0] <= t:
+                q.popleft()
+        if rule == "round robin":
+            j, rr = rr, 1 - rr
+        else:
+            j = 0 if len(pending[0]) <= len(pending[1]) else 1
+        free[j] = max(t, free[j]) + work
+        pending[j].append(free[j])
+        worst = max(worst, len(pending[j]))
+        total += free[j] - t
+    return worst, total / len(arrivals)
+for rule in ("round robin", "least connections"):
+    worst, mean = run(rule)
+    print(f"{rule:17s}: at most {worst} requests at one server, mean response {mean:.2f} s")
+```
+
+```{.text .run-output}
+round robin      : at most 41 requests at one server, mean response 10.40 s
+least connections: at most 2 requests at one server, mean response 0.85 s
+```
+::::
+:::
+
+The eighth exercise implements layer-7 routing by path. A balancer chooses the pool of the longest matching prefix.
+
+::: {#exr-lb-path-routing}
+#### Routing by the longest prefix
+
+A layer-7 balancer has the rules `/upload` to the upload pool, `/feed` to the feed pool, `/photos` to the metadata pool
+and `/` to the web pool. Write the rule "longest matching prefix that ends at a path segment" and apply it to
+`/feed?page=2`, `/photos/123/likes`, `/uploads/x`, `/upload/part/3` and `/about`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A prefix $p$ matches a path when the path equals $p$ or continues with `/` (the query string is removed first); `/`
+matches everything. `/feed?page=2` goes to feed, `/photos/123/likes` to metadata, `/upload/part/3` to upload, and both
+`/uploads/x` and `/about` to the web pool: `/uploads` is not a continuation of the segment `/upload`.
+
+## Python
+
+The matching rule.
+
+```{.python .run}
+rules = {"/upload": "upload", "/feed": "feed", "/photos": "metadata", "/": "web"}
+def route(target):
+    path = target.split("?", 1)[0]
+    matches = [p for p in rules if p == "/" or path == p or path.startswith(p + "/")]
+    return rules[max(matches, key=len)]
+for target in ("/feed?page=2", "/photos/123/likes", "/uploads/x", "/upload/part/3", "/about"):
+    print(f"{target:18s} -> {route(target)}")
+```
+
+```{.text .run-output}
+/feed?page=2       -> feed
+/photos/123/likes  -> metadata
+/uploads/x         -> web
+/upload/part/3     -> upload
+/about             -> web
+```
+::::
+:::
+
+The ninth exercise asks for the availability of the balancer itself. A balancer that is a single machine is a single
+point of failure, which @prp-series-parallel-availability quantifies.
+
+::: {#exr-lb-pair}
+#### The balancer pair
+
+A single balancer is up $99.9\%$ of the time, independently of the $146$ servers behind it, which are each up $99\%$, of
+which $88$ suffice to carry the peak. Compare the availability of the entrance (balancer and enough servers) with one
+balancer and with an active-passive pair of independent balancers that fail over perfectly, using
+@prp-series-parallel-availability. Which part limits the entrance?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At least $88$ of $146$ servers of $99\%$ are up with probability indistinguishable from $1$ (the $k$-out-of-$n$ rule of
+@prp-series-parallel-availability gives a failure probability far below $10^{-30}$). The entrance is therefore as
+available as its balancers: $99.9\%$ with one, $1 - 0.001^2 = 99.9999\%$ with a pair. The single balancer is the limit;
+with a pair, the failover mechanism itself, which the model assumes perfect, becomes the weak part.
+
+## Python
+
+The binomial tail of the servers and the two series products.
+
+```{.python .run}
+from math import comb
+n, k, a = 146, 88, 0.99
+servers_down = sum(comb(n, j) * (1 - a)**(n - j) * a**j for j in range(k))   # fewer than k up
+for name, lb in (("one balancer", 0.999), ("a pair", 1 - 0.001**2)):
+    print(f"{name:12s}: entrance availability {lb * (1 - servers_down):.7f}")
+print(f"probability that fewer than {k} servers are up: {servers_down:.1e}")
+```
+
+```{.text .run-output}
+one balancer: entrance availability 0.9990000
+a pair      : entrance availability 0.9999990
+probability that fewer than 88 servers are up: 1.7e-77
+```
+::::
+:::
+
+The tenth exercise sizes data centres for global failover. Each must absorb the traffic of a failed one.
+
+::: {#exr-lb-region-capacity}
+#### Capacity for a lost data centre
+
+Traffic is split evenly by global balancing over $k$ data centres, and the service must carry its full peak when one
+data centre is lost. Show that each needs capacity for a fraction $1/(k - 1)$ of the peak, so that the total installed
+capacity is $k/(k - 1)$ times the peak, and give it for $k = 2, 3, 4, 6$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+After one loss the remaining $k - 1$ data centres share the peak evenly, each a fraction $1/(k - 1)$; since any one may
+be the one lost, each needs that capacity, and the total is $k/(k - 1)$: $2$, $1.5$, $1.33$ and $1.2$ times the peak.
+With two data centres, as in @fig-lb-topology, half the installed capacity is idle in normal operation.
+
+## Python
+
+The factors.
+
+```{.python .run}
+for k in (2, 3, 4, 6):
+    print(f"k = {k}: each {1 / (k - 1):.3f} of the peak, total {k / (k - 1):.3f} x peak")
+```
+
+```{.text .run-output}
+k = 2: each 1.000 of the peak, total 2.000 x peak
+k = 3: each 0.500 of the peak, total 1.500 x peak
+k = 4: each 0.333 of the peak, total 1.333 x peak
+k = 6: each 0.200 of the peak, total 1.200 x peak
+```
+::::
+:::
+::::
+
+## Round-robin and random assignment
+
+The static rules of @def-load-balancer are cheap: round robin keeps one counter and random choice keeps nothing. How
+evenly they spread requests can be computed exactly. The proposition counts the requests each server receives when
+$m$ requests are assigned to $n$ servers. It uses the binomial distribution, independence and the union bound from
+[Probability and statistics](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-binomial-distribution).
+
+:::: {.statement-box}
+::: {#prp-lb-random-assignment}
+#### Load under round-robin and random assignment
+
+Let $m$ requests be assigned to servers $1, \dots, n$, and let $X_j$ be the number assigned to server $j$.
+
+(a) Under round robin (request $i$ to server $((i - 1) \bmod n) + 1$), every $X_j$ is $\lfloor m/n\rfloor$ or $\lceil
+m/n\rceil$, so $\max_jX_j - \min_jX_j \leq 1$.
+
+(b) Under random assignment (each request to a server chosen uniformly at random, independently of the others), $X_j
+\sim \operatorname{Bin}(m, 1/n)$, with $\mathbb E[X_j] = m/n$ and $\operatorname{Var}(X_j) = (m/n)(1 - 1/n)$.
+
+(c) Under random assignment, for every integer $k \geq 1$,
+$$
+\mathbb P\Bigl(\max_jX_j \geq k\Bigr) \leq n\binom mk\frac1{n^k} \leq n\Bigl(\frac{em}{nk}\Bigr)^k .
+$$
+
+(d) Under random assignment, the expected number of servers that receive no request is $n(1 - 1/n)^m$.
+:::
+
+::::
+
+*Proof.* (a) Server $j$ receives the requests $i \leq m$ with $i \equiv j \pmod n$, that is $i = j, j + n, j + 2n,
+\dots$. Write $m = qn + r$ with $0 \leq r < n$. The servers $j \leq r$ receive $q + 1$ requests and the others $q$, and
+$q = \lfloor m/n\rfloor$, $q + 1 = \lceil m/n\rceil$ when $r > 0$.
+
+(b) Let $B_{ij}$ be the indicator that request $i$ goes to server $j$. For fixed $j$ the $B_{1j}, \dots, B_{mj}$ are
+independent Bernoulli variables with parameter $1/n$, so their sum $X_j$ is $\operatorname{Bin}(m, 1/n)$ by the trials
+property of the
+[binomial distribution](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-binomial-distribution),
+whose moments are $mp$ and $mp(1 - p)$ with $p = 1/n$.
+
+(c) If $X_j \geq k$, some set $S$ of $k$ requests is assigned entirely to $j$. For a fixed $S$ this has probability
+$n^{-k}$ by independence, and there are $\binom mk$ sets, so by the union bound
+([probability rules](../../fundamentals-of-mathematics-for-physicists/probability/probability-spaces.qmd#prp-probability-rules))
+$\mathbb P(X_j \geq k) \leq \binom mkn^{-k}$, and a second union bound over the $n$ servers gives the first inequality.
+For the second, $\binom mk \leq m^k/k!$, and $e^k = \sum_{i \geq 0}k^i/i! \geq k^k/k!$ gives $k! \geq (k/e)^k$, so
+$\binom mkn^{-k} \leq (em/(nk))^k$.
+
+(d) Server $j$ receives nothing when every request avoids it, with probability $(1 - 1/n)^m$ by independence. The number
+of empty servers is $\sum_j\mathbf 1\{X_j = 0\}$, whose expectation is $n(1 - 1/n)^m$ by linearity. $\square$
+
+Part (a) is the reason round robin is the default: it is perfectly even in counts. Part (b) shows that random choice is
+nearly as good when each server receives many requests, since the relative spread $\sqrt{\operatorname{Var}(X_j)}/
+\mathbb E[X_j] = \sqrt{(n - 1)/m}$ falls with $m$. Parts (c) and (d) concern the opposite regime, few requests per server,
+where randomness leaves some servers idle and others with several requests.
+
+The dynamic rules of @def-load-balancer improve on random choice dramatically in that regime, and the improvement is a
+classical theorem, stated here as quoted. Mitzenmacher, Richa and Sitaraman summarise it: when $n$ requests are
+assigned at random to $n$ servers, "the maximum load ... is approximately $\log n/\log\log n$ with high probability",
+while if each is "placed in the least loaded of $d \geq 2$ bins chosen independently and uniformly at random", the
+maximum load is "$\log\log n/\log d + O(1)$ with high probability", a result of Azar, Broder, Karlin and Upfal
+[@mitzenmacher2001power, Sec. 1]. "Even a small amount of choice can lead to drastically different results", while
+"each additional choice beyond two decreases the maximum load by just a constant factor" (*ibid.*). The proof is long and
+is not given here; the examples below check it by simulation.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) in the smallest case shows where the extra requests go. They go to the first servers of the cycle.
+
+::: {#exm-lbr-round-robin}
+#### Ten requests on three servers
+
+With $m = 10 = 3 \times 3 + 1$ and $n = 3$, server 1 receives requests $1, 4, 7, 10$ and servers 2 and 3 receive three
+each: $X = (4, 3, 3)$, and $\max - \min = 1$.
+:::
+
+At the feed's peak each server receives many requests per second, the regime in which part (b) says random choice is
+nearly even.
+
+::: {#exm-lbr-feed}
+#### Random choice at the feed's peak
+
+In one second at peak, $m = 1.74 \times 10^5$ requests go to $n = 146$ servers. Under random choice each server receives
+$\mathbb E[X_j] = 1192$ with standard deviation $\sqrt{1192 \times 145/146} = 34.4$, a relative spread of $2.9\%$. A
+server sized for $1300$ requests per second is exceeded only $3.1$ standard deviations above the mean.
+:::
+
+Part (d) is striking when there are as many requests as servers. More than a third of the servers then stay idle.
+
+::: {#exm-lbr-idle}
+#### Idle servers
+
+With $m = n = 100$, the expected number of servers without a request is $100 \times 0.99^{100} = 36.6$; for large $n$ the
+fraction tends to $e^{-1} = 0.368$. The other servers share the requests, some with two, three or more.
+:::
+
+Part (c) bounds the busiest server in that regime. The bound is crude but already rules out large maxima.
+
+::: {#exm-lbr-union-bound}
+#### A bound on the busiest server
+
+For $m = n = 1000$ the bound of part (c), computed below, exceeds $1$ for $k \leq 6$, so it says nothing there, and gives
+$\mathbb P(\max_jX_j \geq 7) \leq 0.19$ and $\mathbb P(\max_jX_j \geq 8) \leq 0.024$. The quoted rule of thumb $\log
+n/\log\log n$ gives $3.6$, and a seeded simulation gives a mean maximum of about $5.4$; the union bound
+is loose by a few requests but has no unknown constant.
+
+```{.python .run}
+from math import comb
+m = n = 1000
+for k in range(5, 10):
+    print(f"k = {k}: P(max >= k) <= {n * comb(m, k) / n**k:.4f}")
+```
+
+```{.text .run-output}
+k = 5: P(max >= k) <= 8.2503
+k = 6: P(max >= k) <= 1.3682
+k = 7: P(max >= k) <= 0.1943
+k = 8: P(max >= k) <= 0.0241
+k = 9: P(max >= k) <= 0.0027
+```
+:::
+
+@fig-lb-algorithms compares the rules in both regimes. The left panel is the static regime of parts (c) and (d).
+
+::: {#exm-lbr-figure}
+#### The rules compared
+
+In the left panel of @fig-lb-algorithms, $n$ requests go to $n$ servers. Random choice reaches a maximum load of about
+$8$ at $n = 10^5$ and keeps growing; two choices stay at about $3$ and three choices slightly below; round robin is
+exactly $1$ by part (a). The right panel lets requests arrive and finish over time.
+
+![Left: the largest number of requests on one server when $n$ requests go to $n$ servers, by rule. Right: mean response
+time of a pool of $20$ servers against the offered load.](figures/lb_algorithms.svg){#fig-lb-algorithms width=100%}
+:::
+
+The quoted theorem turns into numbers for a large pool. The two growth rates differ by a logarithm.
+
+::: {#exm-lbr-two-choices}
+#### A million servers
+
+For $n = 10^6$, $\log n/\log\log n = 13.8/2.63 = 5.3$ and $\log\log n/\log 2 = 2.63/0.69 = 3.8$ (natural logarithms).
+The quoted result describes growth rates up to constants, so the numbers are indications; the simulation in
+@fig-lb-algorithms shows the same separation at smaller $n$.
+:::
+
+Part (a) balances counts but not work. Requests of different sizes break it.
+
+::: {#exm-lbr-unequal-work}
+#### Even counts, uneven work
+
+With $n = 2$ and requests that alternate between $1\,\mathrm{s}$ and $10\,\mathrm{ms}$ of work, round robin gives each
+server the same number of requests but sends every long one to server 1, which receives $99\%$ of the work
+(@exr-lb-rr-vs-lc). Part (a) is a statement about counts only.
+:::
+
+The right panel of @fig-lb-algorithms is a simulation with arrivals at random times and random amounts of work. The run
+below repeats its point at $90\%$ of the pool's capacity.
+
+::: {#exm-lbr-dynamic}
+#### A pool at 90 percent
+
+Twenty servers each work on one request at a time, with exponentially distributed work of mean $1$, and requests arrive
+at random times at $0.9 \times 20$ per unit time. The mean response time, in units of the mean work, is computed below for
+each rule: random choice is worst, round robin better because it never sends two consecutive requests to one server,
+two choices much better, and least connections, which reads every server's count, best.
+
+```{.python .run}
+import numpy as np
+from collections import deque
+def simulate(rule, load=0.9, n=20, requests=60000, seed=1):
+    rng = np.random.default_rng(seed)
+    gaps, work = rng.exponential(1 / (load * n), requests), rng.exponential(1.0, requests)
+    picks = rng.integers(0, n, size=(requests, 2))
+    free, pending, t, total, rr = [0.0] * n, [deque() for _ in range(n)], 0.0, 0.0, 0
+    for i in range(requests):
+        t += gaps[i]
+        for q in pending:
+            while q and q[0] <= t:
+                q.popleft()
+        if rule == "round robin":
+            j, rr = rr, (rr + 1) % n
+        elif rule == "random":
+            j = picks[i, 0]
+        elif rule == "two choices":
+            a, b = picks[i]
+            j = a if len(pending[a]) <= len(pending[b]) else b
+        else:
+            j = min(range(n), key=lambda k: len(pending[k]))
+        free[j] = max(t, free[j]) + work[i]
+        pending[j].append(free[j])
+        if i >= requests // 10:
+            total += free[j] - t
+    return total / (requests - requests // 10)
+for rule in ("random", "round robin", "two choices", "least connections"):
+    print(f"{rule:17s}: mean response {simulate(rule):.2f}")
+```
+
+```{.text .run-output}
+random           : mean response 9.86
+round robin      : mean response 5.53
+two choices      : mean response 2.90
+least connections: mean response 1.48
+```
+:::
+
+Dynamic rules need fresh information. Mitzenmacher, Richa and Sitaraman point out that it has a price.
+
+::: {#exm-lbr-stale}
+#### Stale counts
+
+"Complete information about the loads of all the servers may be expensive to obtain", since querying a server "may
+involve sending a message and waiting for a response" [@mitzenmacher2001power, Sec. 1.1.3]. If a balancer refreshes
+the counts of $10$ servers once per second and sends $1000$ requests per second to the least loaded one by those counts,
+all $1000$ requests of a second go to the same server, which was least loaded at the last refresh. Sampling two servers
+at random spreads the requests even with stale counts, which is one reason the two-choice rule is used.
+:::
+
+Hashing behaves like random assignment when the hash looks random. Parts (b) to (d) then describe clients rather than
+requests.
+
+::: {#exm-lbr-hashing}
+#### Clients under hashing
+
+If $10^4$ clients are hashed onto $146$ servers by their addresses, with a hash that behaves like independent uniform
+choice, part (b) gives each server $68.5$ clients on average with standard deviation $8.2$, so one server in six or so
+holds $12\%$ more clients than the mean. Unlike single requests, a client keeps returning to its server, so the imbalance
+persists for as long as the clients stay.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) by direct counting. It covers every remainder.
+
+::: {#exr-lbr-rr-counts}
+#### Round-robin counts
+
+For $n = 7$ and $m = 0, 1, \dots, 21$, count the requests per server under round robin and check that the counts are
+$\lfloor m/n\rfloor$ or $\lceil m/n\rceil$ with exactly $m \bmod n$ servers receiving the larger count.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By the proof of part (a), with $m = qn + r$, the first $r$ servers receive $q + 1$ and the others $q$. The check below
+confirms it for every $m$ up to $21$.
+
+## Python
+
+Direct counting against the formula.
+
+```{.python .run}
+n, ok = 7, True
+for m in range(22):
+    counts = [sum(1 for i in range(1, m + 1) if (i - 1) % n == j) for j in range(n)]
+    q, r = divmod(m, n)
+    ok &= counts == [q + 1] * r + [q] * (n - r)
+print("all counts as predicted:", ok)
+```
+
+```{.text .run-output}
+all counts as predicted: True
+```
+::::
+:::
+
+The second exercise proves the limit behind @exm-lbr-idle. It uses part (d).
+
+::: {#exr-lbr-idle-limit}
+#### The idle fraction
+
+Prove that with $m = n$ the expected fraction of idle servers $(1 - 1/n)^n$ increases with $n$ and tends to $e^{-1}$, and
+that with $m = cn$ it tends to $e^{-c}$. How many requests per server make the expected idle fraction smaller than
+$1\%$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\log(1 - 1/n)^{cn} = cn\log(1 - 1/n) = -c\sum_{i \geq 1}n^{1 - i}/i \to -c$, so $(1 - 1/n)^{cn} \to e^{-c}$. For
+monotonicity with $c = 1$, the function $f(x) = x\log(1 - 1/x)$ for $x > 1$ has $f'(x) = \log(1 - 1/x) + 1/(x - 1)$, which
+is positive because $-\log(1 - u) < u/(1 - u)$ for $u = 1/x \in (0, 1)$ (compare the series term by term: $u^i/i \leq
+u^i$). The idle fraction is below $1\%$ when $e^{-c} < 0.01$ in the limit, that is $c > \log 100 = 4.6$ requests per
+server.
+
+## Python
+
+The fraction for a few $n$ and $c$.
+
+```{.python .run}
+from math import exp, log
+for n in (10, 100, 1000, 10**6):
+    print(f"n = {n:>7}: (1 - 1/n)^n = {(1 - 1 / n)**n:.5f}")
+print(f"limit e^-1 = {exp(-1):.5f}; c for 1% idle = {log(100):.2f}")
+```
+
+```{.text .run-output}
+n =      10: (1 - 1/n)^n = 0.34868
+n =     100: (1 - 1/n)^n = 0.36603
+n =    1000: (1 - 1/n)^n = 0.36770
+n = 1000000: (1 - 1/n)^n = 0.36788
+limit e^-1 = 0.36788; c for 1% idle = 4.61
+```
+::::
+:::
+
+The third exercise inverts part (b). It asks how many requests per server make random assignment even enough.
+
+::: {#exr-lbr-spread}
+#### Enough requests per server
+
+Under random assignment, how many requests per server, $m/n$, make the relative spread $\sqrt{(n - 1)/m}$ at most $5\%$
+and at most $1\%$ for $n = 146$? Over how long a window does the feed's peak reach these counts?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sqrt{(n - 1)/m} \leq \epsilon$ means $m/n \geq (1 - 1/n)/\epsilon^2$: about $397$ requests per server for $5\%$ and
+$9932$ for $1\%$. At $1192$ requests per server per second these take $0.33\,\mathrm{s}$ and $8.3\,\mathrm{s}$.
+Over a second the spread is about $3\%$; over a second's worth of $10\,\mathrm{ms}$ windows it is much larger.
+
+## Python
+
+The thresholds.
+
+```{.python .run}
+n, per_server_rate = 146, 1.74e5 / 146
+for eps in (0.05, 0.01):
+    per_server = (1 - 1 / n) / eps**2
+    print(f"spread <= {eps:.0%}: {per_server:,.0f} requests per server, {per_server / per_server_rate:.2f} s at peak")
+```
+
+```{.text .run-output}
+spread <= 5%: 397 requests per server, 0.33 s at peak
+spread <= 1%: 9,932 requests per server, 8.33 s at peak
+```
+::::
+:::
+
+The fourth exercise compares the bound of part (c) with the exact binomial tail. It shows how much the first union
+bound loses.
+
+::: {#exr-lbr-exact-tail}
+#### The exact tail of one server
+
+For $m = n = 1000$ compute $\mathbb P(X_1 \geq k)$ exactly from the binomial distribution and the bound $\binom mkn^{-k}$
+for $k = 3, \dots, 7$. Which of the two union bounds of the proof is the loose one?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The per-server bound is about $2.1$ to $2.4$ times the exact tail. The exact tail is dominated by $\mathbb P(X_1 = k) =
+\binom mkp^k(1 - p)^{m - k}$, and the bound drops the factor $(1 - p)^{m - k} \approx e^{-1}$, the probability that the
+other requests avoid the server; it loses at most a factor of about $e$. The loss is in the union over servers: the
+events $X_j \geq k$ are nearly disjoint for large $k$, so the second bound is nearly tight there and loose only when
+the tails are large.
+
+## Python
+
+Exact tails and the per-server bound.
+
+```{.python .run}
+from math import comb
+m = n = 1000
+p = 1 / n
+for k in range(3, 8):
+    exact = 1 - sum(comb(m, i) * p**i * (1 - p)**(m - i) for i in range(k))
+    bound = comb(m, k) * p**k
+    print(f"k = {k}: exact {exact:.3e}, bound {bound:.3e}, ratio {bound / exact:.2f}")
+```
+
+```{.text .run-output}
+k = 3: exact 8.021e-02, bound 1.662e-01, ratio 2.07
+k = 4: exact 1.893e-02, bound 4.142e-02, ratio 2.19
+k = 5: exact 3.637e-03, bound 8.250e-03, ratio 2.27
+k = 6: exact 5.881e-04, bound 1.368e-03, ratio 2.33
+k = 7: exact 8.197e-05, bound 1.943e-04, ratio 2.37
+```
+::::
+:::
+
+The fifth exercise reproduces the left panel of @fig-lb-algorithms for random choice. It compares the maxima with the
+quoted rate.
+
+::: {#exr-lbr-max-simulation}
+#### The maximum under random choice
+
+Simulate random assignment of $m = n$ requests for $n = 10^3, 10^4, 10^5$ with a fixed seed, ten runs each, and compare
+the mean maximum with $\log n/\log\log n$. What does the comparison say about the quoted result?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean maxima grow slowly, by about one per factor of ten, and stay above $\log n/\log\log n$ by two to three. The
+quoted statement is about the ratio to $\log n/\log\log n$ tending to one; at these sizes lower-order terms still
+matter, so the rate is a guide to growth, not a formula for the value.
+
+## Python
+
+Ten seeded runs per size.
+
+```{.python .run}
+import numpy as np
+from math import log
+rng = np.random.default_rng(11)
+for n in (10**3, 10**4, 10**5):
+    maxima = [np.bincount(rng.integers(0, n, n), minlength=n).max() for _ in range(10)]
+    print(f"n = {n:>6}: mean max {np.mean(maxima):.1f}, log n / log log n = {log(n) / log(log(n)):.2f}")
+```
+
+```{.text .run-output}
+n =   1000: mean max 5.4, log n / log log n = 3.57
+n =  10000: mean max 6.4, log n / log log n = 4.15
+n = 100000: mean max 7.5, log n / log log n = 4.71
+```
+::::
+:::
+
+The sixth exercise does the same for two choices. The quoted growth is doubly logarithmic.
+
+::: {#exr-lbr-two-choices}
+#### The maximum under two choices
+
+Simulate the two-choice rule for $m = n = 10^3, 10^4, 10^5$ (ten seeded runs each) and compare the mean maximum with
+$\log\log n/\log 2$. How much smaller is it than the maximum under random choice?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean maximum is $3$ for the first two sizes and $3.7$ for the third, about two and a half below random choice at $n =
+10^3$ and nearly four below at $n = 10^5$, and close to $\log\log n/\log 2$. One extra sample per request removes almost all of the imbalance.
+
+## Python
+
+The rule needs the current loads, so it runs request by request.
+
+```{.python .run}
+import numpy as np
+from math import log
+rng = np.random.default_rng(12)
+for n in (10**3, 10**4, 10**5):
+    maxima = []
+    for _ in range(10):
+        load = np.zeros(n, dtype=np.int64)
+        for a, b in rng.integers(0, n, size=(n, 2)):
+            load[a if load[a] <= load[b] else b] += 1
+        maxima.append(load.max())
+    print(f"n = {n:>6}: mean max {np.mean(maxima):.1f}, log log n / log 2 = {log(log(n)) / log(2):.2f}")
+```
+
+```{.text .run-output}
+n =   1000: mean max 3.0, log log n / log 2 = 2.79
+n =  10000: mean max 3.0, log log n / log 2 = 3.20
+n = 100000: mean max 3.7, log log n / log 2 = 3.53
+```
+::::
+:::
+
+The seventh exercise extends part (b) to weighted random choice. Weights are how heterogeneous pools use random
+assignment.
+
+::: {#exr-lbr-weighted-random}
+#### Weighted random choice
+
+Each request goes to server $j$ with probability $w_j/W$, $W = \sum_iw_i$, independently. Prove that $X_j \sim
+\operatorname{Bin}(m, w_j/W)$ and that the relative spread of $X_j$ is $\sqrt{(W - w_j)/(mw_j)}$. For the pool of
+@exm-lb-weighted with $m = 8000$, give the means and spreads.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The indicators $B_{ij}$ that request $i$ goes to $j$ are, for fixed $j$, independent Bernoulli variables with parameter
+$p_j = w_j/W$, so $X_j \sim \operatorname{Bin}(m, p_j)$ as in part (b), with mean $mp_j$ and variance $mp_j(1 - p_j)$.
+The relative spread is $\sqrt{mp_j(1 - p_j)}/(mp_j) = \sqrt{(1 - p_j)/(mp_j)} = \sqrt{(W - w_j)/(mw_j)}$. With weights
+$(1, 1, 2)$ and $m = 8000$ the means are $2000$, $2000$, $4000$ and the spreads $1.9\%$, $1.9\%$, $1.1\%$.
+
+## Python
+
+Means and spreads, and a seeded check.
+
+```{.python .run}
+import numpy as np
+w = np.array([1, 1, 2]); m = 8000
+p = w / w.sum()
+print("means", m * p, "spreads", np.round(np.sqrt((w.sum() - w) / (m * w)), 4))
+rng = np.random.default_rng(4)
+counts = np.array([np.bincount(rng.choice(3, m, p=p), minlength=3) for _ in range(2000)])
+print("simulated spreads", np.round(counts.std(axis=0) / counts.mean(axis=0), 4))
+```
+
+```{.text .run-output}
+means [2000. 2000. 4000.] spreads [0.0194 0.0194 0.0112]
+simulated spreads [0.0195 0.0189 0.011 ]
+```
+::::
+:::
+
+The eighth exercise uses the second form of the bound in part (c). It asks for the $k$ that makes the bound small.
+
+::: {#exr-lbr-bound-k}
+#### Choosing k in the bound
+
+Using $n(em/(nk))^k$ from part (c) with $m = n$, find the smallest $k$ for which the bound is below $0.01$ for $n = 10^3$,
+$10^4$, $10^5$ and $10^6$, and compare it with the simulated maxima of @exr-lbr-max-simulation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $m = n$ the bound is $n(e/k)^k$, which falls below $0.01$ at $k = 10$, $11$, $12$ and $13$ for the four sizes. The
+simulated maxima are $5$ to $8$: the bound is a guarantee, a few above the typical value, and it grows like $\log
+n/\log\log n$ as well, because $(e/k)^k$ is about $n^{-1}$ when $k\log k \approx \log n$.
+
+## Python
+
+The smallest $k$ for each $n$.
+
+```{.python .run}
+from math import e
+for n in (10**3, 10**4, 10**5, 10**6):
+    k = 1
+    while n * (e / k)**k >= 0.01:
+        k += 1
+    print(f"n = {n:>7}: smallest k with bound < 0.01 is {k}")
+```
+
+```{.text .run-output}
+n =    1000: smallest k with bound < 0.01 is 10
+n =   10000: smallest k with bound < 0.01 is 11
+n =  100000: smallest k with bound < 0.01 is 12
+n = 1000000: smallest k with bound < 0.01 is 13
+```
+::::
+:::
+
+The ninth exercise has several balancers in front of one pool, each with its own round-robin counter. Part (a) then holds
+only approximately.
+
+::: {#exr-lbr-several-balancers}
+#### Several balancers, one pool
+
+$s$ balancers each apply round robin over the same $n$ servers with their own counters, and each receives any number of
+requests. Prove that the counts of the servers differ by at most $s$. Show by an example with $s = 2$, $n = 4$ that the
+difference $2$ occurs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By part (a), balancer $b$ gives every server $q_b$ or $q_b + 1$ requests for some $q_b$. Summing over $b$, every server
+receives between $\sum_bq_b$ and $\sum_bq_b + s$, so the counts differ by at most $s$. If both balancers start at server
+1 and each receives one request, server 1 has $2$ and servers 2 to 4 have $0$: the difference is $2 = s$.
+
+## Python
+
+The example, and the largest difference over random request counts for $s = 3$, $n = 5$.
+
+```{.python .run}
+import random
+def counts(per_balancer, n):
+    c = [0] * n
+    for m in per_balancer:
+        for i in range(m):
+            c[i % n] += 1
+    return c
+print("s = 2, n = 4, one request each:", counts([1, 1], 4))
+random.seed(1)
+worst = max(max(c) - min(c) for c in (counts([random.randint(0, 50) for _ in range(3)], 5) for _ in range(2000)))
+print("largest difference seen with s = 3:", worst)
+```
+
+```{.text .run-output}
+s = 2, n = 4, one request each: [2, 0, 0, 0]
+largest difference seen with s = 3: 3
+```
+::::
+:::
+
+The tenth exercise asks whether random assignment overloads a server at the feed's peak. It combines part (b) with the
+union bound of part (c) applied to exact tails.
+
+::: {#exr-lbr-overload}
+#### Overload under random choice
+
+In one second $m = 10^5$ requests are assigned at random to $n = 100$ servers, each able to serve $1100$ per second.
+Bound the probability that some server receives more than $1100$ by $n\,\mathbb P(X_1 > 1100)$ with the exact binomial
+tail, and compare with the tail of the normal approximation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$X_1 \sim \operatorname{Bin}(10^5, 0.01)$ has mean $1000$ and standard deviation $31.5$; $1100$ is $3.2$ standard
+deviations above. The exact tail is about $8 \times 10^{-4}$, so some server is overloaded in a given second with
+probability at most $0.08$ by the union bound. Over an hour of peak seconds an overload is all but certain: $10\%$
+headroom is not enough for random assignment at this rate.
+
+## Python
+
+The exact tail by summing the mass function in logarithms.
+
+```{.python .run}
+from math import lgamma, log, exp, erfc, sqrt
+m, n, cap = 10**5, 100, 1100
+p = 1 / n
+def logpmf(k):
+    return lgamma(m + 1) - lgamma(k + 1) - lgamma(m - k + 1) + k * log(p) + (m - k) * log(1 - p)
+tail = sum(exp(logpmf(k)) for k in range(cap + 1, m + 1) if logpmf(k) > -60)
+z = (cap + 0.5 - m * p) / sqrt(m * p * (1 - p))
+print(f"P(X > {cap}) = {tail:.2e}; normal approximation {0.5 * erfc(z / sqrt(2)):.2e}; union bound {n * tail:.3f}")
+```
+
+```{.text .run-output}
+P(X > 1100) = 8.21e-04; normal approximation 7.01e-04; union bound 0.082
+```
+::::
+:::
+::::

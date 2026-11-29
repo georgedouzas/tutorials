@@ -1,0 +1,504 @@
+---
+pagetitle: "Secondary indexes and request routing"
+---
+
+# Secondary indexes and request routing {#sec-request-routing}
+
+A partitioned store answers a lookup by its partition key at one node. Every other question, by another attribute or from a client that does not know where the key
+lives, needs more machinery. Liu's driver table shows the first problem: "if you shard it by driver_id, each shard will likely have drivers with that location_id. When you
+fetch drivers for a location_id, you need to scatter-gather all the shards" [@liuSystemDesignInterview2020, Ch. 5, "Scatter/Gather"]. The second is the subject of what
+Liu calls shard discovery: "a shard discovery tells you which shard a request belongs to and the shard node to forward the request to" (Ch. 5, "Shard Discovery"). This
+section defines local and global secondary indexes and the three ways of routing a request.
+
+For more on this topic, see @liuSystemDesignInterview2020 [Ch. 5, "Sharding Considerations" and "Service Discovery and Request Routing"], @decandia2007dynamo [Secs. 4.5
+and 4.8] and @chang2006bigtable [Secs. 5.1 and 5.2].
+
+## Local and global indexes, and routing
+
+An index on a partitioned table can follow the table's partitions or have partitions of its own. A router can sit in the client, in a separate tier, or in every node.
+
+:::: {.statement-box}
+::: {#def-request-routing}
+#### Secondary indexes on partitioned data and request routing
+
+1. A **local** (document-partitioned) secondary index is kept by each partition for its own rows. A query by the indexed attribute must ask every partition and combine the
+   answers, a **scatter-gather**.
+2. A **global** (term-partitioned) secondary index is itself partitioned by the indexed value. A query by one value asks one index partition; a write that changes indexed
+   values must update the index partitions of the old and new values, often asynchronously.
+3. A **partition map** records which node holds each partition. **Request routing** delivers a request to a node that holds its key, in one of three ways: any node accepts the
+   request and forwards it; a **routing tier** looks the key up and forwards it; or a **partition-aware client** keeps a copy of the map and contacts the node directly.
+4. A **location hierarchy** stores the partition map itself as a partitioned table, whose partitions are located by a smaller table, up to a root at a known place.
+:::
+
+::::
+
+Dynamo describes the two client strategies of item 3: "route its request through a generic load balancer that will select a node based on load information, or ... use a
+partition-aware client library that routes requests directly to the appropriate coordinator nodes", the second achieving "lower latency because it skips a potential forwarding
+step" [@decandia2007dynamo, Sec. 4.5, p. 210].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Four SQLite files stand for four partitions of the photo table. A local index makes a query by tag ask all four.
+
+::: {#exm-rr-local-index}
+#### A local index
+
+Photos are partitioned by `photo_id % 4`, and each partition indexes its own `(tag, photo_id)` rows; the photos tagged "harbour" are found by asking every partition.
+
+```{.python .run}
+import sqlite3, random
+random.seed(30)
+parts = [sqlite3.connect(":memory:") for _ in range(4)]
+for p in parts:
+    p.execute("CREATE TABLE tags(tag TEXT, photo_id INT)"); p.execute("CREATE INDEX by_tag ON tags(tag)")
+for pid in range(1000):
+    parts[pid % 4].execute("INSERT INTO tags VALUES (?, ?)", (random.choice(["harbour", "market", "night", "sea"]), pid))
+asked, hits = 0, []
+for p in parts:
+    asked += 1; hits += [r[0] for r in p.execute("SELECT photo_id FROM tags WHERE tag = 'harbour'")]
+print(f"partitions asked: {asked}, photos found: {len(hits)}")
+```
+
+```{.text .run-output}
+partitions asked: 4, photos found: 261
+```
+:::
+
+A global index is partitioned by the tag. The same query asks one partition.
+
+::: {#exm-rr-global-index}
+#### A global index
+
+The index rows `(tag, photo_id)` are partitioned by a hash of the tag, so all "harbour" rows are in one index partition, while the photos stay partitioned by identifier.
+
+```{.python .run}
+import sqlite3, random, zlib
+random.seed(30)
+index = [sqlite3.connect(":memory:") for _ in range(4)]
+for p in index:
+    p.execute("CREATE TABLE tags(tag TEXT, photo_id INT)")
+part = lambda tag: zlib.crc32(tag.encode()) % 4
+for pid in range(1000):
+    tag = random.choice(["harbour", "market", "night", "sea"])
+    index[part(tag)].execute("INSERT INTO tags VALUES (?, ?)", (tag, pid))
+hits = [r[0] for r in index[part("harbour")].execute("SELECT photo_id FROM tags WHERE tag = 'harbour'")]
+print(f"index partitions asked: 1 (partition {part('harbour')}), photos found: {len(hits)}")
+```
+
+```{.text .run-output}
+index partitions asked: 1 (partition 2), photos found: 261
+```
+:::
+
+Liu's driver locations are the standard case for item 1. The table is partitioned by driver.
+
+::: {#exm-rr-liu-drivers}
+#### Drivers by location
+
+With the driver table partitioned by `driver_id`, "when you fetch drivers for a location_id, you need to scatter-gather all the shards. Scatter-gather is not as performant as if you
+were to fetch it from a single shard" [@liuSystemDesignInterview2020, Ch. 5, "Scatter/Gather"].
+:::
+
+Liu's shard discovery table is a partition map. Each shard lists two nodes.
+
+::: {#exm-rr-liu-map}
+#### A partition map
+
+For keys $1$ to $100$ on three shards: keys $1$-$33$ on shard 1 at `node_1, node_2`, $34$-$66$ on shard 2 at `node_2, node_3`, $67$-$100$ on shard 3 at `node_1, node_3`, "usually ...
+stored in a data store like a ZooKeeper" [@liuSystemDesignInterview2020, Ch. 5, "Shard Discovery"]. The lookup is a binary search over the range boundaries.
+
+```{.python .run}
+import bisect
+bounds = [33, 66, 100]; nodes = [("node_1", "node_2"), ("node_2", "node_3"), ("node_1", "node_3")]
+get_node = lambda key: (bisect.bisect_left(bounds, key) + 1, nodes[bisect.bisect_left(bounds, key)])
+print({k: get_node(k) for k in (1, 33, 34, 99)})
+```
+
+```{.text .run-output}
+{1: (1, ('node_1', 'node_2')), 33: (1, ('node_1', 'node_2')), 34: (2, ('node_2', 'node_3')), 99: (3, ('node_1', 'node_3'))}
+```
+:::
+
+Dynamo lets any node take a request. A node that is not a replica forwards it.
+
+::: {#exm-rr-dynamo-forward}
+#### Forwarding in Dynamo
+
+"If the requests are received through a load balancer, requests to access a key may be routed to any random node in the ring. In this scenario, the node that receives the request will
+not coordinate it if the node is not in the top N of the requested key's preference list. Instead, that node will forward the request" [@decandia2007dynamo, Sec. 4.5, p. 210].
+:::
+
+Dynamo avoids routing through several hops. Every node knows the whole ring.
+
+::: {#exm-rr-zero-hop}
+#### A zero-hop table
+
+"Dynamo can be characterized as a zero-hop DHT, where each node maintains enough routing information locally to route a request to the appropriate node directly", because
+"multi-hop routing increases variability in response times" [@decandia2007dynamo, Sec. 4, p. 209]; the routing information spreads by gossip, so "each storage node is aware of the token
+ranges handled by its peers" (Sec. 4.8.1).
+:::
+
+Bigtable's partition map is a three-level hierarchy. It is item 4.
+
+::: {#exm-rr-bigtable-hierarchy}
+#### Bigtable's location hierarchy
+
+"The first level is a file stored in Chubby that contains the location of the root tablet. The root tablet contains the location of all tablets in a special METADATA table. Each
+METADATA tablet contains the location of a set of user tablets"; the root tablet "is never split—to ensure that the tablet location hierarchy has no more than three levels"
+[@chang2006bigtable, Sec. 5.1, p. 4].
+:::
+
+Bigtable clients cache locations. A cold cache costs three round trips.
+
+::: {#exm-rr-bigtable-cache}
+#### Caching locations
+
+"If the client's cache is empty, the location algorithm requires three network round-trips, including one read from Chubby. If the client's cache is stale, the location algorithm could take
+up to six round-trips, because stale cache entries are only discovered upon misses" [@chang2006bigtable, Sec. 5.1, p. 4]. Clients are partition-aware, and "most clients never communicate
+with the master" (Sec. 5).
+:::
+
+Liu weighs a central router against partition-aware clients. Latency against freshness.
+
+::: {#exm-rr-liu-options}
+#### Central service or aware client
+
+A central service gives "simplicity", but "additional latency to make an interprocess call" and is "difficult to scale"; a node-aware client improves latency but brings "the complexity of updating
+the client mapping every time the configuration is changed", and "the consistency may suffer if the push to the client upon config update is delayed" [@liuSystemDesignInterview2020, Ch. 5,
+"Option 1" and "Option 2"].
+:::
+
+A scatter-gather waits for the slowest partition. Chapter 1 computed the cost.
+
+::: {#exm-rr-fan-out}
+#### The tail of a scatter-gather
+
+A query that asks all $n$ partitions completes when the last one answers, so by @prp-fan-out-tail its probability of exceeding $t$ is $1 - (1 - p)^n$ when each partition exceeds $t$ with
+probability $p$: with $p = 0.01$ and $n = 64$ partitions, $47\%$ of the queries are slow.
+
+```{.python .run}
+print(f"P(slow) = {1 - 0.99**64:.3f}")
+```
+
+```{.text .run-output}
+P(slow) = 0.474
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks Bigtable's capacity claim. One kilobyte per row and $128$ megabytes per tablet are the inputs.
+
+::: {#exr-rr-bigtable-capacity}
+#### $2^{34}$ tablets
+
+"Each METADATA row stores approximately 1KB of data in memory. With a modest limit of 128 MB METADATA tablets, our three-level location scheme is sufficient to address $2^{34}$ tablets (or
+$2^{61}$ bytes in 128 MB tablets)" [@chang2006bigtable, Sec. 5.1, p. 4]. Derive both numbers.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A METADATA tablet of $2^{27}$ bytes holds $2^{27}/2^{10} = 2^{17}$ rows, each locating one tablet. The root tablet locates $2^{17}$ METADATA tablets, each locating $2^{17}$ user tablets:
+$2^{34}$. At $2^{27}$ bytes per user tablet, $2^{61}$ bytes.
+
+## Python
+
+The arithmetic.
+
+```{.python .run}
+rows = 2**27 // 2**10
+print(f"rows per METADATA tablet 2^{rows.bit_length() - 1}; tablets 2^{(rows * rows).bit_length() - 1}; bytes 2^{(rows * rows * 2**27).bit_length() - 1}")
+```
+
+```{.text .run-output}
+rows per METADATA tablet 2^17; tablets 2^34; bytes 2^61
+```
+::::
+:::
+
+The second exercise prices the writes of a global index. Each changed value touches a partition.
+
+::: {#exr-rr-global-writes}
+#### Writes to a global index
+
+A photo with $5$ tags is uploaded, and later its tags are replaced by $5$ new ones. With the global index of @exm-rr-global-index over $64$ partitions, bound the index partitions each operation
+touches, and compare with a local index.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The upload writes $5$ index rows, in up to $5$ partitions; the replacement deletes $5$ and inserts $5$, up to $10$. A local index writes only the photo's own partition, one partition for both
+operations, but every query by tag then asks all $64$. Global indexes move cost from reads to writes.
+
+## Python
+
+The expected number of distinct partitions for $5$ and $10$ random tags.
+
+```{.python .run}
+n = 64
+for k in (5, 10):
+    print(f"{k} tags: {n * (1 - (1 - 1 / n)**k):.2f} distinct partitions on average")
+```
+
+```{.text .run-output}
+5 tags: 4.85 distinct partitions on average
+10 tags: 9.33 distinct partitions on average
+```
+::::
+:::
+
+The third exercise computes the latency of the three routing options. Hops cost round trips.
+
+::: {#exr-rr-hops}
+#### Hops
+
+With $0.5\,\mathrm{ms}$ per network hop inside a data centre, compare the latency added by routing through a random node (which is a replica of the key with probability $N/S$, $N = 3$, $S = 30$
+nodes), through a routing tier, and from a partition-aware client.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A random node forwards unless it is a replica: one extra hop with probability $1 - 3/30 = 0.9$, so $0.45\,\mathrm{ms}$ on average. A routing tier always adds one hop, $0.5\,\mathrm{ms}$.
+A partition-aware client adds none, which is Dynamo's "skips a potential forwarding step".
+
+## Python
+
+The three averages.
+
+```{.python .run}
+hop, N, S = 0.5, 3, 30
+print(f"random node {hop * (1 - N / S):.2f} ms, routing tier {hop:.2f} ms, aware client 0.00 ms")
+```
+
+```{.text .run-output}
+random node 0.45 ms, routing tier 0.50 ms, aware client 0.00 ms
+```
+::::
+:::
+
+The fourth exercise handles a stale client map. The wrong node redirects.
+
+::: {#exr-rr-stale-map}
+#### A stale map
+
+A partition moves from node 1 to node 2, and a client with the old map sends a request to node 1. Describe a protocol in which node 1 answers with a redirect carrying the new owner, and count the
+round trips until the client's map is right again.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Node 1 knows it no longer owns the partition and replies "moved to node 2" instead of data; the client updates its map entry and retries at node 2. The first request costs two round trips; later
+ones one. This is how Bigtable's stale cache entries "are only discovered upon misses".
+
+## Python
+
+The client loop.
+
+```{.python .run}
+owner = {"p7": "node2"}                                      # the truth
+client_map = {"p7": "node1"}                                 # stale
+def request(part):
+    trips = 0
+    while True:
+        node = client_map[part]; trips += 1
+        if owner[part] == node:
+            return trips
+        client_map[part] = owner[part]                       # redirect carries the new owner
+print("first request:", request("p7"), "round trips; second:", request("p7"))
+```
+
+```{.text .run-output}
+first request: 2 round trips; second: 1
+```
+::::
+:::
+
+The fifth exercise designs the photo service's partitioning and its indexes. The feed is the hard query.
+
+::: {#exr-rr-photo}
+#### Partitioning the photo service
+
+Partition `photos` by `owner_id`. Which queries are single-partition: the profile page, one photo by `photo_id`, the photos with a tag, the feed of a user who follows $200$ others?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The profile page is single-partition. A photo by identifier needs the owner: either embed the owner's partition in the identifier or keep a global index from
+`photo_id` to owner. Tags need a global index or a scatter-gather. The feed reads up to $200$ owners' partitions, a scatter-gather over the followees, which is why feeds are usually
+precomputed.
+
+## Python
+
+The partitions touched by a feed over $64$ partitions.
+
+```{.python .run}
+n, k = 64, 200
+print(f"expected distinct partitions for {k} followees: {n * (1 - (1 - 1 / n)**k):.1f} of {n}")
+```
+
+```{.text .run-output}
+expected distinct partitions for 200 followees: 61.3 of 64
+```
+::::
+:::
+
+The sixth exercise asks what an asynchronous global index shows after a write. Read-after-write can fail.
+
+::: {#exr-rr-index-lag}
+#### A lagging index
+
+A user tags a photo "harbour" and immediately searches for "harbour". The global index is updated asynchronously with exponential lag of mean $200\,\mathrm{ms}$, and the search comes $100\,\mathrm{ms}$
+after the write. What is the probability that the photo is missing, and what does that mean for read-after-write consistency (@def-leader-follower)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbb P(\text{lag} > 0.1) = e^{-0.5} = 0.61$: most such searches miss the new tag. The index is a replica of derived data, and its lag breaks read-after-write consistency for queries that go
+through it, even when the photo table itself is consistent.
+
+## Python
+
+The probability.
+
+```{.python .run}
+import math
+print(f"P(missing) = {math.exp(-0.1 / 0.2):.3f}")
+```
+
+```{.text .run-output}
+P(missing) = 0.607
+```
+::::
+:::
+
+The seventh exercise sizes the routing table of a zero-hop ring. Every node holds it.
+
+::: {#exr-rr-table-size}
+#### A zero-hop table
+
+A ring of $1000$ nodes with $256$ virtual nodes each stores, for every position, $8$ bytes of position and $4$ bytes of node identifier. Find the table size per node and the time to send it to a new
+node at $100\,\mathrm{MB/s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$256\,000$ positions of $12$ bytes, $3.1\,\mathrm{MB}$, sent in $31\,\mathrm{ms}$: small enough for every node and every client to hold, which is what makes zero-hop routing practical.
+
+## Python
+
+The size.
+
+```{.python .run}
+b = 1000 * 256 * 12
+print(f"{b / 1e6:.2f} MB, {1e3 * b / 100e6:.0f} ms to send")
+```
+
+```{.text .run-output}
+3.07 MB, 31 ms to send
+```
+::::
+:::
+
+The eighth exercise bounds a scatter-gather's tail with replicas. Ask two replicas of each partition and take the first answer.
+
+::: {#exr-rr-hedge}
+#### Hedging a scatter-gather
+
+In @exm-rr-fan-out, ask two replicas of each partition and use the faster. If replicas are slow independently with probability $0.01$, find the probability that the whole query is slow.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A partition is slow only if both replicas are, probability $10^{-4}$; the query is slow with probability $1 - (1 - 10^{-4})^{64} = 0.0064$, down from $0.47$, at the cost of twice the requests.
+
+## Python
+
+Both probabilities.
+
+```{.python .run}
+print(f"single {1 - 0.99**64:.4f}, hedged {1 - (1 - 0.01**2)**64:.4f}")
+```
+
+```{.text .run-output}
+single 0.4744, hedged 0.0064
+```
+::::
+:::
+
+The ninth exercise computes Bigtable's worst-case location cost. Stale entries are found by misses.
+
+::: {#exr-rr-bigtable-stale}
+#### Six round trips
+
+Explain why a client whose cached locations are all stale needs up to six round trips: three to discover that the cached entries at each level are wrong, and three to read the correct ones.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The client tries the cached user tablet location and misses (one), then the cached METADATA tablet location and misses (two), then the cached root location and misses (three); it then reads Chubby
+for the root (four), the root for the METADATA tablet (five) and the METADATA tablet for the user tablet (six). An empty cache skips the three misses.
+
+## Python
+
+The count.
+
+```{.python .run}
+levels = 3
+print("empty cache:", levels, "round trips; stale cache:", 2 * levels)
+```
+
+```{.text .run-output}
+empty cache: 3 round trips; stale cache: 6
+```
+::::
+:::
+
+The tenth exercise chooses between local and global indexes by workload. Reads against writes.
+
+::: {#exr-rr-choose}
+#### Local or global
+
+A tag index over $64$ partitions receives $10^3$ tag queries and $2 \times 10^4$ tag writes per second. Count the partition operations per second under each index, assuming $5$ tags per write.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Local: queries $64 \times 10^3$ plus writes $2 \times 10^4$ (one partition each), $8.4 \times 10^4$. Global: queries $10^3$ plus writes $2 \times 10^4 \times 4.8$ (distinct partitions per write),
+about $9.7 \times 10^4$. Here the write-heavy workload favours the local index, slightly; the photo service, which reads far more than it writes, would favour the global one.
+
+## Python
+
+The totals.
+
+```{.python .run}
+n, q, w, t = 64, 1e3, 2e4, 5
+local = q * n + w
+glob = q + w * n * (1 - (1 - 1 / n)**t)
+print(f"local {local:.2e}, global {glob:.2e} partition operations per second")
+```
+
+```{.text .run-output}
+local 8.40e+04, global 9.79e+04 partition operations per second
+```
+::::
+:::
+::::

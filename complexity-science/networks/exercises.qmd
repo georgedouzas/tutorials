@@ -1,0 +1,165 @@
+---
+pagetitle: "Networks: exercises"
+---
+
+# Exercises {#sec-networks-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections. The first compares the three models of the chapter on the measures that distinguish them.
+
+::: {#exr-networks-int-1}
+#### Three models side by side
+
+(a) Use @prp-walk-counting, @prp-ring-lattice and @prp-ba-degree to predict, for $N = 1000$ and mean degree near $6$, the order of magnitude of the clustering, the mean distance and the largest degree of an Erdős-Rényi graph, a Watts-Strogatz graph
+with $\epsilon = 0.05$ and a Barabási-Albert graph. (b) Measure them with the package. (c) Which model reproduces Downey's Facebook network, with clustering $0.61$, path length $3.7$ and degree standard deviation $52.4$, and which
+property does each miss?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Erdős-Rényi: $C \approx z/N = 0.006$, $\ell \approx \ln N/\ln z \approx 3.9$, largest degree near $15$, a Poisson tail. Watts-Strogatz: $C \approx \frac{3 \cdot 4}{4 \cdot 5}(0.95)^3 \approx 0.51$, $\ell$ near $\ln N \approx 7$, degrees within a few
+of $6$. Barabási-Albert with $m = 3$: $C$ of order $0.01$, $\ell$ below the Erdős-Rényi value, largest degree of order $m\sqrt N \approx 95$. (b) The run confirms the orders of magnitude. (c) None: the Watts-Strogatz graph has the
+clustering and the short paths but no hubs, and the Barabási-Albert graph has hubs and short paths but no clustering; the Holme-Kim model of @exm-sf-holme-kim combines two of the three properties by design.
+
+## Python
+
+The three package graphs.
+
+```{.python .run}
+from skcomplex.core.analysis import motifs, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem, RandomGraphEnsemblesSystem
+graphs = {
+    "Erdos-Renyi": simulate(RandomGraphEnsemblesSystem(1000, mean_degree=6.0, steps=10), until=10, random_state=1).get_network(-1).get_graph(),
+    "Watts-Strogatz": simulate(RandomGraphEnsemblesSystem(1000, ensemble="watts_strogatz", mean_degree=6, rewiring=0.05, steps=1), until=1, random_state=1).get_network(-1).get_graph(),
+    "Barabasi-Albert": simulate(BarabasiAlbertSystem(1000, edges=3, seed_nodes=4, random_state=1), until=996, random_state=1).get_network(-1).get_graph(),
+}
+for name, G in graphs.items():
+    r = network_measures(G)
+    k = network_measures(G, kind="degrees").degrees[0]
+    c = motifs(G).counts[0]
+    print(f"{name}: C = {3 * c['triangle'] / (c['path'] + 3 * c['triangle']):.4f}, l = {r.path_length[0]:.3f}, largest degree {k.max()}, degree sd {k.std():.2f}")
+```
+
+```{.text .run-output}
+Erdos-Renyi: C = 0.0057, l = 4.007, largest degree 15, degree sd 2.26
+Watts-Strogatz: C = 0.5111, l = 7.717, largest degree 8, degree sd 0.53
+Barabasi-Albert: C = 0.0174, l = 3.445, largest degree 103, degree sd 7.35
+```
+::::
+:::
+
+The second exercise connects the giant component, the spectrum and communities. A network of two random halves joined by few links has all three structures.
+
+::: {#exr-networks-int-2}
+#### Two halves
+
+Take two Erdős-Rényi graphs of $500$ nodes each with $z = 3$ from the package and join them by $s$ random links. (a) By @prp-giant-component, what share of the nodes lies in the giant component of each half? (b) By
+@prp-laplacian-spectrum, how does $\mu_2$ behave as $s$ grows from $1$ to $50$, and what does the Fiedler vector show? (c) By @prp-modularity-properties, estimate the modularity of the split into the two halves, and compare with the
+package's Louvain partition.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $S = 1 - e^{-3S}$ gives $S \approx 0.94$. (b) Each added link raises every Laplacian eigenvalue or leaves it, by @exr-ls-monotone; $\mu_2$ is small for few bridges and grows roughly in proportion to $s$ while the bridges are the
+bottleneck, and the signs of the Fiedler vector separate the halves. (c) With $L \approx 1500 + s$ and two halves of equal total degree, $Q \approx (1500/(1500 + s)) - \frac12$, close to $\frac12$; Louvain splits each half further, since
+a random graph of mean degree $3$ already has partitions of modularity above $0.5$, as @exm-mod-random showed, so its value exceeds that of the halves.
+
+## Python
+
+The package's graphs, NumPy's Laplacian and the package's communities.
+
+```{.python .run}
+# Fallback to NumPy for the Laplacian: the package has no graph spectra (scikit-complexity #67).
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import clusters, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import RandomGraphEnsemblesSystem
+halves = [simulate(RandomGraphEnsemblesSystem(500, mean_degree=3.0, steps=10), until=10, random_state=s).get_network(-1).get_graph() for s in (2, 3)]
+print("giant components of the halves", [int(clusters(H, kind="sizes").sizes[0]) for H in halves])
+rng = np.random.default_rng(4)
+for s in (1, 10, 50):
+    G = nx.disjoint_union(*halves)
+    G.add_edges_from((int(rng.integers(500)), 500 + int(rng.integers(500))) for _ in range(s))
+    giant = G.subgraph(max(nx.connected_components(G), key=len))
+    A = nx.to_numpy_array(giant)
+    mu, V = np.linalg.eigh(np.diag(A.sum(axis=1)) - A)
+    side = np.array([v < 500 for v in giant])
+    agree = max(np.mean((V[:, 1] > 0) == side), np.mean((V[:, 1] > 0) != side))
+    k = A.sum(axis=1)
+    L = A.sum() / 2
+    Q = sum(A[np.ix_(side == h, side == h)].sum() / 2 / L - (k[side == h].sum() / (2 * L)) ** 2 for h in (True, False))
+    r = network_measures(G, kind="communities", random_state=4)
+    print(f"s = {s}: mu_2 = {mu[1]:.4f}, Fiedler agreement {agree:.3f}, Q(halves) = {Q:.4f}, Louvain {r.modularity[0]:.4f}")
+```
+
+```{.text .run-output}
+giant components of the halves [477, 474]
+s = 1: mu_2 = 0.0023, Fiedler agreement 1.000, Q(halves) = 0.4992, Louvain 0.6707
+s = 10: mu_2 = 0.0149, Fiedler agreement 0.996, Q(halves) = 0.4932, Louvain 0.6660
+s = 50: mu_2 = 0.0615, Fiedler agreement 0.969, Q(halves) = 0.4677, Louvain 0.6517
+```
+::::
+:::
+
+The third exercise is a small study of a correlation network. It uses the filters of @sec-correlation-networks and the measures of the earlier sections.
+
+::: {#exr-networks-int-3}
+#### A functional network
+
+Generate the grouped data of @exm-cn-groups with four groups of $15$ variables and $T = 1000$. (a) Build the Benjamini-Hochberg network at $Q = 0.05$ and report its mean degree, clustering and components. (b) Compare its
+clustering with that of an Erdős-Rényi graph of the same size and density. (c) Find its communities with the package and their agreement with the groups. (d) Why does the network have high clustering, although no variable interacts
+with another?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) With $T = 1000$ nearly all within-group pairs pass, so the network is close to four cliques of $15$ nodes: mean degree near $14$ and clustering near $1$. A few between-group pairs pass as false discoveries, about the share $Q$ of the links, and they join the cliques into one component. (b) A random graph of the same density has
+clustering equal to its density, about $0.24$. (c) Louvain recovers the groups. (d) Correlation is transitive in a factor model: two variables that share a common driver with a third share it with each other, so triangles are the rule;
+high clustering of a correlation network says nothing about direct interactions, as Thurner and coauthors warn [@thurnerIntroductionTheoryComplex2018, Sec. 4.7].
+
+## Python
+
+The data from the package's random walks, the filter from SciPy, the measures from the package.
+
+```{.python .run}
+# Fallback for the correlation matrix and filter: the package has no correlation networks (scikit-complexity #68).
+import networkx as nx
+import numpy as np
+from scipy import stats
+from skcomplex.core.analysis import clusters, motifs, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+T, N = 1000, 60
+group = np.repeat(np.arange(4), 15)
+common = np.diff(np.asarray(simulate(RandomWalkSystem(4, rate=1.0), until=T, dt=1.0, random_state=5).get_values("walkers.x")), axis=0)
+own = np.diff(np.asarray(simulate(RandomWalkSystem(N, rate=4.0), until=T, dt=1.0, random_state=6).get_values("walkers.x")), axis=0)
+iu = np.triu_indices(N, 1)
+rho = np.corrcoef((common[:, group] + own).T)[iu]
+p = 2 * stats.t.sf(np.abs(rho * np.sqrt((T - 2) / (1 - rho ** 2))), T - 2)
+keep = stats.false_discovery_control(p) <= 0.05
+G = nx.Graph()
+G.add_nodes_from(range(N))
+G.add_edges_from(zip(iu[0][keep], iu[1][keep]))
+nx.set_node_attributes(G, dict(enumerate(group.tolist())), "group")
+c = motifs(G).counts[0]
+density = G.number_of_edges() / len(p)
+r = network_measures(G, kind="communities", reference="group", random_state=7)
+print(f"links {G.number_of_edges()}, mean degree {2 * G.number_of_edges() / N:.2f}, clustering {3 * c['triangle'] / (c['path'] + 3 * c['triangle']):.3f}, components {clusters(G, kind='sizes').sizes.tolist()}")
+print(f"density (random clustering) {density:.3f}; Louvain agreement {r.agreement[0]:.3f}")
+```
+
+```{.text .run-output}
+links 436, mean degree 14.53, clustering 0.926, components [60]
+density (random clustering) 0.246; Louvain agreement 1.000
+```
+::::
+:::
+::::

@@ -1,0 +1,364 @@
+---
+pagetitle: "Foundations of RL"
+---
+
+# Foundations of RL {#sec-rl-foundations}
+
+Reinforcement learning addresses the fundamental problem of learning to make sequential decisions through interaction with an
+environment. Unlike supervised learning, where correct actions are explicitly provided, RL agents must discover effective
+behaviors through trial and error, balancing **exploration** (trying new actions to discover their effects) with **exploitation**
+(using known good actions to maximize reward).
+
+![The agent-environment interaction loop.](figures/mathematical-foundations-of-rl.png)
+
+Reinforcement learning can be described as an agent-environment interaction process. The agent is a decision-maker that can sense
+its state, maintain policies, and execute actions. Everything outside of the agent is regarded as the environment
+[@zhao2025rl, Sec. 1.7, p. 12].
+
+This exploration-exploitation dilemma is central to RL and has no simple solution [@suttonReinforcementLearningIntroduction2018, Sec. 1.1, p. 3]. Explore too much, and the agent wastes time on
+suboptimal actions; exploit too much, and the agent may never discover better strategies. This trade-off, absent in supervised
+learning, makes RL both challenging and fascinating.
+
+## Markov Decision Processes
+
+The Markov Decision Process (MDP) provides the mathematical foundation for modeling sequential decision-making problems.
+Introduced in @sec-probability-statistics, MDPs formalize the interaction between an agent and its environment, capturing the
+essential elements needed to reason about optimal behavior. The framework is remarkably general, encompassing problems from robot
+control to game playing to resource allocation.
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Sec. 3.1, pp. 47--50] and
+@aggarwalNeuralNetworksDeep2023 [Sec. 11.3, pp. 393--394].
+
+A Markov Decision Process describes decision-making in situations where outcomes are partly random and partly controlled by an
+agent. At each time step, the agent:
+
+- Observes the current state of the environment
+- Takes an action, which may lead to a transition to a new state
+- Receives a reward based on the action taken and the resulting state
+
+The goal of the agent is to maximize the cumulative reward over time by choosing the best possible actions based on the current
+state.
+
+![](figures/reinforcement_learning.png)
+
+The formal definition below collects these ingredients into a single tuple. Each component is explained together with the range
+of forms it takes in practice, from finite boards to continuous joint angles.
+
+:::: {.statement-box}
+::: {#def-rl-markov-decision-process}
+#### Markov decision process
+
+An MDP is defined by the tuple $(\mathcal{S}, \mathcal{A}, P, R, \gamma)$ where:
+
+- $\mathcal{S}$: The **state space**, representing all possible configurations of the environment. States can be discrete (e.g.,
+board positions in chess, with approximately $10^{43}$ possible states) or continuous (e.g., robot joint angles in
+$\mathbb{R}^n$). The state should capture all information relevant for decision-making.
+
+- $\mathcal{A}$: The **action space**, representing all possible actions the agent can take. Actions can be discrete (e.g., {up,
+down, left, right} for grid navigation) or continuous (e.g., motor torques in $\mathbb{R}^m$ for robot control). In some problems,
+available actions depend on the current state, denoted $\mathcal{A}(s)$.
+
+- $P: \mathcal{S} \times \mathcal{A} \times \mathcal{S} \to [0,1]$: The **state transition probability function**, where
+$P(s' \mid s,a)$ gives the probability of transitioning to state $s'$ when taking action $a$ in state $s$. This function must satisfy
+$\sum_{s' \in \mathcal{S}} P(s' \mid s,a) = 1$ for all $s, a$. Deterministic environments have $P(s' \mid s,a) \in \{0,1\}$, while
+stochastic environments have probabilistic transitions.
+
+- $R: \mathcal{S} \times \mathcal{A} \times \mathcal{S} \to \mathbb{R}$: The **reward function**, where $R(s,a,s')$ specifies the
+immediate reward received when transitioning from state $s$ to state $s'$ via action $a$. Rewards encode the task objective:
+positive rewards for desirable outcomes, negative rewards (penalties) for undesirable ones. In some formulations, the reward
+depends only on $(s,a)$ or only on $s$.
+
+- $\gamma \in [0,1]$: The **discount factor**, which determines the present value of future rewards. A reward received $k$ steps
+in the future is worth $\gamma^k$ times its nominal value. This captures the intuition that immediate rewards are more valuable
+than distant ones, either due to uncertainty about the future or opportunity cost.
+:::
+
+::::
+
+The same elements can be written with the reward and the policy as probability distributions [@zhao2025rl, Sec. 1.7, p. 11]:
+
+- Sets
+    - State space: $\mathcal{S}=\left\{s_1, s_2, \ldots \right\}$
+    - Action space: $\mathcal{A}(s)=\left\{a_1, a_2, \ldots \right\}$
+    - Reward space: $\mathcal{R}(s, a)=\left\{r_1, r_2, \ldots \right\}$
+- Model
+    - State transition probability: $P(s' \mid s, a)$
+    - Reward probability: $p(r \mid s, a)$
+- Policy
+    - $\pi(a \mid s) = p(a \mid s)$
+- Markov property
+    - $p\left(s_{t+1} \mid s_t, a_t, s_{t-1}, a_{t-1}, \ldots, s_0, a_0\right)=p\left(s_{t+1} \mid s_t, a_t\right)$
+    - $p\left(r_{t+1} \mid s_t, a_t, s_{t-1}, a_{t-1}, \ldots, s_0, a_0\right)=p\left(r_{t+1} \mid s_t, a_t\right)$
+
+Both descriptions are used below, and the examples that follow show how concrete problems are cast into them. They range from a
+small grid to driving and medical treatment, and end with the four-state grid world that runs through the rest of the
+foundations.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is the textbook grid world, with every element of the tuple written out. Its slippery floor shows how a
+stochastic transition function models uncertainty in the outcome of an action.
+
+::: {#exm-rl-mdp-grid-world}
+#### Grid world navigation
+
+Consider a robot navigating a $5 \times 5$ grid to reach a goal while avoiding obstacles: -
+**States:** $\mathcal{S} = \{(i,j): 1 \leq i,j \leq 5\} \setminus \{\text{obstacles}\}$ (24 states after removing obstacle) -
+**Actions:** $\mathcal{A} = \{\text{up, down, left, right}\}$
+- **Transitions:** Deterministic movement, except at walls (stay in
+place) and with 10% probability of moving perpendicular to intended direction (modeling slippery floor) - **Rewards:** $R = +10$
+for reaching goal, $R = -1$ for each step (encourages efficiency), $R = -5$ for hitting obstacle - **Discount:** $\gamma = 0.9$
+(values immediate rewards but considers future)
+
+This simple example illustrates how MDPs model real-world problems. The stochastic transitions capture uncertainty, the reward
+structure encodes the task objective, and the discount factor balances short-term and long-term considerations.
+:::
+
+The next two examples leave the grid and describe applications in the distributional notation. Their states are tuples of
+measured quantities rather than cells, and their models are known only approximately.
+
+::: {#exm-rl-mdp-autonomous-driving}
+#### Autonomous driving
+
+- State space: $\mathcal{S} = \left\{ (\text{position}, \text{speed}, \text{lane}, \text{proximity to vehicles},
+  \text{traffic signals})_1, \dots \right\}$
+- Action space: $\mathcal{A} = \{ \text{accelerate}, \text{brake}, \text{left}, \text{right}, \text{stay} \}$
+- Reward space: $\mathcal{R} = \{ \text{+1 for safe driving}, \text{-10 for collision}, \text{+5 for reaching the goal} \}$
+- Model: The dynamics describe the effects of the vehicle's actions on its next state, such as how acceleration changes speed and
+  position.
+:::
+
+Medical treatment planning has the same structure, with health states in place of traffic situations. Here the transitions are
+genuinely probabilistic, since patients respond differently to the same treatment.
+
+::: {#exm-rl-mdp-healthcare}
+#### Healthcare treatment planning
+
+- State space: $\mathcal{S} = \left\{ \big(\text{disease state}, \text{treatment response}, \text{vital signs},
+  \text{age} \big)_1, \dots \right\}$
+- Action space: $\mathcal{A} = \{ \text{drug A}, \text{drug B}, \text{surgery}, \text{no treatment} \}$
+- Reward space: $\mathcal{R} = \{ \text{+10 for recovery}, \text{-5 for side effects}, \text{-10 for relapse} \}$
+- Model: The dynamics describe how treatments affect the patient's health, with probabilistic transitions between health states
+  based on treatment and health conditions.
+:::
+
+The last example is small enough to be solved completely by hand. This small example follows @zhao2025rl [Secs. 2.5, 2.8.1, pp. 23--32] and runs through the rest
+of the foundations, where its values, Bellman equations and matrices are computed.
+
+::: {#exm-rl-mdp-four-state-grid}
+#### A four-state grid world
+
+![](figures/stochastic_policy.png){width="170"}
+
+- Sets
+    - State space: $\mathcal{S} = \{ s_1, s_2, s_3, s_4 \}$
+    - Action space: $\mathcal{A} = \{ \uparrow, \downarrow, \leftarrow, \rightarrow, \bigcirc \}$
+    - Reward space: $\mathcal{R} = \{ -1, +1, 0 \}$
+- Model
+    - State transition: $P(s' \mid s, a) = 0 \text{ or } 1$
+    - Reward: $p(r \mid s, a) = 0 \text{ or } 1$
+- Policy
+    - $\pi(a \mid s) = 0 \text{ or } 1$
+- Markov property
+    - $p\left(s_{t+1} \mid s_t, a_t, s_{t-1}, \ldots \right)=p\left(s_{t+1} \mid s_t, a_t\right)$
+    - $p\left(r_{t+1} \mid s_t, a_t, s_{t-1}, \ldots \right)=p\left(r_{t+1} \mid s_t, a_t\right)$
+:::
+::::
+
+The exercise asks the reader to build an MDP from a verbal description. It checks the normalization condition on $P$ and the
+reading of the reward function.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+A machine is either working or broken, and each day its operator decides whether to run it or to repair it. Writing this down as
+a tuple and checking that every row of the transition function sums to one is the first test of @def-rl-markov-decision-process.
+
+::: {#exr-rl-mdp-machine-repair}
+#### A machine-repair MDP
+
+Running a working machine earns $+1$ and leaves it working with probability $0.9$ and broken with probability $0.1$; running a
+broken machine earns $0$ and leaves it broken; repairing costs $2$ (reward $-2$) and makes the machine work on the next day.
+Write down $(\mathcal{S}, \mathcal{A}, P, R, \gamma)$ with $\gamma = 0.95$, check $\sum_{s'} P(s' \mid s, a) = 1$, and compute the
+expected immediate reward of running a working machine.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\mathcal{S} = \{\text{W}, \text{B}\}$ and $\mathcal{A} = \{\text{run}, \text{repair}\}$. The transitions are
+$P(\text{W} \mid \text{W}, \text{run}) = 0.9$, $P(\text{B} \mid \text{W}, \text{run}) = 0.1$, $P(\text{B} \mid \text{B},
+\text{run}) = 1$, $P(\text{W} \mid \text{W}, \text{repair}) = P(\text{W} \mid \text{B}, \text{repair}) = 1$, all others zero, so
+each of the four rows sums to $0.9 + 0.1 = 1$ or to $1$. The rewards are $R(\text{W}, \text{run}, s') = 1$ for both $s'$,
+$R(\text{B}, \text{run}, \text{B}) = 0$ and $R(s, \text{repair}, \text{W}) = -2$, with $\gamma = 0.95$. The expected immediate
+reward of running a working machine is $\sum_{s'} P(s' \mid \text{W}, \text{run}) R(\text{W}, \text{run}, s') = 0.9 \cdot 1 + 0.1
+\cdot 1 = 1$.
+:::
+::::
+
+The definition of an MDP builds in one assumption that deserves its own statement: the next state depends on the history only
+through the present state and action. This is what makes the tuple $(\mathcal{S}, \mathcal{A}, P, R, \gamma)$ a complete
+description of the dynamics.
+
+:::: {.statement-box}
+::: {#def-rl-markov-property}
+#### Markov property
+
+The defining characteristic of an MDP is the Markov property, discussed in @sec-probability-statistics, which states that the
+future is independent of the past given the present:
+
+$$\mathbb P(S_{t+1}=s' \mid S_t=s, A_t=a, S_{t-1}, A_{t-1}, \ldots, S_0, A_0) = \mathbb P(S_{t+1}=s' \mid S_t=s, A_t=a)$$
+:::
+
+::::
+
+This "memoryless" property means that the current state contains all information necessary to make optimal decisions—the state is
+a **sufficient statistic** for the history. In practice, constructing states that satisfy the Markov property often requires
+careful feature engineering. For example, in Atari games, a single frame doesn't capture ball velocity, so the state typically
+consists of the last 4 frames.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The example contrasts a process that is Markov in its natural state with one that is not. It shows the standard repair: enlarge
+the state until it carries the missing information, exactly as stacking Atari frames does.
+
+::: {#exm-rl-markov-pendulum}
+#### A random walk and a pendulum
+
+A random walk on the integers, $S_{t+1} = S_t \pm 1$ with probabilities $p$ and $1 - p$, is Markov: the law of $S_{t+1}$ is fixed
+by $S_t$ alone. A pendulum observed only through its angle $\theta_t$ is not: two visits to the same angle, one swinging left and
+one swinging right, have different futures, so $\theta_{t+1}$ depends on $\theta_{t-1}$ as well. The pair $(\theta_t,
+\dot\theta_t)$, or approximately the pair $(\theta_t, \theta_{t-1})$, is a Markov state.
+:::
+::::
+
+The exercise turns the pendulum repair into a general construction. It shows that a process with a memory of two steps becomes
+Markov on pairs of consecutive states.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+A second-order process is one in which the next value depends on the last two. The reader shows that pairing consecutive values
+restores the Markov property of @def-rl-markov-property.
+
+::: {#exr-rl-markov-second-order}
+#### Second-order processes
+
+Let $X_{t+1}$ depend on the past only through $(X_t, X_{t-1})$, i.e. $\mathbb P(X_{t+1} \mid X_t, \ldots, X_0) = \mathbb P(X_{t+1} \mid X_t,
+X_{t-1})$. Show that $Y_t = (X_t, X_{t-1})$ is a Markov process.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$Y_{t+1} = (X_{t+1}, X_t)$, and its second component is already a function of $Y_t$. Hence $\mathbb P(Y_{t+1} = (x', x) \mid Y_t, \ldots,
+Y_1) = \mathbb{1}[x = X_t] \, \mathbb P(X_{t+1} = x' \mid X_t, \ldots, X_0) = \mathbb{1}[x = X_t] \, \mathbb P(X_{t+1} = x' \mid X_t, X_{t-1})$,
+which depends on the history only through $Y_t = (X_t, X_{t-1})$. The history $Y_t, \ldots, Y_1$ determines $X_t, \ldots, X_0$,
+so conditioning on it is the same as conditioning on the past of $X$.
+:::
+::::
+
+## Policies, trajectories and returns
+
+An MDP describes the environment; the agent enters through its policy, the rule by which it chooses actions. In the
+distributional notation above the policy is a conditional distribution, and this is the form used throughout the chapter.
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Secs. 3.3, 3.5, pp. 54--58] and @zhao2025rl [Secs. 1.4, 1.6, pp. 4--10].
+
+:::: {.statement-box}
+::: {#def-rl-policy}
+#### Policy
+
+A **policy** $\pi$ assigns to each state $s$ a probability distribution $\pi(\cdot \mid s)$ on $\mathcal{A}(s)$, with
+$\pi(a \mid s) = p(a \mid s)$ the probability of taking action $a$ in state $s$. It is **deterministic** if every $\pi(\cdot \mid
+s)$ puts all its mass on one action, which is then written $\pi(s)$.
+:::
+
+::::
+
+A policy together with an MDP determines a stochastic process of states, actions and rewards. The examples and exercises below
+work with the policy of the four-state grid world.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The four-state grid world comes with a policy that is deterministic in three states and randomizes in one. Writing its
+probabilities out fixes the policy that all the later value computations use.
+
+::: {#exm-rl-policy-four-state}
+#### The policy of the four-state grid world
+
+In the grid world of @exm-rl-mdp-four-state-grid [@zhao2025rl, Sec. 2.5, Fig. 2.5, p. 24] the policy is $\pi(\rightarrow \mid s_1) = \pi(\downarrow \mid s_1) = 0.5$,
+$\pi(\downarrow \mid s_2) = 1$, $\pi(\rightarrow \mid s_3) = 1$ and $\pi(\bigcirc \mid s_4) = 1$. It is stochastic in $s_1$ and
+deterministic elsewhere; the matrix `Pi` in the NumPy computation below stores exactly these numbers, one column per state.
+:::
+::::
+
+Counting policies shows how fast the search space grows. The exercise counts the deterministic policies of the four-state grid
+world and the dimension of its set of stochastic policies.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+Deterministic policies form a finite set and stochastic policies a product of simplices. The reader counts both for the
+four-state grid world.
+
+::: {#exr-rl-policy-count}
+#### Counting policies
+
+How many deterministic policies does the four-state grid world have, with five actions available in every state? What is the
+dimension of the set of its stochastic policies?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+A deterministic policy picks one of $5$ actions in each of $4$ states independently, so there are $5^4 = 625$ of them. A stochastic
+policy picks a point of the probability simplex $\{p \in \mathbb{R}^5 : p_i \geq 0, \sum_i p_i = 1\}$, of dimension $4$, in each
+state, so the set of stochastic policies is a product of four such simplices, of dimension $4 \cdot 4 = 16$.
+:::
+::::
+
+Running a policy in an MDP produces a trajectory, and the agent's objective is a single number computed from it. The definition
+below names that number, the discounted return, and distinguishes tasks that end from tasks that go on forever.
+
+:::: {.statement-box}
+::: {#def-rl-discounted-return}
+#### Trajectory, return and terminal state
+
+The state-action-reward trajectory is the sequence
+
+$$\ldots S_t, R_{t} \overset{A_t} \rightarrow S_{t+1}, R_{t+1} \overset{A_{t+1}} \rightarrow S_{t+2}, R_{t+2} \overset{A_{t+2}}
+\rightarrow S_{t+3}, R_{t+3} \ldots$$
+
+The discounted return is
+
+$$G_t = R_{t+1} + \gamma \cdot R_{t+2} + \gamma^2 \cdot R_{t+3} + \cdots$$
+
+A terminal state $s_T$ is a state with the property that any action from it resets the next state to a starting state. If there
+are terminal states, the task is episodic. Otherwise it is continuing.
+:::
+
+::::
+
+The return satisfies the recursion $G_t = R_{t+1} + \gamma G_{t+1}$, which is the seed of every Bellman equation in the next
+section. The example computes a return in closed form on the four-state grid world.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Following the policy from $s_1$ along the downward branch gives a trajectory that ends in the target $s_4$ and stays there.
+Its return is a geometric series, the simplest case of a discounted sum.
+
+::: {#exm-rl-return-four-state}
+#### A trajectory of the four-state grid world
+
+A trajectory: $\ldots s_1, 0 \overset{\downarrow} \rightarrow s_3, 0 \overset{\rightarrow} \rightarrow s_4, 1
+\overset{\bigcirc} \rightarrow s_4, 1 \overset{\bigcirc} \rightarrow \ldots$
+
+Its discounted return: $G_t = 0 + \gamma \cdot 1 + \gamma^2 \cdot 1 + \cdots = \frac{\gamma}{1-\gamma}$
+:::
+::::
+
+The exercise treats an episode of fixed length. It contrasts the finite sum with its limit and checks the recursion for the
+return.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+A reward of one at every step of an episode of length $T$ gives a truncated geometric series. The reader sums it and verifies the
+recursion $G_t = R_{t+1} + \gamma G_{t+1}$ of @def-rl-discounted-return.
+
+::: {#exr-rl-return-finite-episode}
+#### Return of a finite episode
+
+An episode ends after $T$ steps and every reward is $R_{t+1} = 1$. Compute $G_0$, its limit as $T \to \infty$ for $\gamma < 1$,
+and check that $G_0 = 1 + \gamma G_1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$G_0 = \sum_{k=0}^{T-1} \gamma^k = \frac{1 - \gamma^T}{1 - \gamma}$ (and $G_0 = T$ for $\gamma = 1$), which tends to
+$\frac{1}{1-\gamma}$ as $T \to \infty$. The return from time $1$ sums $T - 1$ rewards, $G_1 = \frac{1-\gamma^{T-1}}{1-\gamma}$, and
+$1 + \gamma G_1 = \frac{1 - \gamma + \gamma - \gamma^T}{1-\gamma} = G_0$.
+:::
+::::

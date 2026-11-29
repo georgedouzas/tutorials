@@ -1,0 +1,1049 @@
+---
+pagetitle: "Data pipelines and orchestration"
+---
+
+# Data pipelines and orchestration {#sec-pipelines}
+
+Analytics needs data moved from where it is produced to where it is queried, transformed on the way, on a schedule and in the right order. Reis divides this
+work into "five stages": generation, storage, ingestion, transformation and serving data [@reisFundamentalsDataEngineering2022, Ch. 2, p. 33]. This section
+defines pipelines, ETL and ELT, and orchestration by a DAG of tasks, and proves when a DAG can be run and how long it takes.
+
+For more on this topic, see @reisFundamentalsDataEngineering2022 [Ch. 2, pp. 33 and 64-65; Ch. 3, pp. 98-100; Ch. 7, pp. 236-237 and 246],
+@tanAcingSystemDesign2024 [Sec. 4.6, pp. 93-95] and @kreps2011kafka [Sec. 4].
+
+## Sources, ingestion, transformation and DAGs
+
+A pipeline is a graph of tasks, each reading the outputs of others. @fig-pipe-dag shows the photo service's daily analytics.
+
+![The photo service's daily pipeline: logs and database snapshots are ingested into staging, transformed into fact and dimension tables, and aggregated for
+dashboards. An arrow means that a task needs its source's output.](figures/pipeline_dag.svg){#fig-pipe-dag width=95%}
+
+:::: {.statement-box}
+::: {#def-pipeline}
+#### Data pipelines, ETL and orchestration
+
+1. A **data pipeline** moves data from **source systems** to a destination for analysis. **Ingestion** copies data from the sources, in **batches** on a schedule or as a
+   **stream** of events; data is **bounded** if it is a finite set and **unbounded** if it keeps arriving.
+2. In **ETL** (extract, transform, load) data is transformed before it is loaded into the destination; in **ELT** it is loaded raw into a staging area of the destination
+   and transformed there.
+3. A pipeline is a **directed acyclic graph** (DAG) of **tasks**, with an edge from $u$ to $v$ when $v$ needs $u$'s output. A **run** of the pipeline executes every task once
+   for a given **interval** of data, such as a day. An **orchestrator** starts each task when its dependencies have finished, monitors runs, retries failures and alerts.
+4. A task is **idempotent** if running it again for the same interval leaves the same output, for instance by overwriting the interval's partition; a **backfill** runs
+   the pipeline for past intervals.
+:::
+
+::::
+
+Item 3 follows Tan, for whom "an ETL pipeline consists of a Directed Acyclic Graph (DAG) of tasks. In the DAG, a node corresponds to a task, and its ancestors are its
+dependencies. A job is a single run of an ETL pipeline" [@tanAcingSystemDesign2024, Sec. 4.6, p. 93], and Reis: "A pure scheduler, such as cron, is aware only of time; an
+orchestration engine builds in metadata on job dependencies, generally in the form of a directed acyclic graph (DAG)" [@reisFundamentalsDataEngineering2022, Ch. 2,
+pp. 64-65]. Item 2 is Reis's: with ELT "data gets moved more or less directly from production systems into a staging area in the data warehouse ... transformations are
+handled directly in the data warehouse" [@reisFundamentalsDataEngineering2022, Ch. 3, p. 99].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Reis's five stages, for the photo service. Each stage has its own system.
+
+::: {#exm-pipe-lifecycle}
+#### The lifecycle of the photo analytics
+
+Generation: the upload and feed services write logs and rows. Storage: object storage and a warehouse. Ingestion: logs copied hourly, the metadata database copied by
+change data capture (@def-outbox). Transformation: views per photo per day. Serving: dashboards and the top-photos list.
+:::
+
+Reis's mantra is that data is unbounded until it is bounded. A day's log is a bound.
+
+::: {#exm-pipe-bounded}
+#### Bounded and unbounded
+
+"All data is unbounded until it's bounded"; "business processes have long imposed artificial bounds on data by cutting discrete batches"
+[@reisFundamentalsDataEngineering2022, Ch. 7, p. 236]. The views stream never ends; the views of 27 November are a bounded batch.
+:::
+
+Reis places ingestion on a spectrum. No real system is truly real time.
+
+::: {#exm-pipe-frequency}
+#### How often to ingest
+
+Ingestion "can be batch, micro-batch, or real-time", and "no ingestion system is genuinely real-time. Any database, queue or pipeline has inherent latency"
+[@reisFundamentalsDataEngineering2022, Ch. 7, pp. 236-237].
+:::
+
+The views job can be done either way. ELT keeps the raw data.
+
+::: {#exm-pipe-etl-elt}
+#### ETL or ELT for the views
+
+ETL: a job parses the logs and loads only daily counts into the warehouse. ELT: the raw log lines are loaded into a staging table and counted with SQL in the warehouse; a
+new question about the logs needs no new ingestion, at the cost of storing the raw lines.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE staging_views (day TEXT, photo TEXT)")             # loaded raw (ELT)
+db.executemany("INSERT INTO staging_views VALUES (?, ?)", [("d1", "p1"), ("d1", "p2"), ("d1", "p1"), ("d2", "p1")])
+print(db.execute("SELECT day, photo, COUNT(*) FROM staging_views GROUP BY day, photo ORDER BY day, photo").fetchall())
+```
+
+```{.text .run-output}
+[('d1', 'p1', 2), ('d1', 'p2', 1), ('d2', 'p1', 1)]
+```
+:::
+
+Tan's simplest pipeline is cron, two tables and scripts. Each script checks its parents.
+
+::: {#exm-pipe-tan-cron}
+#### A pipeline in cron
+
+Each script should "check that the updated_at value of the relevant job is less than its dependent jobs", then trigger monitoring and execute; the disadvantages include a
+single host and no idempotency for "numerous smaller tasks" [@tanAcingSystemDesign2024, Sec. 4.6.1, pp. 93-95].
+:::
+
+An orchestrator states the edges directly. The code below is illustrative.
+
+::: {#exm-pipe-airflow}
+#### The same DAG in an orchestrator
+
+The daily pipeline in Airflow's Python interface; the `>>` operator draws an edge.
+
+```{.python .illustrative}
+from airflow import DAG
+from airflow.operators.bash import BashOperator
+import pendulum
+
+with DAG("photo_daily", schedule="@daily", start_date=pendulum.datetime(2026, 11, 1), catchup=True) as dag:
+    logs = BashOperator(task_id="ingest_logs", bash_command="ingest_logs {{ ds }}")
+    snap = BashOperator(task_id="snapshot_metadata", bash_command="snapshot {{ ds }}")
+    facts = BashOperator(task_id="build_view_facts", bash_command="build_facts {{ ds }}")
+    top = BashOperator(task_id="top_photos", bash_command="top_photos {{ ds }}")
+    [logs, snap] >> facts >> top
+```
+:::
+
+Reis lists what orchestration does beyond scheduling. Backfills and dependencies over time ranges.
+
+::: {#exm-pipe-reis-orch}
+#### What an orchestrator adds
+
+An orchestrator "monitors jobs that it manages and kicks off new tasks as internal DAG dependencies are completed"; it sets alerts when jobs miss an expected completion
+time, and "advanced orchestration engines can backfill new DAGs or individual tasks ... They also support dependencies over a time range. For example, a monthly reporting
+job might check that an ETL job has been completed for the full month" [@reisFundamentalsDataEngineering2022, Ch. 2, p. 65].
+:::
+
+Tan compares the two styles of ingestion. A batch runs whether or not there is data.
+
+::: {#exm-pipe-tan-poll}
+#### Batch as polling, streaming as interrupts
+
+"We can think of batch vs. streaming as analogous to polling vs. interrupt. Similar to polling, a batch job always runs at a defined frequency regardless of whether there are
+new events to process, while a streaming job runs whenever a trigger condition is met" [@tanAcingSystemDesign2024, Sec. 4.6, p. 93].
+:::
+
+The Kafka paper describes a pipeline of exactly this kind. Kafka feeds both online services and a warehouse.
+
+::: {#exm-pipe-kafka}
+#### Kafka as the ingestion layer
+
+LinkedIn's frontends publish log data to local Kafka brokers; a separate Kafka cluster near the Hadoop cluster pulls from them, and "we then run data load jobs to pull
+data from this replica cluster of Kafka into Hadoop and our data warehouse", with an end-to-end latency "about 10 seconds on average" [@kreps2011kafka, Sec. 4].
+:::
+
+Item 4 in SQL. The task deletes its day's rows and inserts them again in one transaction.
+
+::: {#exm-pipe-idempotent}
+#### An idempotent daily task
+
+Running the task twice leaves one copy of the day's counts.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.executescript("CREATE TABLE raw (day TEXT, photo TEXT); CREATE TABLE daily (day TEXT, photo TEXT, views INT);")
+db.executemany("INSERT INTO raw VALUES (?, ?)", [("d1", "p1"), ("d1", "p1"), ("d1", "p2")])
+def run(day):
+    with db:
+        db.execute("DELETE FROM daily WHERE day = ?", (day,))
+        db.execute("INSERT INTO daily SELECT day, photo, COUNT(*) FROM raw WHERE day = ? GROUP BY photo", (day,))
+run("d1"); run("d1")
+print(db.execute("SELECT * FROM daily ORDER BY photo").fetchall())
+```
+
+```{.text .run-output}
+[('d1', 'p1', 2), ('d1', 'p2', 1)]
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise adds an edge that closes a cycle. No task in it can start.
+
+::: {#exr-pipe-cycle}
+#### A cycle in a pipeline
+
+The top-photos task is made to feed back into the view facts, to weight them. What happens to a run, and how is such a dependency expressed in a DAG?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each task in the cycle waits for another in it, so none starts: the orchestrator rejects the graph. The dependency is on the previous interval: today's facts use yesterday's
+top list, an edge from yesterday's run to today's, which keeps the graph of runs acyclic.
+
+## Python
+
+Detecting the cycle.
+
+```{.python .run}
+edges = {"facts": ["top"], "top": ["facts"]}
+def has_cycle(g):
+    state = {}
+    def visit(u):
+        if state.get(u) == 1: return True
+        if state.get(u) == 2: return False
+        state[u] = 1
+        if any(visit(v) for v in g.get(u, [])): return True
+        state[u] = 2; return False
+    return any(visit(u) for u in g)
+print("cycle:", has_cycle(edges), "| with yesterday's top:", has_cycle({"facts_d2": [], "top_d1": ["facts_d2"]}))
+```
+
+```{.text .run-output}
+cycle: True | with yesterday's top: False
+```
+::::
+:::
+
+The second exercise prices keeping raw logs. ELT stores what ETL discards.
+
+::: {#exr-pipe-elt-cost}
+#### Storage cost of ELT
+
+A view log line is $200$ bytes; the daily count per photo is $30$ bytes for $7.3 \times 10^7$ photos with at least one view. Compare a year's storage of raw lines (ELT) and of daily counts (ETL).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Raw: $5 \times 10^9 \times 200 \times 365 = 365\,\mathrm{TB}$. Counts: $7.3 \times 10^7 \times 30 \times 365 = 0.8\,\mathrm{TB}$. ELT costs about $460$ times more storage and buys the
+ability to answer new questions from history.
+
+## Python
+
+The volumes.
+
+```{.python .run}
+raw = 5e9 * 200 * 365; counts = 7.3e7 * 30 * 365
+print(f"raw {raw / 1e12:.0f} TB, counts {counts / 1e12:.1f} TB, ratio {raw / counts:.0f}")
+```
+
+```{.text .run-output}
+raw 365 TB, counts 0.8 TB, ratio 457
+```
+::::
+:::
+
+The third exercise breaks a time-only schedule. A child starts before its parent finishes.
+
+::: {#exr-pipe-cron-skew}
+#### Cron and late parents
+
+Ingestion is scheduled at 01:00 and usually takes $40$ minutes; the transform is scheduled at 02:00. On a day when ingestion takes $90$ minutes, what does the transform compute,
+and what does an orchestrator do instead?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It runs at 02:00 on partial data, silently undercounting: cron "is aware only of time". An orchestrator starts the transform when ingestion finishes, at 02:30, and alerts if
+that passes an expected completion time.
+
+## Python
+
+Both schedules.
+
+```{.python .run}
+ingest_start, ingest_minutes = 60, 90
+cron_start = 120
+print("cron starts at", cron_start, "with ingestion done:", ingest_start + ingest_minutes <= cron_start,
+      "| orchestrator starts at", ingest_start + ingest_minutes)
+```
+
+```{.text .run-output}
+cron starts at 120 with ingestion done: False | orchestrator starts at 150
+```
+::::
+:::
+
+The fourth exercise breaks item 4. An append doubles a day on rerun.
+
+::: {#exr-pipe-not-idempotent}
+#### An appending task
+
+The daily task appends its counts instead of replacing its day. What does a retry after a timeout do, and how does @exm-pipe-idempotent avoid it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A retry, whose first attempt actually finished, appends the day again, doubling it. Replacing the day's rows in one transaction makes the task idempotent: the effect of
+one run and of two is the same (@def-delivery-semantics).
+
+## Python
+
+Append twice.
+
+```{.python .run}
+daily = []
+for _ in range(2): daily += [("d1", "p1", 2), ("d1", "p2", 1)]
+print(daily)
+```
+
+```{.text .run-output}
+[('d1', 'p1', 2), ('d1', 'p2', 1), ('d1', 'p1', 2), ('d1', 'p2', 1)]
+```
+::::
+:::
+
+The fifth exercise reruns a month after a bug fix. The runs are independent intervals.
+
+::: {#exr-pipe-backfill}
+#### A backfill
+
+A bug undercounted views for $30$ days. Each daily run takes $20$ minutes on one worker. How long does the backfill take with $1$ and with $10$ workers, if runs of different days are
+independent?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$30 \times 20 = 600$ minutes with one worker; with ten, three rounds of ten, $60$ minutes. Idempotence (item 4) makes the rerun overwrite the wrong days rather than add to them.
+
+## Python
+
+The times.
+
+```{.python .run}
+import math
+for w in (1, 10): print(w, "workers:", math.ceil(30 / w) * 20, "minutes")
+```
+
+```{.text .run-output}
+1 workers: 600 minutes
+10 workers: 60 minutes
+```
+::::
+:::
+
+The sixth exercise lets logs arrive late. A daily run may miss some of its day.
+
+::: {#exr-pipe-late-data}
+#### Data that arrives after its run
+
+$2\%$ of a day's view logs arrive up to six hours after midnight, and the daily run starts at 01:00. What does it miss, and what are two remedies?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every late line arriving after 01:00 is missed for that day. Either delay the run until the lateness bound has passed, at 06:00, or rerun the day later and overwrite, as an
+idempotent task allows; Reis's late-arriving data needs "a cutoff time for when late-arriving data will no longer be processed" [@reisFundamentalsDataEngineering2022, Ch. 7,
+p. 247].
+
+## Python
+
+Missed lines under a uniform lateness.
+
+```{.python .run}
+late, window, start = 0.02, 6.0, 1.0
+print(f"missed fraction of the day: {late * (window - start) / window:.4f}")
+```
+
+```{.text .run-output}
+missed fraction of the day: 0.0167
+```
+::::
+:::
+
+The seventh exercise chooses how logs reach the pipeline. Each side controls a different rate.
+
+::: {#exr-pipe-push-pull}
+#### Push or pull ingestion
+
+Should the upload servers push their logs to the warehouse, or should the pipeline pull them? Consider rates and failures.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Pull lets the pipeline take data at its own rate and replay after its failures, Kafka's argument (@exm-ps-kafka-pull); push lets the servers send promptly but can overload the
+destination. A broker between them, as in @exm-pipe-kafka, lets producers push and consumers pull.
+
+## Python
+
+Backlogs with a pull consumer below the arrival rate.
+
+```{.python .run}
+arrive, take = 1000, 800
+print("pull: backlog grows by", arrive - take, "per second at the broker; push: the destination drops or slows the senders")
+```
+
+```{.text .run-output}
+pull: backlog grows by 200 per second at the broker; push: the destination drops or slows the senders
+```
+::::
+:::
+
+The eighth exercise sets Reis's expected completion time. The alert fires when a run is late.
+
+::: {#exr-pipe-expected-completion}
+#### An alert on lateness
+
+Daily runs take on average $50$ minutes with a standard deviation of $10$ after starting at 01:00. Where should an expected completion time be set so that an on-time run triggers
+a false alert at most once a month, assuming normal durations?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A false alert once in $30$ runs is a tail probability of $0.033$, $1.83$ standard deviations: $50 + 18 = 68$ minutes, so 02:08, under the normal model assumed.
+
+## Python
+
+The quantile.
+
+```{.python .run}
+from statistics import NormalDist
+q = NormalDist(50, 10).inv_cdf(1 - 1 / 30)
+print(f"{q:.0f} minutes after 01:00")
+```
+
+```{.text .run-output}
+68 minutes after 01:00
+```
+::::
+:::
+
+The ninth exercise ingests the metadata database. A daily snapshot and CDC give different data.
+
+::: {#exr-pipe-cdc-ingest}
+#### Ingesting the database
+
+Compare a daily full snapshot of the $10^8$-row metadata table with CDC (@def-outbox) for the warehouse, in rows moved and in what each preserves.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A snapshot moves $10^8$ rows a day and keeps only end-of-day states; CDC moves only changes, about $2 \times 10^7$ inserts a day plus updates, and keeps every change, "a complete
+history of operations" [@reisFundamentalsDataEngineering2022, Ch. 5, p. 162]. Snapshots are simpler and self-correcting; CDC is cheaper and finer.
+
+## Python
+
+Rows a day.
+
+```{.python .run}
+print("snapshot", 1e8, "| CDC about", 2e7 + 5e6, "(inserts plus assumed updates)")
+```
+
+```{.text .run-output}
+snapshot 100000000.0 | CDC about 25000000.0 (inserts plus assumed updates)
+```
+::::
+:::
+
+The tenth exercise follows Tan's notification job. A retried job must not repeat what succeeded.
+
+::: {#exr-pipe-tan-idempotent}
+#### Idempotent subtasks
+
+A job sends a notification to each of $10^6$ devices and fails after $6 \times 10^5$. Tan notes that on retry "we need to avoid repeating the smaller tasks that succeeded (i.e., the individual
+tasks should be idempotent)" [@tanAcingSystemDesign2024, Sec. 4.6.1, p. 94]. How?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Record each device's send with a key (job run, device) in a table, and skip devices already recorded: @prp-idempotent-consumer (b) applied to subtasks. The retry sends the
+remaining $4 \times 10^5$.
+
+## Python
+
+A retry that skips recorded sends.
+
+```{.python .run}
+sent = set(range(600000))
+retry = [d for d in range(1000000) if d not in sent]
+print("sent on retry:", len(retry))
+```
+
+```{.text .run-output}
+sent on retry: 400000
+```
+::::
+:::
+
+::::
+
+## Running a DAG
+
+A DAG can always be run in some order, and with enough workers its time is its longest chain of dependent tasks. The proposition proves both and bounds the
+time with a fixed number of workers.
+
+:::: {.statement-box}
+::: {#prp-dag}
+#### Topological order and the critical path
+
+Let a pipeline be a finite directed graph of tasks $v$ with durations $t_v > 0$.
+
+(a) The tasks can be ordered so that every edge goes from an earlier to a later task (a **topological order**) if and only if the graph has no directed cycle.
+
+(b) With unlimited workers, starting each task as soon as all its dependencies have finished completes the run at time $T_\infty$, the largest sum of durations along a
+directed path (the **critical path**), and no schedule completes earlier.
+
+(c) With $c$ workers, every schedule takes at least $\max(T_\infty, \sum_vt_v/c)$, and a schedule that never leaves a worker idle while a task is ready takes at most
+$T_\infty + \sum_vt_v/c$.
+
+(d) If every task is idempotent and a deterministic function of its inputs, running any tasks again, any number of times, in an order that respects the edges, leaves the
+same outputs as one run.
+:::
+
+::::
+
+*Proof.* (a) If there is a cycle, its tasks cannot all come after one another in a line. Conversely, an acyclic finite graph has a task with no incoming edge, since otherwise
+following incoming edges backwards from any task would repeat a task and close a cycle. Put it first, remove it, and repeat on the remaining graph, which is still acyclic.
+
+(b) Let $f_v$ be $v$'s finish time under the rule, $f_v = t_v + \max_{u \to v}f_u$ (with $\max \emptyset = 0$). By induction in topological order, $f_v$ is the largest duration of a path
+ending at $v$; so the run ends at $T_\infty$. In any schedule, the tasks of a path run one after another, so the run takes at least the path's total duration.
+
+(c) The bound $T_\infty$ holds as in (b), and $c$ workers do at most $c$ units of work per unit time, so the run takes at least $\sum t_v/c$. For the upper bound, divide the run into
+times when all $c$ workers are busy, at most $\sum t_v/c$ in total, and times when some worker is idle. At an idle time no task is ready, so every unfinished task waits for a running one;
+following from the last task to finish the chain of dependencies that kept each waiting, one finds a path of the DAG one of whose tasks is running at every idle time, so the idle
+times total at most that path's duration, at most $T_\infty$.
+
+(d) In an order respecting the edges, each task's inputs are the final outputs of its dependencies; by induction in topological order, a task's inputs are the same as in one run,
+so by determinism it computes the same output, and by idempotence writing it again leaves the same state. $\square$
+
+Part (b) is why a pipeline's duration is its slowest chain, not its total work; part (c) is the classical list-scheduling bound; part (d) is what makes Reis's backfills and
+Liu's "what if the batch runs more than once?" harmless.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a)'s construction on the daily pipeline. Tasks with no remaining dependencies go first.
+
+::: {#exm-dag-topo}
+#### A topological order
+
+Kahn's procedure, the proof's construction, orders the tasks of @fig-pipe-dag.
+
+```{.python .run}
+deps = {"ingest_logs": [], "snapshot_meta": [], "stage": ["ingest_logs", "snapshot_meta"],
+        "fact_views": ["stage"], "dim_photos": ["stage"], "daily_agg": ["fact_views", "dim_photos"], "dashboards": ["daily_agg"]}
+order, done = [], set()
+while len(order) < len(deps):
+    ready = sorted(t for t, d in deps.items() if t not in done and all(x in done for x in d))
+    t = ready[0]; order.append(t); done.add(t)
+print(order)
+```
+
+```{.text .run-output}
+['ingest_logs', 'snapshot_meta', 'stage', 'dim_photos', 'fact_views', 'daily_agg', 'dashboards']
+```
+:::
+
+Part (b) on the daily pipeline with durations. The longest chain sets the time.
+
+::: {#exm-dag-critical}
+#### The critical path
+
+With durations in minutes, the run takes as long as its longest path, here through the logs and the view facts.
+
+```{.python .run}
+t = {"ingest_logs": 40, "snapshot_meta": 15, "stage": 10, "fact_views": 30, "dim_photos": 5, "daily_agg": 20, "dashboards": 5}
+deps = {"ingest_logs": [], "snapshot_meta": [], "stage": ["ingest_logs", "snapshot_meta"],
+        "fact_views": ["stage"], "dim_photos": ["stage"], "daily_agg": ["fact_views", "dim_photos"], "dashboards": ["daily_agg"]}
+f = {}
+for v in ["ingest_logs", "snapshot_meta", "stage", "fact_views", "dim_photos", "daily_agg", "dashboards"]:
+    f[v] = t[v] + max((f[u] for u in deps[v]), default=0)
+print("finish times", f, "| total work", sum(t.values()))
+```
+
+```{.text .run-output}
+finish times {'ingest_logs': 40, 'snapshot_meta': 15, 'stage': 50, 'fact_views': 80, 'dim_photos': 55, 'daily_agg': 100, 'dashboards': 105} | total work 125
+```
+:::
+
+Part (c) with two workers on the same DAG. The bounds bracket the simulated time.
+
+::: {#exm-dag-workers}
+#### Two workers
+
+A greedy schedule with two workers finishes between $\max(105, 125/2)$ and $105 + 62.5$ minutes; the simulation gives the time.
+
+```{.python .run}
+import heapq
+t = {"ingest_logs": 40, "snapshot_meta": 15, "stage": 10, "fact_views": 30, "dim_photos": 5, "daily_agg": 20, "dashboards": 5}
+deps = {"ingest_logs": [], "snapshot_meta": [], "stage": ["ingest_logs", "snapshot_meta"],
+        "fact_views": ["stage"], "dim_photos": ["stage"], "daily_agg": ["fact_views", "dim_photos"], "dashboards": ["daily_agg"]}
+def greedy(c):
+    now, done, running, started = 0, set(), [], set()
+    while len(done) < len(t):
+        ready = sorted(v for v in t if v not in started and all(u in done for u in deps[v]))
+        while ready and len(running) < c:
+            v = ready.pop(0); started.add(v); heapq.heappush(running, (now + t[v], v))
+        now, v = heapq.heappop(running); done.add(v)
+    return now
+print("c=1:", greedy(1), "| c=2:", greedy(2), "| c=10:", greedy(10))
+```
+
+```{.text .run-output}
+c=1: 125 | c=2: 105 | c=10: 105
+```
+:::
+
+Tan defines dependencies as ancestors. A task needs all of them, not only its parents.
+
+::: {#exm-dag-tan-ancestors}
+#### Ancestors as dependencies
+
+In Tan's DAG "its ancestors are its dependencies" [@tanAcingSystemDesign2024, Sec. 4.6, p. 93]: waiting for the parents suffices, since each parent has waited for its own, by
+induction along the topological order of part (a).
+:::
+
+Reis's monthly report waits for a month of daily runs. The graph of runs is still acyclic.
+
+::: {#exm-dag-time-range}
+#### Dependencies across intervals
+
+A monthly task depends on $30$ daily runs; each daily run depends only on its own day's ingestion. The graph of (task, interval) pairs has no cycle, so by part (a) it can be
+run in order [@reisFundamentalsDataEngineering2022, Ch. 2, p. 65].
+:::
+
+Part (d) for a rerun of one task and its descendants. Upstream outputs are reused.
+
+::: {#exm-dag-rerun}
+#### Rerunning a branch
+
+After a fix to the view facts, rerunning that task and its descendants, in order, gives the outputs of a full rerun, by part (d): the unchanged upstream tasks would produce the
+same outputs anyway.
+
+```{.python .run}
+def run(tasks, store, inputs):
+    for v in tasks: store[v] = f"{v}({','.join(store[u] for u in inputs[v])})" if inputs[v] else v
+    return store
+inputs = {"logs": [], "facts": ["logs"], "agg": ["facts"]}
+full = run(["logs", "facts", "agg"], {}, inputs)
+partial = run(["facts", "agg"], dict(full), inputs)
+print(full == partial, partial["agg"])
+```
+
+```{.text .run-output}
+True agg(facts(logs))
+```
+:::
+
+When the DAG is a chain, $T_\infty$ is the total work. Parallelism must come from within tasks.
+
+::: {#exm-dag-chain}
+#### A chain gains nothing from workers
+
+A chain of five $20$-minute tasks takes $100$ minutes with any number of workers; MapReduce's splits are how a single task uses many machines.
+:::
+
+An orchestrator with catch-up runs the missed intervals. The runs are independent DAG instances.
+
+::: {#exm-dag-airflow-catchup}
+#### Catching up in an orchestrator
+
+Airflow's `catchup=True` in @exm-pipe-airflow creates a run for every interval since the start date; by part (d) they can be run in any order that respects
+the dependencies between intervals, and in parallel when there are none.
+:::
+
+Tan divides long batch jobs into stages that write intermediate output. A failure reruns one stage.
+
+::: {#exm-dag-kafka-stages}
+#### Stages and intermediate storage
+
+Tan: "One common technique to reduce the amount of time to wait for a batch job is to divide it into stages. Each stage outputs data to intermediate storage, to be used as
+input for the next stage. This is the philosophy behind Airflow DAGs" [@tanAcingSystemDesign2024, Sec. 17.9.1, p. 391]. By part (d), after a failure only the failed stage and its
+descendants run again.
+:::
+
+Part (c)'s upper bound can be nearly reached. A long task started late is the cause.
+
+::: {#exm-dag-idle-bound}
+#### When the upper bound is tight
+
+With two workers, two short independent tasks of $1$ and one long task of $10$ that must follow a short one: a bad greedy order runs the unrelated short task first; the
+schedule is within the bound $T_\infty + \sum t/c$.
+
+```{.python .run}
+T_inf, work, c = 11, 12, 2
+print("bounds:", max(T_inf, work / c), "to", T_inf + work / c)
+```
+
+```{.text .run-output}
+bounds: 11 to 17.0
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) on random graphs. Kahn's procedure succeeds exactly on acyclic ones.
+
+::: {#exr-dag-proof-a}
+#### Part (a) by machine
+
+Generate random directed graphs on $8$ tasks and check that Kahn's procedure orders all tasks if and only if a depth-first search finds no cycle.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Part (a)'s proof is Kahn's procedure; the check compares it with an independent cycle test on random graphs.
+
+## Python
+
+Random graphs.
+
+```{.python .run}
+import random
+random.seed(56)
+def kahn(n, E):
+    indeg = [0] * n
+    for u, v in E: indeg[v] += 1
+    ready = [v for v in range(n) if indeg[v] == 0]; order = []
+    while ready:
+        u = ready.pop(); order.append(u)
+        for a, b in E:
+            if a == u:
+                indeg[b] -= 1
+                if indeg[b] == 0: ready.append(b)
+    return len(order) == n
+def cyclic(n, E):
+    adj = {u: [b for a, b in E if a == u] for u in range(n)}; st = {}
+    def go(u):
+        st[u] = 1
+        for v in adj[u]:
+            if st.get(v) == 1 or (v not in st and go(v)): return True
+        st[u] = 2; return False
+    return any(u not in st and go(u) for u in range(n))
+ok = all(kahn(8, E) != cyclic(8, E) for E in ([(random.randrange(8), random.randrange(8)) for _ in range(random.randint(0, 12))] for _ in range(2000)))
+print("Kahn succeeds exactly on acyclic graphs:", ok)
+```
+
+```{.text .run-output}
+Kahn succeeds exactly on acyclic graphs: True
+```
+::::
+:::
+
+The second exercise chooses which task to speed up. Only tasks on the critical path help.
+
+::: {#exr-dag-shorten}
+#### Shortening the critical path
+
+In @exm-dag-critical, the dimension task is made ten times faster, or the log ingestion twice as fast. Which shortens the run, and by how much?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The dimension task is not on the critical path ($5 < 30$ minutes in parallel with the facts), so nothing changes. Halving ingestion shortens the path through it by $20$ minutes,
+from $105$ to $85$, which is still the critical path, since the snapshot path is shorter.
+
+## Python
+
+Both changes.
+
+```{.python .run}
+def T(t):
+    stage = max(t["logs"], t["snap"]) + t["stage"]
+    return stage + max(t["facts"], t["dim"]) + t["agg"] + t["dash"]
+base = {"logs": 40, "snap": 15, "stage": 10, "facts": 30, "dim": 5, "agg": 20, "dash": 5}
+print(T(base), T({**base, "dim": 0.5}), T({**base, "logs": 20}))
+```
+
+```{.text .run-output}
+105 105 85
+```
+::::
+:::
+
+The third exercise finds the workers that reach $T_\infty$. Beyond that, more workers are idle.
+
+::: {#exr-dag-workers-needed}
+#### How many workers
+
+For the pipeline of @exm-dag-workers, find the smallest $c$ for which the greedy schedule finishes in $T_\infty$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two parallel branches exist at most (ingestion and snapshot; facts and dimension), so $c = 2$ reaches $T_\infty = 105$; the simulation confirms it.
+
+## Python
+
+A search.
+
+```{.python .run}
+import heapq
+t = {"a": 40, "b": 15, "s": 10, "f": 30, "d": 5, "g": 20, "h": 5}
+deps = {"a": [], "b": [], "s": ["a", "b"], "f": ["s"], "d": ["s"], "g": ["f", "d"], "h": ["g"]}
+def greedy(c):
+    now, done, running, started = 0, set(), [], set()
+    while len(done) < len(t):
+        ready = sorted(v for v in t if v not in started and all(u in done for u in deps[v]))
+        while ready and len(running) < c:
+            v = ready.pop(0); started.add(v); heapq.heappush(running, (now + t[v], v))
+        now, v = heapq.heappop(running); done.add(v)
+    return now
+print([(c, greedy(c)) for c in (1, 2, 3)])
+```
+
+```{.text .run-output}
+[(1, 125), (2, 105), (3, 105)]
+```
+::::
+:::
+
+The fourth exercise finds when the work bound dominates. Wide DAGs are limited by workers.
+
+::: {#exr-dag-lower-bound}
+#### The work bound
+
+A pipeline has $100$ independent tasks of $10$ minutes and a final task of $5$. Find $T_\infty$ and the bounds of part (c) for $c = 10$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$T_\infty = 15$. With $10$ workers the run takes at least $\max(15, 1005/10) = 100.5$ minutes: the work bound dominates. The greedy schedule takes $105$, within $15 + 100.5$.
+
+## Python
+
+The bounds.
+
+```{.python .run}
+import math
+print("T_inf", 15, "| lower", max(15, 1005 / 10), "| greedy", math.ceil(100 / 10) * 10 + 5, "| upper", 15 + 1005 / 10)
+```
+
+```{.text .run-output}
+T_inf 15 | lower 100.5 | greedy 105 | upper 115.5
+```
+::::
+:::
+
+The fifth exercise breaks part (d)'s determinism. A task that uses the current date gives different outputs on rerun.
+
+::: {#exr-dag-determinism}
+#### A task that reads the clock
+
+A task computes "views in the last $24$ hours" using the time at which it runs. What does a backfill of last week produce, and how should the task be written?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every backfilled run computes the 24 hours before the backfill, not before its own interval: seven copies of the same recent day. The task must take its interval as a
+parameter, as Airflow's `{{ ds }}` does in @exm-pipe-airflow, so that it is a function of its inputs.
+
+## Python
+
+Both versions.
+
+```{.python .run}
+now = 30
+by_clock = [f"day {now - 1}" for day in range(23, 30)]
+by_param = [f"day {day}" for day in range(23, 30)]
+print("clock:", set(by_clock), "| parameter:", by_param[:3], "...")
+```
+
+```{.text .run-output}
+clock: {'day 29'} | parameter: ['day 23', 'day 24', 'day 25'] ...
+```
+::::
+:::
+
+The sixth exercise retries a task in the middle of the DAG. Only its descendants wait.
+
+::: {#exr-dag-retry-cost}
+#### Retrying a failed task
+
+In @exm-dag-critical the fact task fails after $25$ minutes and is retried successfully. How much later does the run finish, and which tasks are delayed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The fact task is on the critical path, so the run ends $25$ minutes later, at $130$; the aggregation and dashboards are delayed, the dimension task is not.
+
+## Python
+
+The new finish time.
+
+```{.python .run}
+print(105 + 25)
+```
+
+```{.text .run-output}
+130
+```
+::::
+:::
+
+The seventh exercise checks part (c)'s bounds on random DAGs. Greedy schedules fall between them.
+
+::: {#exr-dag-proof-c}
+#### Part (c) by simulation
+
+For random DAGs with random durations and $c = 3$, check that the greedy schedule lies between $\max(T_\infty, W/c)$ and $T_\infty + W/c$, where $W$ is the total work.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Part (c)'s proof applies to every greedy schedule; the simulation finds none outside the bounds.
+
+## Python
+
+Random DAGs.
+
+```{.python .run}
+import heapq, random
+random.seed(57)
+ok = True
+for _ in range(300):
+    n = 10
+    deps = {v: [u for u in range(v) if random.random() < 0.25] for v in range(n)}
+    t = {v: random.randint(1, 9) for v in range(n)}
+    f = {}
+    for v in range(n): f[v] = t[v] + max((f[u] for u in deps[v]), default=0)
+    Tinf, W, c = max(f.values()), sum(t.values()), 3
+    now, done, running, started = 0, set(), [], set()
+    while len(done) < n:
+        ready = sorted(v for v in range(n) if v not in started and all(u in done for u in deps[v]))
+        while ready and len(running) < c:
+            v = ready.pop(0); started.add(v); heapq.heappush(running, (now + t[v], v))
+        now, v = heapq.heappop(running); done.add(v)
+    ok &= max(Tinf, W / c) <= now <= Tinf + W / c
+print("all greedy schedules within the bounds:", ok)
+```
+
+```{.text .run-output}
+all greedy schedules within the bounds: True
+```
+::::
+:::
+
+The eighth exercise runs a month of independent daily DAGs. The DAG of runs is wide.
+
+::: {#exr-dag-catchup-parallel}
+#### Parallel catch-up
+
+Thirty daily runs of the pipeline of @exm-dag-critical, independent of each other, are backfilled on $20$ workers. Bound the time by part (c).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The union of thirty independent DAGs has $T_\infty = 105$ minutes and total work $30 \times 125 = 3750$, so at least $\max(105, 187.5) = 187.5$ minutes and at most $105 + 187.5 = 292.5$.
+
+## Python
+
+The bounds.
+
+```{.python .run}
+T, W, c = 105, 30 * 125, 20
+print(max(T, W / c), T + W / c)
+```
+
+```{.text .run-output}
+187.5 292.5
+```
+::::
+:::
+
+The ninth exercise needs atomic outputs for part (d). A half-written partition is read by descendants.
+
+::: {#exr-dag-partial-output}
+#### A task that fails half-way
+
+The fact task writes half its day and crashes; the orchestrator retries it later, but a descendant scheduled by time reads the half partition. What makes part (d) hold?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Write the partition to a temporary location and swap it in atomically when complete, as MapReduce renames its outputs (@exm-mrp-rename), and start descendants only on the
+orchestrator's signal of completion. Then a descendant sees either the old or the new complete partition.
+
+## Python
+
+Readers of an atomic swap.
+
+```{.python .run}
+store = {"day": "old complete"}
+tmp = "new half"            # crash here: store unchanged
+print("reader sees:", store["day"])
+tmp = "new complete"; store["day"] = tmp
+print("after the retry:", store["day"])
+```
+
+```{.text .run-output}
+reader sees: old complete
+after the retry: new complete
+```
+::::
+:::
+
+The tenth exercise adds up the delays of a log pipeline. Each stage contributes its own.
+
+::: {#exr-dag-kafka-latency}
+#### End-to-end latency of a pipeline
+
+Logs are flushed by the frontends every $2\,\mathrm{s}$, mirrored to the analysis cluster with a lag of $5\,\mathrm{s}$, and loaded by jobs every $60\,\mathrm{s}$. Find the worst and the mean
+delay, and compare with the Kafka paper's "about 10 seconds on average" [@kreps2011kafka, Sec. 4].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Worst $2 + 5 + 60 = 67\,\mathrm{s}$; mean $1 + 5 + 30 = 36\,\mathrm{s}$, if waits are uniform. The paper's ten seconds needs loads every few seconds or a streaming consumer.
+
+## Python
+
+The sums.
+
+```{.python .run}
+print("worst", 2 + 5 + 60, "s | mean", 1 + 5 + 30, "s")
+```
+
+```{.text .run-output}
+worst 67 s | mean 36 s
+```
+::::
+:::
+
+::::

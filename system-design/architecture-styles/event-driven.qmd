@@ -1,0 +1,453 @@
+---
+pagetitle: "Event-driven architecture"
+---
+
+# Event-driven architecture {#sec-event-driven}
+
+In an event-driven architecture, services react to things that have happened instead of being asked to do things. Gandhi: "In EDA, services communicate asynchronously through an event channel, meaning they
+don't wait for responses from other services to complete their work" [@gandhiHeadFirstSoftware2024, Ch. 11, p. 351]. The messaging chapter defined topics, logs and delivery; this section defines the style
+built on them: events against messages, initiating and derived events, and the database topologies of an event-driven system.
+
+For more on this topic, see @gandhiHeadFirstSoftware2024 [Ch. 11, pp. 351-370], @gilbertSoftwareArchitecturePatterns2024 [Ch. 1] and @tanAcingSystemDesign2024 [Sec. 5.1, pp. 110-111].
+
+## Events, messages and database topologies
+
+An upload is an initiating event; each service's reaction is a derived event that others may use. @fig-eda-flow shows the photo service's flow.
+
+![An event-driven upload: the upload service publishes an initiating event, and each consumer publishes its own derived event. No service waits for another.](figures/event_driven.svg){#fig-eda-flow width=90%}
+
+:::: {.statement-box}
+::: {#def-event-driven}
+#### Event-driven architecture
+
+1. In an **event-driven architecture** (EDA) services communicate asynchronously through event channels. An **event** announces something that has already happened and is broadcast on a topic to any
+   interested service; a **message** requests something to be done and is sent to one service through a queue.
+2. An **initiating event** comes from a user or client and starts a business process; a **derived event** is published by a service in response, within the scope of the initiating event.
+3. An event-driven system's data follows one of three **database topologies**: a **monolithic** database shared by all services, **domain-partitioned** databases shared within a domain, or a database **per
+   service**.
+:::
+
+::::
+
+Item 1 is Gandhi's: "Events are broadcast to other services using topics, whereas messages are sent to a single service using queues", and "Events always broadcast something that has already happened,
+whereas messages request something that needs to be done" [@gandhiHeadFirstSoftware2024, Ch. 11, p. 356]; item 2 [@gandhiHeadFirstSoftware2024, Ch. 11, p. 358]; item 3 the "monolithic databases,
+domain-partitioned databases, and the database-per-service pattern" [@gandhiHeadFirstSoftware2024, Ch. 11, p. 369]. Topics and queues are those of @def-pubsub and @def-message-queue.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Gandhi's test separates events from messages by grammar. Events are past, messages commands.
+
+::: {#exm-eda-tense}
+#### Past tense and imperative
+
+"Events are always stated in past tense. Messages are always stated as commands": "Order Placed", "Payment Rejected" against "Apply Payment", "Ship Order" [@gandhiHeadFirstSoftware2024, Ch. 11,
+p. 356]. The photo service publishes "Photo Uploaded" and sends "Make Thumbnail".
+:::
+
+The running example's upload in code. Each consumer reacts and announces what it did.
+
+::: {#exm-eda-flow}
+#### The upload as events
+
+The upload publishes an initiating event; thumbnails, feed and search publish derived events.
+
+```{.python .run}
+from collections import defaultdict
+subs = defaultdict(list); log = []
+def publish(event, data):
+    log.append(event)
+    for handler in subs[event]: handler(data)
+subs["PhotoUploaded"] += [lambda d: publish("ThumbnailMade", d), lambda d: publish("FeedUpdated", d), lambda d: publish("PhotoIndexed", d)]
+subs["ThumbnailMade"] += [lambda d: publish("UploaderNotified", d)]
+publish("PhotoUploaded", {"photo": "p9"})
+print(log)
+```
+
+```{.text .run-output}
+['PhotoUploaded', 'ThumbnailMade', 'UploaderNotified', 'FeedUpdated', 'PhotoIndexed']
+```
+:::
+
+Gandhi publishes every outcome as an event. Some fall on deaf ears, which is fine.
+
+::: {#exm-eda-derived}
+#### Derived events nobody uses
+
+A derived event "Customer Notified" may interest no one, "so it just disappears"; publishing every action as a derived event gives extensibility, since a later service can subscribe
+[@gandhiHeadFirstSoftware2024, Ch. 11, p. 360].
+:::
+
+The publisher does not wait. That is the source of EDA's responsiveness.
+
+::: {#exm-eda-async}
+#### Fire and forget
+
+A service sending an event "never waits for a response" [@gandhiHeadFirstSoftware2024, Ch. 11, p. 355]; by @prp-service-calls (d), the upload's success no longer depends on the consumers.
+:::
+
+Tan quotes a definition of EDA. Interactions announce events instead of requesting work.
+
+::: {#exm-eda-tan}
+#### EDA in Tan
+
+Tan quotes Ejsmont: EDA "is an architectural style where most interactions between different components are realized by announcing events that have already happened instead of requesting work to be
+done", and adds that "EDA promotes loose coupling, scalability, and responsiveness" [@tanAcingSystemDesign2024, Sec. 5.1, p. 110].
+:::
+
+Item 3's three choices. They trade simplicity for independence.
+
+::: {#exm-eda-topologies}
+#### Database topologies for the photo service
+
+Monolithic: one database for all services, simple but every schema change reaches every service; domain-partitioned: one database for upload and thumbnails, one for feed and search; per service: each owns
+its own, as for microservices (@def-microservices).
+:::
+
+Gilbert groups services around an event hub. Subsystems exchange only events.
+
+::: {#exm-eda-gilbert}
+#### Autonomous subsystems
+
+"At the heart of each subsystem is an event hub that eliminates direct inter-service communication. Following an event-first approach, these loosely coupled services exchange events through their event hub.
+Then, we connect autonomous subsystems together to create more complex systems, by simply exchanging pertinent events" [@gilbertSoftwareArchitecturePatterns2024, Ch. 1, "Enabling autonomous teams with
+autonomous services"].
+:::
+
+An event removes the call edge from publisher to consumer. Both depend on the event's schema.
+
+::: {#exm-eda-coupling}
+#### Coupling through events
+
+In the coupling graph of @def-components, Upload no longer depends on Feed; both depend on the "Photo Uploaded" schema, which becomes the contract, a hidden one in Pacheco's sense (@exr-es-contract)
+unless it is documented.
+:::
+
+A workflow made only of events is choreography. Gandhi weighs it against orchestration.
+
+::: {#exm-eda-choreography}
+#### Choreography by events
+
+Choreography has better "responsiveness and performance", "scalability" and "loose coupling", but harder "error handling" and "state management" [@gandhiHeadFirstSoftware2024, Ch. 10, pp. 328-329], as
+for the sagas of @def-saga.
+:::
+
+Asynchronous consumers process events at their own pace. Their results can appear in any order.
+
+::: {#exm-eda-ordering}
+#### No global order
+
+The uploader may see "photo indexed" before "thumbnail made"; services must tolerate order across topics, as @prp-consumer-group (b) guarantees order only within a partition.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies Gandhi's test. Grammar and recipients decide.
+
+::: {#exr-eda-classify}
+#### Event or message
+
+Classify: "Thumbnail ready", "Resize photo p9 to 320 px", "User u7 followed u9", "Send a welcome email to u7".
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Events: "Thumbnail ready" and "User u7 followed u9", past and broadcast. Messages: "Resize photo" and "Send a welcome email", commands to one service.
+
+## Python
+
+A crude classifier by verb.
+
+```{.python .run}
+for s in ("Thumbnail ready", "Resize photo p9 to 320 px", "User u7 followed u9", "Send a welcome email to u7"):
+    print(f"{s:30s}", "message" if s.split()[0] in ("Resize", "Send") else "event")
+```
+
+```{.text .run-output}
+Thumbnail ready                event
+Resize photo p9 to 320 px      message
+User u7 followed u9            event
+Send a welcome email to u7     message
+```
+::::
+:::
+
+The second exercise lists derived events. Every outcome is announced.
+
+::: {#exr-eda-derived}
+#### Derived events of a print order
+
+For the initiating event "Print Ordered", list the derived events of Payments, Print shop and Shipping, including failures.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Payments: "Payment Charged" or "Payment Declined"; Print shop: "Print Scheduled", "Print Failed"; Shipping: "Order Shipped". Each failure event is what a saga's compensations react to (@def-saga).
+
+## Python
+
+The event tree.
+
+```{.python .run}
+tree = {"Print Ordered": ["Payment Charged", "Payment Declined"], "Payment Charged": ["Print Scheduled", "Print Failed"], "Print Scheduled": ["Order Shipped"]}
+def walk(e, depth=0):
+    print("  " * depth + e)
+    for c in tree.get(e, []): walk(c, depth + 1)
+walk("Print Ordered")
+```
+
+```{.text .run-output}
+Print Ordered
+  Payment Charged
+    Print Scheduled
+      Order Shipped
+    Print Failed
+  Payment Declined
+```
+::::
+:::
+
+The third exercise adds a service. With events, the publisher does not change.
+
+::: {#exr-eda-new-consumer}
+#### Adding a consumer
+
+A moderation service must see every upload. Count the changes to Upload with synchronous calls and with events.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Synchronous: Upload gains a call and a dependency, a change and a deployment of Upload. Events: moderation subscribes to "Photo Uploaded", and Upload is unchanged: Gandhi's extensibility of topics
+(@exm-ps-gandhi-topics).
+
+## Python
+
+Upload's efferent coupling in each case.
+
+```{.python .run}
+print("calls: Upload Ce 4 -> 5 | events: Upload Ce 1 (the topic), unchanged")
+```
+
+```{.text .run-output}
+calls: Upload Ce 4 -> 5 | events: Upload Ce 1 (the topic), unchanged
+```
+::::
+:::
+
+The fourth exercise examines item 3's first topology. Events decouple calls but not data.
+
+::: {#exr-eda-shared-db}
+#### A monolithic database under EDA
+
+All services share one database. What coupling remains between Upload and Search, and what topology removes it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Search reads the photos table; a schema change in Upload reaches Search through the table, the hidden edge of @exm-cpl-hidden. Database per service removes it, with the event carrying what Search needs.
+
+## Python
+
+Reach of a schema change in each topology.
+
+```{.python .run}
+print("monolithic DB: Upload, Feed, Search, Notify | per service: Upload only")
+```
+
+```{.text .run-output}
+monolithic DB: Upload, Feed, Search, Notify | per service: Upload only
+```
+::::
+:::
+
+The fifth exercise measures EDA's delay. The publisher is fast, the work is later.
+
+::: {#exr-eda-latency}
+#### Time until consumers finish
+
+The upload returns after publishing in $5\,\mathrm{ms}$; consumers lag by $1\,\mathrm{s}$ on average and take $200\,\mathrm{ms}$. When is the thumbnail ready, and when does the user see the upload as done?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The user sees it done after $5\,\mathrm{ms}$; the thumbnail is ready about $1.2\,\mathrm{s}$ later. The interface must allow for the gap, Pacheco's "UI/UX" difficulty of asynchronous systems
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 3, "Embrace async with an Event-Driven Architecture"].
+
+## Python
+
+The times.
+
+```{.python .run}
+print("response 5 ms | thumbnail at about", 5 + 1000 + 200, "ms")
+```
+
+```{.text .run-output}
+response 5 ms | thumbnail at about 1205 ms
+```
+::::
+:::
+
+The sixth exercise chooses an event's payload. Too little forces calls back; too much couples schemas.
+
+::: {#exr-eda-event-content}
+#### What an event carries
+
+Should "Photo Uploaded" carry only the photo identifier, or the caption and owner too? Consider a consumer that must otherwise call Upload.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With only the identifier, each consumer calls Upload back, restoring the synchronous edge and its availability cost (@prp-service-calls (a)); with the fields consumers need, they are autonomous, at the price of a richer
+event schema to keep compatible.
+
+## Python
+
+Calls back per upload with three consumers.
+
+```{.python .run}
+print("identifier only: 3 calls back | full payload: 0")
+```
+
+```{.text .run-output}
+identifier only: 3 calls back | full payload: 0
+```
+::::
+:::
+
+The seventh exercise needs a response. EDA can do request-reply with a correlation identifier.
+
+::: {#exr-eda-request-reply}
+#### A reply over events
+
+The app wants to know when the thumbnail is ready. Design it without a synchronous call.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The upload request carries a correlation identifier; the thumbnail service publishes "Thumbnail Made" with it; the app's BFF subscribes and pushes the result to the app over a long-lived connection
+(@def-real-time-delivery).
+
+## Python
+
+Matching by correlation identifier.
+
+```{.python .run}
+pending = {"c42": "u7"}
+event = {"type": "ThumbnailMade", "correlation": "c42", "photo": "p9"}
+print("notify", pending.pop(event["correlation"]), "about", event["photo"])
+```
+
+```{.text .run-output}
+notify u7 about p9
+```
+::::
+:::
+
+The eighth exercise starts a service late. A retained log lets it catch up.
+
+::: {#exr-eda-replay}
+#### Replaying events into a new service
+
+A new recommendations service needs every past upload. How does EDA with a retained log (@def-partitioned-log) give it them, and what does a deleting broker change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It subscribes as a new consumer group and reads from the oldest offset, rebuilding its state (@prp-replay); with a broker that deletes consumed messages, the past uploads must be copied from Upload's database
+instead.
+
+## Python
+
+Events seen by a late subscriber.
+
+```{.python .run}
+log = [f"u{i}" for i in range(5)]
+print("retained log:", log, "| deleting broker: []")
+```
+
+```{.text .run-output}
+retained log: ['u0', 'u1', 'u2', 'u3', 'u4'] | deleting broker: []
+```
+::::
+:::
+
+The ninth exercise asks who handles a consumer's failure. There is no caller to return an error to.
+
+::: {#exr-eda-errors}
+#### Errors without a caller
+
+The search indexer fails on a photo. In a synchronous design the upload would fail; in EDA, who notices and what happens?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The indexer retries and then moves the event to a dead-letter queue (@def-failure-handling), and may publish a failure event; the upload has already succeeded. Gandhi's choreography trade-off is that error
+handling has no single owner.
+
+## Python
+
+A consumer with retries and a DLQ.
+
+```{.python .run}
+dlq = []
+def index(photo, attempts=3):
+    for _ in range(attempts):
+        if photo != "bad": return "indexed"
+    dlq.append(photo); return "to DLQ"
+print(index("p1"), index("bad"), dlq)
+```
+
+```{.text .run-output}
+indexed to DLQ ['bad']
+```
+::::
+:::
+
+The tenth exercise chooses item 3's middle option. Services of one domain share a database.
+
+::: {#exr-eda-domain-db}
+#### A domain-partitioned topology
+
+Upload and Thumbnails share the media domain's database, Feed and Search the discovery domain's. What does this save and what does it cost, compared with database per service?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It saves duplicated data and events inside a domain and allows local transactions between its services; it costs coupling between them through shared tables, so a schema change in media reaches both media services
+but not discovery's.
+
+## Python
+
+Reach of a media schema change.
+
+```{.python .run}
+domains = {"media": ["Upload", "Thumbnails"], "discovery": ["Feed", "Search"]}
+print("a media schema change reaches", domains["media"])
+```
+
+```{.text .run-output}
+a media schema change reaches ['Upload', 'Thumbnails']
+```
+::::
+:::
+
+::::

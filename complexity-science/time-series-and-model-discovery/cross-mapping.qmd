@@ -1,0 +1,1436 @@
+---
+pagetitle: "Convergent cross mapping"
+---
+
+# Convergent cross mapping {#sec-cross-mapping}
+
+Transfer entropy asks whether the past of one series improves the prediction of another. Convergent cross mapping asks a dynamical question instead: if two series are variables of one deterministic system, their delay embeddings
+are copies of the same attractor, so the neighbours of a point in one copy must sit at the same times as the neighbours in the other [@datserisNonlinearDynamicsConcise2022, Sec. 7.3.1, pp. 111-113].
+
+:::: {.statement-box}
+::: {#def-cross-mapping}
+#### Cross-map estimate and cross-map skill
+
+Let $x_n$ and $y_n$ be two series of length $N$, $M_x$ the set of delay vectors $\mathbf x_i$ of $x$ with dimension $d$ and delay $\tau$ (@def-delay-embedding), and $\mathrm{nn}(i)$ the indices of the $d + 1$ nearest neighbours of $\mathbf x_i$ in
+$M_x$ outside a Theiler window around $i$.
+
+1. The **cross-map estimate** of $y$ from $M_x$ is $\psi_i = \sum_{j\in\mathrm{nn}(i)}w_jy_j$, with weights $w_j = u_j/\sum_ku_k$ and $u_j = \exp(-\lVert\mathbf x_i - \mathbf x_j\rVert/\lVert\mathbf x_i - \mathbf x_{j_1}\rVert)$, where $j_1$
+   is the nearest neighbour.
+2. The **cross-map skill** $\rho(M_x \to y)$ is the correlation of $\psi$ with $y$.
+3. The mapping is **convergent** if the skill computed from the first $N_s$ points increases with $N_s$ towards a plateau.
+:::
+
+::::
+
+Datseris and Parlitz's eq. 7.5 divides by $\max_j\lVert\mathbf x_i - \mathbf x_j\rVert$, while their Code 7.2 divides by the distance to the nearest neighbour, as here; the two weightings give nearly the same skill, as an example below shows. They
+call the skill computed by embedding $x$ and estimating $y$ the measure of influence "of $x$ on $y$" and say that if it converges faster than the reverse, "$x$ may have more influence on $y$" [@datserisNonlinearDynamicsConcise2022,
+pp. 111-113]. The literature of Sugihara and coauthors reads the same skill the other way: if $y$ drives $x$, then $x$ carries the history of $y$, and the embedding of the driven $x$ estimates the driver $y$. The drive-response example below
+supports the literature reading, so this chapter names the skill by what is embedded and what is estimated, $\rho(M_x \to y)$, and reads a high skill as evidence that $y$ acts on $x$. The package has no cross
+mapping, so the code computes it with SciPy's nearest-neighbour tree (scikit-complexity #125).
+
+![Cross-map skills of the Rössler-driven Lorenz system against the library size. At the weak coupling $k = 2$ the response's embedding estimates the drive better and better while the drive's embedding fails; under generalised synchronisation, $k = 10$, both succeed.](figures/ccm_convergence.svg){#fig-ccm-convergence width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example cross-maps two variables of the Lorenz system. Both directions converge, as in Datseris and Parlitz's Fig. 7.4.
+
+::: {#exm-cm-lorenz}
+#### Two Lorenz variables
+
+For $x$ and $y$ of the Lorenz system sampled every $0.05$, $\rho(M_x \to y)$ and $\rho(M_y \to x)$ grow with the library and approach $1$.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+def ccm(x, y, d, tau, L=None, w=10):
+    v = np.asarray(embedding(x, kind="delay", delay=tau, dimension=d).points)
+    yy = y[(d - 1) * tau:][:len(v)]
+    if L:
+        v, yy = v[:L], yy[:L]
+    dist, idx = cKDTree(v).query(v, k=d + 2 * w + 2)
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > w
+        dd, jj = dist[i][ok][:d + 1], idx[i][ok][:d + 1]
+        u = np.exp(-dd / max(dd[0], 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    return float(np.corrcoef(psi, yy)[0, 1])
+run = simulate(LorenzSystem(), until=300, dt=0.05)
+x, y = np.ravel(run.get_values("lorenz.x"))[200:], np.ravel(run.get_values("lorenz.y"))[200:]
+for L in (100, 500, 2000, 5000):
+    print(L, round(ccm(x, y, 3, 3, L), 3), round(ccm(y, x, 3, 3, L), 3))
+```
+
+```{.text .run-output}
+100 0.644 0.861
+500 0.994 0.997
+2000 0.998 0.999
+5000 0.999 1.0
+```
+:::
+
+The weights favour the closest neighbours. They sum to $1$.
+
+::: {#exm-cm-convex}
+#### A weighted mean
+
+For neighbour distances $1, 1.5, 2, 3$, the weights are proportional to $e^{-1}, e^{-1.5}, e^{-2}, e^{-3}$, so the estimate is a convex combination dominated by the nearest neighbours.
+
+```{.python .run}
+import numpy as np
+d = np.array([1.0, 1.5, 2.0, 3.0])
+u = np.exp(-d / d[0])
+print(np.round(u / u.sum(), 3), round(float((u / u.sum()).sum()), 6))
+```
+
+```{.text .run-output}
+[0.474 0.287 0.174 0.064] 1.0
+```
+:::
+
+Independent systems do not cross-map. Their skill stays near $0$.
+
+::: {#exm-cm-independent}
+#### Two independent systems
+
+For the Lorenz $x$ and an independently simulated Rössler $x$, the skills fluctuate at small libraries, here even $-0.45$, but do not grow to a positive plateau; at the full library both are close to $0$.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem, RosslerSystem
+def ccm(x, y, d, tau, L=None, w=10):
+    v = np.asarray(embedding(x, kind="delay", delay=tau, dimension=d).points)
+    yy = y[(d - 1) * tau:][:len(v)]
+    if L:
+        v, yy = v[:L], yy[:L]
+    dist, idx = cKDTree(v).query(v, k=d + 2 * w + 2)
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > w
+        dd, jj = dist[i][ok][:d + 1], idx[i][ok][:d + 1]
+        u = np.exp(-dd / max(dd[0], 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    return float(np.corrcoef(psi, yy)[0, 1])
+lx = np.ravel(simulate(LorenzSystem(), until=200, dt=0.05).get_values("lorenz.x"))[200:3200]
+rx = np.ravel(simulate(RosslerSystem(), until=300, dt=0.1).get_values("rossler.x"))[:3000]
+for L in (500, 2900):
+    print(L, round(ccm(lx, rx, 3, 3, L), 3), round(ccm(rx, lx, 3, 15, L), 3))
+```
+
+```{.text .run-output}
+500 -0.446 -0.057
+2900 -0.095 -0.005
+```
+:::
+
+A driven system carries the history of its driver. Its embedding estimates the driver.
+
+::: {#exm-cm-drive}
+#### Drive and response
+
+For the package's Rössler-driven Lorenz system at the weak coupling $k = 2$, the embedding of the response's $y$ estimates the drive's $x_2$ with a skill that grows with the library, while the drive's embedding estimates the
+response with a skill near $0$, the solid curves of @fig-ccm-convergence.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+def ccm(x, y, d, tau, L=None, w=10):
+    v = np.asarray(embedding(x, kind="delay", delay=tau, dimension=d).points)
+    yy = y[(d - 1) * tau:][:len(v)]
+    if L:
+        v, yy = v[:L], yy[:L]
+    dist, idx = cKDTree(v).query(v, k=d + 2 * w + 2)
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > w
+        dd, jj = dist[i][ok][:d + 1], idx[i][ok][:d + 1]
+        u = np.exp(-dd / max(dd[0], 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    return float(np.corrcoef(psi, yy)[0, 1])
+run = simulate(RosslerDrivenLorenzSystem(2.0, auxiliary=False), until=500, dt=0.05)
+drive, resp = np.ravel(run.get_values("drive.x2"))[400:], np.ravel(run.get_values("response.y"))[400:]
+for L in (300, 1000, 3000, 9000):
+    print(L, round(ccm(resp, drive, 3, 3, L), 3), round(ccm(drive, resp, 3, 6, L), 3))
+```
+
+```{.text .run-output}
+300 0.278 0.103
+1000 0.381 0.12
+3000 0.515 0.048
+9000 0.577 0.016
+```
+:::
+
+Strong coupling hides the direction. In generalised synchronisation both directions cross-map.
+
+::: {#exm-cm-sync}
+#### Synchronisation
+
+At $k = 10$, above the threshold $k \approx 6.66$ of generalised synchronisation, the response becomes a function of the drive and both skills are close to $1$, the failure that Datseris and Parlitz warn of
+[@datserisNonlinearDynamicsConcise2022, p. 113].
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+def ccm(x, y, d, tau, L=None, w=10):
+    v = np.asarray(embedding(x, kind="delay", delay=tau, dimension=d).points)
+    yy = y[(d - 1) * tau:][:len(v)]
+    if L:
+        v, yy = v[:L], yy[:L]
+    dist, idx = cKDTree(v).query(v, k=d + 2 * w + 2)
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > w
+        dd, jj = dist[i][ok][:d + 1], idx[i][ok][:d + 1]
+        u = np.exp(-dd / max(dd[0], 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    return float(np.corrcoef(psi, yy)[0, 1])
+run = simulate(RosslerDrivenLorenzSystem(10.0, auxiliary=False), until=500, dt=0.05)
+drive, resp = np.ravel(run.get_values("drive.x2"))[400:], np.ravel(run.get_values("response.y"))[400:]
+print(round(ccm(resp, drive, 3, 3, 3000), 3), round(ccm(drive, resp, 3, 6, 3000), 3))
+```
+
+```{.text .run-output}
+0.961 0.952
+```
+:::
+
+Coupled maps are the classical test. Sugihara's two-species model has a one-way coupling here.
+
+::: {#exm-cm-species}
+#### Two species
+
+For $x_{t+1} = x_t(3.8 - 3.8x_t)$ and $y_{t+1} = y_t(3.5 - 3.5y_t - 0.1x_t)$, where $x$ acts on $y$ only, a literature model, the embedding of $y$ estimates $x$ well and that of $x$ estimates $y$ poorly.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+def ccm(x, y, d, tau, L=None, w=2):
+    v = np.asarray(embedding(x, kind="delay", delay=tau, dimension=d).points)
+    yy = y[(d - 1) * tau:][:len(v)]
+    if L:
+        v, yy = v[:L], yy[:L]
+    dist, idx = cKDTree(v).query(v, k=d + 2 * w + 2)
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > w
+        dd, jj = dist[i][ok][:d + 1], idx[i][ok][:d + 1]
+        u = np.exp(-dd / max(dd[0], 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    return float(np.corrcoef(psi, yy)[0, 1])
+x, y = np.empty(3000), np.empty(3000)
+x[0], y[0] = 0.4, 0.2
+for t in range(2999):
+    x[t + 1] = x[t] * (3.8 - 3.8 * x[t])
+    y[t + 1] = y[t] * (3.5 - 3.5 * y[t] - 0.1 * x[t])
+print(round(ccm(y, x, 2, 1), 3), round(ccm(x, y, 2, 1), 3))
+```
+
+```{.text .run-output}
+0.991 -0.033
+```
+:::
+
+Measurement noise caps the skill. The plateau falls below $1$.
+
+::: {#exm-cm-noise}
+#### Noise lowers the plateau
+
+Adding observational noise of $20\%$ of the spread to both Lorenz series of @exm-cm-lorenz lowers the skill at the full library from $1.00$ to about $0.94$.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+def ccm(x, y, d, tau, L=None, w=10):
+    v = np.asarray(embedding(x, kind="delay", delay=tau, dimension=d).points)
+    yy = y[(d - 1) * tau:][:len(v)]
+    if L:
+        v, yy = v[:L], yy[:L]
+    dist, idx = cKDTree(v).query(v, k=d + 2 * w + 2)
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > w
+        dd, jj = dist[i][ok][:d + 1], idx[i][ok][:d + 1]
+        u = np.exp(-dd / max(dd[0], 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    return float(np.corrcoef(psi, yy)[0, 1])
+rng = np.random.default_rng(2401)
+run = simulate(LorenzSystem(), until=300, dt=0.05)
+x, y = np.ravel(run.get_values("lorenz.x"))[200:], np.ravel(run.get_values("lorenz.y"))[200:]
+xn, yn = x + 0.2 * x.std() * rng.normal(size=x.size), y + 0.2 * y.std() * rng.normal(size=y.size)
+print(round(ccm(x, y, 3, 3), 3), round(ccm(xn, yn, 3, 3), 3))
+```
+
+```{.text .run-output}
+1.0 0.935
+```
+:::
+
+The two weightings of Datseris and Parlitz agree closely. The maximum distance and the nearest distance give similar estimates.
+
+::: {#exm-cm-weights}
+#### Two normalisations
+
+For the Lorenz pair, dividing the distances by the largest neighbour distance, as in eq. 7.5, or by the smallest, as in Code 7.2, changes the skill only in the third decimal.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=300, dt=0.05)
+x, y = np.ravel(run.get_values("lorenz.x"))[200:], np.ravel(run.get_values("lorenz.y"))[200:]
+v = np.asarray(embedding(x, kind="delay", delay=3, dimension=3).points)
+yy = y[6:][:len(v)]
+dist, idx = cKDTree(v).query(v, k=26)
+out = []
+for norm in (lambda dd: dd[0], lambda dd: dd[-1]):
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > 10
+        dd, jj = dist[i][ok][:4], idx[i][ok][:4]
+        u = np.exp(-dd / max(norm(dd), 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    out.append(round(float(np.corrcoef(psi, yy)[0, 1]), 4))
+print(out)
+```
+
+```{.text .run-output}
+[0.9996, 0.9995]
+```
+:::
+
+A series cross-maps itself perfectly. Its delay embedding contains its present value.
+
+::: {#exm-cm-self}
+#### Cross-mapping a series onto itself
+
+$\rho(M_x \to x)$ for the Lorenz $x$ is very close to $1$: the estimate averages the values of $x$ at states that are close in the embedding.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+x = np.ravel(simulate(LorenzSystem(), until=300, dt=0.05).get_values("lorenz.x"))[200:]
+v = np.asarray(embedding(x, kind="delay", delay=3, dimension=3).points)
+xx = x[6:][:len(v)]
+dist, idx = cKDTree(v).query(v, k=26)
+psi = np.array([np.dot((u := np.exp(-dist[i][np.abs(idx[i] - i) > 10][:4] / dist[i][np.abs(idx[i] - i) > 10][0])) / u.sum(), xx[idx[i][np.abs(idx[i] - i) > 10][:4]]) for i in range(len(v))])
+print(round(float(np.corrcoef(psi, xx)[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.9998
+```
+:::
+
+The library size sets the distance to the neighbours. Longer libraries give closer neighbours and better estimates.
+
+::: {#exm-cm-distance}
+#### Why it converges
+
+For the response embedding of @exm-cm-drive, the mean distance to the nearest neighbour falls as the library grows, which is what makes the skill converge.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+run = simulate(RosslerDrivenLorenzSystem(2.0, auxiliary=False), until=500, dt=0.05)
+resp = np.ravel(run.get_values("response.y"))[400:]
+v = np.asarray(embedding(resp, kind="delay", delay=3, dimension=3).points)
+for L in (300, 1000, 3000, 9000):
+    d, j = cKDTree(v[:L]).query(v[:L], k=22)
+    print(L, round(float(np.mean([d[i][np.abs(j[i] - i) > 10][0] for i in range(L)])), 3))
+```
+
+```{.text .run-output}
+300 1.421
+1000 0.904
+3000 0.564
+9000 0.391
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise bounds the cross-map estimate. It lies between the smallest and largest neighbour value.
+
+::: {#exr-cm-bounds}
+#### Between the neighbours
+
+Show that $\min_{j\in\mathrm{nn}(i)}y_j \leq \psi_i \leq \max_{j\in\mathrm{nn}(i)}y_j$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The weights are positive and sum to $1$, so $\psi_i$ is a convex combination of the $y_j$.
+
+## Python
+
+A check on random values.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2402)
+yv, d = rng.normal(size=4), np.sort(rng.random(4))
+u = np.exp(-d / d[0])
+psi = float(np.dot(u / u.sum(), yv))
+print(yv.min() <= psi <= yv.max())
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The second exercise asks why $d + 1$ neighbours are used. They form a simplex around the point.
+
+::: {#exr-cm-simplex}
+#### Why $d + 1$
+
+Explain the choice of $d + 1$ neighbours in a $d$-dimensional embedding.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$d + 1$ points in general position form the smallest simplex that can surround a point in $\mathbb R^d$, the simplex projection of Sugihara and May in the literature, so the weighted mean interpolates rather than extrapolates.
+
+## Python
+
+The number of vertices of a simplex for $d = 1, 2, 3$.
+
+```{.python .run}
+print([d + 1 for d in (1, 2, 3)])
+```
+
+```{.text .run-output}
+[2, 3, 4]
+```
+::::
+:::
+
+The third exercise checks that a delayed copy cross-maps perfectly. Its values are a function of the embedding.
+
+::: {#exr-cm-delayed}
+#### A delayed copy
+
+For $y_n = x_{n-2}$ and an embedding of $x$ with $\tau = 1$, $d = 3$, show that $y_n$ is a coordinate of $\mathbf x_{n-2}$, so the cross map from $M_x$ to $y$ is exact in the limit.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbf x_{n-2} = (x_{n-2}, x_{n-1}, x_n)$ and $y_n = x_{n-2}$ is its first coordinate, a Lipschitz function of the vector, so the next proposition gives convergence.
+
+## Python
+
+The skill for the logistic map.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=3000).get_values("map.x"))
+v = np.column_stack([x[:-2], x[1:-1], x[2:]])
+target = x[:-2]
+dist, idx = cKDTree(v).query(v, k=8)
+psi = np.array([np.dot((u := np.exp(-dist[i][idx[i] != i][:4] / dist[i][idx[i] != i][0])) / u.sum(), target[idx[i][idx[i] != i][:4]]) for i in range(len(v))])
+print(round(float(np.corrcoef(psi, target)[0, 1]), 4))
+```
+
+```{.text .run-output}
+1.0
+```
+::::
+:::
+
+The fourth exercise shows the role of the Theiler window. Without it, the neighbours of a flow are its own next samples.
+
+::: {#exr-cm-theiler}
+#### The Theiler window
+
+Why does the definition exclude neighbours close in time?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For a finely sampled flow a sizeable share of the nearest points of $\mathbf x_i$ in the embedding are $\mathbf x_{i\pm1}$ or $\mathbf x_{i\pm2}$, here $12\%$ even with $\tau = 17$, whose $y$ values are close to $y_i$ for any smooth $y$, even an unrelated one; excluding a window keeps only genuine returns
+to the neighbourhood.
+
+## Python
+
+The share of nearest neighbours of the Lorenz embedding at $\delta t = 0.01$ that are temporal neighbours.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+x = np.ravel(simulate(LorenzSystem(), until=60, dt=0.01).get_values("lorenz.x"))[1000:]
+v = np.asarray(embedding(x, kind="delay", delay=17, dimension=3).points)
+j = cKDTree(v).query(v, k=2)[1][:, 1]
+print(round(float(np.mean(np.abs(j - np.arange(len(v))) <= 2)), 3))
+```
+
+```{.text .run-output}
+0.124
+```
+::::
+:::
+
+The fifth exercise compares cross mapping with transfer entropy for the drive-response pair. Both see a direction.
+
+::: {#exr-cm-te}
+#### Cross mapping and transfer entropy
+
+For @exm-cm-drive, @exm-sn-rossler found $T$ from drive to response larger than the reverse. Do the two methods agree on the direction?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Yes, read as in the definition's remark: the response's embedding estimates the drive, which means the drive acts on the response, and the transfer entropy from drive to response is the larger. They measure different
+things, predictive information and the embedding of a shared attractor, and can disagree, for example under synchronisation.
+
+## Python
+
+The transfer entropies from drive to response and back, as in @exm-sn-rossler.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+run = simulate(RosslerDrivenLorenzSystem(2.0, auxiliary=False), until=500, dt=0.05)
+d, r = np.ravel(run.get_values("drive.x2"))[400:], np.ravel(run.get_values("response.y"))[400:]
+T = information(np.column_stack([d, r]), kind="transfer", symbols="quantiles", bins=8).information
+print(round(float(T[0, 1]), 3), round(float(T[1, 0]), 3))
+```
+
+```{.text .run-output}
+0.05 0.033
+```
+::::
+:::
+
+The sixth exercise finds the coupling at which the direction gets lost. Synchronisation sets in.
+
+::: {#exr-cm-threshold}
+#### Losing the direction
+
+Compute both skills of the drive-response system for $k = 4$ and $k = 8$, and relate the result to the threshold $k \approx 6.66$ of generalised synchronisation in the package's documentation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Below the threshold the response still has its own dynamics and only its embedding estimates the other; above it the response is a function of the drive, $y = \phi(x)$, and the drive's embedding estimates the response too.
+
+## Python
+
+The two skills at the two couplings.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+def ccm(x, y, d, tau, L=None, w=10):
+    v = np.asarray(embedding(x, kind="delay", delay=tau, dimension=d).points)
+    yy = y[(d - 1) * tau:][:len(v)]
+    if L:
+        v, yy = v[:L], yy[:L]
+    dist, idx = cKDTree(v).query(v, k=d + 2 * w + 2)
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > w
+        dd, jj = dist[i][ok][:d + 1], idx[i][ok][:d + 1]
+        u = np.exp(-dd / max(dd[0], 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    return float(np.corrcoef(psi, yy)[0, 1])
+for k in (4.0, 8.0):
+    run = simulate(RosslerDrivenLorenzSystem(k, auxiliary=False), until=300, dt=0.05)
+    drive, resp = np.ravel(run.get_values("drive.x2"))[400:], np.ravel(run.get_values("response.y"))[400:]
+    print(k, round(ccm(resp, drive, 3, 3), 3), round(ccm(drive, resp, 3, 6), 3))
+```
+
+```{.text .run-output}
+4.0 0.751 0.309
+8.0 0.922 0.828
+```
+::::
+:::
+
+The seventh exercise shows that cross mapping needs determinism. Stochastic coupling defeats it.
+
+::: {#exr-cm-stochastic}
+#### Stochastic systems
+
+For the coupled autoregressions of @exm-sn-var, compute the skill of the embedding of $y$ estimating $x$, and explain why it stays modest even though $x$ drives $y$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Cross mapping rests on the embedding of a deterministic attractor; noise driving every variable means there is no low-dimensional attractor and neighbours in $M_y$ need not share the history of $x$. Linear stochastic systems are better
+served by transfer entropy or Granger causality.
+
+## Python
+
+The skill.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+rng = np.random.default_rng(2307)
+n = 3000
+x, y = np.zeros(n), np.zeros(n)
+for t in range(1, n):
+    x[t] = 0.5 * x[t - 1] + rng.normal()
+    y[t] = 0.5 * y[t - 1] + 0.6 * x[t - 1] + rng.normal()
+v = np.column_stack([y[:-2], y[1:-1], y[2:]])
+target = x[2:]
+dist, idx = cKDTree(v).query(v, k=8)
+psi = np.array([np.dot((u := np.exp(-dist[i][np.abs(idx[i] - i) > 2][:4] / dist[i][np.abs(idx[i] - i) > 2][0])) / u.sum(), target[idx[i][np.abs(idx[i] - i) > 2][:4]]) for i in range(len(v))])
+print(round(float(np.corrcoef(psi, target)[0, 1]), 3))
+```
+
+```{.text .run-output}
+0.145
+```
+::::
+:::
+
+The eighth exercise asks how much data the plateau needs. Neighbours must be close relative to the attractor.
+
+::: {#exr-cm-data}
+#### Enough data
+
+Datseris and Parlitz test libraries from $N/100$ to $N$. Why does the skill at small libraries say little?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With few points the nearest neighbours are far apart on the attractor (@exm-cm-distance) and the estimate averages unrelated states, for coupled and uncoupled pairs alike; only the growth of the skill with the library distinguishes
+them [@datserisNonlinearDynamicsConcise2022, p. 113].
+
+## Python
+
+The mean nearest-neighbour distance shrinks roughly like $N^{-1/D_0}$; for the Lorenz attractor, from @exm-cm-distance's numbers, a tenfold library brings the neighbours about $10^{-1/2}$ closer.
+
+```{.python .run}
+print(round(10 ** (-1 / 2.06), 3))
+```
+
+```{.text .run-output}
+0.327
+```
+::::
+:::
+
+The ninth exercise shows a limitation of a symmetric observation. A symmetric measurement cannot estimate an antisymmetric one.
+
+::: {#exr-cm-symmetry}
+#### Symmetry again
+
+Explain why the embedding of the Lorenz $z$ estimates $x$ poorly, using @prp-delay-embedding.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The delay map of $z$ is not injective: states $(x, y, z)$ and $(-x, -y, z)$ have the same delay vector, so neighbours in $M_z$ come from both wings and their $x$ values cancel; the cross map fails though $x$ and $z$ belong to one
+system, the failure Datseris and Parlitz point out [@datserisNonlinearDynamicsConcise2022, p. 113].
+
+## Python
+
+The skill of $M_z$ estimating $x$ and of $M_z$ estimating $x^2$, which is symmetric.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=300, dt=0.05)
+x, z = np.ravel(run.get_values("lorenz.x"))[200:], np.ravel(run.get_values("lorenz.z"))[200:]
+v = np.asarray(embedding(z, kind="delay", delay=3, dimension=3).points)
+dist, idx = cKDTree(v).query(v, k=26)
+def skill(target):
+    t = target[6:][:len(v)]
+    psi = np.array([np.dot((u := np.exp(-dist[i][np.abs(idx[i] - i) > 10][:4] / dist[i][np.abs(idx[i] - i) > 10][0])) / u.sum(), t[idx[i][np.abs(idx[i] - i) > 10][:4]]) for i in range(len(v))])
+    return round(float(np.corrcoef(psi, t)[0, 1]), 3)
+print(skill(x), skill(x ** 2))
+```
+
+```{.text .run-output}
+-0.07 1.0
+```
+::::
+:::
+
+The last exercise aligns the target with different coordinates of the delay vector. The skill depends on the lag of the cross map.
+
+::: {#exr-cm-lag}
+#### The lag of the cross map
+
+For @exm-cm-drive, estimate the drive at times $n - 6$, $n$ and $n + 6$ from the response's delay vector $\mathbf x_n = (y_n, y_{n+3}, y_{n+6})$, and explain which lag is best.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The delay vector spans the times $n$ to $n + 6$, and the response at those times reflects the drive's past. Here the skill is highest, $0.55$, for the drive at $n + 6$, the end of the window, and lowest, $0.36$, for the drive at
+$n + 12$, which the response has not yet felt; the values before and inside the window lie between, $0.45$ at $n - 6$ and $0.38$ at $n$, since the response integrates the drive with a delay of its own. Cross maps at several lags are a literature extension that uses this asymmetry to read the direction of influence in time.
+
+## Python
+
+The skills at the three lags.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+run = simulate(RosslerDrivenLorenzSystem(2.0, auxiliary=False), until=300, dt=0.05)
+drive, resp = np.ravel(run.get_values("drive.x2"))[400:], np.ravel(run.get_values("response.y"))[400:]
+v = np.asarray(embedding(resp, kind="delay", delay=3, dimension=3).points)[6:-12]
+dist, idx = cKDTree(v).query(v, k=26)
+for lag in (-6, 0, 6, 12):
+    t = drive[6 + lag:6 + lag + len(v)]
+    psi = np.array([np.dot((u := np.exp(-dist[i][np.abs(idx[i] - i) > 10][:4] / dist[i][np.abs(idx[i] - i) > 10][0])) / u.sum(), t[idx[i][np.abs(idx[i] - i) > 10][:4]]) for i in range(len(v))])
+    print(lag, round(float(np.corrcoef(psi, t)[0, 1]), 3))
+```
+
+```{.text .run-output}
+-6 0.445
+0 0.382
+6 0.548
+12 0.359
+```
+::::
+:::
+::::
+
+## When cross mapping converges
+
+The estimate converges whenever the estimated series is a smooth function of the embedded states, and fails to rise above chance when the two series are independent.
+
+:::: {.statement-box}
+::: {#prp-cross-mapping}
+#### Convergence of cross mapping
+
+1. $\psi_i$ is a convex combination of the values of $y$ at the neighbours, so $\lvert\psi_i - y_i\rvert \leq \max_{j\in\mathrm{nn}(i)}\lvert y_j - y_i\rvert$.
+2. If $y_n = g(\mathbf x_n)$ for a function $g$ with $\lvert g(\mathbf a) - g(\mathbf b)\rvert \leq L\lVert\mathbf a - \mathbf b\rVert$ on $M_x$, then $\lvert\psi_i - y_i\rvert \leq L\,r_i$, with $r_i$ the distance to the farthest of the $d + 1$
+   neighbours; if $\max_ir_i \to 0$ as the library grows, the skill tends to $1$.
+3. If $x$ is the observation of an autonomous system that $y$ does not act on, and $y$ carries noise or dynamics of its own, then $y$ is not a function of the delay vectors of $x$, and $\rho(M_x \to y)$ stays below $1$ however long the
+   library.
+4. If, conversely, $y = \phi(\mathbf x)$ is a smooth function of the state of the system generating $x$, as in generalised synchronisation, then by statement (2) both skills converge, and the method cannot tell the direction.
+:::
+
+::::
+
+::: {.proof}
+(1) The weights are positive and sum to $1$, and $y_i = \sum_jw_jy_i$, so $\psi_i - y_i = \sum_jw_j(y_j - y_i)$.
+
+(2) $\lvert y_j - y_i\rvert = \lvert g(\mathbf x_j) - g(\mathbf x_i)\rvert \leq L\lVert\mathbf x_j - \mathbf x_i\rVert \leq Lr_i$, and statement (1). If all errors tend to $0$, $\psi \to y$ uniformly and the correlation tends to $1$ for a
+non-constant $y$.
+
+(3) If $y_n$ were a function of $\mathbf x_n$, the conditional law of $y_n$ given $\mathbf x_n$ would be a point mass, contradicting the noise or the independent dynamics of $y$; so $\psi_i$, a function of $\mathbf x_i$ and of the
+library, leaves an error whose variance does not vanish, and the correlation stays below $1$.
+
+(4) Statement (2) applies with $g = \phi \circ F^{-1}$ on the embedded attractor of the drive, and the drive's own embedding estimates the drive by @exm-cm-self.
+:::
+
+Statement (2) is the "convergent" of the method's name: in a deterministic system, the embedding of a series that carries the whole state estimates any smooth function of that state ever better as the library fills the attractor
+[@datserisNonlinearDynamicsConcise2022, p. 112]. Which series carries the whole state is the question: by the delay embedding theorems for forced systems of Stark, a literature result, a driven system's series generically embeds
+the joint state of driver and driven, while the driver's series embeds only the driver; this is why the response estimates the drive in @exm-cm-drive.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks statement (1). The error of each estimate is bounded by the spread of the neighbours' values.
+
+::: {#exm-cc-bound}
+#### The bound of statement (1)
+
+For the Lorenz pair, every estimate's error is below the largest difference between a neighbour's value and the true value.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=200, dt=0.05)
+x, y = np.ravel(run.get_values("lorenz.x"))[200:], np.ravel(run.get_values("lorenz.y"))[200:]
+v = np.asarray(embedding(x, kind="delay", delay=3, dimension=3).points)
+yy = y[6:][:len(v)]
+dist, idx = cKDTree(v).query(v, k=26)
+ok = True
+for i in range(len(v)):
+    m = np.abs(idx[i] - i) > 10
+    dd, jj = dist[i][m][:4], idx[i][m][:4]
+    u = np.exp(-dd / dd[0])
+    psi = np.dot(u / u.sum(), yy[jj])
+    ok &= abs(psi - yy[i]) <= np.max(np.abs(yy[jj] - yy[i])) + 1e-12
+print(bool(ok))
+```
+
+```{.text .run-output}
+True
+```
+:::
+
+A function of the embedded state is estimated ever better. The error shrinks with the library.
+
+::: {#exm-cc-function}
+#### A smooth function of the state
+
+For $y_n = \sin(x_n) + x_{n-1}^2$ built from the logistic map, the root mean square error of the cross-map estimate from the embedding of $x$ falls as the library grows, statement (2).
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=20000).get_values("map.x"))
+v = np.column_stack([x[:-1], x[1:]])
+target = np.sin(x[1:]) + x[:-1] ** 2
+for L in (200, 2000, 20000):
+    vv, tt = v[:L], target[:L]
+    dist, idx = cKDTree(vv).query(vv, k=4)
+    psi = np.array([np.dot((u := np.exp(-dist[i][1:] / dist[i][1])) / u.sum(), tt[idx[i][1:]]) for i in range(len(vv))])
+    print(L, round(float(np.sqrt(np.mean((psi - tt) ** 2))), 5))
+```
+
+```{.text .run-output}
+200 0.00421
+2000 0.00048
+20000 5e-05
+```
+:::
+
+Independent noise cannot be estimated. Statement (3) bounds the skill.
+
+::: {#exm-cc-noise-target}
+#### An independent target
+
+Estimating independent Gaussian noise from the embedding of the Lorenz $x$ gives a skill near $0$ at every library size, statement (3).
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+x = np.ravel(simulate(LorenzSystem(), until=300, dt=0.05).get_values("lorenz.x"))[200:]
+v = np.asarray(embedding(x, kind="delay", delay=3, dimension=3).points)
+g = np.random.default_rng(2403).normal(size=len(v))
+dist, idx = cKDTree(v).query(v, k=26)
+psi = np.array([np.dot((u := np.exp(-dist[i][np.abs(idx[i] - i) > 10][:4] / dist[i][np.abs(idx[i] - i) > 10][0])) / u.sum(), g[idx[i][np.abs(idx[i] - i) > 10][:4]]) for i in range(len(v))])
+print(round(float(np.corrcoef(psi, g)[0, 1]), 3))
+```
+
+```{.text .run-output}
+-0.021
+```
+:::
+
+The driver cannot estimate a response with its own dynamics. The drive's embedding misses the response's state.
+
+::: {#exm-cc-drive-misses}
+#### The drive misses the response
+
+As in @exm-cm-drive, the skill of the drive's embedding estimating the response stays near $0$ as the library grows from $300$ to $9000$, statement (3).
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+def ccm(x, y, d, tau, L=None, w=10):
+    v = np.asarray(embedding(x, kind="delay", delay=tau, dimension=d).points)
+    yy = y[(d - 1) * tau:][:len(v)]
+    if L:
+        v, yy = v[:L], yy[:L]
+    dist, idx = cKDTree(v).query(v, k=d + 2 * w + 2)
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > w
+        dd, jj = dist[i][ok][:d + 1], idx[i][ok][:d + 1]
+        u = np.exp(-dd / max(dd[0], 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    return float(np.corrcoef(psi, yy)[0, 1])
+run = simulate(RosslerDrivenLorenzSystem(2.0, auxiliary=False), until=500, dt=0.05)
+drive, resp = np.ravel(run.get_values("drive.x2"))[400:], np.ravel(run.get_values("response.y"))[400:]
+print([round(ccm(drive, resp, 3, 6, L), 3) for L in (300, 3000, 9000)])
+```
+
+```{.text .run-output}
+[0.103, 0.048, 0.016]
+```
+:::
+
+Generalised synchronisation makes the response a function of the drive. Statement (4) then applies.
+
+::: {#exm-cc-gs}
+#### Both directions
+
+At $k = 10$ the response's $y$ is close to a function of the drive's state, and the drive's embedding estimates it with a skill that converges towards $1$ as the library grows, statement (4) and @exm-cm-sync.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+def ccm(x, y, d, tau, L=None, w=10):
+    v = np.asarray(embedding(x, kind="delay", delay=tau, dimension=d).points)
+    yy = y[(d - 1) * tau:][:len(v)]
+    if L:
+        v, yy = v[:L], yy[:L]
+    dist, idx = cKDTree(v).query(v, k=d + 2 * w + 2)
+    psi = np.empty(len(v))
+    for i in range(len(v)):
+        ok = np.abs(idx[i] - i) > w
+        dd, jj = dist[i][ok][:d + 1], idx[i][ok][:d + 1]
+        u = np.exp(-dd / max(dd[0], 1e-12))
+        psi[i] = np.dot(u / u.sum(), yy[jj])
+    return float(np.corrcoef(psi, yy)[0, 1])
+run = simulate(RosslerDrivenLorenzSystem(10.0, auxiliary=False), until=500, dt=0.05)
+drive, resp = np.ravel(run.get_values("drive.x2"))[400:], np.ravel(run.get_values("response.y"))[400:]
+print([round(ccm(drive, resp, 3, 6, L), 3) for L in (300, 3000, 9000)])
+```
+
+```{.text .run-output}
+[0.777, 0.952, 0.931]
+```
+:::
+
+A delay of the target changes nothing for a map. A shifted target is still a function of the embedded state.
+
+::: {#exm-cc-shift}
+#### Estimating a shifted series
+
+For the two-species maps of @exm-cm-species, the embedding of $y$ estimates $x_n$ and $x_{n-1}$ with high skill, $0.998$ and $0.91$, both being functions of the shared state.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+x, y = np.empty(3000), np.empty(3000)
+x[0], y[0] = 0.4, 0.2
+for t in range(2999):
+    x[t + 1] = x[t] * (3.8 - 3.8 * x[t])
+    y[t + 1] = y[t] * (3.5 - 3.5 * y[t] - 0.1 * x[t])
+v = np.column_stack([y[1:-1], y[2:]])
+dist, idx = cKDTree(v).query(v, k=8)
+def skill(t):
+    psi = np.array([np.dot((u := np.exp(-dist[i][np.abs(idx[i] - i) > 2][:3] / dist[i][np.abs(idx[i] - i) > 2][0])) / u.sum(), t[idx[i][np.abs(idx[i] - i) > 2][:3]]) for i in range(len(v))])
+    return round(float(np.corrcoef(psi, t)[0, 1]), 3)
+print(skill(x[1:-1]), skill(x[:-2]))
+```
+
+```{.text .run-output}
+0.998 0.91
+```
+:::
+
+The Lipschitz constant sets the error. A steep function is harder to estimate.
+
+::: {#exm-cc-lipschitz}
+#### A steep function
+
+For $y = \sin(kx_n)$ of the logistic map with the same library, the error grows with $k$, roughly in proportion, as the bound $Lr_i$ of statement (2) suggests.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=3000).get_values("map.x"))
+v = np.column_stack([x[:-1], x[1:]])
+dist, idx = cKDTree(v).query(v, k=4)
+for k in (1, 5, 25):
+    t = np.sin(k * x[:-1])
+    psi = np.array([np.dot((u := np.exp(-dist[i][1:] / dist[i][1])) / u.sum(), t[idx[i][1:]]) for i in range(len(v))])
+    print(k, round(float(np.sqrt(np.mean((psi - t) ** 2))), 5))
+```
+
+```{.text .run-output}
+1 0.00017
+5 0.00067
+25 0.0034
+```
+:::
+
+The bound of statement (2) depends on the distance to the farthest neighbour. It shrinks with the library at the rate set by the dimension.
+
+::: {#exm-cc-radius}
+#### The neighbour radius
+
+For the logistic embedding, the mean distance to the fourth neighbour falls roughly like $1/L$, the attractor being one-dimensional.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=20000).get_values("map.x"))
+v = np.column_stack([x[:-1], x[1:]])
+r = [float(cKDTree(v[:L]).query(v[:L], k=4)[0][:, 3].mean()) for L in (200, 2000, 20000)]
+print(np.round(r, 6), round(float(np.log10(r[0] / r[2]) / 2), 3))
+```
+
+```{.text .run-output}
+[0.016441 0.001748 0.000174] 0.988
+```
+:::
+
+Noise in the data adds a floor to the error. Statement (2) applies to the noise-free part only.
+
+::: {#exm-cc-floor}
+#### A floor
+
+For the function of @exm-cc-function observed with noise of standard deviation $0.05$, the error stops falling near the noise level as the library grows.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=20000).get_values("map.x"))
+v = np.column_stack([x[:-1], x[1:]])
+target = np.sin(x[1:]) + x[:-1] ** 2 + 0.05 * np.random.default_rng(2404).normal(size=len(v))
+for L in (200, 2000, 20000):
+    vv, tt = v[:L], target[:L]
+    dist, idx = cKDTree(vv).query(vv, k=4)
+    psi = np.array([np.dot((u := np.exp(-dist[i][1:] / dist[i][1])) / u.sum(), tt[idx[i][1:]]) for i in range(len(vv))])
+    print(L, round(float(np.sqrt(np.mean((psi - tt) ** 2))), 4))
+```
+
+```{.text .run-output}
+200 0.056
+2000 0.0635
+20000 0.0636
+```
+:::
+
+Two variables of one system cross-map each other. Statement (2) holds in both directions when each embedding is injective.
+
+::: {#exm-cc-mutual}
+#### Mutual estimation
+
+For the Hénon map, the embedding of $x$ estimates $y$ and the embedding of $y = bx_{n-1}$ estimates $x$, both with skill close to $1$, since each embedding is a copy of the attractor (@exr-de-henon-y).
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import HenonMapSystem
+h = simulate(HenonMapSystem(x=0.0, y=0.0), until=5000)
+x, y = np.ravel(h.get_values("map.x"))[100:], np.ravel(h.get_values("map.y"))[100:]
+def skill(a, b):
+    v = np.column_stack([a[:-1], a[1:]])
+    t = b[1:]
+    dist, idx = cKDTree(v).query(v, k=4)
+    psi = np.array([np.dot((u := np.exp(-dist[i][1:] / dist[i][1])) / u.sum(), t[idx[i][1:]]) for i in range(len(v))])
+    return round(float(np.corrcoef(psi, t)[0, 1]), 4)
+print(skill(x, y), skill(y, x))
+```
+
+```{.text .run-output}
+1.0 1.0
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves the identity in the proof of statement (1). Weights summing to one make the error a weighted mean.
+
+::: {#exr-cc-identity}
+#### The error as a weighted mean
+
+Check $\psi_i - y_i = \sum_jw_j(y_j - y_i)$ numerically.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sum_jw_jy_i = y_i$ because $\sum_jw_j = 1$.
+
+## Python
+
+Random values.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2405)
+w = rng.random(4)
+w /= w.sum()
+yj, yi = rng.normal(size=4), 0.7
+print(round(float(np.dot(w, yj) - yi), 10) == round(float(np.dot(w, yj - yi)), 10))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The second exercise relates the convergence rate to the dimension. Neighbours of $N$ points on a set of dimension $D$ are $N^{-1/D}$ apart.
+
+::: {#exr-cc-rate}
+#### The rate of convergence
+
+Argue that the error bound of statement (2) falls like $N^{-1/D_0}$, and compare the exponent with @exm-cc-radius.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$N$ points cover a set of box-counting dimension $D_0$ (@def-box-counting-dimension) with boxes of side about $N^{-1/D_0}$, the typical neighbour distance; @exm-cc-radius finds an exponent near $1$ for the one-dimensional logistic
+attractor.
+
+## Python
+
+The predicted factor for a hundredfold library and $D_0 = 1$ and $2.06$.
+
+```{.python .run}
+print([round(100 ** (-1 / D), 4) for D in (1.0, 2.06)])
+```
+
+```{.text .run-output}
+[0.01, 0.1069]
+```
+::::
+:::
+
+The third exercise shows that a constant target breaks the correlation. Statement (2) needs a non-constant $y$.
+
+::: {#exr-cc-constant}
+#### A constant target
+
+What is the skill for a constant $y$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\psi = y$ exactly, but the correlation of two constants is undefined: the skill needs a target that varies.
+
+## Python
+
+NumPy returns `nan`.
+
+```{.python .run}
+import numpy as np
+with np.errstate(invalid="ignore", divide="ignore"):
+    print(float(np.corrcoef(np.ones(10), np.ones(10))[0, 1]))
+```
+
+```{.text .run-output}
+nan
+```
+::::
+:::
+
+The fourth exercise argues statement (3) for the drive-response pair. The response has its own dynamics.
+
+::: {#exr-cc-response-own}
+#### The response's own dynamics
+
+Explain why, at $k = 2$, the response's $y$ is not a function of the drive's state.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Below the synchronisation threshold the response's conditional Lyapunov exponent is positive, a literature notion, so two copies of the response under the same drive separate (@exr-cm-threshold): the drive's state does not fix
+the response's.
+
+## Python
+
+Two copies of the response from different starts under the same drive, the package's auxiliary system.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+for k in (2.0, 10.0):
+    run = simulate(RosslerDrivenLorenzSystem(k), until=200, dt=0.05)
+    d = np.abs(np.ravel(run.get_values("response.y")) - np.ravel(run.get_values("auxiliary.y")))[-500:]
+    print(k, round(float(d.mean()), 4))
+```
+
+```{.text .run-output}
+2.0 7.39
+10.0 0.0
+```
+::::
+:::
+
+The fifth exercise asks why statement (2) needs a Lipschitz function. A discontinuous one defeats neighbours.
+
+::: {#exr-cc-discontinuous}
+#### A discontinuous target
+
+For $y_n = \mathbb 1[x_n > 0.5]$ of the logistic map, does the skill reach $1$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Yes: the target is Lipschitz away from $x = 1/2$, and only neighbourhoods that straddle the jump err; their share shrinks with the neighbour radius, and here the skill is $1.0$ to four decimals already at $L = 200$.
+
+## Python
+
+The skill at two library sizes.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=20000).get_values("map.x"))
+v = np.column_stack([x[:-1], x[1:]])
+t = (x[:-1] > 0.5).astype(float)
+for L in (200, 20000):
+    dist, idx = cKDTree(v[:L]).query(v[:L], k=4)
+    psi = np.array([np.dot((u := np.exp(-dist[i][1:] / dist[i][1])) / u.sum(), t[:L][idx[i][1:]]) for i in range(L)])
+    print(L, round(float(np.corrcoef(psi, t[:L])[0, 1]), 4))
+```
+
+```{.text .run-output}
+200 1.0
+20000 1.0
+```
+::::
+:::
+
+The sixth exercise relates statement (4) to the auxiliary-system test. Both detect generalised synchronisation.
+
+::: {#exr-cc-auxiliary}
+#### The auxiliary system
+
+Explain why the auxiliary-system method, two copies of the response converging to each other, is the condition of statement (4).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If the copies converge for any start, the response's state after transients depends only on the drive's history, $y = \phi(\text{drive})$, the hypothesis of statement (4); @exr-cc-response-own shows the copies apart at $k = 2$ and
+together at $k = 10$.
+
+## Python
+
+The distance of the copies just below and above the threshold.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+for k in (6.0, 7.5):
+    run = simulate(RosslerDrivenLorenzSystem(k), until=200, dt=0.05)
+    d = np.abs(np.ravel(run.get_values("response.y")) - np.ravel(run.get_values("auxiliary.y")))[-500:]
+    print(k, round(float(d.mean()), 4))
+```
+
+```{.text .run-output}
+6.0 8.3408
+7.5 0.0
+```
+::::
+:::
+
+The seventh exercise computes the skill for a linear function of the embedding. It converges fastest.
+
+::: {#exr-cc-linear}
+#### A linear target
+
+For $y_n = 2x_n - x_{n-1}$ of the logistic map, compute the skill at $L = 2000$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The target is a linear function of the delay vector with Lipschitz constant $\sqrt5$, so the error is at most $\sqrt5\,r_i$, tiny for a dense library.
+
+## Python
+
+The skill.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=2001).get_values("map.x"))
+v = np.column_stack([x[:-1], x[1:]])
+t = 2 * x[1:] - x[:-1]
+dist, idx = cKDTree(v).query(v, k=4)
+psi = np.array([np.dot((u := np.exp(-dist[i][1:] / dist[i][1])) / u.sum(), t[idx[i][1:]]) for i in range(len(v))])
+print(round(float(np.corrcoef(psi, t)[0, 1]), 5))
+```
+
+```{.text .run-output}
+1.0
+```
+::::
+:::
+
+The eighth exercise asks what statement (3) needs about $y$. A deterministic function of the drive is excluded.
+
+::: {#exr-cc-hypothesis}
+#### The hypothesis of statement (3)
+
+Give an example where $y$ does not act on $x$ yet $\rho(M_x \to y)$ tends to $1$, and say which hypothesis of statement (3) fails.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$y_n = x_{n-2}$, a delayed copy (@exr-cm-delayed): $y$ does not act on $x$, but it has no dynamics or noise of its own, so it is a function of the delay vectors.
+
+## Python
+
+The Lorenz $x$ delayed by $6$ samples, the first coordinate of its delay vector, estimated from the embedding.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+x = np.ravel(simulate(LorenzSystem(), until=300, dt=0.05).get_values("lorenz.x"))[200:]
+v = np.asarray(embedding(x, kind="delay", delay=3, dimension=3).points)
+t = x[:len(v)]
+dist, idx = cKDTree(v).query(v, k=26)
+psi = np.array([np.dot((u := np.exp(-dist[i][np.abs(idx[i] - i) > 10][:4] / dist[i][np.abs(idx[i] - i) > 10][0])) / u.sum(), t[idx[i][np.abs(idx[i] - i) > 10][:4]]) for i in range(len(v))])
+print(round(float(np.corrcoef(psi, t)[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.9999
+```
+::::
+:::
+
+The ninth exercise estimates a hidden variable. Cross mapping reconstructs an unobserved coordinate.
+
+::: {#exr-cc-hidden}
+#### A hidden coordinate
+
+Estimate the Lorenz $z$ from the embedding of $x$, and explain why it succeeds while @exr-cm-symmetry's reverse fails.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The embedding of $x$ is injective (@prp-delay-embedding), so $z$ is a smooth function of it and statement (2) applies; the embedding of $z$ is not injective, so $x$ is not a function of it.
+
+## Python
+
+The skill.
+
+```{.python .run}
+import numpy as np
+from scipy.spatial import cKDTree
+from skcomplex.core.analysis import embedding
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=300, dt=0.05)
+x, z = np.ravel(run.get_values("lorenz.x"))[200:], np.ravel(run.get_values("lorenz.z"))[200:]
+v = np.asarray(embedding(x, kind="delay", delay=3, dimension=3).points)
+t = z[6:][:len(v)]
+dist, idx = cKDTree(v).query(v, k=26)
+psi = np.array([np.dot((u := np.exp(-dist[i][np.abs(idx[i] - i) > 10][:4] / dist[i][np.abs(idx[i] - i) > 10][0])) / u.sum(), t[idx[i][np.abs(idx[i] - i) > 10][:4]]) for i in range(len(v))])
+print(round(float(np.corrcoef(psi, t)[0, 1]), 3))
+```
+
+```{.text .run-output}
+0.999
+```
+::::
+:::
+
+The last exercise summarises the reading of the skills. A table of the four cases.
+
+::: {#exr-cc-cases}
+#### Four cases
+
+For two series $x$ and $y$, state what the two skills $\rho(M_x \to y)$ and $\rho(M_y \to x)$ do when (a) they are independent, (b) $x$ drives $y$ weakly, (c) $x$ drives $y$ into generalised synchronisation, (d) they are two variables
+of one system with injective embeddings.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Both stay near $0$ (@exm-cm-independent); (b) $\rho(M_y \to x)$ converges and $\rho(M_x \to y)$ does not (@exm-cm-drive); (c) both converge (@exm-cm-sync); (d) both converge (@exm-cm-lorenz, @exm-cc-mutual).
+
+## Python
+
+The cases as a table.
+
+```{.python .run}
+for case, a, b in (("independent", "low", "low"), ("x drives y", "low", "converges"), ("synchronised", "converges", "converges"), ("one system", "converges", "converges")):
+    print(f"{case:13s} rho(Mx->y) {a:10s} rho(My->x) {b}")
+```
+
+```{.text .run-output}
+independent   rho(Mx->y) low        rho(My->x) low
+x drives y    rho(Mx->y) low        rho(My->x) converges
+synchronised  rho(Mx->y) converges  rho(My->x) converges
+one system    rho(Mx->y) converges  rho(My->x) converges
+```
+::::
+:::
+::::

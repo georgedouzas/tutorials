@@ -70,6 +70,8 @@ def harvest(path):
     meta = yaml.safe_load(front.group(1)) if front else {}
     title = meta.get("pagetitle") or meta.get("title") or ""
     body = without_code(text[front.end():] if front else text)
+    # a chapter's closing exercises page is titled "<chapter>: exercises" (openspec/templates/exercises.qmd)
+    where = f"the {title[:-len(': exercises')]} exercises" if title.endswith(": exercises") else title
     labels, counts = {}, {}
     for line in body.split("\n"):
         heading = HEADING.match(line)
@@ -78,7 +80,7 @@ def harvest(path):
         for label in LABEL.findall(line):
             kind = label.split("-")[0]
             counts[kind] = counts.get(kind, 0) + 1
-            labels[label] = f"{KINDS[kind]} {counts[kind]} of {title}"
+            labels[label] = f"{KINDS[kind]} {counts[kind]} of {where}"
     return labels, set(USE.findall(body))
 
 

@@ -1,0 +1,656 @@
+---
+pagetitle: "A distributed key-value store"
+---
+
+# A distributed key-value store {#sec-kv-store-case}
+
+A key-value store is the plainest database and the most widely shared. Xu's requirements: "The size of a key-value pair is small: less than 10 KB", "High availability", "Tunable consistency", "Low
+latency" [@SystemDesignInterview2021, Ch. 6]. This section designs a Dynamo-style store from consistent hashing (@thm-consistent-hashing), leaderless replication with quorums (@def-quorum-replication,
+@thm-quorum-intersection), versions (@def-happens-before), failure detection (@def-failure-detector) and an LSM storage engine (@def-storage-engine).
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 6], @sinhaSystemDesignGuide2024 [Ch. 5, "Key-value stores"] and @decandia2007dynamo [Secs. 4-6].
+
+## The design
+
+@fig-kvs-arch shows a coordinator writing to the key's preference list on the ring.
+
+![The key-value store: keys are hashed onto a ring of nodes; a coordinator sends each write to the key's N replicas and answers after W acknowledgements, and each read to them, answering after R replies. Nodes gossip membership and repair replicas in the background.](figures/kv_store.svg){#fig-kvs-arch width=90%}
+
+:::: {.statement-box}
+::: {#def-kv-store-design}
+#### Distributed key-value store
+
+1. The store offers `put(key, value)` and `get(key)` for small values. Keys are hashed onto a **ring** of nodes with virtual nodes (@def-partitioning), and a key's **preference list** is the next $N$ distinct
+   physical nodes clockwise, placed in different failure domains.
+2. A **coordinator** sends a write to the preference list and acknowledges after $W$ replicas have stored it, and a read to it, answering after $R$ replies (@def-quorum-replication (1)); $(N, R, W)$ is configured
+   per use.
+3. Each value carries a **version**: a vector clock, with conflicting versions returned to the client for reconciliation, or a timestamp under last-write-wins.
+4. Temporary failures are handled by a **sloppy quorum** with **hinted handoff**, permanent ones by **anti-entropy** with Merkle trees; nodes learn membership and failures by **gossip**.
+5. Each node stores its data in a log-structured engine: a commit log, a memtable, sorted files and a Bloom filter per file (@def-storage-engine).
+:::
+
+::::
+
+Item 1 is Xu's: "after a key is mapped to a position on the hash ring, walk clockwise from that position and choose the first N servers on the ring", "we only choose unique servers", and "replicas are placed
+in distinct data centers" [@SystemDesignInterview2021, Ch. 6, "Data replication"]. Item 2 is Xu's quorum consensus, "If W + R > N, strong consistency is guaranteed" [@SystemDesignInterview2021, Ch. 6,
+"Consistency"], and Dynamo's: "The common (N,R,W) configuration used by several instances of Dynamo is (3,2,2)" [@decandia2007dynamo, Sec. 6]. Item 3 is Xu's: "A vector clock is a [server, version] pair
+associated with a data item" [@SystemDesignInterview2021, Ch. 6, "Inconsistency resolution: versioning"]. Item 4 is Dynamo's Table 1: "Sloppy Quorum and hinted handoff ... Anti-entropy using Merkle trees ...
+Gossip-based membership protocol and failure detection" [@decandia2007dynamo, Sec. 4, Table 1]. Item 5 is Xu's write and read paths, after Cassandra [@SystemDesignInterview2021, Ch. 6, "Write path" and
+"Read path"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+@def-load-estimate for a store of a billion keys. Storage per node sets the cluster.
+
+::: {#exm-kvs-estimate}
+#### The estimate
+
+$10^9$ keys of $1\,\mathrm{kB}$, $N = 3$: $3\,\mathrm{TB}$; at $2 \times 10^5$ reads and $5 \times 10^4$ writes a second, each read touching $R = 2$ and each write $N = 3$ replicas, the nodes see $5.5 \times 10^5$ operations
+a second; at $3 \times 10^4$ per node and $70\%$, $27$ nodes, each holding $111\,\mathrm{GB}$.
+
+```{.python .run}
+import math
+ops = 2e5 * 2 + 5e4 * 3; n = math.ceil(ops / (0.7 * 3e4))
+print(ops, n, round(3e12 / n / 1e9))
+```
+
+```{.text .run-output}
+550000.0 27 111
+```
+:::
+
+The algorithmic core: an in-process store with $N = 3$, $R = W = 2$. A read after a write sees it while two replicas are up.
+
+::: {#exm-kvs-core}
+#### A three-node store with quorums
+
+Write, read, fail one node, write again, read:
+
+```{.python .run}
+import random
+class Node:
+    def __init__(self, name): self.name, self.data, self.up, self.hints = name, {}, True, []
+    def put(self, key, version, value):
+        if self.data.get(key, (-1, None))[0] < version: self.data[key] = (version, value)
+class KVStore:
+    """N replicas per key on a ring of nodes; writes wait for W acks, reads for R replies; sloppy quorum with hints."""
+    def __init__(self, names, N=3, R=2, W=2):
+        self.nodes = [Node(n) for n in names]; self.N, self.R, self.W, self.clock = N, R, W, 0
+    def prefs(self, key):
+        i = sum(map(ord, key)) % len(self.nodes)
+        return [self.nodes[(i + j) % len(self.nodes)] for j in range(len(self.nodes))]
+    def put(self, key, value):
+        self.clock += 1; acks = 0; pref = self.prefs(key)
+        home, extra = pref[:self.N], pref[self.N:]
+        for node in home:
+            if node.up: node.put(key, self.clock, value); acks += 1
+            else:
+                stand_in = next((x for x in extra if x.up), None)
+                if stand_in: stand_in.hints.append((node, key, self.clock, value)); acks += 1
+        return acks >= self.W
+    def get(self, key):
+        replies = [n.data.get(key, (-1, None)) for n in self.prefs(key)[:self.N] if n.up]
+        if len(replies) < self.R: return None
+        best = max(replies[:self.R])
+        for n in self.prefs(key)[:self.N]:                       # read repair
+            if n.up: n.put(key, *best)
+        return best[1]
+    def handoff(self):
+        for n in self.nodes:
+            keep = []
+            for target, key, v, val in n.hints:
+                (target.put(key, v, val) if target.up else keep.append((target, key, v, val)))
+            n.hints = keep
+s = KVStore(["A", "B", "C"])
+print(s.put("photo:1", "v1"), s.get("photo:1"))
+s.nodes[1].up = False
+print(s.put("photo:1", "v2"), s.get("photo:1"))
+s.nodes[2].up = False
+print(s.put("photo:1", "v3"), s.get("photo:1"))
+```
+
+```{.text .run-output}
+True v1
+True v2
+False None
+```
+:::
+
+Item 4's sloppy quorum on a five-node ring. A stand-in keeps the write for the failed node.
+
+::: {#exm-kvs-hinted}
+#### Hinted handoff in the core
+
+With five nodes and $N = 3$, a write while one home replica is down is acknowledged by a stand-in holding a hint; when the node returns, the hint is delivered:
+
+```{.python .run}
+import random
+class Node:
+    def __init__(self, name): self.name, self.data, self.up, self.hints = name, {}, True, []
+    def put(self, key, version, value):
+        if self.data.get(key, (-1, None))[0] < version: self.data[key] = (version, value)
+class KVStore:
+    """N replicas per key on a ring of nodes; writes wait for W acks, reads for R replies; sloppy quorum with hints."""
+    def __init__(self, names, N=3, R=2, W=2):
+        self.nodes = [Node(n) for n in names]; self.N, self.R, self.W, self.clock = N, R, W, 0
+    def prefs(self, key):
+        i = sum(map(ord, key)) % len(self.nodes)
+        return [self.nodes[(i + j) % len(self.nodes)] for j in range(len(self.nodes))]
+    def put(self, key, value):
+        self.clock += 1; acks = 0; pref = self.prefs(key)
+        home, extra = pref[:self.N], pref[self.N:]
+        for node in home:
+            if node.up: node.put(key, self.clock, value); acks += 1
+            else:
+                stand_in = next((x for x in extra if x.up), None)
+                if stand_in: stand_in.hints.append((node, key, self.clock, value)); acks += 1
+        return acks >= self.W
+    def get(self, key):
+        replies = [n.data.get(key, (-1, None)) for n in self.prefs(key)[:self.N] if n.up]
+        if len(replies) < self.R: return None
+        best = max(replies[:self.R])
+        for n in self.prefs(key)[:self.N]:                       # read repair
+            if n.up: n.put(key, *best)
+        return best[1]
+    def handoff(self):
+        for n in self.nodes:
+            keep = []
+            for target, key, v, val in n.hints:
+                (target.put(key, v, val) if target.up else keep.append((target, key, v, val)))
+            n.hints = keep
+s = KVStore(list("ABCDE"))
+home = s.prefs("k")[:3]; home[0].up = False
+print(s.put("k", "x"), [n.name for n in s.nodes if n.hints])
+home[0].up = True; s.handoff()
+print(home[0].data.get("k"))
+```
+
+```{.text .run-output}
+True ['A']
+(1, 'x')
+```
+:::
+
+Item 2's configurations by @thm-quorum-intersection. Overlap decides consistency, sizes decide speed.
+
+::: {#exm-kvs-quorum-choice}
+#### Choosing $(N, R, W)$
+
+$(3, 2, 2)$: $R + W > N$, reads see the latest completed write; $(3, 1, 3)$: fast reads, writes need all replicas; $(3, 1, 1)$: fastest, a read misses a write with probability $\binom21/\binom31 = 2/3$ under
+part (c)'s random choice.
+
+```{.python .run}
+from math import comb
+for N, R, W in ((3, 2, 2), (3, 1, 3), (3, 1, 1)):
+    print((N, R, W), R + W > N, round(comb(N - W, R) / comb(N, R), 3))
+```
+
+```{.text .run-output}
+(3, 2, 2) True 0.0
+(3, 1, 3) True 0.0
+(3, 1, 1) False 0.667
+```
+:::
+
+Item 3's vector clocks in Xu's example. Two writes from one version conflict.
+
+::: {#exm-kvs-vector-clock}
+#### Conflicting versions
+
+$D_3([S_x, 2], [S_y, 1])$ and $D_4([S_x, 2], [S_z, 1])$ both descend from $D_2([S_x, 2])$ and neither from the other, so the client reconciles them into $D_5([S_x, 3], [S_y, 1], [S_z, 1])$
+[@SystemDesignInterview2021, Ch. 6]; the comparison is the happened-before order of @thm-logical-clocks.
+
+```{.python .run}
+def leq(a, b): return all(a.get(k, 0) <= b.get(k, 0) for k in a)
+D3, D4 = {"Sx": 2, "Sy": 1}, {"Sx": 2, "Sz": 1}
+print(leq(D3, D4), leq(D4, D3), "conflict" if not (leq(D3, D4) or leq(D4, D3)) else "ordered")
+```
+
+```{.text .run-output}
+False False conflict
+```
+:::
+
+Item 4's comparison of two replicas. Only differing buckets are exchanged.
+
+::: {#exm-kvs-merkle}
+#### Anti-entropy with a Merkle tree
+
+Two replicas of $10^6$ keys in $1024$ buckets that differ in $3$ keys compare $2 \times 10$ hashes per differing bucket down the tree and exchange $3$ buckets of about $1000$ keys, not $10^6$
+(@def-quorum-replication (4)).
+
+```{.python .run}
+import hashlib, random
+random.seed(1402)
+a = {f"k{i}": i for i in range(100000)}; b = dict(a)
+for k in random.sample(list(a), 3): b[k] = -1
+bucket = {k: int(hashlib.md5(k.encode()).hexdigest(), 16) % 1024 for k in a}
+def leaves(d):
+    acc = [hashlib.md5() for _ in range(1024)]
+    for k in sorted(d): acc[bucket[k]].update(f"{k}={d[k]};".encode())
+    return [x.hexdigest() for x in acc]
+la, lb = leaves(a), leaves(b)
+print(sum(x != y for x, y in zip(la, lb)))
+```
+
+```{.text .run-output}
+3
+```
+:::
+
+Item 2's read waits for the second-fastest of three replicas. Order statistics set the tail.
+
+::: {#exm-kvs-latency}
+#### Latency of a quorum read
+
+If each replica answers within $5\,\mathrm{ms}$ with probability $0.99$, independently, a read with $R = 2$ waits more than $5\,\mathrm{ms}$ only if two of three are slow: probability $3 \times 0.01^2 \times 0.99 + 0.01^3 = 3 \times 10^{-4}$,
+better than one replica's $10^{-2}$; Dynamo measures its SLAs "at the 99.9th percentile" for this reason [@decandia2007dynamo, Sec. 2].
+
+```{.python .run}
+q = 0.01
+print(round(3 * q**2 * (1 - q) + q**3, 6))
+```
+
+```{.text .run-output}
+0.000298
+```
+:::
+
+Item 5's engine on one node. Writes are sequential; reads check a few files.
+
+::: {#exm-kvs-lsm}
+#### The write path
+
+A put appends to the commit log and updates the memtable; when the memtable reaches $64\,\mathrm{MB}$ it is written as a sorted file; a get checks the memtable, then each file whose Bloom filter
+(@prp-bloom-false-positive) admits the key, at a false-positive rate of $0.8\%$ per file with $10$ bits per key and $7$ hash functions.
+
+```{.python .run}
+import math
+k = round(10 * math.log(2)); print(k, round((1 - math.exp(-k / 10)) ** k, 4))
+```
+
+```{.text .run-output}
+7 0.0082
+```
+:::
+
+Item 1's virtual nodes on the core's idea, at scale. More tokens per node, more even shares.
+
+::: {#exm-kvs-ring-balance}
+#### Virtual nodes balance the ring
+
+With $27$ nodes and $1$ or $100$ tokens each, the largest node's share of keys:
+
+```{.python .run}
+import hashlib, bisect
+def shares(n, t, keys=50000):
+    ring = sorted((int(hashlib.md5(f"{i}-{j}".encode()).hexdigest(), 16), i) for i in range(n) for j in range(t))
+    pos = [r[0] for r in ring]; c = [0] * n
+    for k in range(keys):
+        h = int(hashlib.md5(f"key{k}".encode()).hexdigest(), 16); c[ring[bisect.bisect(pos, h) % len(ring)][1]] += 1
+    return round(max(c) / keys * n, 2)
+print(shares(27, 1), shares(27, 100))
+```
+
+```{.text .run-output}
+3.36 1.18
+```
+:::
+
+Item 2's configuration as client code. Each call names its consistency.
+
+::: {#exm-kvs-api}
+#### The client interface
+
+Illustrative client code:
+
+```{.python .illustrative}
+store = KVClient(cluster="photos-meta", n=3)
+store.put("album:17", album_bytes, w=2)              # W = 2
+value, context = store.get("album:17", r=2)          # R = 2; context holds the vector clock
+if isinstance(value, Conflict):                       # item 3: client reconciles
+    value = merge(value.versions)
+    store.put("album:17", value, context=context, w=2)
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the books' tables. Sinha's last sentence reverses a dependence.
+
+::: {#exr-kvs-xu-r-w}
+#### Xu's and Sinha's settings
+
+Sinha writes that a get's latency "is determined by the slowest of the r replicas. This is because a larger r value prioritizes availability over consistency" [@sinhaSystemDesignGuide2024, Ch. 5, "Using r and w"].
+Correct the second sentence.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A larger $R$ gives more overlap with write sets, so it favours consistency (@thm-quorum-intersection), and needs more replicas up, so it lowers availability; it is a smaller $R$ that favours availability and latency.
+
+## Python
+
+Read availability with replicas up independently at $0.99$, for $R = 1, 2, 3$.
+
+```{.python .run}
+from math import comb
+a = 0.99
+print([round(sum(comb(3, j) * a**j * (1 - a)**(3 - j) for j in range(R, 4)), 6) for R in (1, 2, 3)])
+```
+
+```{.text .run-output}
+[0.999999, 0.999702, 0.970299]
+```
+::::
+:::
+
+The second exercise runs the core with two nodes down. A strict quorum of two cannot be reached.
+
+::: {#exr-kvs-core-failures}
+#### Two failures in the core
+
+In @exm-kvs-core, explain the third line's output, and say what a sloppy quorum on a larger ring would do.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With two of three nodes down, only one replica acknowledges and the write fails ($1 < W$); the read also fails ($1 < R$) and returns nothing. On a ring of five, stand-ins would hold hints and the write would succeed,
+trading the guarantee of @thm-quorum-intersection for availability, as Dynamo does.
+
+## Python
+
+The five-node run.
+
+```{.python .run}
+import random
+class Node:
+    def __init__(self, name): self.name, self.data, self.up, self.hints = name, {}, True, []
+    def put(self, key, version, value):
+        if self.data.get(key, (-1, None))[0] < version: self.data[key] = (version, value)
+class KVStore:
+    """N replicas per key on a ring of nodes; writes wait for W acks, reads for R replies; sloppy quorum with hints."""
+    def __init__(self, names, N=3, R=2, W=2):
+        self.nodes = [Node(n) for n in names]; self.N, self.R, self.W, self.clock = N, R, W, 0
+    def prefs(self, key):
+        i = sum(map(ord, key)) % len(self.nodes)
+        return [self.nodes[(i + j) % len(self.nodes)] for j in range(len(self.nodes))]
+    def put(self, key, value):
+        self.clock += 1; acks = 0; pref = self.prefs(key)
+        home, extra = pref[:self.N], pref[self.N:]
+        for node in home:
+            if node.up: node.put(key, self.clock, value); acks += 1
+            else:
+                stand_in = next((x for x in extra if x.up), None)
+                if stand_in: stand_in.hints.append((node, key, self.clock, value)); acks += 1
+        return acks >= self.W
+    def get(self, key):
+        replies = [n.data.get(key, (-1, None)) for n in self.prefs(key)[:self.N] if n.up]
+        if len(replies) < self.R: return None
+        best = max(replies[:self.R])
+        for n in self.prefs(key)[:self.N]:                       # read repair
+            if n.up: n.put(key, *best)
+        return best[1]
+    def handoff(self):
+        for n in self.nodes:
+            keep = []
+            for target, key, v, val in n.hints:
+                (target.put(key, v, val) if target.up else keep.append((target, key, v, val)))
+            n.hints = keep
+s = KVStore(list("ABCDE")); home = s.prefs("photo:1")[:3]
+home[1].up = home[2].up = False
+print(s.put("photo:1", "v3"), sum(len(n.hints) for n in s.nodes))
+```
+
+```{.text .run-output}
+True 2
+```
+::::
+:::
+
+The third exercise grows the estimate. Storage overtakes throughput.
+
+::: {#exr-kvs-node-count}
+#### Nodes for growth
+
+If keys grow to $10^{10}$ at the same rates, and a node holds at most $2\,\mathrm{TB}$, how many nodes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$30\,\mathrm{TB}$ replicated needs $15$ nodes for storage, but throughput needs $27$; the larger, $27$, remains. At $10^{11}$ keys storage needs $150$.
+
+## Python
+
+The two limits.
+
+```{.python .run}
+import math
+for keys in (1e10, 1e11): print(f"{keys:.0e}", math.ceil(3 * keys * 1e3 / 2e12), 27)
+```
+
+```{.text .run-output}
+1e+10 15 27
+1e+11 150 27
+```
+::::
+:::
+
+The fourth exercise compares item 3's options. Timestamps lose concurrent writes.
+
+::: {#exr-kvs-lww}
+#### Last write wins
+
+Two clients update an album concurrently, adding different photos. What happens under last-write-wins and under vector clocks?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Last-write-wins keeps one update and silently drops the other's photo; vector clocks detect the conflict and return both versions, and the client merges by union. Clock skew can even make the earlier write win
+(@def-happens-before).
+
+## Python
+
+The two outcomes.
+
+```{.python .run}
+v1, v2 = {"p1", "p2"}, {"p1", "p3"}
+print("lww:", sorted(v2), "| merged:", sorted(v1 | v2))
+```
+
+```{.text .run-output}
+lww: ['p1', 'p3'] | merged: ['p1', 'p2', 'p3']
+```
+::::
+:::
+
+The fifth exercise prices item 4's tree. Comparing roots is cheap when replicas agree.
+
+::: {#exr-kvs-merkle-cost}
+#### Cost of anti-entropy
+
+For $2^{20}$ buckets, how many hashes are compared when replicas agree, and when one bucket differs?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One comparison of roots when they agree; with one differing bucket, two children at each of $20$ levels, $40$ comparisons, then one bucket's keys.
+
+## Python
+
+The counts.
+
+```{.python .run}
+print(1, 2 * 20)
+```
+
+```{.text .run-output}
+1 40
+```
+::::
+:::
+
+The sixth exercise uses @def-failure-detector for item 4. Gossip spreads news in logarithmic rounds.
+
+::: {#exr-kvs-gossip}
+#### Detecting failures by gossip
+
+With $27$ nodes, each gossiping to one random peer per second, roughly how long until all know of a failure?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+News at least doubles its holders per round until most know, so about $\log_2 27 \approx 5$ rounds plus a few for the last nodes; simulation gives about $9$ seconds, plus the detection timeout.
+
+## Python
+
+A gossip simulation.
+
+```{.python .run}
+import random
+random.seed(1403)
+def rounds(n):
+    know, r = {0}, 0
+    while len(know) < n:
+        know |= {random.randrange(n) for _ in know}; r += 1
+    return r
+print(sum(rounds(27) for _ in range(200)) / 200)
+```
+
+```{.text .run-output}
+9.185
+```
+::::
+:::
+
+The seventh exercise meets a key read $10^5$ times a second. Three replicas cannot serve it.
+
+::: {#exr-kvs-hot-key}
+#### A hot key
+
+A key read $10^5$ times a second lands on three replicas of $3 \times 10^4$ each. What are the options?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A cache in front (@def-cache-patterns), which absorbs the reads; more replicas for that key; or reading with $R = 1$ spread over the replicas. Dynamo's own concern is load balance under skew [@decandia2007dynamo, Sec. 6.2].
+
+## Python
+
+Load per replica with and without a cache of hit ratio $0.95$.
+
+```{.python .run}
+print(round(1e5 / 3), round(1e5 * 0.05 / 3))
+```
+
+```{.text .run-output}
+33333 1667
+```
+::::
+:::
+
+The eighth exercise places item 1's replicas. One per zone survives a zone.
+
+::: {#exr-kvs-zone-placement}
+#### Replicas across zones
+
+With three zones and $N = 3$, $R = W = 2$, what does a zone failure do to reads and writes, with replicas one per zone and with two in one zone?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One per zone: two replicas remain, so quorums of $2$ still succeed. Two in one zone: if that zone fails, one replica remains and quorum operations fail for those keys; placement across failure domains (@def-slo (1)) is
+what makes $W = 2$ survive a zone.
+
+## Python
+
+Replicas left after losing zone A.
+
+```{.python .run}
+print({"one per zone": 2, "two in zone A": 1})
+```
+
+```{.text .run-output}
+{'one per zone': 2, 'two in zone A': 1}
+```
+::::
+:::
+
+The ninth exercise deletes in a replicated store. A delete must be a version too.
+
+::: {#exr-kvs-tombstones}
+#### Deleting keys
+
+Why is a delete written as a tombstone rather than removing the key, and when can tombstones be dropped?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A replica that missed the delete would otherwise resurrect the key through read repair or anti-entropy; a tombstone is a newer version that wins. It can be dropped after every replica has seen it, in practice after a
+grace period longer than the longest repair interval.
+
+## Python
+
+Read repair with and without a tombstone.
+
+```{.python .run}
+replicas = [{"k": (2, None)}, {"k": (1, "old")}, {}]
+best = max(r.get("k", (-1, None)) for r in replicas)
+print("with tombstone:", best, "| without:", max(r.get("k", (-1, None)) for r in replicas[1:]))
+```
+
+```{.text .run-output}
+with tombstone: (2, None) | without: (1, 'old')
+```
+::::
+:::
+
+The tenth exercise summarises the store. Ring, quorums, versions, repair, engine.
+
+::: {#exr-kvs-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10^9$ keys, $3\,\mathrm{TB}$ replicated over $27$ nodes in three zones with $100$ virtual nodes each; $(N, R, W) = (3, 2, 2)$ for user data and $(3, 1, 1)$ for caches; vector clocks with client reconciliation; sloppy quorum and
+hinted handoff, Merkle anti-entropy, gossip membership; LSM storage with Bloom filters; p99.9 read latency set by the second-fastest replica.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"keys": 1e9, "nodes": 27, "vnodes": 100, "NRW": (3, 2, 2), "versions": "vector clocks", "engine": "LSM"})
+```
+
+```{.text .run-output}
+{'keys': 1000000000.0, 'nodes': 27, 'vnodes': 100, 'NRW': (3, 2, 2), 'versions': 'vector clocks', 'engine': 'LSM'}
+```
+::::
+:::
+
+::::

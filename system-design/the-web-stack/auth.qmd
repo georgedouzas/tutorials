@@ -1,0 +1,1210 @@
+---
+pagetitle: "Authentication and authorisation"
+---
+
+# Authentication and authorisation {#sec-auth}
+
+Every request that reaches the application must answer two questions before it is served. Sinha and Chopra put them
+plainly: authentication answers "Who are you?", and authorisation "Are you allowed to do that?"
+[@sinhaSystemDesignGuide2024, Ch. 8, "API security"]. Liu shows why they cannot be skipped: if `transfer_money(amount,
+user_id, to_user_id)` lets "the client ... specify any user_id", anyone can move anyone's money
+[@liuSystemDesignInterview2020, Ch. 5, "API Security Considerations"]. None of the benchmark books gives the subject a
+chapter; Tan's appendix comes closest [@tanAcingSystemDesign2024, App. B]. This section fills that gap with two
+definitions. The first fixes what a request carries to prove who sent it (a session cookie or a bearer token) and what the
+server checks; the second is the OAuth 2.0 authorisation-code grant with OpenID Connect, the standard by which one service
+lets a user grant another limited access without sharing a password, and by which a user logs in with an account held
+elsewhere. Cryptography itself is outside the tutorial: signatures and keys are used as the standards specify them.
+
+For more on this topic, see @tanAcingSystemDesign2024 [App. B and Sec. 13.3], @sinhaSystemDesignGuide2024 [Ch. 8, "API
+security"], @liuSystemDesignInterview2020 [Ch. 5, "Security", and App. 6] and @gilbertSoftwareArchitecturePatterns2024
+[Ch. 10, "Securing the perimeter" to "Securing BFF services"].
+
+## Sessions and tokens
+
+Tan describes the simplest scheme. After the user's password is verified, "the backend creates a session for this user",
+the browser receives a cookie with the session's identifier, and "each time the browser makes a request to the backend,
+the browser will send the session ID to the backend" [@tanAcingSystemDesign2024, App. B.2, p. 404]. A token works the
+other way round: instead of an identifier that the server looks up, the request carries a statement that the server can
+verify by itself. The definition covers both and the checks that go with them.
+
+:::: {.statement-box}
+::: {#def-auth-session-token}
+#### Authentication, authorisation, sessions and tokens
+
+Let a service receive requests on behalf of **principals** (users or other services).
+
+1. **Authentication** is the verification that a request comes from a given principal. **Authorisation** is the decision
+   whether that principal may apply the requested operation to the requested resource, by a policy such as role-based
+   access control (permissions attached to roles, roles to principals) or attribute-based access control (rules on
+   attributes of the principal, the resource and the context).
+2. A **credential** is the secret by which a principal first authenticates, such as a password, which the service stores
+   only salted and hashed, or an API key. The service then issues a shorter-lived proof that later requests carry instead.
+3. A **session** is a record (identifier, principal, expiry) kept by the service in a store; the client presents the
+   identifier, usually in a cookie set with `Set-Cookie` and the attributes `Secure` (sent only over TLS), `HttpOnly`
+   (hidden from scripts) and `Max-Age` [@rfc6265, Secs. 4.1.2.2, 4.1.2.5 and 4.1.2.6]. Each request is authenticated by
+   looking the identifier up; deleting the record **revokes** the session at once.
+4. A **bearer token** is a string such that "any party in possession of the token (a 'bearer') can use the token in any
+   way that any other party in possession of it can" [@rfc6750, Sec. 1.2], sent in the field `Authorization: Bearer`. An
+   **opaque** token is checked by asking its issuer. A **self-contained** token carries its claims and a signature: a
+   **JSON Web Token** (JWT) is a header, a set of claims and a signature, each base64url-encoded and joined by periods,
+   with claims such as the issuer `iss`, the subject `sub`, the audience `aud` and the expiry `exp`, "on or after which the
+   JWT MUST NOT be accepted" [@rfc7519, Secs. 3 and 4.1]. A self-contained token is validated without any lookup, by
+   checking its signature, issuer, audience and expiry, and cannot be revoked before it expires without one.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Sinha and Chopra's two questions separate two checks that every request needs. The status codes of HTTP keep them apart
+too.
+
+::: {#exm-auth-two-questions}
+#### Two questions, two status codes
+
+A request without valid credentials fails authentication and is answered `401 Unauthorized`, which asks the client to
+authenticate; a request from an authenticated user who may not perform the operation fails authorisation and is
+answered `403 Forbidden`. Tan's layer-7 balancer "can return 401 if a specified authentication header is absent"
+[@tanAcingSystemDesign2024, Sec. 3.1.2, p. 57], but only the service that knows the policy can return 403.
+:::
+
+Tan's simple login is item 3 of the definition. The cookie carries the session's identifier.
+
+::: {#exm-auth-simple-login}
+#### Cookie-based login
+
+After verification, Tan's UI "will set a cookie in the user's browser, such as Set-Cookie: sessionid=f00b4r; Max-Age:
+86400;" [@tanAcingSystemDesign2024, App. B.2, p. 404]. The syntax of the standard is `Max-Age=86400` [@rfc6265,
+Sec. 4.1.2.2], and a session cookie should also carry `Secure` and `HttpOnly`: `Set-Cookie: sessionid=f00b4r;
+Max-Age=86400; Secure; HttpOnly`. The server stores (`f00b4r`, user, expiry) and looks it up on every request.
+:::
+
+Sessions end in two ways. Tan names both.
+
+::: {#exm-auth-timeouts}
+#### Absolute and inactivity timeouts
+
+"Absolute timeout terminates the session after a specified period has elapsed. Inactivity timeout terminates the
+[session] after a specified period during which a user has not interacted with the application"
+[@tanAcingSystemDesign2024, App. B.2, p. 404]. A banking site might use $15$ minutes of inactivity and $12$ hours absolute;
+a photo service $30$ days of inactivity. Each request with a session extends the inactivity deadline, which is a write to
+the session store.
+:::
+
+Role-based access control attaches permissions to roles. Sinha and Chopra explain why that is simpler.
+
+::: {#exm-auth-rbac}
+#### Roles
+
+In role-based access control "permissions are associated with roles, and users are assigned roles", which "simplifies
+managing permissions as you only need to manage roles, not individual user permissions"; attribute-based control
+"provides more fine-grained control than RBAC but can be more complex to implement" [@sinhaSystemDesignGuide2024, Ch. 8,
+"Authorization"]. The photo service needs both: a moderator role may hide any photo, and the attribute rule "the
+principal is the photo's owner" lets a user delete their own.
+:::
+
+Liu's money transfer shows the commonest authorisation bug. The principal must come from the proof of identity, not from
+the request's parameters.
+
+::: {#exm-auth-liu-transfer}
+#### Whose money?
+
+In `transfer_money(amount, user_id, to_user_id)` the question is "what if the client can specify any user_id ... What kind
+of validation should this have?" [@liuSystemDesignInterview2020, Ch. 5, "API Security Considerations"]. The source account
+must be the authenticated principal (the session's user or the token's `sub`), and the parameter `user_id` should be
+removed or checked against it; otherwise authentication succeeds and authorisation is never asked.
+:::
+
+A JWT is three encoded parts. RFC 7519's example can be decoded by hand.
+
+::: {#exm-auth-jwt}
+#### The parts of a JWT
+
+The example header is `{"typ":"JWT", "alg":"HS256"}`, encoded `eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9`; the claims are
+`{"iss":"joe", "exp":1300819380, "http://example.com/is_root":true}`; and the signature is an HMAC SHA-256 of the first
+two encoded parts, `dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk` [@rfc7519, Sec. 3.1]. Anyone can decode the claims; only
+a holder of the key can produce a matching signature. The token expired in March 2011, so a server must reject it.
+:::
+
+Gilbert's gateway validates tokens before any business logic runs. The checks are those of item 4.
+
+::: {#exm-auth-gilbert-authorizer}
+#### Validation at the gateway
+
+"The authorization process verifies the signature of the token and checks the expiration time, at a minimum. The process
+will usually validate the issuer and the intended audience as well", and the identity provider publishes its public keys
+"following the JSON Web Key Set (JWKS) standard" at a URL that the gateway is configured with
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "JWT authorizer"]. The gateway thus authenticates every request without
+a call to the provider.
+:::
+
+Bearer tokens must travel encrypted. Gilbert states the reason.
+
+::: {#exm-auth-encryption-in-transit}
+#### Why TLS is required
+
+"All calls to a BFF and ESG service must encrypt the data in transit. At a minimum, this is necessary to secure the JWT
+bearer token. A bearer token gives access to any bearer of the token, so we must not expose it in transit"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "Encryption in transit"]. Liu's man-in-the-middle on public Wi-Fi
+[@liuSystemDesignInterview2020, Ch. 5, "Man in the Middle Attack"] would otherwise copy the token and use it, which by the
+definition of a bearer token is indistinguishable from the user.
+:::
+
+API keys are long-lived credentials. Sinha and Chopra note their limits.
+
+::: {#exm-auth-api-keys}
+#### API keys
+
+With API keys "the client sends a key in the header of the HTTP request. However, they are not the most secure method as
+they can be easily intercepted and don't provide fine-grained access control" [@sinhaSystemDesignGuide2024, Ch. 8,
+"Authentication"]. An API key is a credential in the sense of item 2 that is used on every request instead of being
+exchanged for a short-lived proof; a leaked key works until someone revokes it.
+:::
+
+Tan argues that tokens save the server's memory. The claim holds for self-contained tokens and needs a qualification.
+
+::: {#exm-auth-tan-memory}
+#### Do tokens need no state?
+
+"Cookies require a server to maintain state. Each logged-in user requires the server to create a session for it. If there
+are millions of sessions, the memory overhead may be too expensive. Token-based protocols have no memory overhead"
+[@tanAcingSystemDesign2024, App. B.4.1, p. 405]. For the photo service's $10^8$ users a session store holds about
+$100\,\mathrm{GB}$ (@exm-scale-session-store), and self-contained access tokens remove it. But revoking a token before it
+expires needs a list of revoked tokens, and refresh tokens are stored by their issuer: the state shrinks, it does not
+vanish.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise implements item 2 for passwords. A service must be able to verify a password without storing it.
+
+::: {#exr-auth-password-hash}
+#### Salted and hashed
+
+Store a password as (salt, PBKDF2-HMAC-SHA256 of the password with the salt and $10^5$ iterations), with a random $16$-byte
+salt, and verify a correct and a wrong password in constant time. Why does each user get a different salt?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Verification recomputes the hash of the offered password with the stored salt and compares. The salt makes equal
+passwords of different users hash differently, so an attacker who steals the table cannot test a guess against all users
+at once, and the iterations make each test slow. Tan's "passwords should be salted and hashed for security"
+[@tanAcingSystemDesign2024, App. B.2, p. 404] is this.
+
+## Python
+
+Storing and verifying, with a fixed salt so that the output is reproducible.
+
+```{.python .run}
+import hashlib, hmac
+def store(password, salt):
+    return salt, hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100_000)
+def verify(password, record):
+    salt, digest = record
+    return hmac.compare_digest(digest, hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100_000))
+record = store("correct horse battery staple", bytes(range(16)))
+print("stored hash:", record[1].hex()[:32], "...")
+print("right password:", verify("correct horse battery staple", record), "| wrong password:", verify("hunter2", record))
+other = store("correct horse battery staple", bytes(range(16, 32)))
+print("same password, other salt, same hash:", other[1] == record[1])
+```
+
+```{.text .run-output}
+stored hash: 49d49c25f597846209f0d92e7770ab64 ...
+right password: True | wrong password: False
+same password, other salt, same hash: False
+```
+::::
+:::
+
+The second exercise verifies the example JWT of RFC 7519. Its key is published in the JWS specification.
+
+::: {#exr-auth-verify-jwt}
+#### Verifying the standard's token
+
+The key of the example is the base64url string
+`AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow` [@rfc7515, App. A.1]. Recompute the
+HMAC SHA-256 of the first two parts of the token of @exm-auth-jwt, compare it with the signature, decode the claims, and
+apply the expiry check of item 4 at the time $1.8 \times 10^9$ (January 2027).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The signature input is the encoded header, a period and the encoded claims; its HMAC under the decoded key equals the
+token's signature, so the token is authentic. The claims are `iss = joe`, `exp = 1300819380` and the custom claim; since
+$1.8 \times 10^9 \geq 1\,300\,819\,380$, the token "MUST NOT be accepted" [@rfc7519, Sec. 4.1.4]. A valid signature does not
+make an expired token valid.
+
+## Python
+
+The verification with the standard library.
+
+```{.python .run}
+import base64, hmac, hashlib, json
+unb64 = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+header = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9"
+claims = "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
+signature = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+key = unb64("AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow")
+mac = hmac.new(key, f"{header}.{claims}".encode(), hashlib.sha256).digest()
+print("signature valid:", hmac.compare_digest(base64.urlsafe_b64encode(mac).rstrip(b"=").decode(), signature))
+c = json.loads(unb64(claims))
+print("claims:", c)
+print("accepted at t = 1.8e9:", 1.8e9 < c["exp"])
+```
+
+```{.text .run-output}
+signature valid: True
+claims: {'iss': 'joe', 'exp': 1300819380, 'http://example.com/is_root': True}
+accepted at t = 1.8e9: False
+```
+::::
+:::
+
+The third exercise sizes the session store's work for the running example. Every request reads a session, and the
+inactivity timeout makes many of them write.
+
+::: {#exr-auth-session-load}
+#### The session store's load
+
+With sessions of $1\,\mathrm{kB}$ for $10^8$ daily users, feed requests at $1.74 \times 10^5$ per second at peak, and an
+inactivity deadline that is rewritten at most once per minute per session, give the store's size and its peak read and
+write rates if $3 \times 10^7$ users are active in the peak hour.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Size: $100\,\mathrm{GB}$. Reads: one per request, $1.74 \times 10^5$ per second. Writes: at most one per active session
+per minute, $3 \times 10^7/60 = 5 \times 10^5$ per second, more than the reads, unless the deadline is extended only when
+it is close (for example once per hour, $8300$ writes per second). The inactivity rule is the expensive part of sessions.
+
+## Python
+
+The three rates.
+
+```{.python .run}
+users, size, reads, active = 1e8, 1e3, 1.74e5, 3e7
+print(f"size {users * size / 1e9:.0f} GB; reads {reads:,.0f}/s; writes per minute rule {active / 60:,.0f}/s, "
+      f"per hour rule {active / 3600:,.0f}/s")
+```
+
+```{.text .run-output}
+size 100 GB; reads 174,000/s; writes per minute rule 500,000/s, per hour rule 8,333/s
+```
+::::
+:::
+
+The fourth exercise implements role-based access control with an ownership rule. It answers @exm-auth-rbac.
+
+::: {#exr-auth-policy}
+#### A policy for photos
+
+Write a policy that allows `view` of public photos to everyone, `view` of private photos and `delete` to the owner, and
+`hide` and `delete` to moderators. Evaluate it for an owner, a stranger and a moderator on a public and a private photo.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The policy is a list of rules, each a condition on the principal, the resource and the operation; access is granted if any
+rule allows it and denied otherwise (deny by default). The stranger may only view the public photo; the owner may view and
+delete both of their photos but not hide them; the moderator may hide and delete, and view only the public photo.
+
+## Python
+
+The rules and the nine evaluations.
+
+```{.python .run}
+rules = [lambda p, r, op: op == "view" and r["public"],
+         lambda p, r, op: op in ("view", "delete") and r["owner"] == p["id"],
+         lambda p, r, op: op in ("hide", "delete") and "moderator" in p["roles"]]
+allowed = lambda p, r, op: any(rule(p, r, op) for rule in rules)
+people = {"owner": {"id": 1, "roles": []}, "stranger": {"id": 2, "roles": []}, "moderator": {"id": 3, "roles": ["moderator"]}}
+photos = {"public": {"owner": 1, "public": True}, "private": {"owner": 1, "public": False}}
+for who, p in people.items():
+    print(f"{who:9s}: " + "; ".join(f"{name} " + ",".join(op for op in ("view", "delete", "hide") if allowed(p, r, op)) or name
+                                    for name, r in photos.items()))
+```
+
+```{.text .run-output}
+owner    : public view,delete; private view,delete
+stranger : public view; private
+moderator: public view,delete,hide; private delete,hide
+```
+::::
+:::
+
+The fifth exercise repairs Liu's transfer. The principal comes from the session, and the parameter is checked.
+
+::: {#exr-auth-transfer-fix}
+#### A safe transfer
+
+Rewrite `transfer_money` so that the source account is the authenticated principal, reject a request whose `user_id`
+differs from it, and add the checks Liu's questions suggest: a positive amount, an existing destination different from the
+source, and sufficient funds. Test four requests.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The function takes the principal from the authenticated session and treats the client's `user_id`, if sent at all, as
+an assertion to be checked. Each check maps to a status code: `403` for another user's account, `400` for a bad amount or
+destination, `409` for insufficient funds. Authentication tells who is asking; these checks are the authorisation and
+validation that Liu asks for.
+
+## Python
+
+The function and four requests.
+
+```{.python .run}
+balances = {"alice": 100, "bob": 20}
+def transfer_money(session_user, amount, user_id, to_user_id):
+    if user_id != session_user:
+        return 403, "not your account"
+    if amount <= 0 or to_user_id not in balances or to_user_id == user_id:
+        return 400, "bad amount or destination"
+    if balances[user_id] < amount:
+        return 409, "insufficient funds"
+    balances[user_id] -= amount; balances[to_user_id] += amount
+    return 200, "done"
+for args in (("bob", 50, "alice", "bob"), ("alice", -5, "alice", "bob"), ("alice", 30, "alice", "bob"), ("bob", 90, "bob", "alice")):
+    print(args, "->", transfer_money(*args))
+print(balances)
+```
+
+```{.text .run-output}
+('bob', 50, 'alice', 'bob') -> (403, 'not your account')
+('alice', -5, 'alice', 'bob') -> (400, 'bad amount or destination')
+('alice', 30, 'alice', 'bob') -> (200, 'done')
+('bob', 90, 'bob', 'alice') -> (409, 'insufficient funds')
+{'alice': 70, 'bob': 50}
+```
+::::
+:::
+
+The sixth exercise quantifies the trade-off between a token's lifetime and revocation. A self-contained token cannot be
+recalled, so its lifetime is the exposure.
+
+::: {#exr-auth-token-lifetime}
+#### Lifetime against revocation
+
+Access tokens are self-contained with lifetime $\ell$, and clients renew them by a call to the issuer when they expire.
+Prove that a user whose access is revoked at time $t$ (by revoking the right to renew) can use a token until at most $t +
+\ell$, and that $U$ continuously active clients cause $U/\ell$ renewals per second in the long run. For $U = 3 \times 10^7$,
+give the renewal rate and the exposure for $\ell = 5\,\mathrm{min}$, $1$ hour and $1$ day.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A token used after $t$ was issued at some $s$ and is accepted only before $s + \ell$. If $s > t$, the renewal at $s$ was
+refused, so $s \leq t$ and the use is before $t + \ell$. A continuously active client renews exactly once per lifetime, so
+it makes $T/\ell + O(1)$ renewals in time $T$, and $U$ clients $UT/\ell + O(U)$: a long-run rate of $U/\ell$. For $U = 3
+\times 10^7$: $10^5$, $8333$ and $347$ renewals per second, with exposures of $5$ minutes, an hour and a day. The product
+of the issuer's rate and the exposure is $U$, whatever $\ell$ is.
+
+## Python
+
+The three cases.
+
+```{.python .run}
+U = 3e7
+for name, ell in (("5 min", 300), ("1 hour", 3600), ("1 day", 86400)):
+    print(f"lifetime {name:6s}: {U / ell:9,.0f} renewals/s, exposure {ell:5d} s, product {U / ell * ell:,.0f}")
+```
+
+```{.text .run-output}
+lifetime 5 min :   100,000 renewals/s, exposure   300 s, product 30,000,000
+lifetime 1 hour:     8,333 renewals/s, exposure  3600 s, product 30,000,000
+lifetime 1 day :       347 renewals/s, exposure 86400 s, product 30,000,000
+```
+::::
+:::
+
+The seventh exercise parses a `Set-Cookie` header with the standard library. The attributes of item 3 must be present.
+
+::: {#exr-auth-cookie-attributes}
+#### Checking a session cookie
+
+Parse `sessionid=f00b4r; Max-Age=86400; Secure; HttpOnly; Path=/` and Tan's `sessionid=f00b4r; Max-Age: 86400;` with
+`http.cookies.SimpleCookie`, and report for each whether it has a positive `Max-Age`, `Secure` and `HttpOnly`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first cookie has all three. In Tan's line the colon makes `Max-Age: 86400` an invalid attribute (the grammar is
+`"Max-Age=" non-zero-digit *DIGIT` [@rfc6265, Sec. 4.1.1]), and the cookie lacks `Secure` and `HttpOnly`. Python's
+`SimpleCookie` rejects the whole line and parses no cookie at all; in any case the line sets no valid lifetime and none of
+the protections of item 3.
+
+## Python
+
+The two cookies.
+
+```{.python .run}
+from http.cookies import SimpleCookie
+for line in ("sessionid=f00b4r; Max-Age=86400; Secure; HttpOnly; Path=/", "sessionid=f00b4r; Max-Age: 86400;"):
+    c = SimpleCookie()
+    try:
+        c.load(line)
+    except Exception as e:
+        print(f"{line!r}: rejected ({type(e).__name__})"); continue
+    m = c.get("sessionid")
+    if m is None:
+        print(f"{line!r}: no cookie parsed"); continue
+    print(f"{line!r}: value {m.value}, max-age {m['max-age'] or 'none'}, secure {bool(m['secure'])}, httponly {bool(m['httponly'])}")
+```
+
+```{.text .run-output}
+'sessionid=f00b4r; Max-Age=86400; Secure; HttpOnly; Path=/': value f00b4r, max-age 86400, secure True, httponly True
+'sessionid=f00b4r; Max-Age: 86400;': no cookie parsed
+```
+::::
+:::
+
+The eighth exercise adds the leeway that RFC 7519 allows to the expiry check. Clocks of issuer and verifier differ.
+
+::: {#exr-auth-clock-skew}
+#### Expiry with leeway
+
+RFC 7519 allows "some small leeway, usually no more than a few minutes, to account for clock skew" in the check of `exp`
+[@rfc7519, Sec. 4.1.4]. Write the check with a leeway $\sigma$, and give the longest time a token with lifetime $\ell = 5$
+minutes can be used after its issue if the verifier's clock is $40\,\mathrm{s}$ slow and $\sigma = 60\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The verifier accepts while its clock reads less than `exp` $+ \sigma$. Its clock reads true time minus $40\,\mathrm{s}$,
+so it accepts until true time $\mathrm{iat} + \ell + \sigma + 40 = \mathrm{iat} + 400\,\mathrm{s}$: the leeway and the
+skew both lengthen the exposure of @exr-auth-token-lifetime.
+
+## Python
+
+The check, evaluated around the deadline.
+
+```{.python .run}
+iat, lifetime, leeway, verifier_slow = 1_800_000_000, 300, 60, 40
+exp = iat + lifetime
+accept = lambda true_time: (true_time - verifier_slow) < exp + leeway
+last = max(t for t in range(iat, iat + 1000) if accept(t))
+print(f"accepted until {last - iat + 1} s after issue")
+```
+
+```{.text .run-output}
+accepted until 400 s after issue
+```
+::::
+:::
+
+The ninth exercise evaluates Tan's claim of @exm-auth-tan-memory. It counts the state each scheme keeps.
+
+::: {#exr-auth-state-count}
+#### What state remains
+
+For $10^8$ users, compare the state kept by (1) sessions of $1\,\mathrm{kB}$, (2) self-contained access tokens of
+lifetime $1$ hour with refresh tokens of $100$ bytes stored by the issuer, and (3) the same with a revocation list holding
+the identifiers ($16$ bytes) of tokens revoked before expiry, if $10^5$ users are revoked per day.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(1) $100\,\mathrm{GB}$, read on every request. (2) $10\,\mathrm{GB}$ of refresh tokens, read once per hour per active
+client. (3) the revocation list needs to hold an entry only until the revoked token would have expired, an hour: about
+$4200$ entries, $67\,\mathrm{kB}$, read on every request but small enough to copy to every server. Tokens move the state
+from the request path to the issuer and shrink it; they do not remove it.
+
+## Python
+
+The three sizes.
+
+```{.python .run}
+users, revoked_per_day = 1e8, 1e5
+print(f"sessions {users * 1e3 / 1e9:.0f} GB; refresh tokens {users * 100 / 1e9:.0f} GB; "
+      f"revocation list {revoked_per_day / 24:.0f} entries, {revoked_per_day / 24 * 16 / 1e3:.0f} kB")
+```
+
+```{.text .run-output}
+sessions 100 GB; refresh tokens 10 GB; revocation list 4167 entries, 67 kB
+```
+::::
+:::
+
+The tenth exercise shows what a captured bearer token allows. It makes the definition of a bearer token concrete.
+
+::: {#exr-auth-bearer-replay}
+#### Replaying a captured token
+
+A resource server validates self-contained tokens by signature, audience and expiry. Simulate an attacker who copies a
+token from an unencrypted request and replays it from another machine ten minutes later, with token lifetimes of $5$ and
+$60$ minutes. What can the server not distinguish, and which defence of the definition applies?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The token is the whole proof: the server sees a valid signature, the right audience and an unexpired time, and cannot tell
+the attacker from the user (item 4). The replay fails with the $5$-minute lifetime and succeeds with $60$ minutes. The
+defences are to keep the token secret (TLS, as in @exm-auth-encryption-in-transit) and to keep its lifetime short; binding
+the token to a key the client must prove it holds is a further defence that bearer tokens, by definition, lack.
+
+## Python
+
+A signed token, validated at the moment of the replay.
+
+```{.python .run}
+import hmac, hashlib, json, base64
+KEY = b"issuer-key"
+b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+def issue(sub, now, lifetime):
+    body = b64(json.dumps({"sub": sub, "aud": "photos", "exp": now + lifetime}).encode())
+    return body + "." + b64(hmac.new(KEY, body.encode(), hashlib.sha256).digest())
+def valid(token, now):
+    body, sig = token.split(".")
+    claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    return hmac.compare_digest(sig, b64(hmac.new(KEY, body.encode(), hashlib.sha256).digest())) \
+        and claims["aud"] == "photos" and now < claims["exp"]
+t0 = 1_800_000_000
+for minutes in (5, 60):
+    token = issue("alice", t0, 60 * minutes)
+    print(f"lifetime {minutes:2d} min: replay after 10 min accepted = {valid(token, t0 + 600)}")
+```
+
+```{.text .run-output}
+lifetime  5 min: replay after 10 min accepted = False
+lifetime 60 min: replay after 10 min accepted = True
+```
+::::
+:::
+::::
+
+## OAuth 2.0 and OpenID Connect
+
+Tan's motivating example is a referral feature that asked users for their email password: "the user has to grant Yelp
+complete access to their Gmail account just to send a single referral email to each of their contacts"
+[@tanAcingSystemDesign2024, App. B.4.2, p. 405]. OAuth 2.0 replaces the shared password by a token that the user's own
+provider issues to the other application, limited to a scope. Its most common form, the authorisation-code grant, sends
+the user's browser to the provider and back, then lets the application exchange a short-lived code for the token over a
+direct connection. OpenID Connect adds a signed statement of who the user is. The definition follows the standards
+[@rfc6749; @rfc7636; @oidcCore] and the best current practice that updates them [@rfc9700].
+
+:::: {.statement-box}
+::: {#def-oauth-authorization-code}
+#### OAuth 2.0 authorisation-code grant and OpenID Connect
+
+OAuth 2.0 has four roles: the **resource owner** (the user), the **client** (the application that wants access), the
+**authorisation server** (which authenticates the owner and issues tokens) and the **resource server** (which holds the
+protected data and accepts access tokens) [@rfc6749, Sec. 1.1]. In the **authorisation-code grant** [@rfc6749,
+Secs. 4.1-4.1.3 and 5.1]:
+
+(A) the client redirects the owner's browser to the authorisation endpoint with `response_type=code`, its `client_id`,
+a `redirect_uri`, the requested `scope`, a non-guessable `state` bound to the browser's session and, with PKCE, a
+`code_challenge` derived from a secret random `code_verifier` [@rfc7636, Secs. 4.1-4.3];
+
+(B) the authorisation server authenticates the owner and asks for consent to the scope;
+
+(C) it redirects the browser to `redirect_uri` with a single-use **authorisation code**, expiring within about ten
+minutes, and the same `state`, which the client checks;
+
+(D) the client sends the code, the `redirect_uri` and the `code_verifier` to the token endpoint directly, authenticating
+itself if it can keep a secret;
+
+(E) the authorisation server checks the code, the redirect URI and the verifier, and returns an **access token** with its
+lifetime `expires_in` and, optionally, a **refresh token** for obtaining new access tokens without the owner.
+
+The client then calls the resource server with the access token as a bearer token (@def-auth-session-token). **OpenID
+Connect** adds the scope `openid`: step (E) also returns an **ID token**, a signed JWT about the authentication of the
+user, with at least `iss`, `sub`, `aud` (which "MUST contain the OAuth 2.0 client_id"), `exp` and `iat`, and the `nonce`
+sent by the client in step (A); the client must validate them [@oidcCore, Secs. 2 and 3.1.3.7].
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Tan's example maps onto the four roles. The user's contacts are the protected resource.
+
+::: {#exm-oauth-tan-roles}
+#### Yelp and Google
+
+In Tan's figure the resource owner is the Google user, the client is yelp.com, the authorisation server is
+accounts.google.com, and the resource server is the Google Contacts API; "depending on the system, the authorization
+server and resource server may be the same or separate systems" [@tanAcingSystemDesign2024, App. B.5.1, p. 407]. Yelp
+receives a token for reading contacts and never sees the Gmail password.
+:::
+
+@fig-oauth-code-flow draws the grant for a third-party printing service that the photo service's users can authorise to
+read their photos. The steps are labelled as in the definition.
+
+::: {#exm-oauth-print-flow}
+#### A printing service
+
+The print app is the client, the photo service runs both the authorisation server and the resource server, and the scope
+is `photos.read`. Steps (A) to (C) pass through the user's browser; steps (D) and (E) go directly from the print app's
+server to the authorisation server.
+
+![The authorisation-code grant with PKCE: the browser carries the request and the code, and the client exchanges the code
+for tokens directly.](figures/oauth_code_flow.svg){#fig-oauth-code-flow width=100%}
+:::
+
+The request of step (A) is a URL. RFC 6749 gives an example.
+
+::: {#exm-oauth-authorization-request}
+#### The authorisation request
+
+`GET /authorize?response_type=code&client_id=s6BhdRkqt3&state=xyz&redirect_uri=https%3A%2F%2Fclient%2Eexample%2Ecom%2Fcb`
+to `server.example.com`, over TLS [@rfc6749, Sec. 4.1.1]. The `state` parameter is "RECOMMENDED" by RFC 6749 and "SHOULD be
+used for preventing cross-site request forgery" (*ibid.*); PKCE adds `code_challenge` and `code_challenge_method=S256`.
+:::
+
+The answer of step (C) is a redirect. The code travels in the URL.
+
+::: {#exm-oauth-redirect}
+#### The redirect with the code
+
+`HTTP/1.1 302 Found` with `Location: https://client.example.com/cb?code=SplxlOBeZQQYbYS6WxSbIA&state=xyz`; the code "MUST
+expire shortly after it is issued", "a maximum authorization code lifetime of 10 minutes is RECOMMENDED", and "the client
+MUST NOT use the authorization code more than once" [@rfc6749, Sec. 4.1.2]. A URL can leak through logs and browser
+history, which is why the code alone is not enough to obtain a token.
+:::
+
+The exchange of step (D) is where the client proves itself. Tan shows the request.
+
+::: {#exm-oauth-token-request}
+#### The token request
+
+`POST www.googleapis.com/oauth2/v4/token` with the form `code=3mPDQbnIOyseerTTKPV&client_id=yelp&client_secret=secret123&
+grant_type=authorization_code` [@tanAcingSystemDesign2024, App. B.5.2, pp. 408-409]. The answer of step (E) contains
+`access_token`, `token_type`, the "RECOMMENDED" `expires_in` and optionally `refresh_token` [@rfc6749, Sec. 5.1].
+:::
+
+Tan explains the detour through a code by two channels. The token never passes through the browser.
+
+::: {#exm-oauth-channels}
+#### Front channel and back channel
+
+"A browser is considered to be a front channel because we do not have complete trust in it, but we have complete trust in
+the code that is running on our backend servers"; if the code "was intercepted ... the hacker cannot obtain the access
+code because the token exchange happens on the back channel" [@tanAcingSystemDesign2024, App. B.5.3, pp. 409-410]. Steps
+(A) to (C) are the front channel and (D) to (E) the back channel; the client's secret and the token stay on the second.
+:::
+
+The `state` parameter prevents a forged callback. RFC 6749 describes the attack.
+
+::: {#exm-oauth-csrf}
+#### Cross-site request forgery
+
+Without `state`, "a CSRF attack against the client's redirection URI allows an attacker to inject its own authorization
+code or access token, which can result in the client using an access token associated with the attacker's protected
+resources rather than the victim's" [@rfc6749, Sec. 10.12]. The victim's print app would then print the attacker's photos,
+or upload the victim's to the attacker's account. A `state` value tied to the victim's browser session makes the forged
+callback fail the check of step (C).
+:::
+
+PKCE protects the code where TLS does not. RFC 7636 describes the attack on mobile apps.
+
+::: {#exm-oauth-pkce}
+#### Code interception
+
+"It is possible for a malicious app to register itself as a handler for the custom scheme in addition to the legitimate
+OAuth 2.0 app. Once it does so, the malicious app is now able to intercept the authorization code"
+[@rfc7636, Sec. 1]. With PKCE the token endpoint requires the `code_verifier` whose hash was sent in step (A), and "if the
+values are not equal, an error response ... MUST be returned" [@rfc7636, Sec. 4.6]; the malicious app has the code but not
+the verifier. RFC 9700 now requires PKCE for public clients and recommends it for all [@rfc9700, Sec. 2.1.1].
+:::
+
+Tan's table recommends the implicit grant for single-page apps. The best current practice has withdrawn that advice.
+
+::: {#exm-oauth-implicit}
+#### The implicit grant
+
+Tan's Table B.2 assigns the "implicit flow" to a "JavaScript Single-Page App (SPA) with API backend"
+[@tanAcingSystemDesign2024, App. B.7, p. 412], and notes that it "carries a security tradeoff because the access token is
+exposed to the browser" (p. 411). RFC 9700 (January 2025) says that "clients SHOULD NOT use the implicit grant (response
+type token)" because of "access token leakage and access token replay", and "SHOULD instead use the response type code"
+[@rfc9700, Sec. 2.1.2]: a single-page app uses the authorisation-code grant with PKCE.
+:::
+
+OpenID Connect turns the grant into a login. Tan names what it adds.
+
+::: {#exm-oauth-oidc}
+#### Logging in with OpenID Connect
+
+"OpenID Connect is a thin layer on top of OAuth 2.0 that allows it to be used for authentication", adding an "ID token",
+a "user info endpoint" and a "standard set of scopes" [@tanAcingSystemDesign2024, App. B.7, p. 411]. The ID token "is a
+security token that contains Claims about the Authentication of an End-User by an Authorization Server when using a
+Client" [@oidcCore, Sec. 2]; Gilbert's frontends obtain it from a hosted identity provider and use its claims, such as the
+user's groups, to decide what to show [@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "OpenID Connect"].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise builds the request of step (A) and checks the callback of step (C). It uses only `urllib`.
+
+::: {#exr-oauth-build-request}
+#### Building the request, checking the callback
+
+Build the authorisation URL for the print app with `client_id=print-app`, `redirect_uri=https://print.example/cb`,
+`scope=photos.read openid`, a random `state` and a `code_challenge`, and write the callback handler that rejects a
+callback whose `state` differs from the one stored in the user's session. Test a genuine and a forged callback.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The parameters are form-encoded into the query of the authorisation endpoint. The client stores the `state` in the
+browser's session before redirecting; on the callback it compares the received `state` with the stored one, in constant
+time, and only then exchanges the code. A forged callback carries the attacker's code with a `state` the victim's session
+never issued and is rejected (@exm-oauth-csrf).
+
+## Python
+
+The URL and the two callbacks, with fixed random values so that the output is reproducible.
+
+```{.python .run}
+import hmac
+from urllib.parse import urlencode, urlsplit, parse_qs
+session = {"state": "q8Zx2kLr0Pa"}
+params = {"response_type": "code", "client_id": "print-app", "redirect_uri": "https://print.example/cb",
+          "scope": "photos.read openid", "state": session["state"],
+          "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "code_challenge_method": "S256"}
+print("https://photos.example/authorize?" + urlencode(params))
+def callback(url):
+    q = parse_qs(urlsplit(url).query)
+    if not hmac.compare_digest(q.get("state", [""])[0], session["state"]):
+        return "rejected: state mismatch"
+    return f"accepted: exchange code {q['code'][0]}"
+print(callback("https://print.example/cb?code=SplxlOBeZQQYbYS6WxSbIA&state=q8Zx2kLr0Pa"))
+print(callback("https://print.example/cb?code=ATTACKERCODE&state=guessed"))
+```
+
+```{.text .run-output}
+https://photos.example/authorize?response_type=code&client_id=print-app&redirect_uri=https%3A%2F%2Fprint.example%2Fcb&scope=photos.read+openid&state=q8Zx2kLr0Pa&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+accepted: exchange code SplxlOBeZQQYbYS6WxSbIA
+rejected: state mismatch
+```
+::::
+:::
+
+The second exercise computes the PKCE challenge of the standard's example. The client sends the challenge in step (A) and
+the verifier in step (D).
+
+::: {#exr-oauth-pkce-vector}
+#### The PKCE example
+
+Compute `BASE64URL-ENCODE(SHA256(ASCII(code_verifier)))` [@rfc7636, Sec. 4.2] for the verifier
+`dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk` of RFC 7636's Appendix B, and check that it equals the challenge
+`E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM` given there. Why may the challenge travel through the browser while the
+verifier must not?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The computation gives the standard's challenge. The challenge is a hash of the verifier; seeing it does not reveal the
+verifier (the hash is one-way), so it can pass through the front channel, while the verifier, sent only in step (D) on the
+back channel, proves that the party redeeming the code is the one that started the flow.
+
+## Python
+
+The transformation.
+
+```{.python .run}
+import base64, hashlib
+verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode()
+print(challenge, challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+```
+
+```{.text .run-output}
+E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM True
+```
+::::
+:::
+
+The third exercise checks where Tan's flow returns the `state`. The standard puts it in a specific message.
+
+::: {#exr-oauth-tan-state}
+#### Where does the state come back?
+
+Tan writes that in step 3 "the authorization server validates the code and then responds with the access token, and the
+state that it received from the client", and that in step 4 "the client verifies that the state it sent to the server is
+identical to the state in the response" [@tanAcingSystemDesign2024, App. B.5.2, p. 409]. Check against RFC 6749, Sections
+4.1.2 and 5.1, and explain why the place matters.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The `state` returns in the redirect of step (C): it is "REQUIRED if the 'state' parameter was present in the client
+authorization request" in the authorisation response [@rfc6749, Sec. 4.1.2]; the token response of Section 5.1 lists
+`access_token`, `token_type`, `expires_in`, `refresh_token` and `scope`, and no `state`. The check must happen before the
+code is exchanged: its purpose is to reject a callback that the victim's browser did not start, and once the client has
+redeemed an injected code it is too late. Tan's own example redirect, `...callback?code=...&state=foobar`, shows the
+correct place.
+
+## Python
+
+The fields of the two messages, as listed in the two sections.
+
+```{.python .run}
+authorization_response = {"code", "state"}                                         # RFC 6749, 4.1.2
+token_response = {"access_token", "token_type", "expires_in", "refresh_token", "scope"}  # RFC 6749, 5.1
+print("state in the authorisation response:", "state" in authorization_response)
+print("state in the token response:", "state" in token_response)
+```
+
+```{.text .run-output}
+state in the authorisation response: True
+state in the token response: False
+```
+::::
+:::
+
+The fourth exercise checks Tan's description of the `nonce`. OpenID Connect defines who chooses it.
+
+::: {#exr-oauth-nonce}
+#### Who chooses the nonce?
+
+Tan describes the `nonce` as "a server-provided random value used to uniquely label a request to prevent replay attacks"
+[@tanAcingSystemDesign2024, App. B.5.2, p. 408]. Compare with the definition of the `nonce` claim in OpenID Connect Core,
+and give the check the client performs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The nonce is chosen by the client: it is a "string value used to associate a Client session with an ID Token, and to
+mitigate replay attacks. The value is passed through unmodified from the Authentication Request to the ID Token", and
+"Clients MUST verify that the nonce Claim Value is equal to the value of the nonce parameter sent in the Authentication
+Request" [@oidcCore, Sec. 2]. The server only copies it. A client that did not choose it could not check it, and an ID
+token captured in another session would be accepted.
+
+## Python
+
+The client's check on two ID tokens' claims.
+
+```{.python .run}
+session_nonce = "n-0S6_WzA2Mj"
+for claims in ({"sub": "alice", "nonce": "n-0S6_WzA2Mj"}, {"sub": "alice", "nonce": "replayed-from-elsewhere"}):
+    print(claims["nonce"], "->", "accepted" if claims.get("nonce") == session_nonce else "rejected")
+```
+
+```{.text .run-output}
+n-0S6_WzA2Mj -> accepted
+replayed-from-elsewhere -> rejected
+```
+::::
+:::
+
+The fifth exercise implements the client's validation of an ID token. It uses a token signed with a shared secret, which
+OpenID Connect allows for HMAC algorithms.
+
+::: {#exr-oauth-validate-id-token}
+#### Validating an ID token
+
+Write the validation of @def-oauth-authorization-code for an ID token signed with HS256 under the client's secret:
+signature, `iss` equal to the provider, `aud` containing the client's `client_id`, `exp` in the future and `nonce` equal to
+the session's. Test a valid token and tokens with a wrong audience, an expired time, a wrong nonce and a changed claim.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each check rejects one of the four bad tokens: the audience check rejects a token issued to another client (which might
+have been obtained there and replayed here), the expiry check the old one, the nonce check one from another session, and
+the signature check the modified one. The order matters only for efficiency; all must pass.
+
+## Python
+
+The validation and five tokens.
+
+```{.python .run}
+import base64, hmac, hashlib, json
+SECRET, CLIENT, ISSUER, NOW = b"print-app-secret", "print-app", "https://photos.example", 1_800_000_000
+b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+unb64 = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+def sign(claims):
+    h = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()); c = b64(json.dumps(claims).encode())
+    return f"{h}.{c}." + b64(hmac.new(SECRET, f"{h}.{c}".encode(), hashlib.sha256).digest())
+def validate(token, nonce):
+    h, c, s = token.split(".")
+    if not hmac.compare_digest(s, b64(hmac.new(SECRET, f"{h}.{c}".encode(), hashlib.sha256).digest())):
+        return "bad signature"
+    claims = json.loads(unb64(c))
+    aud = claims["aud"] if isinstance(claims["aud"], list) else [claims["aud"]]
+    checks = [("issuer", claims["iss"] == ISSUER), ("audience", CLIENT in aud),
+              ("expiry", NOW < claims["exp"]), ("nonce", claims.get("nonce") == nonce)]
+    failed = [name for name, ok in checks if not ok]
+    return "valid" if not failed else "bad " + ", ".join(failed)
+good = {"iss": ISSUER, "sub": "alice", "aud": CLIENT, "exp": NOW + 600, "iat": NOW, "nonce": "n1"}
+tokens = {"valid": sign(good), "other client": sign({**good, "aud": "other-app"}),
+          "expired": sign({**good, "exp": NOW - 1}), "other nonce": sign({**good, "nonce": "n2"})}
+h, c, s = tokens["valid"].split(".")
+tokens["changed claim"] = h + "." + b64(json.dumps({**good, "sub": "mallory"}).encode()) + "." + s
+for name, t in tokens.items():
+    print(f"{name:13s}: {validate(t, 'n1')}")
+```
+
+```{.text .run-output}
+valid        : valid
+other client : bad audience
+expired      : bad expiry
+other nonce  : bad nonce
+changed claim: bad signature
+```
+::::
+:::
+
+The sixth exercise plays the interception attack of @exm-oauth-pkce. The attacker has the code but not the verifier.
+
+::: {#exr-oauth-interception}
+#### An intercepted code
+
+Simulate a token endpoint that stores, for each code, the client, the redirect URI and the PKCE challenge, marks the code
+used on the first exchange, and checks the verifier. Let a malicious app intercept the code and redeem it before the
+genuine client, with and without PKCE. Who obtains the token in each case?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without PKCE the endpoint can check only the client identifier and the redirect URI, which a public client's impostor
+knows: the attacker obtains the token, and the genuine client's later exchange fails because the code is used. With PKCE
+the attacker's exchange fails for lack of the verifier, and the genuine client obtains the token. RFC 6749 adds that if a
+code is used twice the server "SHOULD revoke (when possible) all tokens previously issued based on that authorization code"
+[@rfc6749, Sec. 4.1.2].
+
+## Python
+
+The endpoint and the two runs.
+
+```{.python .run}
+import base64, hashlib
+challenge_of = lambda v: base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+def run(pkce):
+    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    codes = {"C1": {"client": "print-app", "redirect": "app://cb", "challenge": challenge_of(verifier) if pkce else None,
+                    "used": False}}
+    def exchange(code, client, redirect, verifier=None):
+        c = codes.get(code)
+        if c is None or c["used"] or c["client"] != client or c["redirect"] != redirect:
+            return "error"
+        if c["challenge"] is not None and (verifier is None or challenge_of(verifier) != c["challenge"]):
+            return "error: verifier"
+        c["used"] = True
+        return "access token"
+    attacker = exchange("C1", "print-app", "app://cb")                    # intercepted code, no verifier
+    genuine = exchange("C1", "print-app", "app://cb", verifier)
+    return attacker, genuine
+for pkce in (False, True):
+    print(f"PKCE {pkce!s:5s}: attacker -> {run(pkce)[0]}, genuine client -> {run(pkce)[1]}")
+```
+
+```{.text .run-output}
+PKCE False: attacker -> access token, genuine client -> error
+PKCE True : attacker -> error: verifier, genuine client -> access token
+```
+::::
+:::
+
+The seventh exercise sizes the authorisation server's token endpoint. Refresh tokens renew access tokens once per
+lifetime, as in @exr-auth-token-lifetime.
+
+::: {#exr-oauth-token-endpoint-load}
+#### The token endpoint's load
+
+The print app has $10^6$ users who authorised it, of whom $10^5$ use it each day for two hours at a time. Access tokens live
+$\ell = 10$ minutes and are renewed with the refresh token while the app is in use. Give the renewals per day and per
+second on average, and the renewal rate if $\ell$ is one minute.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each active user renews once per lifetime during two hours: $12$ renewals with $\ell = 10\,\mathrm{min}$, so $1.2 \times
+10^6$ a day, $14$ per second on average; with $\ell = 1\,\mathrm{min}$ ten times as many, $139$ per second. By the argument
+of @exr-auth-token-lifetime the shorter lifetime buys a revocation delay of one minute instead of ten.
+
+## Python
+
+The two rates.
+
+```{.python .run}
+active, hours = 1e5, 2
+for ell_min in (10, 1):
+    per_day = active * hours * 60 / ell_min
+    print(f"lifetime {ell_min:2d} min: {per_day:,.0f} renewals/day, {per_day / 86400:.1f}/s on average")
+```
+
+```{.text .run-output}
+lifetime 10 min: 1,200,000 renewals/day, 13.9/s on average
+lifetime  1 min: 12,000,000 renewals/day, 138.9/s on average
+```
+::::
+:::
+
+The eighth exercise chooses scopes by least privilege. It is the partial authorisation that simple login lacks.
+
+::: {#exr-oauth-scopes}
+#### Least privilege
+
+The photo service offers the scopes `profile.read`, `photos.read`, `photos.write`, `photos.delete` and `followers.read`.
+Choose the smallest set for (1) the print app, (2) a backup app that copies photos to another storage, (3) a "find your
+friends" app, (4) an editing app that saves edited copies, and check that each set suffices for the app's operations.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(1) `photos.read`; (2) `photos.read`; (3) `followers.read` and `profile.read`; (4) `photos.read` and `photos.write`. None
+needs `photos.delete`. This is Tan's budgeting app that should "see their bank account balance, but not other permissions
+like transferring money" [@tanAcingSystemDesign2024, App. B.4.2, p. 405], expressed as scopes.
+
+## Python
+
+Each app's operations against its scopes.
+
+```{.python .run}
+needs = {"print": {"photos.read"}, "backup": {"photos.read"}, "find friends": {"followers.read", "profile.read"},
+         "editor": {"photos.read", "photos.write"}}
+granted = {"print": {"photos.read"}, "backup": {"photos.read"}, "find friends": {"followers.read", "profile.read"},
+           "editor": {"photos.read", "photos.write"}}
+for app in needs:
+    print(f"{app:12s}: granted {sorted(granted[app])}, sufficient {needs[app] <= granted[app]}, "
+          f"excess {sorted(granted[app] - needs[app]) or 'none'}")
+```
+
+```{.text .run-output}
+print       : granted ['photos.read'], sufficient True, excess none
+backup      : granted ['photos.read'], sufficient True, excess none
+find friends: granted ['followers.read', 'profile.read'], sufficient True, excess none
+editor      : granted ['photos.read', 'photos.write'], sufficient True, excess none
+```
+::::
+:::
+
+The ninth exercise examines Gilbert's use of the ID token. OpenID Connect fixes the token's audience.
+
+::: {#exr-oauth-id-token-as-bearer}
+#### An ID token as a bearer token
+
+Gilbert's frontend calls its BFF services with `Authorization: Bearer ${idToken}`, and adds that "we should not pass an ID
+token to third-party services. They will require an access token instead" [@gilbertSoftwareArchitecturePatterns2024,
+Ch. 10, "Passing the JWT to BFF services"]. Using the `aud` claim of @def-oauth-authorization-code, explain when this is
+acceptable and why the third-party case is not.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An ID token's audience "MUST contain the OAuth 2.0 client_id of the Relying Party" [@oidcCore, Sec. 2]: it is a statement
+for the client that requested it. A BFF service that is part of the same application, and checks `aud` against that
+client's identifier, receives a token meant for it, so the use is consistent. A third-party service is a different
+audience: it should reject a token whose `aud` is not its own, and the right credential is an access token issued for it,
+with a scope.
+
+## Python
+
+The audience check for the two receivers.
+
+```{.python .run}
+id_token_claims = {"iss": "https://idp.example", "sub": "alice", "aud": "food-app-frontend"}
+receivers = {"BFF of the same app": "food-app-frontend", "third-party service": "payments-api"}
+for name, expected in receivers.items():
+    print(f"{name:20s}: accepts = {id_token_claims['aud'] == expected}")
+```
+
+```{.text .run-output}
+BFF of the same app : accepts = True
+third-party service : accepts = False
+```
+::::
+:::
+
+The tenth exercise asks for a diagram. The client-credentials grant serves machine-to-machine calls, as Tan's Table B.2
+says.
+
+::: {#exr-oauth-client-credentials}
+#### A diagram of the client-credentials grant
+
+Draw the client-credentials grant of RFC 6749 [@rfc6749, Sec. 4.4] as a sequence diagram for the photo service's thumbnail
+workers, which call an internal moderation API: the worker authenticates to the authorisation server, receives an access
+token, and calls the API with it. Which roles of @def-oauth-authorization-code are absent, and why must the grant be
+"only ... used by confidential clients"?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+There is no resource owner and no browser: the client acts on its own behalf, "requesting access to the protected
+resources under its control" [@rfc6749, Sec. 4.4], so steps (A) to (C) and the code disappear, and the token is issued on
+the strength of the client's own credentials. Since those credentials are the whole proof, the client must be able to keep
+them secret, which a server can and a browser app cannot. The diagram has three participants and four messages.
+
+## Python
+
+The diagram is written in D2; the code checks that every message goes from the participant that holds what it needs.
+
+```{.python .run}
+messages = [("worker", "authorization server", "client_id + client_secret, scope=moderation.call"),
+            ("authorization server", "worker", "access_token, expires_in"),
+            ("worker", "moderation API", "POST /check, Authorization: Bearer"),
+            ("moderation API", "worker", "200 OK, verdict")]
+holds = {"worker": {"client_secret"}, "authorization server": {"client registry"}, "moderation API": {"token validation"}}
+print("participants:", sorted({m[0] for m in messages} | {m[1] for m in messages}))
+print("secret sent only by its holder:", all("client_secret" not in text or "client_secret" in holds[src]
+                                              for src, _, text in messages))
+```
+
+```{.text .run-output}
+participants: ['authorization server', 'moderation API', 'worker']
+secret sent only by its holder: True
+```
+
+The D2 source of the diagram:
+
+```d2
+...@../../../_filters/d2-theme
+
+shape: sequence_diagram
+
+worker: "Thumbnail worker\n(confidential client)"
+as: "Authorization\nserver"
+api: "Moderation API\n(resource server)"
+
+worker -> as: "POST /token: grant_type=client_credentials,\nclient_id, client_secret, scope"
+as -> worker: "access_token, expires_in"
+worker -> api: "POST /check, Authorization: Bearer"
+api -> worker: "200 OK, verdict"
+```
+
+![The client-credentials grant: a server authenticates with its own credentials and calls an API with the token it
+receives.](figures/client_credentials.svg){#fig-oauth-client-credentials width=75%}
+::::
+:::
+::::

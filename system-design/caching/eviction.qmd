@@ -1,0 +1,1359 @@
+---
+pagetitle: "Eviction and hit ratio"
+---
+
+# Eviction and hit ratio {#sec-eviction}
+
+A cache smaller than its key space must choose what to keep. Liu frames the choice: "what you're optimizing for is limiting the amount of memory used in your cache cluster while maintaining a reasonable cache hit rate"
+[@liuSystemDesignInterview2020, Ch. 5, "Cache Eviction"]. Which policy is best depends on the pattern of requests, and the simplest model of that pattern, independent requests with fixed popularities, already
+says a lot: popularity on the web is skewed, often close to a Zipf law, and under independence no policy can beat keeping the most popular keys. This section defines the usual policies and the model, and
+proves that bound.
+
+For more on this topic, see @liuSystemDesignInterview2020 [Ch. 5, "Cache Eviction"], @sinhaSystemDesignGuide2024 [Ch. 6, "Cache eviction policies" and "Designing an LRU cache"] and
+@tanAcingSystemDesign2024 [Sec. 4.11.2].
+
+## Policies and the independent reference model
+
+A policy decides, on a miss into a full cache, which entry to remove. The model decides which keys are requested.
+
+:::: {.statement-box}
+::: {#def-eviction}
+#### Eviction policies and the independent reference model
+
+1. A cache of **capacity** $C$ holds at most $C$ keys. On a miss into a full cache, an **eviction policy** removes one key: **LRU** the least recently used, **LFU** the least frequently used (fewest requests so
+   far), **FIFO** the one inserted first, **random** a uniformly random one. A **TTL** removes a key a fixed time after it was loaded, whatever the space.
+2. Under the **independent reference model** (IRM) on keys $1, \dots, K$, requests are independent and each is for key $k$ with probability $p_k$, the **popularity** of $k$; order the keys so that
+   $p_1 \geq p_2 \geq \dots \geq p_K$.
+3. Popularities follow a **Zipf law** with exponent $s > 0$ if $p_k = k^{-s}/H_{K,s}$, where $H_{K,s} = \sum_{j=1}^K j^{-s}$.
+4. A policy is **online** if the keys it holds when a request arrives depend only on earlier requests.
+:::
+
+::::
+
+Item 1's policies are those of the sources: Tan lists random replacement, LRU, FIFO and LIFO [@tanAcingSystemDesign2024, Sec. 4.11.2, p. 106], Sinha FIFO, LIFO, MRU, LRU and LFU, with "eviction triggers"
+that "can be size-based or days-based" [@sinhaSystemDesignGuide2024, Ch. 6]. The examples replay these code fragments, a Zipf trace generator and LRU and LFU caches:
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+trace, p = zipf_trace(1000, 1.0, 20_000, 1)
+print(f"LRU with 50 entries: hit ratio {lru_hits(trace, 50):.3f}")
+```
+
+```{.text .run-output}
+LRU with 50 entries: hit ratio 0.462
+```
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu explains LRU by recency. Cyclical keys defeat it.
+
+::: {#exm-ev-liu-lru}
+#### LRU and its blind spot
+
+"Values that haven't been updated and accessed for a while will have a higher chance of eviction ... But it isn't always true since it's possible a key query is cyclical and accessed for a short duration and
+doesn't come back until much later" [@liuSystemDesignInterview2020, Ch. 5, "Least Recently Used (LRU)"].
+:::
+
+LFU keeps counts. Old popularity lingers.
+
+::: {#exm-ev-liu-lfu}
+#### LFU and stale popularity
+
+"If a stock has a lot of volatility and volume and suddenly becomes quiet, that stock's cache hit rate will be lower, even if it was just frequently accessed" [@liuSystemDesignInterview2020, Ch. 5,
+"Least Frequently Used (LFU)"]: counts accumulated in the past keep a cooling key in the cache.
+:::
+
+Sinha builds LRU from a hash map and a list. Python's `OrderedDict` is that pair.
+
+::: {#exm-ev-sinha-lru}
+#### An LRU in $O(1)$
+
+"Let's consider a doubly linked list and a HashMap combination data structure"; "all of these operations can be done in O(1) time" [@sinhaSystemDesignGuide2024, Ch. 6, "Designing an LRU cache"].
+`OrderedDict.move_to_end` and `popitem(last=False)` are the two list operations.
+:::
+
+A Zipf law puts most requests on few keys. The run counts them.
+
+::: {#exm-ev-zipf}
+#### Skew
+
+With $K = 10^4$ keys and $s = 0.9$, the top $5\%$ of keys receive more than half of the requests.
+
+```{.python .run}
+import numpy as np
+K, s = 10_000, 0.9
+p = 1 / np.arange(1, K + 1)**s; p /= p.sum()
+print(f"top 5% of keys: {p[:500].sum():.3f} of requests; top 1%: {p[:100].sum():.3f}")
+```
+
+```{.text .run-output}
+top 5% of keys: 0.586 of requests; top 1%: 0.410
+```
+:::
+
+Under the IRM, frequency is a better signal than recency. The run compares them.
+
+::: {#exm-ev-lru-vs-lfu}
+#### LRU against LFU on a Zipf trace
+
+On a Zipf trace with $s = 0.9$ over $10^4$ keys and a cache of $500$, LFU's counts converge to the popularities and it beats LRU.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+trace, p = zipf_trace(10_000, 0.9, 50_000, 2)
+print(f"LRU {lru_hits(trace, 500):.3f}, LFU {lfu_hits(trace, 500):.3f}, top-500 popularity {p[:500].sum():.3f}")
+```
+
+```{.text .run-output}
+LRU 0.455, LFU 0.558, top-500 popularity 0.586
+```
+:::
+
+One pass over many keys evicts the hot set. LFU resists.
+
+::: {#exm-ev-scan}
+#### A scan flushes LRU
+
+Interleaving a single sequential scan over $5000$ cold keys with a Zipf workload evicts LRU's hot keys; LFU keeps them because the scanned keys have count $1$.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+trace, p = zipf_trace(2000, 1.0, 20_000, 3)
+mixed = list(trace[:10_000]) + list(range(10_000, 15_000)) + list(trace[10_000:])
+print(f"LRU {lru_hits(mixed, 200):.3f}, LFU {lfu_hits(mixed, 200):.3f}")
+```
+
+```{.text .run-output}
+LRU 0.486, LFU 0.557
+```
+:::
+
+A TTL removes entries by age. It bounds staleness, not size.
+
+::: {#exm-ev-ttl}
+#### TTL alongside eviction
+
+A TTL removes a key $\Delta$ after loading even when there is space, which bounds staleness (@prp-cache-load (c)); capacity-based eviction removes keys only when space is needed. Most caches combine both, as
+Sinha's "size-based or days-based" triggers do.
+:::
+
+Random eviction needs no bookkeeping. It is a baseline.
+
+::: {#exm-ev-tan-random}
+#### Random replacement
+
+"Random replacement: Replace a random item when the cache is full. It is the simplest strategy" [@tanAcingSystemDesign2024, Sec. 4.11.2, p. 106]. Under the IRM it keeps popular keys only in proportion to how
+often they return after eviction.
+:::
+
+Liu's concert is a key with a known schedule. Only a custom policy sees it.
+
+::: {#exm-ev-custom}
+#### Knowing the future
+
+"A stadium hosts a concert once a month, and the traffic will be quiet until the day of the concert. Therefore, you may not want to evict that data the day before the concert" [@liuSystemDesignInterview2020,
+Ch. 5, "Custom Eviction"]. Such a policy uses information outside the request history and is not online in item 4's sense.
+:::
+
+Feeds of a few users dominate. A Zipf model fits the photo service's skew.
+
+::: {#exm-ev-feed}
+#### The feed's popularity
+
+If feed reads follow a Zipf law with $s = 1$ over $10^8$ users, caching $10^6$ feeds holds the top $1\%$, which by item 3 receive $H_{10^6,1}/H_{10^8,1} \approx \ln 10^6/\ln 10^8 = 0.75$ of requests.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise draws the hit-ratio curve. LRU and LFU against capacity.
+
+::: {#exr-ev-curve}
+#### Hit ratio against size
+
+Replay a Zipf trace ($s = 0.8$, $K = 5000$, $3 \times 10^4$ requests) through LRU and LFU caches of capacities $50$, $200$, $800$, and compare with the popularity of the top $C$ keys.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both rise with capacity and stay below the top-$C$ popularity; LFU is closer to it under the IRM.
+
+## Python
+
+The replay.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+trace, p = zipf_trace(5000, 0.8, 30_000, 4)
+for C in (50, 200, 800):
+    print(f"C = {C:3d}: LRU {lru_hits(trace, C):.3f}, LFU {lfu_hits(trace, C):.3f}, top-C {p[:C].sum():.3f}")
+```
+
+```{.text .run-output}
+C =  50: LRU 0.138, LFU 0.279, top-C 0.283
+C = 200: LRU 0.286, LFU 0.413, top-C 0.434
+C = 800: LRU 0.504, LFU 0.576, top-C 0.634
+```
+::::
+:::
+
+The second exercise defeats LRU completely. Cycling one key more than the capacity.
+
+::: {#exr-ev-cyclic}
+#### A cyclic pattern
+
+Show that LRU with capacity $C$ has hit ratio $0$ on the cyclic sequence $1, 2, \dots, C + 1, 1, 2, \dots$, and give a policy with hit ratio near $(C-1)/C$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each request is for the key used least recently, which LRU has just evicted. Evicting the most recently used key instead (MRU, in Sinha's list) keeps $C - 1$ keys that recur: about $(C - 1)/C$ of requests hit.
+
+## Python
+
+Both policies on the cycle.
+
+```{.python .run}
+from collections import OrderedDict
+def run(trace, C, mru):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k); continue
+        if len(c) == C: c.popitem(last=mru)
+        c[k] = None
+    return hits / len(trace)
+C = 10; trace = [i % (C + 1) for i in range(11_000)]
+print(f"LRU {run(trace, C, False):.3f}, MRU {run(trace, C, True):.3f}")
+```
+
+```{.text .run-output}
+LRU 0.000, MRU 0.899
+```
+::::
+:::
+
+The third exercise approximates $H_{C,s}/H_{K,s}$. Integrals bound sums.
+
+::: {#exr-ev-zipf-sum}
+#### The top-$C$ fraction
+
+For $s = 1$, show $\ln(C + 1) \leq H_{C,1} \leq 1 + \ln C$ and estimate the fraction of requests to the top $C = 10^4$ of $K = 10^7$ keys.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Compare $\sum_{j=1}^C 1/j$ with $\int_1^{C+1} dx/x$ and with $1 + \int_1^C dx/x$. The fraction is about $\ln 10^4/\ln 10^7 = 0.57$; the exact sums give a little more.
+
+## Python
+
+Exact and approximate.
+
+```{.python .run}
+import numpy as np
+C, K = 10**4, 10**7
+H = lambda n: np.sum(1.0 / np.arange(1, n + 1))
+print(f"exact {H(C) / H(K):.4f}, ln ratio {np.log(C) / np.log(K):.4f}")
+```
+
+```{.text .run-output}
+exact 0.5862, ln ratio 0.5714
+```
+::::
+:::
+
+The fourth exercise shifts the popularity halfway. LFU adapts slowly.
+
+::: {#exr-ev-lfu-shift}
+#### Popularity that changes
+
+Replay a trace whose most popular keys change completely halfway through, and compare LRU and LFU in the second half.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+LFU's old counts keep the formerly hot keys, so its second-half hit ratio drops; LRU adapts within a few cache turnovers. This is Liu's quiet stock.
+
+## Python
+
+The shifted trace.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+a, p = zipf_trace(3000, 1.0, 20_000, 5); b, _ = zipf_trace(3000, 1.0, 20_000, 6)
+trace = list(a) + list((b + 1500) % 3000)
+def second_half(f):
+    full = f(trace, 200) * len(trace); first = f(trace[:20_000], 200) * 20_000
+    return (full - first) / 20_000
+print(f"second half: LRU {second_half(lru_hits):.3f}, LFU {second_half(lfu_hits):.3f}")
+```
+
+```{.text .run-output}
+second half: LRU 0.574, LFU 0.545
+```
+::::
+:::
+
+The fifth exercise adds the two simplest policies. They lag behind LRU on skewed traces.
+
+::: {#exr-ev-fifo}
+#### FIFO and random
+
+Implement FIFO and random eviction and compare them with LRU on a Zipf trace with $s = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+FIFO and random evict hot keys as readily as cold ones, so they hit less than LRU, whose recency favours keys that return often.
+
+## Python
+
+The three policies.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+import random
+def fifo(trace, C):
+    from collections import deque
+    q, s, hits = deque(), set(), 0
+    for k in trace:
+        if k in s: hits += 1; continue
+        q.append(k); s.add(k)
+        if len(q) > C: s.discard(q.popleft())
+    return hits / len(trace)
+def rnd(trace, C, seed=7):
+    r = random.Random(seed); s, lst, hits = set(), [], 0
+    for k in trace:
+        if k in s: hits += 1; continue
+        if len(lst) == C:
+            i = r.randrange(C); s.discard(lst[i]); lst[i] = k
+        else: lst.append(k)
+        s.add(k)
+    return hits / len(trace)
+trace, p = zipf_trace(5000, 1.0, 30_000, 8)
+print(f"LRU {lru_hits(trace, 200):.3f}, FIFO {fifo(trace, 200):.3f}, random {rnd(trace, 200):.3f}")
+```
+
+```{.text .run-output}
+LRU 0.522, FIFO 0.472, random 0.472
+```
+::::
+:::
+
+The sixth exercise questions Sinha's document editor. Recency usually predicts reuse.
+
+::: {#exr-ev-sinha-mru}
+#### Sinha's MRU example
+
+Sinha's MRU example evicts the document "that was just accessed or edited" from a cache of recent documents [@sinhaSystemDesignGuide2024, Ch. 6]. On a trace where users reopen recent documents, compare MRU with LRU.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When recent documents are reopened, MRU evicts exactly what is about to be used and does worse than LRU; MRU helps only on cyclic patterns like @exr-ev-cyclic.
+
+## Python
+
+A trace of reopened recent documents.
+
+```{.python .run}
+import random
+from collections import OrderedDict
+random.seed(9)
+trace, recent = [], []
+for _ in range(20_000):
+    d = random.choice(recent[-5:]) if recent and random.random() < 0.7 else random.randrange(10**6)
+    trace.append(d); recent.append(d)
+def run(C, mru):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k); continue
+        if len(c) == C: c.popitem(last=mru)
+        c[k] = None
+    return hits / len(trace)
+print(f"LRU {run(10, False):.3f}, MRU {run(10, True):.3f}")
+```
+
+```{.text .run-output}
+LRU 0.697, MRU 0.319
+```
+::::
+:::
+
+The seventh exercise converts capacity into memory. Overheads matter.
+
+::: {#exr-ev-memory}
+#### Entries per gigabyte
+
+Entries of $3\,\mathrm{kB}$ values with $100$ bytes of key and bookkeeping: how many fit in $64\,\mathrm{GB}$, and what hit ratio does the top-$C$ bound give for a Zipf law with $s = 1$ over $10^8$ keys?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+About $2.1 \times 10^7$ entries; the top-$C$ fraction is roughly $\ln C/\ln K = 0.91$.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+import math
+C = 64e9 / 3100; K = 1e8
+print(f"C = {C:.2e}, top-C fraction about {math.log(C) / math.log(K):.2f}")
+```
+
+```{.text .run-output}
+C = 2.06e+07, top-C fraction about 0.91
+```
+::::
+:::
+
+The eighth exercise compares two triggers. A short TTL wastes capacity.
+
+::: {#exr-ev-ttl-vs-size}
+#### TTL or size
+
+With a cache large enough for all keys, a TTL of $100$ requests, and a Zipf trace, compare the hit ratio with an LRU of capacity $200$ and no TTL.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The TTL evicts popular keys every $100$ requests regardless of space, costing hits; the LRU keeps them as long as they are used. TTLs are for staleness, not for capacity.
+
+## Python
+
+The two caches.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+trace, p = zipf_trace(2000, 1.0, 20_000, 10)
+loaded, hits = {}, 0
+for t, k in enumerate(trace):
+    if k in loaded and t - loaded[k] < 100: hits += 1
+    else: loaded[k] = t
+print(f"TTL 100: {hits / len(trace):.3f}, LRU 200: {lru_hits(trace, 200):.3f}")
+```
+
+```{.text .run-output}
+TTL 100: 0.379, LRU 200: 0.610
+```
+::::
+:::
+
+The ninth exercise implements Sinha's structure. A dictionary of nodes and a list.
+
+::: {#exr-ev-lru-linked}
+#### An LRU from scratch
+
+Implement LRU with a dictionary from keys to nodes of a doubly linked list, and check that it gives the same hits as `OrderedDict` on a random trace.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Get moves the node to the front; put inserts at the front and removes the tail when full; both $O(1)$ (@exm-ev-sinha-lru).
+
+## Python
+
+The implementation and the check.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+class Node:
+    __slots__ = ("k", "prev", "next")
+    def __init__(self, k): self.k = k; self.prev = self.next = None
+class LRU:
+    def __init__(self, C):
+        self.C, self.map = C, {}; self.head = Node(None); self.tail = Node(None); self.head.next, self.tail.prev = self.tail, self.head
+    def _unlink(self, n): n.prev.next, n.next.prev = n.next, n.prev
+    def _front(self, n): n.next, n.prev = self.head.next, self.head; self.head.next.prev = n; self.head.next = n
+    def access(self, k):
+        if k in self.map: n = self.map[k]; self._unlink(n); self._front(n); return True
+        n = Node(k); self.map[k] = n; self._front(n)
+        if len(self.map) > self.C: old = self.tail.prev; self._unlink(old); del self.map[old.k]
+        return False
+trace, _ = zipf_trace(1000, 1.0, 20_000, 11)
+c = LRU(100)
+print(f"linked list {sum(c.access(k) for k in trace) / len(trace):.4f}, OrderedDict {lru_hits(trace, 100):.4f}")
+```
+
+```{.text .run-output}
+linked list 0.5805, OrderedDict 0.5805
+```
+::::
+:::
+
+The tenth exercise removes the skew. Uniform popularity caps the hit ratio at $C/K$.
+
+::: {#exr-ev-uniform}
+#### No skew, no help
+
+Under the IRM with uniform popularity over $K$ keys, show that every online policy has hit ratio at most $C/K$, and check LRU.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Whatever $C$ keys are held, the next request hits with probability $C/K$; a cache helps only in proportion to its share of the key space, so caches pay off only on skewed workloads.
+
+## Python
+
+LRU on a uniform trace.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+import numpy as np
+trace = np.random.default_rng(12).integers(0, 5000, 30_000)
+print(f"LRU {lru_hits(trace, 500):.3f}, C/K = {500 / 5000:.3f}")
+```
+
+```{.text .run-output}
+LRU 0.098, C/K = 0.100
+```
+::::
+:::
+
+::::
+
+## The best content under independent requests
+
+When requests are independent, the past says nothing about the next request except through the popularities, and the best a cache can do is to hold the most popular keys. The proposition makes this exact; it is
+the yardstick against which LRU and LFU are measured.
+
+![Hit ratio against cache size on a Zipf trace: LRU and LFU replayed (points) and the bound of the proposition, the popularity of the $C$ most popular keys (line).](figures/hit_curve.svg){#fig-ev-curve width=65%}
+
+:::: {.statement-box}
+::: {#prp-irm-bound}
+#### The best hit ratio under the independent reference model
+
+Under the IRM of @def-eviction with popularities $p_1 \geq \dots \geq p_K$:
+
+(a) For every online policy with capacity $C$, each request hits with probability at most $P_C = p_1 + \dots + p_C$, so the expected fraction of hits among any number of requests is at most $P_C$.
+
+(b) The policy that holds the keys $1, \dots, C$ permanently reaches $P_C$.
+
+(c) For a Zipf law with exponent $s$, $P_C = H_{C,s}/H_{K,s}$; for $s = 1$ this is between $\ln(C + 1)/(1 + \ln K)$ and $(1 + \ln C)/\ln(K + 1)$.
+:::
+
+::::
+
+*Proof.* (a) Let $S_n$ be the set of keys held when request $n$ arrives. The policy is online, so $S_n$ is a function of requests $1, \dots, n - 1$, which are independent of request $n$; hence
+$\mathbb P(\text{hit at } n \mid S_n) = \sum_{k \in S_n}p_k \leq P_C$, since $|S_n| \leq C$ and the largest sum of $C$ popularities is that of the $C$ largest. Taking expectations, $\mathbb P(\text{hit at } n) \leq P_C$, and by linearity of
+[expectation](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-expectation) the expected number of hits among $N$ requests is at most $NP_C$.
+
+(b) With $S_n = \{1, \dots, C\}$ for all $n$, each request hits with probability $P_C$, independently, and by the [strong law](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-strong-law-large-numbers) the hit ratio tends to $P_C$ with probability one.
+
+(c) By item 3, $P_C = \sum_{j \leq C}j^{-s}/\sum_{j \leq K}j^{-s}$. For $s = 1$, $\ln(n + 1) \leq H_{n,1} \leq 1 + \ln n$ by comparing the sum with integrals of $1/x$ (@exr-ev-zipf-sum); dividing the bounds gives the
+claim. $\square$
+
+The bound is for the model, not for real traces: Liu's concert and cyclical keys (@exm-ev-custom, @exm-ev-liu-lru) violate independence, and then recency or knowledge of the future can beat any fixed set. But on skewed,
+roughly independent workloads LFU approaches $P_C$ and LRU stays somewhat below it (@fig-ev-curve).
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) on a trace. No policy exceeds the top-$C$ sum.
+
+::: {#exm-irm-check}
+#### Policies against the bound
+
+LRU and LFU on a Zipf trace with $s = 1$ stay below $P_C$.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+trace, p = zipf_trace(3000, 1.0, 30_000, 13)
+for C in (30, 300):
+    print(f"C = {C}: LRU {lru_hits(trace, C):.3f}, LFU {lfu_hits(trace, C):.3f}, bound {p[:C].sum():.3f}")
+```
+
+```{.text .run-output}
+C = 30: LRU 0.308, LFU 0.464, bound 0.465
+C = 300: LRU 0.629, LFU 0.708, bound 0.732
+```
+:::
+
+Part (b)'s policy needs the popularities. Measured counts approximate them.
+
+::: {#exm-irm-static}
+#### The static cache
+
+Holding the top $C$ keys reaches $P_C$; in practice popularities are estimated from counts, which is what LFU does online.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+trace, p = zipf_trace(3000, 1.0, 30_000, 14)
+top = set(range(300))
+print(f"static top-300: {sum(k in top for k in trace) / len(trace):.3f}, P_C {p[:300].sum():.3f}")
+```
+
+```{.text .run-output}
+static top-300: 0.735, P_C 0.732
+```
+:::
+
+Part (c) with the feed's numbers. Seventy-five percent.
+
+::: {#exm-irm-feed}
+#### The feed's ceiling
+
+For @exm-ev-feed, part (c) brackets $P_{10^6}$ for $K = 10^8$ between $\ln(10^6 + 1)/(1 + \ln 10^8) = 0.71$ and $(1 + \ln 10^6)/\ln(10^8 + 1) = 0.80$.
+
+```{.python .run}
+import math
+C, K = 1e6, 1e8
+print(f"{math.log(C + 1) / (1 + math.log(K)):.3f} <= P_C <= {(1 + math.log(C)) / math.log(K + 1):.3f}")
+```
+
+```{.text .run-output}
+0.711 <= P_C <= 0.804
+```
+:::
+
+The exponent sets the ceiling. Steeper laws concentrate requests.
+
+::: {#exm-irm-skew}
+#### Skew helps
+
+For $K = 10^4$ and $C = 100$, $P_C$ rises from $0.14$ at $s = 0.6$ to $0.89$ at $s = 1.4$.
+
+```{.python .run}
+import numpy as np
+K, C = 10_000, 100
+for s in (0.6, 0.8, 1.0, 1.2, 1.4):
+    p = 1 / np.arange(1, K + 1)**s
+    print(f"s = {s}: P_C = {p[:C].sum() / p.sum():.3f}")
+```
+
+```{.text .run-output}
+s = 0.6: P_C = 0.142
+s = 0.8: P_C = 0.300
+s = 1.0: P_C = 0.530
+s = 1.2: P_C = 0.751
+s = 1.4: P_C = 0.891
+```
+:::
+
+Part (a) with equal popularities. The bound is $C/K$.
+
+::: {#exm-irm-uniform}
+#### Uniform popularity
+
+With $p_k = 1/K$, $P_C = C/K$, which @exr-ev-uniform checked for LRU.
+:::
+
+Part (a) needs ignorance of the next request. An oracle beats it.
+
+::: {#exm-irm-why-online}
+#### Why the policy must be online
+
+A policy that knew the next request could always hold it and hit every time; part (a)'s proof uses that $S_n$ is independent of request $n$.
+:::
+
+Real traces repeat soon. LRU can then exceed $P_C$.
+
+::: {#exm-irm-correlated}
+#### Correlated requests
+
+If each request repeats the previous key with probability $0.5$ and is otherwise Zipf, recency predicts the next request, and LRU beats the IRM bound computed from overall popularities.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+import random
+base, p = zipf_trace(5000, 0.8, 30_000, 15)
+r = random.Random(16); trace, prev = [], base[0]
+for k in base:
+    prev = prev if r.random() < 0.5 else k; trace.append(prev)
+from collections import Counter
+cnt = Counter(trace); P = sum(c for _, c in cnt.most_common(50)) / len(trace)
+print(f"LRU {lru_hits(trace, 50):.3f}, top-50 empirical popularity {P:.3f}")
+```
+
+```{.text .run-output}
+LRU 0.566, top-50 empirical popularity 0.284
+```
+:::
+
+The gap shrinks as the cache grows. Both tend to one.
+
+::: {#exm-irm-gap}
+#### How far LRU is from the bound
+
+In @fig-ev-curve the LRU points trail the bound by about half at small sizes and by less as $C$ grows, while LFU stays close to it: once the cache is large, popular keys are rarely evicted by any policy.
+:::
+
+Each doubling adds less. The logarithm of part (c).
+
+::: {#exm-irm-cost-benefit}
+#### Diminishing returns
+
+For $s = 1$, doubling $C$ adds about $\ln 2/\ln K$ to $P_C$: $0.04$ for $K = 10^8$, whatever $C$ is, so memory buys hit ratio logarithmically.
+:::
+
+The bound explains Liu's caution. Policies differ off the model.
+
+::: {#exm-irm-liu}
+#### Liu's no right answer
+
+Liu calls eviction "a heuristic-based question concerning query patterns and budget and there's no right answer" [@liuSystemDesignInterview2020, Ch. 5, "Cache Eviction"]: under the IRM there is one (part (b)), and the
+heuristics matter exactly where the IRM fails.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves the step of part (a). A sorting argument.
+
+::: {#exr-irm-prove-max}
+#### The largest sum of $C$ popularities
+
+Prove that among all sets of $C$ keys, $\{1, \dots, C\}$ maximises $\sum_{k \in S}p_k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $S$ contains $j > C$ and misses some $i \leq C$, replacing $j$ by $i$ changes the sum by $p_i - p_j \geq 0$; repeating reaches $\{1, \dots, C\}$ without decreasing the sum.
+
+## Python
+
+A brute-force check on small cases.
+
+```{.python .run}
+from itertools import combinations
+import random
+random.seed(17)
+p = sorted((random.random() for _ in range(8)), reverse=True)
+best = max(combinations(range(8), 3), key=lambda S: sum(p[k] for k in S))
+print("best set:", best)
+```
+
+```{.text .run-output}
+best set: (0, 1, 2)
+```
+::::
+:::
+
+The second exercise inverts part (c). How many keys for $90\%$?
+
+::: {#exr-irm-size-for-target}
+#### Capacity for a target
+
+For a Zipf law with $s = 1$ and $K = 10^7$, find the smallest $C$ with $P_C \geq 0.9$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+About $C \approx K^{0.9}$ from the logarithmic approximation, $2 \times 10^6$; the exact sums give a slightly smaller value.
+
+## Python
+
+A search over exact sums.
+
+```{.python .run}
+import numpy as np
+K = 10**7
+p = 1.0 / np.arange(1, K + 1); c = np.cumsum(p) / p.sum()
+print("smallest C:", int(np.searchsorted(c, 0.9) + 1), "| K^0.9 =", f"{K**0.9:.2e}")
+```
+
+```{.text .run-output}
+smallest C: 1883354 | K^0.9 = 2.00e+06
+```
+::::
+:::
+
+The third exercise lengthens the trace. LFU's counts converge.
+
+::: {#exr-irm-lfu-converges}
+#### LFU approaches the bound
+
+Replay Zipf traces of $10^4$, $3 \times 10^4$ and $10^5$ requests through LFU with $C = 100$ and compare with $P_C$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+LFU's counts converge to the popularities by the strong law, so its content converges to the top $C$ and its hit ratio approaches $P_C$; the run shows the approach.
+
+## Python
+
+The replays.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+for n in (10_000, 30_000, 100_000):
+    trace, p = zipf_trace(2000, 1.0, n, 18)
+    print(f"n = {n:6d}: LFU {lfu_hits(trace[:n], 100):.3f}, P_C {p[:100].sum():.3f}")
+```
+
+```{.text .run-output}
+n =  10000: LFU 0.598, P_C 0.634
+n =  30000: LFU 0.621, P_C 0.634
+n = 100000: LFU 0.629, P_C 0.634
+```
+::::
+:::
+
+The fourth exercise splits capacity. A local tier and a shared tier.
+
+::: {#exr-irm-two-tier}
+#### Two tiers
+
+A local cache of $C_1$ and a shared cache of $C_2$ hold disjoint keys. Under the IRM, what is the best total hit ratio, and how should the keys be split?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At most $P_{C_1 + C_2}$ by part (a) applied to the union, reached by putting the top $C_1$ keys locally and the next $C_2$ in the shared tier.
+
+## Python
+
+The split for a Zipf law.
+
+```{.python .run}
+import numpy as np
+p = 1 / np.arange(1, 10_001); p /= p.sum()
+print(f"local {p[:100].sum():.3f}, shared {p[100:1100].sum():.3f}, total {p[:1100].sum():.3f}")
+```
+
+```{.text .run-output}
+local 0.530, shared 0.245, total 0.775
+```
+::::
+:::
+
+The fifth exercise combines with @prp-cache-load. The ceiling sets the floor of the load.
+
+::: {#exr-irm-store-load}
+#### Store load from the bound
+
+With $\lambda = 1.74 \times 10^5$ and the feed's $P_C$ between $0.71$ and $0.80$, bound the store's read load for any online policy.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By @prp-cache-load (a), the store receives $(1 - h)\lambda \geq (1 - P_C)\lambda$: at least $3.5 \times 10^4$ to $5.0 \times 10^4$ reads per second, whatever the eviction policy.
+
+## Python
+
+The bounds.
+
+```{.python .run}
+lam = 1.74e5
+print(f"{(1 - 0.80) * lam:.0f} to {(1 - 0.71) * lam:.0f} reads per second at least")
+```
+
+```{.text .run-output}
+34800 to 50460 reads per second at least
+```
+::::
+:::
+
+The sixth exercise measures random replacement against the bound.
+
+::: {#exr-irm-random-hit}
+#### Random eviction under the IRM
+
+Replay a Zipf trace through random eviction and LFU with $C = 200$ and compare with $P_C$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Random eviction keeps keys in proportion to how quickly they return, below LFU, both below $P_C$.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+import random
+def rnd(trace, C, seed=19):
+    r = random.Random(seed); s, lst, hits = set(), [], 0
+    for k in trace:
+        if k in s: hits += 1; continue
+        if len(lst) == C: i = r.randrange(C); s.discard(lst[i]); lst[i] = k
+        else: lst.append(k)
+        s.add(k)
+    return hits / len(trace)
+trace, p = zipf_trace(4000, 1.0, 30_000, 20)
+print(f"random {rnd(trace, 200):.3f}, LFU {lfu_hits(trace, 200):.3f}, P_C {p[:200].sum():.3f}")
+```
+
+```{.text .run-output}
+random 0.494, LFU 0.644, P_C 0.663
+```
+::::
+:::
+
+The seventh exercise checks part (c)'s bounds numerically.
+
+::: {#exr-irm-bracket}
+#### The bracket of part (c)
+
+For $s = 1$ and several $C$ and $K$, compute $P_C$ exactly and check that it lies in part (c)'s bracket.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The integral comparisons hold for every $n$, so the bracket always contains the exact value.
+
+## Python
+
+The check.
+
+```{.python .run}
+import numpy as np, math
+for C, K in ((10, 1000), (1000, 10**6), (10**4, 10**6)):
+    P = np.sum(1 / np.arange(1, C + 1)) / np.sum(1 / np.arange(1, K + 1))
+    lo, hi = math.log(C + 1) / (1 + math.log(K)), (1 + math.log(C)) / math.log(K + 1)
+    print(f"C = {C}, K = {K}: {lo:.3f} <= {P:.3f} <= {hi:.3f}")
+```
+
+```{.text .run-output}
+C = 10, K = 1000: 0.303 <= 0.391 <= 0.478
+C = 1000, K = 1000000: 0.466 <= 0.520 <= 0.572
+C = 10000, K = 1000000: 0.622 <= 0.680 <= 0.739
+```
+::::
+:::
+
+The eighth exercise computes the marginal gain. It is the next popularity.
+
+::: {#exr-irm-marginal}
+#### The value of one more slot
+
+Prove that adding one slot to the static cache of part (b) raises the hit ratio by $p_{C+1}$, and compute it for $s = 1$, $K = 10^8$, $C = 10^6$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$P_{C+1} - P_C = p_{C+1} = 1/((C + 1)H_{K,1})$, about $5 \times 10^{-8}$ here: a slot is worth five requests per hundred million.
+
+## Python
+
+The value.
+
+```{.python .run}
+import math
+K, C = 1e8, 1e6
+H = math.log(K) + 0.5772
+print(f"{1 / ((C + 1) * H):.2e}")
+```
+
+```{.text .run-output}
+5.26e-08
+```
+::::
+:::
+
+The ninth exercise breaks the fixed key set. New photos keep arriving.
+
+::: {#exr-irm-churn}
+#### New keys
+
+If a fraction $\epsilon$ of requests are for keys never seen before, prove that every policy's hit ratio is at most $1 - \epsilon$, and combine with part (a).
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A request for an unseen key cannot be in a cache of an online policy, so it misses. On the remaining requests part (a) applies to their popularities: $h \leq (1 - \epsilon)P_C$.
+
+## Python
+
+A trace with $10\%$ new keys.
+
+```{.python .run}
+import numpy as np
+from collections import OrderedDict, Counter
+def zipf_trace(K, s, n, seed):
+    p = 1.0 / np.arange(1, K + 1) ** s; p /= p.sum()
+    return np.random.default_rng(seed).choice(K, n, p=p), p
+def lru_hits(trace, C):
+    c, hits = OrderedDict(), 0
+    for k in trace:
+        if k in c: hits += 1; c.move_to_end(k)
+        else:
+            c[k] = None
+            if len(c) > C: c.popitem(last=False)
+    return hits / len(trace)
+def lfu_hits(trace, C):
+    count, cache, hits = Counter(), set(), 0
+    for k in trace:
+        count[k] += 1
+        if k in cache: hits += 1
+        else:
+            cache.add(k)
+            if len(cache) > C: cache.remove(min(cache, key=lambda x: count[x]))
+    return hits / len(trace)
+import numpy as np
+trace, p = zipf_trace(3000, 1.0, 30_000, 21)
+rng = np.random.default_rng(22); new = rng.random(30_000) < 0.1
+mixed = np.where(new, 10**6 + np.arange(30_000), trace)
+print(f"LRU {lru_hits(mixed, 300):.3f}, bound {(0.9) * p[:300].sum():.3f}")
+```
+
+```{.text .run-output}
+LRU 0.531, bound 0.659
+```
+::::
+:::
+
+The tenth exercise prices capacity. Logarithmic returns meet linear costs.
+
+::: {#exr-irm-cost-memory}
+#### Memory against store servers
+
+For the feed ($s = 1$, $K = 10^8$, $3.1\,\mathrm{kB}$ per entry) compare the store's read load at $C = 10^6$ and $C = 10^7$, and the memory each needs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$P_C$ rises from about $0.75$ to $0.88$, cutting store reads from $4.2 \times 10^4$ to $2.1 \times 10^4$ per second, for $3.1$ against $31\,\mathrm{GB}$ of memory: here the larger cache is cheap.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+import math
+lam, K = 1.74e5, 1e8
+for C in (1e6, 1e7):
+    P = (math.log(C) + 0.5772) / (math.log(K) + 0.5772)
+    print(f"C = {C:.0e}: P_C {P:.3f}, store {(1 - P) * lam:.0f}/s, memory {C * 3.1e3 / 1e9:.1f} GB")
+```
+
+```{.text .run-output}
+C = 1e+06: P_C 0.758, store 42178/s, memory 3.1 GB
+C = 1e+07: P_C 0.879, store 21089/s, memory 31.0 GB
+```
+::::
+:::
+
+::::

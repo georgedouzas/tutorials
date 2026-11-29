@@ -1,0 +1,1239 @@
+---
+pagetitle: "Equations from data"
+---
+
+# Equations from data {#sec-equations-from-data}
+
+The methods so far characterise dynamics without writing them down. Sparse identification of nonlinear dynamics, SINDy, goes further: it assumes that the right-hand side of $\dot{\mathbf x} = \mathbf f(\mathbf x)$ uses few terms from a
+library of candidate functions and finds them by sparse regression [@brunton2016discovering, Secs. 1-3]. With a linear library it becomes dynamic mode decomposition, and for noisy data the conditional moments of the increments give
+the drift and the diffusion of a stochastic equation [@jensenComplexityScienceStudy2023, Sec. 10.5, pp. 307-309].
+
+:::: {.statement-box}
+::: {#def-equations-from-data}
+#### Sparse identification, dynamic mode decomposition and Kramers-Moyal coefficients
+
+Let $\mathbf X \in \mathbb R^{m\times n}$ hold $m$ samples of a state $\mathbf x \in \mathbb R^n$ and $\dot{\mathbf X}$ their time derivatives.
+
+1. For a **library** $\Theta(\mathbf X) \in \mathbb R^{m\times p}$ of candidate functions evaluated on the samples, such as the monomials of the state up to a degree, **sparse identification** seeks a sparse $\Xi \in \mathbb R^{p\times n}$ with
+   $\dot{\mathbf X} \approx \Theta(\mathbf X)\Xi$; **sequentially thresholded least squares** with threshold $\lambda$ starts from the least-squares $\Xi$, sets the entries with $\lvert\xi\rvert < \lambda$ to $0$, refits each column on
+   its remaining terms, and repeats until the set of terms is stable.
+2. **Dynamic mode decomposition** fits a linear map $\mathbf x_{k+1} \approx \mathbf A\mathbf x_k$ to consecutive samples by least squares, $\mathbf A = \mathbf X'\mathbf X^+$ with $\mathbf X$, $\mathbf X'$ the matrices of samples $1$ to
+   $m - 1$ and $2$ to $m$ as columns and $^+$ the pseudo-inverse; the eigenvectors of $\mathbf A$ are the **modes** and its eigenvalues $\mu$ the **multipliers**, with continuous-time rates $\ln\mu/\delta t$.
+3. For a scalar series $X_t$ sampled every $\delta t$, the **Kramers-Moyal coefficients** are the drift $D^{(1)}(x) = \frac1{\delta t}\mathbb E[X_{t+\delta t} - X_t \mid X_t = x]$ and the diffusion
+   $D^{(2)}(x) = \frac1{2\delta t}\mathbb E[(X_{t+\delta t} - X_t)^2 \mid X_t = x]$, in the limit $\delta t \to 0$; they define the Fokker-Planck equation $\partial_tP = -\partial_x(D^{(1)}P) + \partial_x^2(D^{(2)}P)$.
+:::
+
+::::
+
+Brunton, Proctor and Kutz write the regression as $\dot{\mathbf X} = \Theta(\mathbf X)\Xi$, eq. 7, solve it by the thresholded least squares of their Code 1, choose $\lambda$ by cross-validation on the Pareto front of accuracy and number
+of terms, and note that with $\Theta(\mathbf x) = \mathbf x$ in the discrete-time form the method is dynamic mode decomposition [@brunton2016discovering, Secs. 3.1-3.3.1]. Jensen derives the Fokker-Planck equation of the
+Ornstein-Uhlenbeck process, eq. 10.106, whose drift and diffusion are those of the definition [@jensenComplexityScienceStudy2023, pp. 307-308]. The package's `sparse_identification(data, dt=..., degree=..., threshold=...)` fits
+monomial libraries with PySINDy and returns `features`, `coefficients` and the fitted `system`; `mode_decomposition(data, dt=...)` returns the `eigenvalues` of the continuous-time generator and the `modes`; `kramers_moyal(series,
+dt=..., bins=...)` returns `positions`, `drift` and `diffusion`; and `reservoir(run, ...)` fits a next-generation reservoir whose `forecast` runs the learned model, a literature method without a source here.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example recovers the Lorenz equations. Brunton, Proctor and Kutz report coefficients within $0.03\%$ from clean data.
+
+::: {#exm-ed-lorenz}
+#### The Lorenz equations from a trajectory
+
+From a Lorenz trajectory sampled every $0.01$ for $100$ time units, the package's SINDy with quadratic monomials finds exactly the seven terms of $\dot x = 10(y - x)$, $\dot y = 28x - y - xz$, $\dot z = xy - \frac83z$, with
+coefficients within about $1\%$, the finite differences being cruder than Brunton and coauthors' exact derivatives [@brunton2016discovering, Sec. 4.1.2].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import sparse_identification
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+s = sparse_identification(simulate(LorenzSystem(), until=100, dt=0.01), dt=0.01)
+print(s.features)
+print(np.round(s.coefficients, 3))
+```
+
+```{.text .run-output}
+['1', 'x', 'y', 'z', 'x^2', 'x y', 'x z', 'y^2', 'y z', 'z^2']
+[[ 0.    -9.977  9.977  0.     0.     0.     0.     0.     0.     0.   ]
+ [ 0.    27.806 -0.962  0.     0.     0.    -0.995  0.     0.     0.   ]
+ [ 0.     0.     0.    -2.659  0.     0.997  0.     0.     0.     0.   ]]
+```
+:::
+
+A damped oscillator has small terms. The threshold must be below them.
+
+::: {#exm-ed-threshold}
+#### A threshold too large
+
+For the damped oscillator $\dot x = -0.1x - 2y$, $\dot y = 2x - 0.1y$, the package's default threshold $0.1$ drops the damping terms; a threshold of $0.05$ keeps them, the linear example of Brunton and coauthors' Sec. 4.1.1.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import sparse_identification
+t = np.arange(0, 25, 0.01)
+X = np.column_stack([2 * np.exp(-0.1 * t) * np.cos(2 * t), 2 * np.exp(-0.1 * t) * np.sin(2 * t)])
+for lam in (0.1, 0.05):
+    print(lam, np.round(sparse_identification(X, dt=0.01, degree=1, threshold=lam).coefficients, 3).tolist())
+```
+
+```{.text .run-output}
+0.1 [[0.0, 0.0, -2.005], [0.0, 1.995, 0.0]]
+0.05 [[0.0, -0.1, -2.0], [0.0, 2.0, -0.1]]
+```
+:::
+
+Cubic terms are found as well. The library of degree $3$ contains them.
+
+::: {#exm-ed-cubic}
+#### A cubic oscillator
+
+For the cubic damped oscillator $\dot x = -0.1x^3 + 2y^3$, $\dot y = -2x^3 - 0.1y^3$ of Brunton and coauthors' eq. 20, SINDy with a degree-$3$ library recovers the four cubic terms [@brunton2016discovering, Fig. 2].
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import solve_ivp
+from skcomplex.core.analysis import sparse_identification
+f = lambda t, u: [-0.1 * u[0] ** 3 + 2 * u[1] ** 3, -2 * u[0] ** 3 - 0.1 * u[1] ** 3]
+sol = solve_ivp(f, (0, 25), [2.0, 0.0], t_eval=np.arange(0, 25, 0.01), rtol=1e-10, atol=1e-12)
+s = sparse_identification(sol.y.T, dt=0.01, degree=3, threshold=0.05)
+print([(name, np.round(s.coefficients[:, k], 3).tolist()) for k, name in enumerate(s.features) if np.any(s.coefficients[:, k] != 0)])
+```
+
+```{.text .run-output}
+[('v_0^3', [-0.1, -1.999]), ('v_1^3', [1.999, -0.1])]
+```
+:::
+
+Dynamic mode decomposition reads a linear system's rates. The damped oscillator has eigenvalues $-0.1 \pm 2i$.
+
+::: {#exm-ed-dmd}
+#### Rates of a damped oscillator
+
+For the oscillator of @exm-ed-threshold, the package's dynamic mode decomposition gives the continuous-time eigenvalues $-0.1 \pm 2i$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import mode_decomposition
+t = np.arange(0, 25, 0.01)
+X = np.column_stack([2 * np.exp(-0.1 * t) * np.cos(2 * t), 2 * np.exp(-0.1 * t) * np.sin(2 * t)])
+print(np.round(mode_decomposition(X, dt=0.01).eigenvalues, 4))
+```
+
+```{.text .run-output}
+[-0.1+2.j -0.1-2.j]
+```
+:::
+
+Maps are identified in discrete time. Brunton and coauthors recover the logistic map with its parameter.
+
+::: {#exm-ed-logistic}
+#### The logistic map in discrete time
+
+For samples of the logistic map at $r = 3.7$, thresholded least squares on the library $1, x, x^2, x^3$ with $x_{k+1}$ as target finds $x_{k+1} = 3.7x_k - 3.7x_k^2$ [@brunton2016discovering, Sec. 3.3.3]. The package's
+sparse identification fits continuous-time rate laws only, so the discrete-time regression is written here (scikit-complexity #126).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=3.7), until=500).get_values("map.x"))
+Theta = np.column_stack([np.ones(len(x) - 1), x[:-1], x[:-1] ** 2, x[:-1] ** 3])
+xi = np.linalg.lstsq(Theta, x[1:], rcond=None)[0]
+for _ in range(10):
+    small = np.abs(xi) < 0.05
+    xi[small] = 0
+    xi[~small] = np.linalg.lstsq(Theta[:, ~small], x[1:], rcond=None)[0]
+print(np.round(xi, 6))
+```
+
+```{.text .run-output}
+[ 0.   3.7 -3.7  0. ]
+```
+:::
+
+The drift of a stochastic series comes from its increments. The Ornstein-Uhlenbeck drift is linear.
+
+::: {#exm-ed-km}
+#### Drift and diffusion of an Ornstein-Uhlenbeck process
+
+For the package's weakening Ornstein-Uhlenbeck particle with $\ell = 100$, effectively $dx = -x\,dt + \sqrt{2 \cdot 0.5}\,dW$, sampled every $0.01$, the package's Kramers-Moyal estimate in the central bins has a drift slope of about $-0.86$,
+near $-1$ for a record of $4 \cdot 10^4$ strongly correlated samples, and a diffusion of $0.50$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import kramers_moyal
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+x = np.ravel(simulate(WeakeningOrnsteinUhlenbeckSystem(1, k=1.0, ell=100.0, D=0.5), until=400, dt=0.01, random_state=2501).get_values("particles.x"))
+km = kramers_moyal(x, dt=0.01, bins=20)
+pos, dr, di = np.asarray(km.positions), np.asarray(km.drift), np.asarray(km.diffusion)
+c = np.abs(pos) < 1.0
+print(round(float(np.polyfit(pos[c], dr[c], 1)[0]), 3), round(float(np.mean(di[c])), 3))
+```
+
+```{.text .run-output}
+-0.862 0.498
+```
+:::
+
+A next-generation reservoir learns a flow from its samples. Its forecast follows the true trajectory for a while.
+
+::: {#exm-ed-reservoir}
+#### A reservoir forecast
+
+The package's next-generation reservoir trained on $60$ time units of the Lorenz system, sampled every $0.02$, forecasts the next $50$ samples; its error after one time unit is still a small fraction of the attractor's size.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import reservoir
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+full = simulate(LorenzSystem(), until=61, dt=0.02)
+X = np.column_stack([np.ravel(full.get_values(f"lorenz.{c}")) for c in "xyz"])
+train = simulate(LorenzSystem(), until=60, dt=0.02)
+rs = reservoir(train, dt=0.02, horizon=50)
+err = np.linalg.norm(np.asarray(rs.forecast) - X[3001:3051], axis=1)
+print(round(float(err[24]), 3), round(float(err[49]), 3), round(float(np.linalg.norm(X.std(axis=0))), 2))
+```
+
+```{.text .run-output}
+0.009 0.032 14.49
+```
+:::
+
+Noise in the derivatives degrades the fit gradually. The structure survives longer than the coefficients.
+
+::: {#exm-ed-noise}
+#### Noisy measurements
+
+With Gaussian noise of $1\%$ of the spread added to the Lorenz samples, the package's SINDy still finds the seven terms with a larger threshold, while the finite-difference derivatives amplify the noise; Brunton and coauthors use a
+total-variation regularised derivative instead [@brunton2016discovering, Sec. 3.1].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import sparse_identification
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=100, dt=0.01)
+X = np.column_stack([np.ravel(run.get_values(f"lorenz.{c}")) for c in "xyz"])
+Xn = X + 0.01 * X.std(axis=0) * np.random.default_rng(2502).normal(size=X.shape)
+s = sparse_identification(Xn, dt=0.01, threshold=0.5)
+print(int(np.count_nonzero(s.coefficients)), np.round(s.coefficients[np.nonzero(s.coefficients)], 2).tolist())
+```
+
+```{.text .run-output}
+7 [-9.97, 9.97, 27.77, -0.95, -0.99, -2.66, 1.0]
+```
+:::
+
+Cross-validation chooses the threshold. The validation error is lowest near the true sparsity.
+
+::: {#exm-ed-validation}
+#### Choosing $\lambda$
+
+For the Lorenz data of @exm-ed-lorenz, thresholds from $0.01$ to $5$ give models with $7$ terms over a wide range, with the package's validation error lowest there, and fewer terms beyond, where the error jumps: Brunton and
+coauthors' Pareto front [@brunton2016discovering, Sec. 3.2].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import sparse_identification
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=100, dt=0.01)
+for lam in (0.01, 0.5, 2.0, 5.0):
+    s = sparse_identification(run, dt=0.01, threshold=lam)
+    print(lam, int(np.count_nonzero(s.coefficients)), f"{s.validation_error:.2e}")
+```
+
+```{.text .run-output}
+0.01 7 3.27e-03
+0.5 7 3.27e-03
+2.0 3 8.99e-01
+5.0 2 9.23e-01
+```
+:::
+
+Dynamic mode decomposition of a nonlinear system gives a linear approximation. For the Lorenz system near a fixed point it captures the local rates.
+
+::: {#exm-ed-dmd-local}
+#### A linear model near a fixed point
+
+For a Lorenz trajectory at $\rho = 10$ spiralling into the fixed point $(\sqrt{8 \cdot 9/3}, \sqrt{8 \cdot 9/3}, 9)$, dynamic mode decomposition of the deviations from it gives eigenvalues close to those of the Jacobian there, a
+literature computation that @prp-linearised-stability supplies.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import mode_decomposition
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+q = np.sqrt(8 / 3 * 9)
+run = simulate(LorenzSystem(x=q + 0.5, y=q, z=9.5, rho=10.0), until=10, dt=0.01)
+X = np.column_stack([np.ravel(run.get_values(f"lorenz.{c}")) for c in "xyz"]) - [q, q, 9.0]
+J = np.array([[-10, 10, 0], [1, -1, -q], [q, q, -8 / 3]])
+print(np.round(np.sort_complex(mode_decomposition(X, dt=0.01).eigenvalues), 3), np.round(np.sort_complex(np.linalg.eigvals(J)), 3))
+```
+
+```{.text .run-output}
+[-11.806+0.j    -0.608-6.11j  -0.608+6.11j] [-12.476+0.j     -0.595-6.174j  -0.595+6.174j]
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise counts the library. Monomials grow quickly with the degree.
+
+::: {#exr-ed-library}
+#### The size of the library
+
+Show that the monomials of degree at most $q$ in $n$ variables number $\binom{n+q}{q}$, and check it against the package's ten features for $n = 3$, $q = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A monomial of degree at most $q$ is a choice of exponents $a_1 + \dots + a_n \leq q$, counted by stars and bars as $\binom{n+q}{q}$; $\binom52 = 10$.
+
+## Python
+
+Three counts.
+
+```{.python .run}
+from math import comb
+print([comb(n + q, q) for n, q in ((3, 2), (3, 5), (10, 3))])
+```
+
+```{.text .run-output}
+[10, 56, 286]
+```
+::::
+:::
+
+The second exercise writes the algorithm of Brunton and coauthors' Code 1. It is a few lines.
+
+::: {#exr-ed-stlsq}
+#### Thresholded least squares by hand
+
+Implement sequentially thresholded least squares and compare it with the package on the Lorenz data with central-difference derivatives.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Solve, threshold, refit on the surviving terms column by column, and repeat, as in the definition; the package runs PySINDy's implementation of the same algorithm with a small ridge term `alpha`, so the coefficients agree to
+about two decimals.
+
+## Python
+
+The hand-written result for $\dot y$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=100, dt=0.01)
+x, y, z = (np.ravel(run.get_values(f"lorenz.{c}")) for c in "xyz")
+dy = (y[2:] - y[:-2]) / 0.02
+x, y, z = x[1:-1], y[1:-1], z[1:-1]
+Theta = np.column_stack([np.ones_like(x), x, y, z, x * x, x * y, x * z, y * y, y * z, z * z])
+xi = np.linalg.lstsq(Theta, dy, rcond=None)[0]
+for _ in range(10):
+    small = np.abs(xi) < 0.1
+    xi[small] = 0
+    xi[~small] = np.linalg.lstsq(Theta[:, ~small], dy, rcond=None)[0]
+print(np.round(xi, 3))
+```
+
+```{.text .run-output}
+[ 0.    27.805 -0.962  0.     0.     0.    -0.994  0.     0.     0.   ]
+```
+::::
+:::
+
+The third exercise shows why sparsity matters. Plain least squares uses every term.
+
+::: {#exr-ed-dense}
+#### Without the threshold
+
+Fit the Lorenz $\dot y$ by plain least squares on the quadratic library, and count the terms larger than $10^{-3}$ in size.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Errors of the finite differences spread small values over the coefficients, so five of the ten exceed $10^{-3}$, the three true terms and two spurious ones: a denser model that hides the true structure and generalises worse
+[@brunton2016discovering, Sec. 2.2].
+
+## Python
+
+The count.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=100, dt=0.01)
+x, y, z = (np.ravel(run.get_values(f"lorenz.{c}")) for c in "xyz")
+dy = (y[2:] - y[:-2]) / 0.02
+x, y, z = x[1:-1], y[1:-1], z[1:-1]
+Theta = np.column_stack([np.ones_like(x), x, y, z, x * x, x * y, x * z, y * y, y * z, z * z])
+print(int(np.sum(np.abs(np.linalg.lstsq(Theta, dy, rcond=None)[0]) > 1e-3)))
+```
+
+```{.text .run-output}
+5
+```
+::::
+:::
+
+The fourth exercise derives the multipliers of a sampled linear flow. They are exponentials of the rates.
+
+::: {#exr-ed-multipliers}
+#### Multipliers and rates
+
+Show that sampling $\dot{\mathbf x} = \mathbf L\mathbf x$ every $\delta t$ gives $\mathbf x_{k+1} = e^{\mathbf L\delta t}\mathbf x_k$, whose eigenvalues are $e^{\lambda\delta t}$, so $\lambda = \ln\mu/\delta t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The flow of a linear system is the matrix exponential, and the eigenvalues of $e^{\mathbf M}$ are the exponentials of those of $\mathbf M$.
+
+## Python
+
+The multipliers of the oscillator over one step.
+
+```{.python .run}
+import numpy as np
+from scipy.linalg import expm
+L = np.array([[-0.1, -2.0], [2.0, -0.1]])
+mu = np.linalg.eigvals(expm(L * 0.01))
+print(np.round(np.log(mu) / 0.01, 6))
+```
+
+```{.text .run-output}
+[-0.1+2.j -0.1-2.j]
+```
+::::
+:::
+
+The fifth exercise checks the Kramers-Moyal formulas for an Euler step. The drift is exact and the diffusion has a bias.
+
+::: {#exr-ed-euler}
+#### The moments of an Euler step
+
+For $X_{t+\delta t} = X_t + a(X_t)\delta t + \sqrt{2D\delta t}\,\xi$ with standard normal $\xi$, compute the two conditional moments of the increment.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbb E[\Delta X \mid x] = a(x)\delta t$ and $\mathbb E[\Delta X^2 \mid x] = a(x)^2\delta t^2 + 2D\delta t$, so $D^{(1)} = a$ and $D^{(2)} = D + a^2\delta t/2$, which tends to $D$.
+
+## Python
+
+Monte Carlo at $x = 1$, $a(x) = -x$, $D = 0.5$, $\delta t = 0.1$.
+
+```{.python .run}
+import numpy as np
+xi = np.random.default_rng(2503).normal(size=10 ** 6)
+dx = -1.0 * 0.1 + np.sqrt(2 * 0.5 * 0.1) * xi
+print(round(float(dx.mean() / 0.1), 3), round(float((dx ** 2).mean() / 0.2), 4), 0.5 + 0.1 / 2)
+```
+
+```{.text .run-output}
+-0.999 0.5487 0.55
+```
+::::
+:::
+
+The sixth exercise derives the stationary variance of the Ornstein-Uhlenbeck process. Jensen's eq. 10.108 gives it.
+
+::: {#exr-ed-ou-variance}
+#### The stationary variance
+
+From Jensen's $\langle x^2\rangle = \frac D\nu(1 - e^{-2\nu t})$, eq. 10.108, find the stationary variance and check it for the series of @exm-ed-km [@jensenComplexityScienceStudy2023, p. 308].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+As $t \to \infty$, $\langle x^2\rangle \to D/\nu = 0.5$ for $\nu = 1$, $D = 0.5$. Jensen's eq. 10.107 writes $\exp(-2\nu Dt)$ in the denominator of the density where eq. 10.108 has $e^{-2\nu t}$, a misprint.
+
+## Python
+
+The sample variance.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import WeakeningOrnsteinUhlenbeckSystem
+x = np.ravel(simulate(WeakeningOrnsteinUhlenbeckSystem(1, k=1.0, ell=100.0, D=0.5), until=400, dt=0.01, random_state=2501).get_values("particles.x"))
+print(round(float(x[1000:].var()), 3))
+```
+
+```{.text .run-output}
+0.536
+```
+::::
+:::
+
+The seventh exercise identifies a parameter-dependent system. The bifurcation parameter joins the state.
+
+::: {#exr-ed-hopf}
+#### A normal form with a parameter
+
+Brunton and coauthors append the parameter $\mu$ to the state and recover the Hopf normal form [@brunton2016discovering, Sec. 3.3.3]. Simulate $\dot x = \mu x - y - x(x^2 + y^2)$, $\dot y = x + \mu y - y(x^2 + y^2)$
+for $\mu = 0.1, 0.2, 0.3$, append $\dot\mu = 0$, and identify the system with cubic terms.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $\mu$ a constant state, the terms $\mu x$ and $\mu y$ are quadratic monomials of the augmented state, and the library of degree $3$ contains every term of the normal form of @prp-hopf-normal-form.
+
+## Python
+
+The non-zero terms of $\dot x$, fitted to the three runs together.
+
+```{.python .run}
+import numpy as np
+from scipy.integrate import solve_ivp
+from skcomplex.core.analysis import sparse_identification
+runs = []
+for mu in (0.1, 0.2, 0.3):
+    f = lambda t, u: [mu * u[0] - u[1] - u[0] * (u[0] ** 2 + u[1] ** 2), u[0] + mu * u[1] - u[1] * (u[0] ** 2 + u[1] ** 2), 0.0]
+    sol = solve_ivp(f, (0, 30), [0.1, 0.0, mu], t_eval=np.arange(0, 30, 0.01), rtol=1e-10, atol=1e-12)
+    runs.append(sol.y.T)
+s = sparse_identification(runs, dt=0.01, degree=3, threshold=0.05)
+print([(name, round(float(s.coefficients[0, k]), 3)) for k, name in enumerate(s.features) if s.coefficients[0, k] != 0])
+```
+
+```{.text .run-output}
+[('v_1', -1.0), ('v_0 v_2', 1.0), ('v_0^3', -1.0), ('v_0 v_1^2', -1.0), ('v_0 v_2^2', -0.0)]
+```
+::::
+:::
+
+The eighth exercise shows that the library must contain the true terms. A missing term cannot be found.
+
+::: {#exr-ed-missing}
+#### A missing term
+
+Fit the Lorenz data with a library of degree $1$ and describe the result.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The quadratic terms $xz$ and $xy$ are not in the library, so the regression returns the best linear approximation, with a large validation error: the assumption of sparsity in a given library is what the method needs
+[@brunton2016discovering, Sec. 3].
+
+## Python
+
+The validation errors of the linear and quadratic libraries.
+
+```{.python .run}
+from skcomplex.core.analysis import sparse_identification
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=100, dt=0.01)
+print([f"{sparse_identification(run, dt=0.01, degree=q).validation_error:.2e}" for q in (1, 2)])
+```
+
+```{.text .run-output}
+['8.11e-01', '3.27e-03']
+```
+::::
+:::
+
+The ninth exercise estimates the Kramers-Moyal drift of a double well. It is cubic.
+
+::: {#exr-ed-double-well}
+#### A double well
+
+For $dx = (x - x^3)dt + \sqrt{2 \cdot 0.3}\,dW$, simulated by Euler steps of $0.01$, estimate the drift with the package and compare it with $x - x^3$ at $x = \pm0.5$ and $\pm1.2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The conditional mean increment per unit time estimates $x - x^3$, positive for $0 < x < 1$ and negative beyond, with the noise of finite counts in the sparsely visited bins; the zeros of the drift are the wells and the barrier.
+
+## Python
+
+The drift interpolated at four positions, against the true values $0.375$, $-0.528$ and their negatives.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import kramers_moyal
+rng = np.random.default_rng(2504)
+n, dt = 200000, 0.01
+x = np.empty(n)
+x[0] = 1.0
+xi = rng.normal(size=n) * np.sqrt(2 * 0.3 * dt)
+for t in range(n - 1):
+    x[t + 1] = x[t] + (x[t] - x[t] ** 3) * dt + xi[t]
+km = kramers_moyal(x, dt=dt, bins=30)
+print(np.round(np.interp([-1.2, -0.5, 0.5, 1.2], np.asarray(km.positions), np.asarray(km.drift)), 2))
+```
+
+```{.text .run-output}
+[ 0.48 -0.41  0.41 -0.53]
+```
+::::
+:::
+
+The last exercise compares a reservoir with SINDy. One fits a model, the other learns a predictor.
+
+::: {#exr-ed-compare}
+#### A model or a predictor
+
+Explain the difference between the outputs of `sparse_identification` and `reservoir` for the Lorenz data, and which one extrapolates to a new parameter value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+SINDy returns a few interpretable terms of a differential equation, which can be analysed and continued in parameters, Newton's view rather than Kepler's in Brunton and coauthors' analogy [@brunton2016discovering, Sec. 1]; the
+reservoir returns a ridge readout over many features, a good short-term predictor on the sampled attractor without explicit equations.
+
+## Python
+
+The number of non-zero coefficients of each.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import reservoir, sparse_identification
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=60, dt=0.02)
+s = sparse_identification(run, dt=0.02)
+print(int(np.count_nonzero(s.coefficients)), type(reservoir(run, dt=0.02).system).__name__)
+```
+
+```{.text .run-output}
+7 CompositeSystem
+```
+::::
+:::
+::::
+
+## When the equations are recovered
+
+Exact data in a library that contains the true terms make the true coefficients a fixed point of the thresholded regression; linear data make dynamic mode decomposition exact; and the conditional moments of an Euler step return its
+drift exactly and its diffusion up to a bias of order $\delta t$.
+
+:::: {.statement-box}
+::: {#prp-equations-from-data}
+#### Exact recovery
+
+1. If $\dot{\mathbf X} = \Theta(\mathbf X)\Xi^*$ exactly and $\Theta(\mathbf X)$ has full column rank, then least squares returns $\Xi^*$; if moreover $0 < \lambda \leq \min\{\lvert\xi^*_{kl}\rvert : \xi^*_{kl} \neq 0\}$, then $\Xi^*$ is a
+   fixed point of sequentially thresholded least squares.
+2. If $\mathbf x_{k+1} = \mathbf A\mathbf x_k$ exactly and the samples $\mathbf x_1, \dots, \mathbf x_{m-1}$ span $\mathbb R^n$, then dynamic mode decomposition returns $\mathbf A$.
+3. For $X_{t+\delta t} = X_t + a(X_t)\delta t + \sqrt{2D\delta t}\,\xi_t$ with independent standard normal $\xi_t$, the conditional moments give $D^{(1)} = a$ exactly and $D^{(2)} = D + a^2\delta t/2$.
+4. For the Ornstein-Uhlenbeck process $dx = -\nu x\,dt + \sqrt{2D}\,dW$, $D^{(1)}(x) = -\nu x$, $D^{(2)} = D$, and the stationary law is normal with variance $D/\nu$.
+:::
+
+::::
+
+::: {.proof}
+(1) With full column rank, $\Theta^+\Theta = \mathbf I$, so $\Theta^+\dot{\mathbf X} = \Xi^*$. Thresholding at $\lambda$ removes exactly the zero entries of $\Xi^*$, and the refit of each column on its support gives back the same
+coefficients, since the restricted columns of $\Theta$ still have full rank and fit $\dot{\mathbf X}$ exactly.
+
+(2) $\mathbf X' = \mathbf A\mathbf X$ and $\mathbf X\mathbf X^+ = \mathbf I_n$ when the columns of $\mathbf X$ span $\mathbb R^n$, so $\mathbf X'\mathbf X^+ = \mathbf A$.
+
+(3) is @exr-ed-euler: the noise has mean $0$ and variance $2D\delta t$ and is independent of $X_t$.
+
+(4) The drift and diffusion are read off the equation; Jensen's Fokker-Planck equation 10.106 with $\nu = \eta a$ and $D = \sigma a^2/2$ has the Gaussian solution of eq. 10.107, whose variance tends to $D/\nu$, eq. 10.108
+[@jensenComplexityScienceStudy2023, pp. 307-308].
+:::
+
+Statement (1) is the reason the method works on clean data: the regression and the threshold cannot move away from the truth once they have found it. Brunton and coauthors note that convergence to the right support from the
+initial least-squares solution is not guaranteed for noisy data and that convex relaxations such as the LASSO give guarantees under conditions of compressed sensing, a literature result [@brunton2016discovering, Secs. 2.2 and 3.1].
+
+![Sparse identification of the Lorenz system. The top panel shows the coefficients of the ten quadratic terms for each equation, the true ones marked; the bottom panel compares the identified model's trajectory with the true one from the same start, which agree for a few time units before chaos separates them.](figures/sindy_lorenz.svg){#fig-sindy-lorenz width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks the fixed point of statement (1). Thresholded least squares returns the true coefficients from exact derivatives.
+
+::: {#exm-er-fixed}
+#### Exact derivatives
+
+For the Lorenz states with derivatives from the equations themselves, the hand-written thresholded least squares of @exr-ed-stlsq returns the coefficients of $\dot y$, $(28, -1, -1)$ for $x$, $y$, $xz$, to rounding, as @fig-sindy-lorenz
+shows for the package's estimate.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=50, dt=0.01)
+x, y, z = (np.ravel(run.get_values(f"lorenz.{c}")) for c in "xyz")
+dy = 28 * x - y - x * z
+Theta = np.column_stack([np.ones_like(x), x, y, z, x * x, x * y, x * z, y * y, y * z, z * z])
+xi = np.linalg.lstsq(Theta, dy, rcond=None)[0]
+for _ in range(5):
+    small = np.abs(xi) < 0.1
+    xi[small] = 0
+    xi[~small] = np.linalg.lstsq(Theta[:, ~small], dy, rcond=None)[0]
+print(np.round(xi, 8))
+```
+
+```{.text .run-output}
+[ 0. 28. -1.  0.  0.  0. -1.  0.  0.  0.]
+```
+:::
+
+A rank-deficient library breaks statement (1). Two identical columns make the coefficients undetermined.
+
+::: {#exm-er-rank}
+#### A redundant library
+
+On a trajectory with $x = y$ exactly, the columns $x$ and $y$ coincide and least squares can only find their sum: the true equation $\dot x = -x + 0 \cdot y$ and $\dot x = -2x + y$ fit the data equally well.
+
+```{.python .run}
+import numpy as np
+t = np.linspace(0, 5, 500)
+x = np.exp(-t)
+Theta = np.column_stack([x, x])
+print(np.linalg.matrix_rank(Theta), np.round(np.linalg.lstsq(Theta, -x, rcond=None)[0], 3))
+```
+
+```{.text .run-output}
+1 [-0.5 -0.5]
+```
+:::
+
+Dynamic mode decomposition is exact for linear data. The fitted map equals the true one.
+
+::: {#exm-er-dmd-exact}
+#### Exactness for linear data
+
+For samples of $\mathbf x_{k+1} = \mathbf A\mathbf x_k$ with a random stable $3 \times 3$ matrix, the least-squares map $\mathbf X'\mathbf X^+$ equals $\mathbf A$ to rounding, statement (2), and the package's eigenvalues are $\ln\mu$ of
+its multipliers.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import mode_decomposition
+rng = np.random.default_rng(2505)
+A = rng.normal(size=(3, 3))
+A = 0.9 * A / np.max(np.abs(np.linalg.eigvals(A)))
+X = np.empty((40, 3))
+X[0] = rng.normal(size=3)
+for k in range(39):
+    X[k + 1] = A @ X[k]
+Ahat = X[1:].T @ np.linalg.pinv(X[:-1].T)
+print(float(np.max(np.abs(Ahat - A))) < 1e-9, np.round(np.sort_complex(np.exp(mode_decomposition(X, dt=1.0).eigenvalues)), 4), np.round(np.sort_complex(np.linalg.eigvals(A)), 4))
+```
+
+```{.text .run-output}
+True [-0.0679-0.8974j -0.0679+0.8974j  0.2164+0.j    ] [-0.0679-0.8974j -0.0679+0.8974j  0.2164+0.j    ]
+```
+:::
+
+Too few samples leave the map undetermined. Statement (2) needs them to span the space.
+
+::: {#exm-er-dmd-span}
+#### Samples on a subspace
+
+If the samples stay on the eigenvector of a single eigenvalue, $\mathbf X$ has rank $1$ and only that eigenvalue is recovered; the pseudo-inverse sets the rest to $0$.
+
+```{.python .run}
+import numpy as np
+A = np.diag([0.9, 0.5])
+X = np.array([[0.9 ** k, 0.0] for k in range(20)])
+Ahat = X[1:].T @ np.linalg.pinv(X[:-1].T)
+print(np.round(Ahat, 4))
+```
+
+```{.text .run-output}
+[[0.9 0. ]
+ [0.  0. ]]
+```
+:::
+
+The drift of an Euler step is exact. The diffusion has a bias of order $\delta t$.
+
+::: {#exm-er-bias}
+#### The bias of the diffusion
+
+For an Euler series of the Ornstein-Uhlenbeck process with $\nu = 1$, $D = 0.5$ and $\delta t = 0.1$, the diffusion estimated at $x \approx 1.5$ is close to $D + \nu^2x^2\delta t/2 \approx 0.61$, statement (3).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import kramers_moyal
+rng = np.random.default_rng(2506)
+n, dt = 400000, 0.1
+x = np.empty(n)
+x[0] = 0.0
+xi = rng.normal(size=n) * np.sqrt(2 * 0.5 * dt)
+for t in range(n - 1):
+    x[t + 1] = x[t] - x[t] * dt + xi[t]
+km = kramers_moyal(x, dt=dt, bins=30)
+print(round(float(np.interp(1.5, np.asarray(km.positions), np.asarray(km.diffusion))), 3), round(0.5 + 1.5 ** 2 * 0.1 / 2, 3))
+```
+
+```{.text .run-output}
+0.608 0.613
+```
+:::
+
+A finer sampling removes the bias. The diffusion then matches $D$.
+
+::: {#exm-er-fine}
+#### A finer step
+
+With $\delta t = 0.01$ the bias at $x = 1.5$ is ten times smaller, about $0.011$, and the estimate is close to $0.5$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import kramers_moyal
+rng = np.random.default_rng(2507)
+n, dt = 400000, 0.01
+x = np.empty(n)
+x[0] = 0.0
+xi = rng.normal(size=n) * np.sqrt(2 * 0.5 * dt)
+for t in range(n - 1):
+    x[t + 1] = x[t] - x[t] * dt + xi[t]
+km = kramers_moyal(x, dt=dt, bins=30)
+print(round(float(np.interp(1.5, np.asarray(km.positions), np.asarray(km.diffusion))), 3), round(0.5 + 1.5 ** 2 * 0.01 / 2, 4))
+```
+
+```{.text .run-output}
+0.503 0.5112
+```
+:::
+
+The Ornstein-Uhlenbeck stationary law is normal. Its variance is $D/\nu$.
+
+::: {#exm-er-stationary}
+#### The stationary law
+
+For the Euler series of @exm-er-fine, the sample variance is close to $D/\nu = 0.5$ and the kurtosis close to $3$, statement (4).
+
+```{.python .run}
+import numpy as np
+from scipy.stats import kurtosis
+rng = np.random.default_rng(2507)
+n, dt = 400000, 0.01
+x = np.empty(n)
+x[0] = 0.0
+xi = rng.normal(size=n) * np.sqrt(2 * 0.5 * dt)
+for t in range(n - 1):
+    x[t + 1] = x[t] - x[t] * dt + xi[t]
+print(round(float(x[10000:].var()), 3), round(float(kurtosis(x[10000:], fisher=False)), 3))
+```
+
+```{.text .run-output}
+0.508 2.981
+```
+:::
+
+An identified model can be simulated. Its trajectory follows the true one until chaos separates them.
+
+::: {#exm-er-simulate}
+#### Running the identified model
+
+The package's identified Lorenz system, simulated from the true trajectory's state at $t = 50$, stays within a small distance of it for about two time units, and then separates, as in Brunton and coauthors' Fig. 4.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import sparse_identification
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+true = simulate(LorenzSystem(), until=60, dt=0.01)
+X = np.column_stack([np.ravel(true.get_values(f"lorenz.{c}")) for c in "xyz"])
+f = lambda u: np.array([10 * (u[1] - u[0]), 28 * u[0] - u[1] - u[0] * u[2], u[0] * u[1] - 8 / 3 * u[2]])
+C = sparse_identification(true, dt=0.01).coefficients
+g = lambda u: C @ np.array([1, u[0], u[1], u[2], u[0] ** 2, u[0] * u[1], u[0] * u[2], u[1] ** 2, u[1] * u[2], u[2] ** 2])
+from scipy.integrate import solve_ivp
+sol = solve_ivp(lambda t, u: g(u), (0, 8), X[5000], t_eval=np.arange(0, 8, 0.01), rtol=1e-9)
+ref = solve_ivp(lambda t, u: f(u), (0, 8), X[5000], t_eval=np.arange(0, 8, 0.01), rtol=1e-9)
+err = np.linalg.norm(sol.y - ref.y, axis=0)
+print([round(float(err[int(t * 100)]), 3) for t in (0.5, 1, 2, 4, 7)])
+```
+
+```{.text .run-output}
+[0.141, 0.572, 0.427, 7.219, 17.505]
+```
+:::
+
+Statement (1) also holds for discrete time. The logistic map's coefficients are a fixed point.
+
+::: {#exm-er-discrete}
+#### A fixed point in discrete time
+
+For the logistic map of @exm-ed-logistic, the regression returns $(0, 3.7, -3.7, 0)$ to rounding after one thresholding, because the data satisfy the map exactly and the library of four columns has full rank.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=3.7), until=500).get_values("map.x"))
+Theta = np.column_stack([np.ones(len(x) - 1), x[:-1], x[:-1] ** 2, x[:-1] ** 3])
+print(np.linalg.matrix_rank(Theta), np.round(np.linalg.lstsq(Theta, x[1:], rcond=None)[0], 8))
+```
+
+```{.text .run-output}
+4 [ 0.   3.7 -3.7  0. ]
+```
+:::
+
+A threshold above a true coefficient removes it for good. Statement (1)'s bound on $\lambda$ is necessary.
+
+::: {#exm-er-too-large}
+#### Losing a term
+
+For exact derivatives of the damped oscillator, a threshold of $0.2$ removes the true damping coefficient $-0.1$, and the refit cannot bring it back: the result is the undamped oscillator.
+
+```{.python .run}
+import numpy as np
+t = np.arange(0, 25, 0.01)
+x, y = 2 * np.exp(-0.1 * t) * np.cos(2 * t), 2 * np.exp(-0.1 * t) * np.sin(2 * t)
+dx = -0.1 * x - 2 * y
+Theta = np.column_stack([x, y])
+xi = np.linalg.lstsq(Theta, dx, rcond=None)[0]
+for lam in (0.05, 0.2):
+    z = xi.copy()
+    for _ in range(5):
+        small = np.abs(z) < lam
+        z[small] = 0
+        z[~small] = np.linalg.lstsq(Theta[:, ~small], dx, rcond=None)[0]
+    print(lam, np.round(z, 4))
+```
+
+```{.text .run-output}
+0.05 [-0.1 -2. ]
+0.2 [ 0.    -2.005]
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves the pseudo-inverse identity of statement (2). Full row rank makes it a right inverse.
+
+::: {#exr-er-pinv}
+#### A right inverse
+
+Show that if $\mathbf X \in \mathbb R^{n\times(m-1)}$ has rank $n$, then $\mathbf X\mathbf X^+ = \mathbf I_n$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For full row rank, $\mathbf X^+ = \mathbf X^T(\mathbf X\mathbf X^T)^{-1}$, so $\mathbf X\mathbf X^+ = \mathbf I_n$.
+
+## Python
+
+A random $3 \times 10$ matrix.
+
+```{.python .run}
+import numpy as np
+X = np.random.default_rng(2508).normal(size=(3, 10))
+print(np.allclose(X @ np.linalg.pinv(X), np.eye(3)))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The second exercise shows that the refit can move surviving coefficients. Only the true support is a fixed point.
+
+::: {#exr-er-refit}
+#### Refitting moves coefficients
+
+For exact Lorenz data with a wrong extra term kept, say $y^2$ in $\dot y$, show that the refit gives it a zero coefficient anyway.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The data are exactly fitted by the true terms, so least squares on any support containing them returns the true coefficients and $0$ for the others; the next threshold removes the extra term.
+
+## Python
+
+The refit on the true support plus $y^2$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+run = simulate(LorenzSystem(), until=20, dt=0.01)
+x, y, z = (np.ravel(run.get_values(f"lorenz.{c}")) for c in "xyz")
+dy = 28 * x - y - x * z
+print(np.round(np.linalg.lstsq(np.column_stack([x, y, x * z, y * y]), dy, rcond=None)[0], 8))
+```
+
+```{.text .run-output}
+[28. -1. -1. -0.]
+```
+::::
+:::
+
+The third exercise derives the Fokker-Planck drift and diffusion of Jensen's walk. They come from his eq. 10.105.
+
+::: {#exr-er-jensen}
+#### Jensen's walk
+
+Show that Jensen's eq. 10.106, $\partial_tP = \eta a\,\partial_x(xP) + \frac{\sigma a^2}2\partial_x^2P$, is the Fokker-Planck equation of the definition with $D^{(1)}(x) = -\eta a x$ and $D^{(2)} = \sigma a^2/2$
+[@jensenComplexityScienceStudy2023, p. 308].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$-\partial_x(D^{(1)}P) = \eta a\,\partial_x(xP)$ and $\partial_x^2(D^{(2)}P) = \frac{\sigma a^2}2\partial_x^2P$ for a constant $D^{(2)}$.
+
+## Python
+
+Symbolically.
+
+```{.python .run}
+import sympy as sp
+x, eta, a, sig = sp.symbols("x eta a sigma", positive=True)
+P = sp.Function("P")(x)
+fp = -sp.diff(-eta * a * x * P, x) + sp.diff(sig * a ** 2 / 2 * P, x, 2)
+print(sp.simplify(fp - (eta * a * sp.diff(x * P, x) + sig * a ** 2 / 2 * sp.diff(P, x, 2))))
+```
+
+```{.text .run-output}
+0
+```
+::::
+:::
+
+The fourth exercise checks that the stationary density solves the Fokker-Planck equation. It is the normal law.
+
+::: {#exr-er-stationary}
+#### A stationary solution
+
+Show that $P(x) \propto e^{-\nu x^2/(2D)}$ makes the right-hand side of the Fokker-Planck equation of statement (4) vanish.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The probability current $D^{(1)}P - \partial_x(D^{(2)}P) = -\nu xP - DP'$ vanishes for $P' = -\nu xP/D$, the Gaussian.
+
+## Python
+
+Symbolically.
+
+```{.python .run}
+import sympy as sp
+x, nu, D = sp.symbols("x nu D", positive=True)
+P = sp.exp(-nu * x ** 2 / (2 * D))
+print(sp.simplify(-sp.diff(-nu * x * P, x) + sp.diff(D * P, x, 2)))
+```
+
+```{.text .run-output}
+0
+```
+::::
+:::
+
+The fifth exercise shows that dynamic mode decomposition of a nonlinear oscillation sees harmonics. A linear model needs more modes.
+
+::: {#exr-er-harmonics}
+#### Harmonics
+
+Why should dynamic mode decomposition of the single coordinate $x(t)$ of a Van der Pol oscillation, with delays stacked as observables, find eigenvalues near multiples of the basic frequency, and how well do ten delays do?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A periodic non-sinusoidal signal is a sum of harmonics $e^{ik\omega t}$, each an eigenfunction of the linear evolution of the delay coordinates, the Koopman view of Brunton and coauthors' references, a literature result. With ten
+delays the slowest oscillating pair matches the basic frequency, a ratio of $1.01$, while the other pairs, at $3.4$, $6.8$ and $11.8$ times it, approximate the higher harmonics only roughly: ten delays of $0.05$ span too short a
+window to resolve them.
+
+## Python
+
+The imaginary parts of the eigenvalues from $10$ stacked delays, divided by the basic frequency estimated from the spectrum.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import mode_decomposition
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.nonlinear_oscillators import VanDerPolSystem
+x = np.ravel(simulate(VanDerPolSystem(mu=1.0), until=200, dt=0.05).get_values("oscillator.x"))[400:]
+H = np.column_stack([x[k:len(x) - 10 + k] for k in range(10)])
+ev = np.asarray(mode_decomposition(H, dt=0.05).eigenvalues)
+f = np.fft.rfftfreq(len(x), 0.05)[np.argmax(np.abs(np.fft.rfft(x - x.mean())))] * 2 * np.pi
+print(np.round(np.sort(np.abs(ev.imag))[::2] / f, 2))
+```
+
+```{.text .run-output}
+[ 0.    1.01  3.36  6.75 11.77]
+```
+::::
+:::
+
+The sixth exercise asks for the Lorenz system identified from a short record. Too little data changes the result.
+
+::: {#exr-er-short}
+#### A short record
+
+Identify the Lorenz system from $2$ time units of data and compare with @exm-ed-lorenz.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two time units cover only part of the attractor, where some library columns are nearly collinear, and statement (1)'s full rank becomes ill-conditioning. For these clean data the fit survives, with $7$ terms and an $xz$
+coefficient of $-0.99$; with noise or coarser sampling a short record fails first.
+
+## Python
+
+The number of terms and the coefficient of $xz$ in $\dot y$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import sparse_identification
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+s = sparse_identification(simulate(LorenzSystem(), until=2, dt=0.01), dt=0.01, validation=0.0)
+print(int(np.count_nonzero(s.coefficients)), round(float(s.coefficients[1, 6]), 3))
+```
+
+```{.text .run-output}
+7 -0.992
+```
+::::
+:::
+
+The seventh exercise checks statement (3) for a nonlinear drift. The drift estimate is exact at every point.
+
+::: {#exr-er-nonlinear}
+#### A nonlinear drift
+
+For the double well of @exr-ed-double-well, why is the drift estimate unbiased at every $x$ while the diffusion estimate is biased most where the drift is large?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Statement (3) holds pointwise for any $a(x)$: $D^{(1)} = a$ exactly and $D^{(2)} = D + a(x)^2\delta t/2$, so the bias grows with $\lvert a(x)\rvert$, largest far from the wells.
+
+## Python
+
+The bias $a^2\delta t/2$ at $x = 0.5$ and $x = 1.5$ for $\delta t = 0.01$.
+
+```{.python .run}
+a = lambda x: x - x ** 3
+print([round(a(x) ** 2 * 0.01 / 2, 5) for x in (0.5, 1.5)])
+```
+
+```{.text .run-output}
+[0.0007, 0.01758]
+```
+::::
+:::
+
+The eighth exercise counts the parameters of the reservoir. Next-generation features are monomials of delays.
+
+::: {#exr-er-ngrc}
+#### Features of a next-generation reservoir
+
+For three variables, $2$ delays and monomials of degree $2$, how many features has the package's next-generation reservoir, counting a constant?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $6$ delayed values give $6$ linear terms and $\binom{6+1}{2} = 21$ quadratic monomials, plus a constant: $28$ features, a literature construction whose readout is the ridge regression of the definition.
+
+## Python
+
+The count.
+
+```{.python .run}
+from math import comb
+print(1 + 6 + comb(7, 2))
+```
+
+```{.text .run-output}
+28
+```
+::::
+:::
+
+The ninth exercise shows that a linear model cannot be chaotic. Dynamic mode decomposition of Lorenz data must miss the attractor.
+
+::: {#exr-er-linear-chaos}
+#### No linear chaos
+
+Explain why the linear model of dynamic mode decomposition fitted to the Lorenz attractor cannot reproduce it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A linear flow has solutions that decay, grow or rotate on tori; it has no bounded chaotic attractor, so the fitted model either decays to $0$ or diverges, and its eigenvalues only summarise the average linear trend.
+
+## Python
+
+The real parts of the package's eigenvalues for the Lorenz data: none can give a bounded chaotic orbit.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import mode_decomposition
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LorenzSystem
+print(np.round(mode_decomposition(simulate(LorenzSystem(), until=50, dt=0.01), dt=0.01).eigenvalues, 3))
+```
+
+```{.text .run-output}
+[-0.022+0.j    -0.296+4.452j -0.296-4.452j]
+```
+::::
+:::
+
+The last exercise compares the three tools of the section. Each needs different data.
+
+::: {#exr-er-which}
+#### Which tool
+
+Which of sparse identification, dynamic mode decomposition and Kramers-Moyal estimation would you use for (a) a clean record of a chaotic chemical oscillator, (b) a high-dimensional fluid flow near a steady state, (c) a noisy
+one-dimensional climate index?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Sparse identification, a few nonlinear terms; (b) dynamic mode decomposition, a linear model of many coordinates, as Brunton and coauthors suggest for high dimension [@brunton2016discovering, Sec. 3.3.2]; (c) Kramers-Moyal,
+a drift and a diffusion for a stochastic one-dimensional series.
+
+## Python
+
+The three choices.
+
+```{.python .run}
+print({"chemical oscillator": "sparse identification", "fluid near steady state": "dynamic mode decomposition", "climate index": "Kramers-Moyal"})
+```
+
+```{.text .run-output}
+{'chemical oscillator': 'sparse identification', 'fluid near steady state': 'dynamic mode decomposition', 'climate index': 'Kramers-Moyal'}
+```
+::::
+:::
+::::

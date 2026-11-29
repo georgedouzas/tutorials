@@ -1,0 +1,560 @@
+---
+pagetitle: "Counting and top-K"
+---
+
+# Counting and top-K {#sec-top-k}
+
+Counting is easy until the counts are many, fast and wanted now. Tan's dashboard of top-selling products assumes "10 billion sales events per day" and "~1M products" [@tanAcingSystemDesign2024, Sec. 17.1, p. 376]. This section
+designs counting and top-K from MapReduce (@def-mapreduce, @prp-mapreduce), stream processing (@def-stream-processing), the Lambda and Kappa architectures (@def-lambda-kappa) and the count-min sketch (@thm-count-min).
+
+For more on this topic, see @tanAcingSystemDesign2024 [Ch. 17, pp. 374-394] and @liuSystemDesignInterview2020 [Ch. 6, "Distributed Counter" and "Top Watched YouTube Video"].
+
+## The design
+
+@fig-tpk-arch shows Tan's Lambda architecture for the dashboard.
+
+![The top-K service: events enter a log; a streaming path keeps approximate counts in a count-min sketch with a heap of candidates, a batch path computes exact counts per hour and day, and the serving layer replaces approximate results with exact ones as they arrive.](figures/topk.svg){#fig-tpk-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-topk-dashboard}
+#### Counting and top-K service
+
+1. Events (an item and a time) are appended to a log. A **counter** for a key is the number of its events in a period; a **top-K** query returns the $K$ keys with the largest counters in a period.
+2. A **streaming path** keeps approximate counts per key in a count-min sketch and a heap of the current top candidates, per time bucket; a **batch path** computes exact counts per bucket (hour, day, week) by MapReduce.
+3. A **serving layer** answers from exact buckets where they exist and from the streaming path otherwise, and computes a longer period by summing buckets.
+4. A counter for a **hot key** is split into sub-counters on several rows or machines and summed on read; increments carry identifiers so that retried events are counted once.
+:::
+
+::::
+
+Items 1 to 3 are Tan's: a "streaming layer/pipeline that ingests events in real time ... and uses an approximation algorithm to compute the sales volumes and rankings of the most popular products", a "batch layer, or batch
+pipelines that run periodically (hourly, daily, weekly, and yearly) to compute accurate sales volumes", whose ETL job "can contain a task to overwrite the results of the streaming pipeline", and "If we need a particular three-month
+period, we sum the counts of the one-month buckets of that period" [@tanAcingSystemDesign2024, Secs. 17.2-17.3, pp. 376-377]. Item 4 is Liu's: "If row_shard_count is 3, we will create row IDs of [video_id]_1, [video_id]_2, and
+[video_id]_3, and each row will have its row lock ... On read, we will aggregate all three rows up", with "Idempotency of Metrics" as a separate concern [@liuSystemDesignInterview2020, Ch. 6, "Distributed Counter"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Tan's numbers by @def-load-estimate. Events arrive fast; products are few.
+
+::: {#exm-tpk-estimate}
+#### The estimate
+
+$10^{10}$ events a day are $1.2 \times 10^5$ a second and, at $1\,\mathrm{kB}$, "10 TB/day" [@tanAcingSystemDesign2024, Sec. 17.1, p. 376]; hourly buckets of $10^6$ products at $16$ bytes are $16\,\mathrm{MB}$ each, $140\,\mathrm{GB}$ a year.
+
+```{.python .run}
+print(round(1e10 / 86400), 1e10 * 1e3 / 1e12, "TB/day", 1e6 * 16 / 1e6, "MB/bucket", round(1e6 * 16 * 24 * 365 / 1e9), "GB/year")
+```
+
+```{.text .run-output}
+115741 10.0 TB/day 16.0 MB/bucket 140 GB/year
+```
+:::
+
+The algorithmic core: a sketch and a candidate heap on a Zipf stream. Most of the true top ten are found.
+
+::: {#exm-tpk-core}
+#### Count-min top-K
+
+A stream of about $2 \times 10^5$ events over $10^5$ items, a sketch of $2000 \times 4$ counters:
+
+```{.python .run}
+import numpy as np, heapq
+rng = np.random.default_rng(1420)
+items = 100000
+stream = rng.zipf(1.2, 2 * 10**5); stream = stream[stream <= items]
+class CountMin:
+    def __init__(self, w, d, seed=7):
+        r = np.random.default_rng(seed); self.w, self.d = w, d
+        self.a, self.b = r.integers(1, 2**31 - 1, d), r.integers(0, 2**31 - 1, d); self.C = np.zeros((d, w), np.int64)
+    def cols(self, x): return (self.a * x + self.b) % (2**31 - 1) % self.w
+    def add(self, x): self.C[np.arange(self.d), self.cols(x)] += 1
+    def est(self, x): return int(self.C[np.arange(self.d), self.cols(x)].min())
+def topk_sketch(stream, k, w=2000, d=4):
+    cm, top = CountMin(w, d), {}
+    for x in stream:
+        x = int(x); cm.add(x); top[x] = cm.est(x)
+        if len(top) > 4 * k: top = dict(heapq.nlargest(2 * k, top.items(), key=lambda kv: kv[1]))
+    return [x for x, _ in heapq.nlargest(k, top.items(), key=lambda kv: kv[1])]
+exact = np.bincount(stream); true = set(np.argsort(-exact)[:10].tolist())
+found = set(topk_sketch(stream, 10))
+print(len(stream), len(true & found), "of 10")
+```
+
+```{.text .run-output}
+182026 10 of 10
+```
+:::
+
+@thm-count-min (b) for the dashboard. A small sketch bounds every count's error.
+
+::: {#exm-tpk-sketch-size}
+#### The sketch's size
+
+For $\varepsilon = 10^{-5}$ of the day's $10^{10}$ events (an error of $10^5$) with $\delta = 10^{-3}$: $w = \lceil e/\varepsilon\rceil = 271\,829$, $d = 7$, $1.9 \times 10^6$ counters, $15\,\mathrm{MB}$.
+
+```{.python .run}
+import math
+w, d = math.ceil(math.e / 1e-5), math.ceil(math.log(1e3))
+print(w, d, w * d, round(w * d * 8 / 1e6, 1), "MB")
+```
+
+```{.text .run-output}
+271829 7 1902803 15.2 MB
+```
+:::
+
+@thm-count-min (d) lets workers sketch separately. The serving layer adds them.
+
+::: {#exm-tpk-merge}
+#### Merging sketches
+
+Ten stream workers each keep a sketch of their partition; adding them counter by counter gives the sketch of the whole stream, so the top-K query reads one merged sketch.
+
+```{.python .run}
+import numpy as np, heapq
+rng = np.random.default_rng(1420)
+items = 100000
+stream = rng.zipf(1.2, 2 * 10**5); stream = stream[stream <= items]
+class CountMin:
+    def __init__(self, w, d, seed=7):
+        r = np.random.default_rng(seed); self.w, self.d = w, d
+        self.a, self.b = r.integers(1, 2**31 - 1, d), r.integers(0, 2**31 - 1, d); self.C = np.zeros((d, w), np.int64)
+    def cols(self, x): return (self.a * x + self.b) % (2**31 - 1) % self.w
+    def add(self, x): self.C[np.arange(self.d), self.cols(x)] += 1
+    def est(self, x): return int(self.C[np.arange(self.d), self.cols(x)].min())
+def topk_sketch(stream, k, w=2000, d=4):
+    cm, top = CountMin(w, d), {}
+    for x in stream:
+        x = int(x); cm.add(x); top[x] = cm.est(x)
+        if len(top) > 4 * k: top = dict(heapq.nlargest(2 * k, top.items(), key=lambda kv: kv[1]))
+    return [x for x, _ in heapq.nlargest(k, top.items(), key=lambda kv: kv[1])]
+a, b = CountMin(500, 3), CountMin(500, 3)
+for x in stream[:5000]: a.add(int(x))
+for x in stream[5000:10000]: b.add(int(x))
+m = CountMin(500, 3); m.C = a.C + b.C; full = CountMin(500, 3)
+for x in stream[:10000]: full.add(int(x))
+print((m.C == full.C).all())
+```
+
+```{.text .run-output}
+True
+```
+:::
+
+Item 3's periods. A three-month total is three monthly buckets.
+
+::: {#exm-tpk-buckets}
+#### Summing buckets
+
+Tan's bucket sums, and why buckets must be kept: a product with $10^6$ sales in one hour is in the top of every period containing that hour.
+
+```{.python .run}
+import collections
+months = [collections.Counter({"A": 5, "B": 9}), collections.Counter({"A": 7, "C": 4}), collections.Counter({"B": 2, "C": 8})]
+total = sum(months, collections.Counter())
+print(total.most_common(2))
+```
+
+```{.text .run-output}
+[('A', 12), ('C', 12)]
+```
+:::
+
+Item 2's exact counts by MapReduce. Map emits (item, 1), reduce sums.
+
+::: {#exm-tpk-mapreduce}
+#### The batch path
+
+The word count of @def-mapreduce with items for words; a combiner on each mapper sums locally (@prp-mapreduce), so the shuffle carries one pair per item per mapper.
+
+```{.python .run}
+import collections
+chunks = [["A", "B", "A"], ["B", "B", "C"]]
+combined = [collections.Counter(c) for c in chunks]
+print(sum(combined, collections.Counter()), sum(len(c) for c in combined), "pairs shuffled instead of", sum(map(len, chunks)))
+```
+
+```{.text .run-output}
+Counter({'B': 3, 'A': 2, 'C': 1}) 4 pairs shuffled instead of 6
+```
+:::
+
+Item 4 for Liu's popular video. Row shards spread the writes.
+
+::: {#exm-tpk-hot}
+#### A hot counter
+
+Liu's hot video receives "500 QPS during peak time" [@liuSystemDesignInterview2020, Ch. 6, "Distributed Counter"]; if a row lock allows $200$ increments a second, three row shards are needed, summed on read.
+
+```{.python .run}
+import math, random
+random.seed(1421)
+shards = [0, 0, 0]
+for _ in range(1500): shards[random.randrange(3)] += 1
+print(math.ceil(500 / 200), shards, sum(shards))
+```
+
+```{.text .run-output}
+3 [495, 520, 485] 1500
+```
+:::
+
+Item 4's identifiers. Retried events must not double-count.
+
+::: {#exm-tpk-idempotent}
+#### Counting each event once
+
+With at-least-once delivery from the log (@def-delivery-semantics), a consumer that records event identifiers per bucket counts a redelivered event once (@prp-idempotent-consumer); exact deduplication of $1.2 \times 10^5$ events a
+second needs a short-lived set per bucket.
+
+```{.python .run}
+seen, count = set(), 0
+for ev in ["e1", "e2", "e2", "e3", "e1"]:
+    if ev not in seen: seen.add(ev); count += 1
+print(count)
+```
+
+```{.text .run-output}
+3
+```
+:::
+
+Item 3's serving rule. The dashboard shows the best result available.
+
+::: {#exm-tpk-lambda}
+#### Replacing approximate with exact
+
+For the last hour the dashboard shows the streaming estimate; once the batch job for that hour finishes, about an hour later, its exact counts replace it. Tan's alternative is Kappa, recomputing from the log with the streaming
+job alone [@tanAcingSystemDesign2024, Secs. 17.8-17.9, p. 390].
+:::
+
+@thm-count-min applied to a threshold. Every item above it is reported; few below it are.
+
+::: {#exm-tpk-heavy-hitters}
+#### Heavy hitters by threshold
+
+Reporting items whose estimate exceeds $\phi\lVert a\rVert_1$ reports every true heavy hitter, since estimates never undercount (@thm-count-min (a)), and an item with true count below $(\phi - \varepsilon)\lVert a\rVert_1$ only with
+probability at most $\delta$ (@thm-count-min (b)).
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise sizes the core's heap. Too few candidates lose true top items.
+
+::: {#exr-tpk-k-choice}
+#### How many candidates
+
+Rerun the core with candidate pools of $2K$ and $10K$, by changing the trimming, and compare recall.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Here both pools find all ten, because this stream's top items are far apart; on flatter streams a small pool loses items whose early estimates were low but whose counts grew, and a larger pool recovers them.
+
+## Python
+
+Two pool sizes.
+
+```{.python .run}
+import numpy as np, heapq
+rng = np.random.default_rng(1420)
+items = 100000
+stream = rng.zipf(1.2, 2 * 10**5); stream = stream[stream <= items]
+class CountMin:
+    def __init__(self, w, d, seed=7):
+        r = np.random.default_rng(seed); self.w, self.d = w, d
+        self.a, self.b = r.integers(1, 2**31 - 1, d), r.integers(0, 2**31 - 1, d); self.C = np.zeros((d, w), np.int64)
+    def cols(self, x): return (self.a * x + self.b) % (2**31 - 1) % self.w
+    def add(self, x): self.C[np.arange(self.d), self.cols(x)] += 1
+    def est(self, x): return int(self.C[np.arange(self.d), self.cols(x)].min())
+def topk_sketch(stream, k, w=2000, d=4):
+    cm, top = CountMin(w, d), {}
+    for x in stream:
+        x = int(x); cm.add(x); top[x] = cm.est(x)
+        if len(top) > 4 * k: top = dict(heapq.nlargest(2 * k, top.items(), key=lambda kv: kv[1]))
+    return [x for x, _ in heapq.nlargest(k, top.items(), key=lambda kv: kv[1])]
+exact = np.bincount(stream); true = set(np.argsort(-exact)[:10].tolist())
+def topk_pool(stream, k, keep):
+    cm, top = CountMin(2000, 4), {}
+    for x in stream:
+        x = int(x); cm.add(x); top[x] = cm.est(x)
+        if len(top) > 2 * keep: top = dict(heapq.nlargest(keep, top.items(), key=lambda kv: kv[1]))
+    return set(x for x, _ in heapq.nlargest(k, top.items(), key=lambda kv: kv[1]))
+print([len(true & topk_pool(stream, 10, keep)) for keep in (20, 100)])
+```
+
+```{.text .run-output}
+[10, 10]
+```
+::::
+:::
+
+The second exercise reads @exm-tpk-sketch-size. Small counts are unreliable.
+
+::: {#exr-tpk-error-bound}
+#### The error on the dashboard
+
+With $\varepsilon = 10^{-5}$ over $10^{10}$ events, what does the sketch say about a product with $5 \times 10^4$ sales, and what does the dashboard need?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Its estimate may exceed the truth by up to $10^5$ with probability $1 - \delta$: more than its count, so the sketch cannot rank such products. The dashboard's top ten have counts in the millions, where the error is small; exact counts
+come from the batch path.
+
+## Python
+
+Relative error at three counts.
+
+```{.python .run}
+for c in (5e4, 1e6, 1e8): print(f"{c:.0e}", round(1e5 / c, 3))
+```
+
+```{.text .run-output}
+5e+04 2.0
+1e+06 0.1
+1e+08 0.001
+```
+::::
+:::
+
+The third exercise checks Liu's arithmetic. The day is rounded to $10^5$ seconds.
+
+::: {#exr-tpk-liu-qps}
+#### Liu's counter estimate
+
+Liu computes "QPD = 5 x 10 8 x 10 x 10 = 5 x 10 10" and "QPS = 5 x 10 5" for $5 \times 10^8$ users viewing $10$ videos with a peak factor of $10$ [@liuSystemDesignInterview2020, Ch. 6]. Recompute with $86\,400$ seconds.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 \times 10^{10}/86\,400 = 5.8 \times 10^5$: Liu's rounding of the day to $10^5$ seconds understates by $16\%$, harmless for an estimate.
+
+## Python
+
+The quotient.
+
+```{.python .run}
+print(round(5e10 / 86400))
+```
+
+```{.text .run-output}
+578704
+```
+::::
+:::
+
+The fourth exercise chooses item 2's architecture. Two paths or one.
+
+::: {#exr-tpk-kappa}
+#### Lambda or Kappa
+
+When should the dashboard use Kappa instead of Lambda (@def-lambda-kappa)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When an exact streaming computation is affordable, for example exact counts per hour with deduplication, so that one code path serves both recent and historical results, recomputed by replaying the log (@prp-replay);
+Lambda is kept when the streaming path must approximate.
+
+## Python
+
+Code paths to maintain.
+
+```{.python .run}
+print({"lambda": 2, "kappa": 1})
+```
+
+```{.text .run-output}
+{'lambda': 2, 'kappa': 1}
+```
+::::
+:::
+
+The fifth exercise uses Tan's auditing service as a check. A batch audit compares two sources.
+
+::: {#exr-tpk-audit}
+#### Auditing the counts
+
+Tan's database batch auditing service runs validations as SQL queries with conditions on their results [@tanAcingSystemDesign2024, Sec. 10.2, p. 226]. Write an audit that the daily batch counts equal the number of logged sales.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+`SELECT SUM(count) FROM daily_counts WHERE day = :d` must equal `SELECT COUNT(*) FROM sales_log WHERE day = :d`; the audit alerts if they differ. Tan: "Despite our best efforts to stop any invalid data from being persisted, we must
+assume that this will happen" [@tanAcingSystemDesign2024, Sec. 10.1, p. 226].
+
+## Python
+
+The check on stub data.
+
+```{.python .run}
+log = ["A", "B", "A", "C"]; counts = {"A": 2, "B": 1, "C": 1}
+print(sum(counts.values()) == len(log))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The sixth exercise discusses Tan's argument against auditing. Quorum writes prevent some losses.
+
+::: {#exr-tpk-quorum-audit}
+#### Why audit at all
+
+Tan considers that "quorum consistency (i.e., write to a majority of hosts/nodes in the cluster before returning a success response to the client)" prevents data loss from late replication [@tanAcingSystemDesign2024, Sec. 10.1, p. 224].
+Why audit anyway?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Quorums (@thm-quorum-intersection) prevent losses from failed replicas, not bugs: a wrong count written to a quorum is durably wrong. Tan's example is a row with a date five years ahead that went undetected for five years
+[@tanAcingSystemDesign2024, Sec. 10.1, p. 225]; an audit catches what correct replication preserves.
+
+## Python
+
+A wrong value replicated three times.
+
+```{.python .run}
+replicas = [{"A": 3}] * 3
+print(all(r["A"] == 3 for r in replicas), "but the true count is 2")
+```
+
+```{.text .run-output}
+True but the true count is 2
+```
+::::
+:::
+
+The seventh exercise prices item 4's reads. Sub-counters are read in parallel.
+
+::: {#exr-tpk-sharded-read}
+#### Reading a sharded counter
+
+A counter split over $3$ machines is read by fetching all three. If each read exceeds $10\,\mathrm{ms}$ with probability $0.01$, what is the probability that the sum is slow (@prp-fan-out-tail)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1 - 0.99^3 = 3\%$; reading from a cache of the sum, refreshed every few seconds, keeps the read fast at the cost of slightly stale counts.
+
+## Python
+
+The probability.
+
+```{.python .run}
+print(round(1 - 0.99 ** 3, 4))
+```
+
+```{.text .run-output}
+0.0297
+```
+::::
+:::
+
+The eighth exercise asks for the last hour at any minute. Minute buckets are summed.
+
+::: {#exr-tpk-windows}
+#### Top-K over sliding windows
+
+How can the dashboard show the top ten of the last $60$ minutes, updated every minute?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keep per-minute sketches (or exact counts) and a sliding window of $60$ of them (@def-stream-processing); adding the newest and subtracting the oldest gives the window, possible for counts and for count-min sketches, since they are
+linear; the candidate set must be recomputed from the window's counts.
+
+## Python
+
+A sliding sum of minute counts.
+
+```{.python .run}
+import collections
+minutes = [collections.Counter({"A": i % 3, "B": 1}) for i in range(70)]
+window = sum(minutes[-60:], collections.Counter())
+print(window.most_common(2))
+```
+
+```{.text .run-output}
+[('A', 60), ('B', 60)]
+```
+::::
+:::
+
+The ninth exercise prices item 3's retention. Coarser buckets for older periods.
+
+::: {#exr-tpk-storage-years}
+#### Storage for years of buckets
+
+Keeping hourly buckets for a month, daily for a year and monthly for ten years, at $16\,\mathrm{MB}$ per bucket, how much storage?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$720 + 365 + 120 = 1205$ buckets, $19\,\mathrm{GB}$, instead of $87\,600$ hourly buckets ($1.4\,\mathrm{TB}$) for ten years.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+print((720 + 365 + 120) * 16 / 1000, 87600 * 16 / 1e6)
+```
+
+```{.text .run-output}
+19.28 1.4016
+```
+::::
+:::
+
+The tenth exercise summarises the service. Estimate, two paths, serving and counters.
+
+::: {#exr-tpk-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1.2 \times 10^5$ events a second into a partitioned log; a streaming job per partition with a $15\,\mathrm{MB}$ count-min sketch and a heap of $100$ candidates per minute bucket, merged for queries; hourly and daily MapReduce jobs with
+combiners for exact counts, overwriting streaming results; buckets summed for longer periods; hot counters split into row shards; event identifiers deduplicated per bucket; a daily audit of counts against the log.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"events/s": 115741, "sketch_MB": 15, "candidates": 100, "buckets": ["minute", "hour", "day", "month"], "audit": "daily"})
+```
+
+```{.text .run-output}
+{'events/s': 115741, 'sketch_MB': 15, 'candidates': 100, 'buckets': ['minute', 'hour', 'day', 'month'], 'audit': 'daily'}
+```
+::::
+:::
+
+::::

@@ -1,0 +1,1008 @@
+---
+pagetitle: "Analytical storage"
+---
+
+# Analytical storage {#sec-analytical-storage}
+
+Transactional databases are built to read and write single rows quickly; analytical ones to scan many rows and few columns. Reis: an OLAP system "is built to run large
+analytics queries and is typically inefficient at handling lookups of individual records. For example, modern column databases are optimized to scan large volumes of data"
+[@reisFundamentalsDataEngineering2022, Ch. 5, p. 158]. This section defines row and column layouts, compression and partitioning, warehouses, lakes and star schemas, and
+proves how many bytes a columnar scan reads and how well a sorted column compresses.
+
+For more on this topic, see @reisFundamentalsDataEngineering2022 [Ch. 3, pp. 98-100; Ch. 5, pp. 157-158; Ch. 6, pp. 213-216; Ch. 8, pp. 297-298; App. A, pp. 391-394]
+and @liuSystemDesignInterview2020 [Ch. 5, "Columnar Store"].
+
+## Rows, columns, warehouses and stars
+
+A row store keeps each record together; a column store keeps each field together. The choice decides what a query reads.
+
+:::: {.statement-box}
+::: {#def-analytical-storage}
+#### Analytical storage
+
+1. An **OLTP** system reads and writes individual records at a high rate; an **OLAP** system runs queries that scan and aggregate many records.
+2. A **row-oriented** layout stores each record's fields together; a **column-oriented** (columnar) layout stores each column's values together, typically in files per column,
+   as in Parquet. **Run-length encoding** stores a column as (value, count) pairs, one per run of equal consecutive values; **dictionary encoding** replaces values by small
+   codes.
+3. A table is **partitioned** by a field, usually a date, into sub-tables that a query whose condition excludes them need not read (**pruning**); **clustering** sorts the rows within
+   partitions by a few fields.
+4. A **data warehouse** is a database for analytics into which data from source systems is integrated; a **data lake** keeps data, much of it raw, in files in object storage; a
+   **lakehouse** adds tables, schemas and updates to files in a lake.
+5. A **star schema** has a **fact table**, with one row per event at the finest grain and keys to **dimension tables**, which describe the who, what, where and when of the facts.
+:::
+
+::::
+
+Item 1 is Reis's [@reisFundamentalsDataEngineering2022, Ch. 5, pp. 157-158]; item 2: "Columnar serialization allows a database to scan only the columns required for a particular
+query ... arranging data by column packs similar values next to each other, yielding high-compression ratios" [@reisFundamentalsDataEngineering2022, Ch. 6, p. 213]; item 3: "we can
+partition a table into multiple subtables by splitting it on a field ... date- and time-based partitioning is extremely common", and "Clusters allow finer-grained organization of data
+within partitions" [@reisFundamentalsDataEngineering2022, Ch. 6, p. 214]; item 4 [@reisFundamentalsDataEngineering2022, Ch. 6, pp. 215-216]; item 5: "Dimension tables surround a
+single fact table in a relationship called a star schema" [@reisFundamentalsDataEngineering2022, Ch. 8, p. 297].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu's columnar store serves a dashboard over time. Each chart reads one or two columns.
+
+::: {#exm-col-liu}
+#### Liu's dashboard
+
+Columnar stores "are more optimized for OLAP queries to fetch data in a column fashion", a good candidate being "an analytics dashboard" whose graphs fetch "a series of data"
+[@liuSystemDesignInterview2020, Ch. 5, "Columnar Store"]. The storage chapter compared the two layouts on Liu's sessions table (@exr-dm-row-vs-column).
+:::
+
+The photo service's views as facts. Photos and dates are dimensions.
+
+::: {#exm-col-star}
+#### A star schema in `sqlite3`
+
+The fact table holds one row per view with keys to the photo and date dimensions; a query joins and aggregates.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.executescript('''
+CREATE TABLE dim_photo (photo_key INT PRIMARY KEY, owner TEXT, country TEXT);
+CREATE TABLE dim_date (date_key INT PRIMARY KEY, day TEXT, weekday TEXT);
+CREATE TABLE fact_view (photo_key INT, date_key INT, viewer INT);
+INSERT INTO dim_photo VALUES (1, 'u1', 'PT'), (2, 'u2', 'GR'), (3, 'u1', 'PT');
+INSERT INTO dim_date VALUES (20261127, '2026-11-27', 'Fri'), (20261128, '2026-11-28', 'Sat');
+INSERT INTO fact_view VALUES (1, 20261127, 9), (1, 20261127, 8), (2, 20261128, 9), (3, 20261128, 7), (3, 20261128, 9);
+''')
+q = '''SELECT p.country, d.weekday, COUNT(*) FROM fact_view f JOIN dim_photo p USING (photo_key)
+       JOIN dim_date d USING (date_key) GROUP BY p.country, d.weekday ORDER BY 1, 2'''
+print(db.execute(q).fetchall())
+```
+
+```{.text .run-output}
+[('GR', 'Sat', 1), ('PT', 'Fri', 2), ('PT', 'Sat', 2)]
+```
+:::
+
+Reis describes the shape of a fact table. Facts record events, so they do not change.
+
+::: {#exm-col-facts}
+#### Facts are narrow and append-only
+
+"The data in a fact table is immutable because facts relate to events. Therefore, fact tables don't change and are append-only. Fact tables are typically narrow and long"
+[@reisFundamentalsDataEngineering2022, Ch. 8, p. 298]: the event log of @def-event-sourcing, as a table.
+:::
+
+Dimension tables are the opposite shape. They are denormalised on purpose.
+
+::: {#exm-col-dims}
+#### Dimensions are wide and short
+
+Dimension tables "are smaller than fact tables and take an opposite shape, typically wide and short ... Dimensions are denormalized, with the possibility of duplicate data. This
+is OK in the Kimball data model" [@reisFundamentalsDataEngineering2022, Ch. 8, p. 298]; the normal forms of @def-normal-forms are given up for fewer joins.
+:::
+
+Item 2's encoding on a sorted date column. Sorted values form few runs.
+
+::: {#exm-col-rle}
+#### Run-length encoding
+
+A column of dates for $10^6$ rows sorted by date, $1000$ rows a day, has $1000$ runs.
+
+```{.python .run}
+from itertools import groupby
+col = sorted([d for d in range(1000) for _ in range(1000)])
+runs = [(k, len(list(g))) for k, g in groupby(col)]
+print("values", len(col), "| runs", len(runs), "| first", runs[:2])
+```
+
+```{.text .run-output}
+values 1000000 | runs 1000 | first [(0, 1000), (1, 1000)]
+```
+:::
+
+A country column has few distinct values. Codes of one byte replace strings.
+
+::: {#exm-col-dict}
+#### Dictionary encoding
+
+$5 \times 10^9$ view rows with a country name of $12$ bytes on average take $60\,\mathrm{GB}$; with $200$ countries a one-byte code takes $5\,\mathrm{GB}$, plus a dictionary of $200$
+entries.
+
+```{.python .run}
+rows = 5e9
+print(f"strings {rows * 12 / 1e9:.0f} GB, codes {rows * 1 / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+strings 60 GB, codes 5 GB
+```
+:::
+
+Item 3 with a year of daily partitions. A week's query reads a week.
+
+::: {#exm-col-pruning}
+#### Pruning by date
+
+A query over the last $7$ days of a table partitioned by day over $365$ days reads $7/365 = 1.9\%$ of it.
+:::
+
+Reis describes pruning by metadata in one warehouse. Value ranges per block decide what to skip.
+
+::: {#exm-col-snowflake}
+#### Micro-partitions
+
+Snowflake's micro-partitions are "sets of rows between 50 and 500 megabytes", and its "metadata database ... stores a description of each micro-partition, including the
+number of rows and value ranges for fields", so a `WHERE created_date='2022-01-02'` skips every micro-partition whose range excludes the date
+[@reisFundamentalsDataEngineering2022, Ch. 6, p. 214].
+:::
+
+The price of item 2 is the single-row update. Reis spells it out.
+
+::: {#exm-col-updates}
+#### Columns are bad at updates
+
+"To change one field in one record, we must decompress the column file, modify it, recompress it, and write it back to storage ... Columnar databases are a terrible fit for
+transactional workloads" [@reisFundamentalsDataEngineering2022, App. A, p. 392].
+:::
+
+Item 4's three abstractions for the photo service. Thumbnails cannot go into a warehouse.
+
+::: {#exm-col-lake}
+#### Warehouse, lake, lakehouse
+
+View counts and metadata belong in a warehouse table; the raw logs and the photos themselves in a lake, since "cloud data warehouses cannot handle truly unstructured data, such
+as images, video, or audio, unlike a true data lake" [@reisFundamentalsDataEngineering2022, Ch. 6, p. 216]; a lakehouse gives the logs tables with schemas and deletes, for example to
+honour a user's deletion request.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise compares layouts for the views table. The query reads two of eight columns.
+
+::: {#exr-col-scan-bytes}
+#### Bytes read by a query
+
+The fact table has $5 \times 10^9$ rows a day and eight $8$-byte columns. "Views per photo for one day" reads the photo key and the date. Find the bytes read in each layout,
+without compression and partitioning.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Row layout: $5 \times 10^9 \times 64 = 320\,\mathrm{GB}$. Column layout: $5 \times 10^9 \times 16 = 80\,\mathrm{GB}$, a quarter, the ratio of the widths read.
+
+## Python
+
+The products.
+
+```{.python .run}
+N, w = 5e9, [8] * 8
+print(f"row {N * sum(w) / 1e9:.0f} GB, column {N * (w[0] + w[1]) / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+row 320 GB, column 80 GB
+```
+::::
+:::
+
+The second exercise counts runs when rows are not sorted. Equal neighbours are rare.
+
+::: {#exr-col-unsorted-runs}
+#### Runs in an unsorted column
+
+A column of $10^6$ countries drawn independently, $200$ equally likely, is stored in arrival order. How many runs, and what does run-length encoding achieve?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Neighbours differ with probability $1 - 1/200$, so about $1 + (10^6 - 1)(0.995) \approx 9.95 \times 10^5$ runs: almost one per value, and run-length encoding saves nothing. Sorting,
+or clustering by country (item 3), brings it to $200$ runs.
+
+## Python
+
+Simulated runs.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(58)
+col = rng.integers(0, 200, 10**6)
+runs = 1 + int((col[1:] != col[:-1]).sum())
+print("runs", runs, "| sorted runs", len(np.unique(col)))
+```
+
+```{.text .run-output}
+runs 995061 | sorted runs 200
+```
+::::
+:::
+
+The third exercise chooses the partition grain. Too many small partitions cost metadata and small files.
+
+::: {#exr-col-partition-size}
+#### How fine to partition
+
+A day of views is $80\,\mathrm{GB}$ compressed. Compare partitions by day, by hour and by minute in count per year and size each. Reis warns against "many small-batch operations"
+for columnar databases [@reisFundamentalsDataEngineering2022, Ch. 7, p. 246].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By day $365$ partitions of $80\,\mathrm{GB}$; by hour $8760$ of $3.3\,\mathrm{GB}$; by minute $5.3 \times 10^5$ of $56\,\mathrm{MB}$. Hourly pruning helps hour-level queries; minute partitions
+are near the lower end of Snowflake's $50$ to $500\,\mathrm{MB}$ micro-partitions and multiply metadata.
+
+## Python
+
+The table.
+
+```{.python .run}
+day = 80e9
+for name, per_day in (("day", 1), ("hour", 24), ("minute", 1440)):
+    print(f"{name}: {365 * per_day} partitions of {day / per_day / 1e6:.0f} MB")
+```
+
+```{.text .run-output}
+day: 365 partitions of 80000 MB
+hour: 8760 partitions of 3333 MB
+minute: 525600 partitions of 56 MB
+```
+::::
+:::
+
+The fourth exercise asks a column store for one row. It must touch every column file.
+
+::: {#exr-col-oltp-lookup}
+#### A lookup in a column store
+
+Reconstructing one view row from a column store with eight column files, each stored in compressed blocks of $10^5$ rows, reads how many blocks? What does a row store with an
+index read?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One block from each of eight column files, each decompressed to find one value: eight blocks of $10^5$ values for one row. A row store with a B-tree reads a few pages
+(@prp-btree-height). This is Reis's "Columnar databases perform poorly for transactional use cases".
+
+## Python
+
+Values decompressed per looked-up row.
+
+```{.python .run}
+print("column store:", 8 * 10**5, "values decompressed | row store: one row from a few pages")
+```
+
+```{.text .run-output}
+column store: 800000 values decompressed | row store: one row from a few pages
+```
+::::
+:::
+
+The fifth exercise writes a query on the star schema of @exm-col-star. Filters go on dimensions, sums on facts.
+
+::: {#exr-col-star-query}
+#### A star query
+
+Write the views of Portuguese photos on Saturdays, using the dimensions for both conditions.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Join the fact table to both dimensions and filter on their attributes; the fact table holds only keys, so the condition cannot be written on it directly.
+
+## Python
+
+The query.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.executescript('''
+CREATE TABLE dim_photo (photo_key INT PRIMARY KEY, country TEXT);
+CREATE TABLE dim_date (date_key INT PRIMARY KEY, weekday TEXT);
+CREATE TABLE fact_view (photo_key INT, date_key INT);
+INSERT INTO dim_photo VALUES (1, 'PT'), (2, 'GR'), (3, 'PT');
+INSERT INTO dim_date VALUES (1, 'Fri'), (2, 'Sat');
+INSERT INTO fact_view VALUES (1, 1), (1, 1), (2, 2), (3, 2), (3, 2);
+''')
+print(db.execute('''SELECT COUNT(*) FROM fact_view f JOIN dim_photo p USING (photo_key) JOIN dim_date d USING (date_key)
+                    WHERE p.country = 'PT' AND d.weekday = 'Sat' ''').fetchone()[0])
+```
+
+```{.text .run-output}
+2
+```
+::::
+:::
+
+The sixth exercise follows Reis's advice to keep facts at the finest grain. Aggregates lose questions.
+
+::: {#exr-col-grain}
+#### The grain of a fact table
+
+Reis: "Fact tables should be at the lowest grain possible ... Avoid aggregating or deriving data within a fact table" [@reisFundamentalsDataEngineering2022, Ch. 8, p. 298].
+The views table stores daily counts per photo instead of views. Which questions can it no longer answer?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Distinct viewers, views per hour, views per viewer country, and any condition on the viewer: all need the individual view. Daily counts are a derived table, best built
+downstream of the fine-grained facts.
+
+## Python
+
+One question each table can and cannot answer.
+
+```{.python .run}
+views = [("p1", "u1", 10), ("p1", "u1", 11), ("p1", "u2", 23)]     # (photo, viewer, hour)
+daily = {"p1": 3}
+print("views of p1:", daily["p1"], "| distinct viewers (needs facts):", len({v for _, v, _ in views}))
+```
+
+```{.text .run-output}
+views of p1: 3 | distinct viewers (needs facts): 2
+```
+::::
+:::
+
+The seventh exercise clusters the views by photo. The photo key column becomes runs.
+
+::: {#exr-col-compression-ratio}
+#### Compression of a clustered table
+
+Within a day's partition, the $5 \times 10^9$ views are over $7.3 \times 10^7$ photos. With clustering by photo, how many runs does the photo key column have, and what is the
+run-length size at $12$ bytes a run against $8$ bytes a value?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One run per photo, $7.3 \times 10^7$ runs, $0.88\,\mathrm{GB}$, against $40\,\mathrm{GB}$ raw: a factor of $46$, the mean number of views per photo times $8/12$.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+N, K = 5e9, 7.3e7
+print(f"runs {K:.1e}, size {K * 12 / 1e9:.2f} GB vs {N * 8 / 1e9:.0f} GB, factor {N * 8 / (K * 12):.0f}")
+```
+
+```{.text .run-output}
+runs 7.3e+07, size 0.88 GB vs 40 GB, factor 46
+```
+::::
+:::
+
+The eighth exercise places the views transformation. ELT uses the warehouse's compute.
+
+::: {#exr-col-etl-or-elt}
+#### Where to transform
+
+Reis: with ELT, "rather than using an external system, transformations are handled directly in the data warehouse. The intention is to take advantage of the massive computational
+power of cloud data warehouses" [@reisFundamentalsDataEngineering2022, Ch. 3, pp. 99-100]. When would you still transform before loading?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When the raw data must not be stored, such as personal data that must be removed or masked before it reaches the analysts' store, or when the raw volume is too large to load and the
+transformation reduces it greatly, such as sampling or aggregating logs at the edge.
+
+## Python
+
+Volume before and after an edge aggregation.
+
+```{.python .run}
+print("raw lines/day", 5e9, "| per-photo daily counts", 7.3e7)
+```
+
+```{.text .run-output}
+raw lines/day 5000000000.0 | per-photo daily counts 73000000.0
+```
+::::
+:::
+
+The ninth exercise prices a scan by bytes read. Many warehouses charge by bytes scanned.
+
+::: {#exr-col-cost-scan}
+#### The cost of a full scan
+
+A year of the views fact table in columnar form, with two of eight columns read, costs at an assumed $5$ per TB scanned. What does "views per photo for the year" cost, and with
+pruning to one month?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two columns for a year are $80 \times 365\,\mathrm{GB} = 29\,\mathrm{TB}$, about $146$; a month, $2.4\,\mathrm{TB}$, about $12$. Columns and partitions together cut a year-long row
+scan, $117\,\mathrm{TB}$, by a factor of almost fifty for the monthly query.
+
+## Python
+
+The costs.
+
+```{.python .run}
+day_two_cols = 80e9
+year, month = 365 * day_two_cols / 1e12, 30 * day_two_cols / 1e12
+print(f"year {year:.0f} TB = {5 * year:.0f}, month {month:.1f} TB = {5 * month:.0f}, row-layout year {4 * year:.0f} TB")
+```
+
+```{.text .run-output}
+year 29 TB = 146, month 2.4 TB = 12, row-layout year 117 TB
+```
+::::
+:::
+
+The tenth exercise follows Reis's advice on formats. CSV is row-oriented and schemaless.
+
+::: {#exr-col-csv}
+#### Why not CSV
+
+Reis: "Data engineers should avoid using CSV files in pipelines because they are highly error-prone and deliver poor performance" [@reisFundamentalsDataEngineering2022, App. A,
+p. 392]. Give two failures CSV invites and what Parquet adds.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A caption containing a comma or newline breaks naive parsing; types are guessed (a photo identifier "007" becomes 7). Parquet is columnar, "builds in schema information and
+natively supports nested data" [@reisFundamentalsDataEngineering2022, App. A, p. 393].
+
+## Python
+
+A naive parse of a caption with a comma.
+
+```{.python .run}
+line = '7,"sunset, sea",PT'
+print("naive split:", line.split(","), "| csv module:", __import__("csv").reader([line]).__next__())
+```
+
+```{.text .run-output}
+naive split: ['7', '"sunset', ' sea"', 'PT'] | csv module: ['7', 'sunset, sea', 'PT']
+```
+::::
+:::
+
+::::
+
+## What a columnar scan reads
+
+A columnar scan reads the columns it needs, in the partitions it needs, and a sorted column compresses to one run per value. The proposition makes the three
+counts exact.
+
+:::: {.statement-box}
+::: {#prp-columnar}
+#### Bytes scanned, runs and pruning
+
+Let a table have $N$ rows and columns of widths $w_1, \dots, w_c$ bytes.
+
+(a) A query reading the columns in a set $S$ reads $N\sum_jw_j$ bytes in a row layout and $N\sum_{j \in S}w_j$ in a column layout, without compression.
+
+(b) A column with $d$ distinct values has exactly $d$ runs when the rows are sorted by it. If its values are independent and equal to value $i$ with probability $p_i$, the
+expected number of runs in arrival order is $1 + (N - 1)(1 - \sum_ip_i^2)$.
+
+(c) If the table is partitioned into $D$ partitions of $N/D$ rows each and a query's condition excludes all but $k$ of them, a column layout with pruning reads $(k/D)N\sum_{j \in S}w_j$
+bytes.
+:::
+
+::::
+
+*Proof.* (a) A row layout stores each row's fields together, so reading any field of every row reads every row, $N\sum_jw_j$ bytes; a column layout stores each column apart, and
+the query reads only the columns in $S$, $N w_j$ bytes each.
+
+(b) Sorted, equal values are adjacent, so each distinct value forms one run: $d$ runs. In arrival order, the number of runs is $1$ plus the number of positions $i \geq 2$ where the
+value differs from the previous one. Two independent values are equal with probability $\sum_ip_i^2$, so each such position contributes $1 - \sum_ip_i^2$ in expectation, and by
+linearity of expectation ([Probability and statistics](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-expectation)) the expected count is
+$1 + (N - 1)(1 - \sum_ip_i^2)$.
+
+(c) Pruning skips the $D - k$ excluded partitions entirely; the $k$ read hold $kN/D$ rows, of which the column layout reads the columns in $S$, by (a). $\square$
+
+Part (a) is Reis's "scan only the columns required"; part (b) is why columnar formats are "usually combined with compression" once rows are clustered; part (c) is the effect of
+date partitioning on every query with a date condition.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a)'s ratio is the share of width read. Wide tables gain most.
+
+::: {#exm-colp-ratio}
+#### The ratio of part (a)
+
+For a fact table of $40$ columns of $8$ bytes, a query on $3$ reads $3/40 = 7.5\%$ in a column layout.
+:::
+
+Part (b)'s formula against a simulation. Skewed values give more equal neighbours.
+
+::: {#exm-colp-runs-sim}
+#### Expected runs by simulation
+
+Values with Zipf-like probabilities over $50$ categories: the formula and the simulated count agree.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(59)
+p = 1 / np.arange(1, 51); p /= p.sum()
+N = 200000
+col = rng.choice(50, N, p=p)
+print(f"simulated {1 + int((col[1:] != col[:-1]).sum())}, formula {1 + (N - 1) * (1 - (p ** 2).sum()):.0f}")
+```
+
+```{.text .run-output}
+simulated 183635, formula 183944
+```
+:::
+
+Part (b)'s first claim on the same column. Sorting leaves one run per value.
+
+::: {#exm-colp-sorted}
+#### Sorting creates runs
+
+Sorting the $200000$ values of @exm-colp-runs-sim leaves $50$ runs.
+
+```{.python .run}
+import numpy as np
+from itertools import groupby
+rng = np.random.default_rng(59)
+p = 1 / np.arange(1, 51); p /= p.sum()
+col = np.sort(rng.choice(50, 200000, p=p))
+print("runs after sorting:", sum(1 for _ in groupby(col)))
+```
+
+```{.text .run-output}
+runs after sorting: 50
+```
+:::
+
+Part (c) for a weekly dashboard. Both reductions multiply.
+
+::: {#exm-colp-pruning}
+#### Pruning and columns together
+
+Two of eight columns and $7$ of $365$ days: $\frac{2}{8} \times \frac{7}{365} = 0.48\%$ of the bytes of a full row scan.
+
+```{.python .run}
+print(f"{2 / 8 * 7 / 365:.4%}")
+```
+
+```{.text .run-output}
+0.4795%
+```
+:::
+
+A row store reads whole rows. `sqlite3` is a row store, so its file pages hold whole rows.
+
+::: {#exm-colp-sqlite}
+#### Bytes in `sqlite3`
+
+The page count of a table in `sqlite3` grows with the total width of its rows, whichever columns a query needs; the run compares two tables differing only in an unused wide
+column.
+
+```{.python .run}
+import sqlite3
+pages = {}
+for name, extra in (("narrow", ""), ("wide", ", pad TEXT")):
+    db = sqlite3.connect(":memory:")
+    db.execute(f"CREATE TABLE t (k INT, v INT{extra})")
+    db.executemany(f"INSERT INTO t VALUES (?, ?{', ?' if extra else ''})",
+                   [(i, i % 7) + (("x" * 200,) if extra else ()) for i in range(20000)])
+    pages[name] = db.execute("PRAGMA page_count").fetchone()[0]
+print("pages:", pages, "| a scan of v reads all pages of its table in a row store")
+```
+
+```{.text .run-output}
+pages: {'narrow': 56, 'wide': 1058} | a scan of v reads all pages of its table in a row store
+```
+:::
+
+Part (b) counts only runs. General compression finds more redundancy.
+
+::: {#exm-colp-reis-redundancy}
+#### Compression beyond runs
+
+Even without repeated neighbours, "columns ... may manifest high redundancy", such as support messages repeating the same phrases [@reisFundamentalsDataEngineering2022, App. A,
+p. 392]; a general compressor on a column of captions does better than on mixed rows.
+
+```{.python .run}
+import zlib, random
+random.seed(60)
+caps = [random.choice(["sunset over the sea", "my cat", "beach day", "city lights"]) for _ in range(5000)]
+ids = [str(random.randrange(10**9)) for _ in range(5000)]
+col = ("\n".join(caps) + "\n".join(ids)).encode()
+rows = "\n".join(f"{i},{c}" for i, c in zip(ids, caps)).encode()
+print("columnwise", len(zlib.compress(col)), "| rowwise", len(zlib.compress(rows)), "bytes")
+```
+
+```{.text .run-output}
+columnwise 28778 | rowwise 31215 bytes
+```
+:::
+
+Part (c) assumes equal partitions. Real days are not equal.
+
+::: {#exm-colp-hot}
+#### Uneven partitions
+
+If the last week holds a fifth of the year's rows, a weekly query reads $20\%$, not $7/365$; part (c) holds with the actual rows of the kept partitions.
+:::
+
+Clustering by photo lets a query for one photo skip blocks. Each block's value range is recorded.
+
+::: {#exm-colp-clustered}
+#### Clustering and pruning within a partition
+
+With a day's partition clustered by photo into blocks of $10^5$ rows, a query for one photo reads the blocks whose ranges contain it, usually one, instead of $5 \times 10^4$: the
+micro-partition pruning of @exm-col-snowflake.
+
+```{.python .run}
+print("blocks per day:", int(5e9 / 1e5))
+```
+
+```{.text .run-output}
+blocks per day: 50000
+```
+:::
+
+Part (a) favours columns only for scans. A query for whole rows reads everything either way.
+
+::: {#exm-colp-lookup}
+#### When rows win
+
+A query that returns every field of a thousand rows by key reads the same bytes in both layouts by part (a), but the row layout finds them together on few pages, while the column
+layout touches every column file.
+:::
+
+Parquet combines both layouts. Rows are grouped, and columns stored within each group.
+
+::: {#exm-colp-parquet}
+#### Parquet row groups
+
+A columnar file divides rows into groups and stores each column of a group together: parts (a) and (c) at the level of a file, with each group's statistics allowing it to be
+skipped [@reisFundamentalsDataEngineering2022, App. A, p. 393].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (b) exactly on a small case. All sequences can be enumerated.
+
+::: {#exr-colp-proof-b}
+#### Part (b) for a two-value column
+
+For $N = 10$ and two values with $p_0 = 0.3$, $p_1 = 0.7$, compute the expected number of runs by enumeration and compare with the formula.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The enumeration sums the runs of each of the $2^{10}$ sequences weighted by its probability; the formula gives $1 + 9(1 - 0.09 - 0.49) = 4.78$.
+
+## Python
+
+Exhaustive enumeration.
+
+```{.python .run}
+import itertools
+p = [0.3, 0.7]; N = 10
+exp = 0.0
+for seq in itertools.product([0, 1], repeat=N):
+    prob = 1.0
+    for v in seq: prob *= p[v]
+    exp += prob * (1 + sum(a != b for a, b in zip(seq, seq[1:])))
+print(round(exp, 6), 1 + (N - 1) * (1 - sum(x * x for x in p)))
+```
+
+```{.text .run-output}
+4.78 4.78
+```
+::::
+:::
+
+The second exercise asks for every column. Part (a)'s saving vanishes.
+
+::: {#exr-colp-select-star}
+#### SELECT star
+
+A query reads all $8$ columns of the views table. Compare the layouts by part (a), and say why analysts are told to avoid `SELECT *` on columnar stores.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both read $N\sum w_j$: the column layout saves nothing and must reassemble rows. Naming the needed columns restores part (a)'s ratio.
+
+## Python
+
+The two reads.
+
+```{.python .run}
+N, w = 5e9, [8] * 8
+print(N * sum(w) / 1e9, N * sum(w) / 1e9, "GB")
+```
+
+```{.text .run-output}
+320.0 320.0 GB
+```
+::::
+:::
+
+The third exercise picks which column to sort by. Part (b) rewards the column with fewest distinct values first.
+
+::: {#exr-colp-sort-key}
+#### Choosing the sort key
+
+A partition has $5 \times 10^9$ views with $200$ countries and $7.3 \times 10^7$ photos. Sorting by (country, photo) or by (photo, country): which gives fewer runs in total for the two
+columns?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By (country, photo): country has $200$ runs, photo at most $200 \times 7.3 \times 10^7$ but in practice about the number of (country, photo) pairs present. By (photo, country): photo
+$7.3 \times 10^7$ runs and country up to one run per (photo, country) pair, far more than $200$. Sorting by the low-cardinality column first keeps it at $200$ runs.
+
+## Python
+
+A small simulation.
+
+```{.python .run}
+import random
+from itertools import groupby
+random.seed(61)
+rows = [(random.randrange(5), random.randrange(200)) for _ in range(20000)]   # (country, photo)
+def runs(col): return sum(1 for _ in groupby(col))
+a = sorted(rows); b = sorted(rows, key=lambda r: (r[1], r[0]))
+print("country-first:", runs([r[0] for r in a]), "+", runs([r[1] for r in a]),
+      "| photo-first:", runs([r[0] for r in b]), "+", runs([r[1] for r in b]))
+```
+
+```{.text .run-output}
+country-first: 5 + 1000 | photo-first: 1000 + 200
+```
+::::
+:::
+
+The fourth exercise writes a date condition that defeats pruning. The engine cannot see through a function.
+
+::: {#exr-colp-pruning-miss}
+#### A condition that does not prune
+
+A query filters `WHERE strftime('%w', view_date) = '6'` (Saturdays). Why can a date-partitioned table not prune by part (c), and how can it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Pruning needs to decide from a partition's date range whether rows can match; a weekday is not a range, so every partition is read unless the engine maps weekdays to dates. Listing the
+Saturday partitions explicitly, or partitioning by a date dimension key, restores pruning to $52$ of $365$.
+
+## Python
+
+Partitions read.
+
+```{.python .run}
+print("with the function: 365 | with explicit Saturday partitions:", 365 // 7)
+```
+
+```{.text .run-output}
+with the function: 365 | with explicit Saturday partitions: 52
+```
+::::
+:::
+
+The fifth exercise applies part (a) after dictionary encoding. Widths shrink, ratios change.
+
+::: {#exr-colp-width}
+#### Widths after encoding
+
+After dictionary encoding, the country column of the views table is $1$ byte and the photo key $4$. Recompute the bytes for "views per country per day" in both layouts, if the row layout
+keeps the original $64$-byte rows.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Column layout: $5 \times 10^9 \times (1 + 4) = 25\,\mathrm{GB}$, or $5\,\mathrm{GB}$ reading only country and a date already used for pruning; row layout: $320\,\mathrm{GB}$. Encoding multiplies
+part (a)'s gain.
+
+## Python
+
+The bytes.
+
+```{.python .run}
+N = 5e9
+print(f"column {N * 5 / 1e9:.0f} GB, country only {N * 1 / 1e9:.0f} GB, row {N * 64 / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+column 25 GB, country only 5 GB, row 320 GB
+```
+::::
+:::
+
+The sixth exercise specialises part (b). With $d$ equally likely values, runs are almost $N$.
+
+::: {#exr-colp-uniform-runs}
+#### Runs for uniform values
+
+Show that for $d$ equally likely values the expected runs are $1 + (N - 1)(1 - 1/d)$, and evaluate for $d = 2$ and $d = 200$ with $N = 10^6$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sum p_i^2 = d \cdot d^{-2} = 1/d$. For $d = 2$, about $5 \times 10^5$ runs; for $d = 200$, about $9.95 \times 10^5$.
+
+## Python
+
+The values.
+
+```{.python .run}
+N = 10**6
+for d in (2, 200): print(d, f"{1 + (N - 1) * (1 - 1 / d):.4g}")
+```
+
+```{.text .run-output}
+2 5e+05
+200 9.95e+05
+```
+::::
+:::
+
+The seventh exercise counts what a star query reads. Dimensions are small, facts large.
+
+::: {#exr-colp-star-join}
+#### Joining dimensions
+
+A star query reads two key columns of $5 \times 10^9$ facts ($4$ bytes each) and two dimensions of $7.3 \times 10^7$ and $365$ rows of $100$ bytes. What share of the bytes read is
+in the dimensions?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Facts: $40\,\mathrm{GB}$; dimensions: $7.3\,\mathrm{GB}$ and $36\,\mathrm{kB}$; about $15\%$ of the bytes in the photo dimension. Reading only the dimension columns used makes it smaller, by part
+(a).
+
+## Python
+
+The shares.
+
+```{.python .run}
+facts = 5e9 * 8; dims = 7.3e7 * 100 + 365 * 100
+print(f"facts {facts / 1e9:.0f} GB, dimensions {dims / 1e9:.1f} GB, share {dims / (facts + dims):.0%}")
+```
+
+```{.text .run-output}
+facts 40 GB, dimensions 7.3 GB, share 15%
+```
+::::
+:::
+
+The eighth exercise drops part (c)'s equal sizes. Bytes follow rows, not partition counts.
+
+::: {#exr-colp-partition-equal}
+#### Part (c) with unequal partitions
+
+Generalise part (c) to partitions of $N_1, \dots, N_D$ rows, and evaluate a weekly query when the last week holds $3\%$ of the year's rows.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A column scan with pruning reads $(\sum_{\text{kept}}N_i)\sum_{j \in S}w_j$, by the same argument; for the week, $3\%$ of the year's column bytes, against $7/365 = 1.9\%$ for equal days.
+
+## Python
+
+Both shares.
+
+```{.python .run}
+print(f"equal days {7 / 365:.1%}, actual {0.03:.1%}")
+```
+
+```{.text .run-output}
+equal days 1.9%, actual 3.0%
+```
+::::
+:::
+
+The ninth exercise implements both layouts. It counts bytes touched by a scan.
+
+::: {#exr-colp-proof-a}
+#### Part (a) on a toy store
+
+Store a small table in a row layout (a list of records) and a column layout (a list per column), and count the values touched when summing one column.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The row layout touches every field of every record, $Nc$ values; the column layout touches $N$, as part (a) says for equal widths.
+
+## Python
+
+Both layouts.
+
+```{.python .run}
+rows = [(i, i % 3, i * 2, "x") for i in range(1000)]
+touched_row = sum(len(r) for r in rows)
+cols = list(zip(*rows))
+touched_col = len(cols[2])
+print("row layout", touched_row, "| column layout", touched_col, "| sum", sum(cols[2]))
+```
+
+```{.text .run-output}
+row layout 4000 | column layout 1000 | sum 999000
+```
+::::
+:::
+
+The tenth exercise counts the cost of many small partitions. Each file has a fixed overhead.
+
+::: {#exr-colp-small-files}
+#### Small files
+
+Each partition file has a fixed overhead of $1\,\mathrm{ms}$ to open and $10\,\mathrm{kB}$ of metadata. For a year of minute partitions, find the overhead of a full-year scan, and compare with
+daily partitions.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5.3 \times 10^5$ files: $526\,\mathrm{s}$ to open and $5.3\,\mathrm{GB}$ of metadata; daily: $0.36\,\mathrm{s}$ and $3.7\,\mathrm{MB}$. Finer partitions improve pruning but cost fixed overheads, Reis's
+warning against small batches (@exr-col-partition-size).
+
+## Python
+
+The overheads.
+
+```{.python .run}
+for name, n in (("minute", 365 * 1440), ("day", 365)):
+    print(f"{name}: {n} files, open {n * 1e-3:.2f} s, metadata {n * 1e4 / 1e9:.4f} GB")
+```
+
+```{.text .run-output}
+minute: 525600 files, open 525.60 s, metadata 5.2560 GB
+day: 365 files, open 0.36 s, metadata 0.0037 GB
+```
+::::
+:::
+
+::::

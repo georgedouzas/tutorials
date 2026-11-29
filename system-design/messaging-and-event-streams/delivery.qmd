@@ -1,0 +1,1156 @@
+---
+pagetitle: "Delivery semantics and idempotence"
+---
+
+# Delivery semantics and idempotence {#sec-delivery}
+
+A message can be lost, and it can be delivered twice; which of the two a system allows is a design decision. Liu's example is a queue of payments:
+"Delivering more than once will cause an over-charge, and failing to deliver will result in undercharging" [@liuSystemDesignInterview2020, Ch. 5,
+"Delivery Semantics and Guarantees"]. This section defines the three delivery semantics, idempotence and the end-to-end argument, and proves
+when duplicate deliveries leave the same state as single ones.
+
+For more on this topic, see @liuSystemDesignInterview2020 [Ch. 5, "Delivery Semantics and Guarantees" and "Idempotency"],
+@gilbertSoftwareArchitecturePatterns2024 [Ch. 4, "Order tolerance and idempotence", and Ch. 5, "Implementing idempotence and order
+tolerance"], @saltzer1984end, @kreps2011kafka [Sec. 3.3] and @reisFundamentalsDataEngineering2022 [Ch. 5, p. 179].
+
+## At most once, at least once, effectively once
+
+Delivery semantics count how often a message's effect happens. Idempotence makes the count harmless.
+
+:::: {.statement-box}
+::: {#def-delivery-semantics}
+#### Delivery semantics, idempotence and the end-to-end argument
+
+1. A messaging path gives **at-most-once** processing if the effect of each message occurs at most once and possibly never, **at-least-once**
+   processing if it occurs at least once and possibly more often, and **exactly-once** processing if it occurs exactly once.
+2. An operation $f$ on states is **idempotent** if applying it twice has the same result as applying it once: $f(f(s)) = f(s)$ for every state
+   $s$.
+3. An **idempotency key** is an identifier that a message carries, the same in every copy and every retry of it. A **deduplicating** consumer
+   records the keys of the messages it has processed and skips any message whose key it has recorded. **Effectively-once** processing is
+   at-least-once delivery to a deduplicating consumer, or to one whose effects are idempotent, so that each effect occurs once.
+4. The **end-to-end argument** [@saltzer1984end, Introduction]: "The function in question can completely and correctly be implemented only with
+   the knowledge and help of the application standing at the end points of the communication system. Therefore, providing that questioned
+   function as a feature of the communication system itself is not possible. (Sometimes an incomplete version of the function provided by the
+   communication system may be useful as a performance enhancement.)"
+:::
+
+::::
+
+Item 1 is Liu's list [@liuSystemDesignInterview2020, Ch. 5, "Delivery Semantics and Guarantees"], and item 2 Reis's: "the outcome of processing
+a message once is identical to the outcome of processing it multiple times" [@reisFundamentalsDataEngineering2022, Ch. 5, p. 179]. Item 3's
+name "effectively once" is this chapter's; Liu describes the thing itself: "you can use at-least-once delivery and handle the idempotency on the
+application level by having your data store for duplicate events" [@liuSystemDesignInterview2020, Ch. 5, "Delivery Semantics and Guarantees"]. Items 2
+and 3 carry the idempotent operations and idempotency keys of web interfaces (@def-web-api) over to messages.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu pairs each semantics with a use. The cost of a lost or a repeated effect decides.
+
+::: {#exm-dl-liu-uses}
+#### Which semantics for what
+
+At most once suits "metrics collection like server health status" and a driver's location, since "you will get another update in 5-10 seconds";
+at least once suits a job that "parses a file and saves it to the database", since writing "is idempotent based on file_id"; exactly once suits a
+payment request to "a third party that does not handle idempotency" [@liuSystemDesignInterview2020, Ch. 5, "Delivery Semantics and
+Guarantees"].
+:::
+
+At most once is what happens when nobody retries. Liu describes both ends.
+
+::: {#exm-dl-liu-at-most}
+#### How at most once arises
+
+The producer achieves it "by firing and forgetting", and on the consumer side "the consumer can poll the event and remove the message from the
+queue. In the event of consumer failure, the system loses the message forever" [@liuSystemDesignInterview2020, Ch. 5, "Delivery Semantics and
+Guarantees"].
+:::
+
+At least once is what happens when everybody retries. A missing acknowledgement causes a duplicate.
+
+::: {#exm-dl-liu-at-least}
+#### How at least once arises
+
+"When the consumer polls from the queue and commits the change but fails to acknowledge the queue, the event will be processed again when the
+consumer retries"; on the producer side, a producer that resends after a lost acknowledgement "could duplicate data in the queue"
+[@liuSystemDesignInterview2020, Ch. 5, "Delivery Semantics and Guarantees"].
+:::
+
+Liu's order quantity shows item 2 in an interface. Setting is idempotent, decrementing is not.
+
+::: {#exm-dl-liu-quantity}
+#### An idempotent and a non-idempotent call
+
+`decrease_quantity(order, 1)` "isn't idempotent because if you call it multiple times, the quantity will keep decreasing", while
+`update_quantity(order, 2)` "is idempotent because no matter how many times you call it, the quantity will still be 2"
+[@liuSystemDesignInterview2020, Ch. 5, "Idempotency"].
+
+```{.python .run}
+decrease = lambda q: q - 1
+update = lambda q: 2
+q0 = 3
+print("decrease once/twice:", decrease(q0), decrease(decrease(q0)), "| update once/twice:", update(q0), update(update(q0)))
+```
+
+```{.text .run-output}
+decrease once/twice: 2 1 | update once/twice: 2 2
+```
+:::
+
+The Kafka paper states its guarantee plainly. Duplicates are left to the application.
+
+::: {#exm-dl-kafka}
+#### Kafka promises at least once
+
+"In general, Kafka only guarantees at-least-once delivery ... Most of the time, a message is delivered exactly once to each consumer group.
+However, in the case when a consumer process crashes without a clean shutdown", its successor "may get some duplicate messages"; "If an application
+cares about duplicates, it must add its own deduplication logic" [@kreps2011kafka, Sec. 3.3]. That is item 3.
+:::
+
+Even a broker that delivers once cannot see the consumer's effect. Reis gives the failure.
+
+::: {#exm-dl-reis-ack}
+#### Exactly-once delivery is not enough
+
+"Even if our system can guarantee exactly-once delivery, a consumer might fully process a message but fail right before acknowledging
+processing. The message will effectively be processed twice, but an idempotent system handles this scenario gracefully"
+[@reisFundamentalsDataEngineering2022, Ch. 5, p. 179].
+:::
+
+Saltzer, Reed and Clark's first example is copying a file between hosts. Only an end-to-end check covers every threat.
+
+::: {#exm-dl-careful-transfer}
+#### Careful file transfer
+
+The threats include disk faults, software mistakes in buffering, transient hardware errors, the network dropping or duplicating packets, and a
+crash part way through. The cure is "end-to-end check and retry": the receiving host reads the copy back, "recalculates the checksum, and sends this
+value back to host A ... Only if the two checksums agree does the file transfer application declare the transaction committed" [@saltzer1984end,
+"End-to-end caretaking"]. A reliable network removes only one threat of five.
+:::
+
+A network's acknowledgement says a message arrived. The application wants to know it was acted on.
+
+::: {#exm-dl-saltzer-ack}
+#### What an acknowledgement means
+
+"Knowing for sure that the message was delivered to the target host is not very important. What the application wants to know is whether or not the
+target host acted on the message ... The acknowledgement that is really desired is an end-to-end one, which can be originated only by the target
+application – 'I did it', or 'I didn't'" [@saltzer1984end, "Delivery guarantees"]. A broker's acknowledgement to a producer is of the first kind.
+:::
+
+Saltzer, Reed and Clark apply the argument to duplicates. The application makes some of them itself.
+
+::: {#exm-dl-saltzer-dupes}
+#### Duplicates the network cannot see
+
+"Even if the network suppresses duplicates, the application itself may accidentally originate duplicate requests, in its own failure/retry
+procedures. These application level duplications look like different messages to the communication system, so it cannot suppress them"
+[@saltzer1984end, "Duplicate message suppression"]. A phone that retries an upload after a timeout sends a second request that the broker sees as
+new; only a key chosen by the phone catches it.
+:::
+
+Gilbert makes the same point for identifiers. A server-generated identifier is not an idempotency key.
+
+::: {#exm-dl-gilbert-ids}
+#### Keys chosen by the client
+
+With an auto-incrementing identifier, "if a client submits an HTTP POST request multiple times for the same logically unique domain entity payload,
+then the service will create duplicate records ... The solution to this problem is to have the client generate the identifier and submit an HTTP PUT
+request instead"; a random UUID "falls apart if the client forgets the UUID that it just generated" [@gilbertSoftwareArchitecturePatterns2024, Ch. 5,
+"Deterministic identifiers"].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise chooses item 1's semantics for four messages. The cost of loss and of repetition decides each.
+
+::: {#exr-dl-choose}
+#### Semantics for the photo service
+
+Choose a semantics for: a view-counter increment, a thumbnail job, a charge for a premium subscription, and a push notification of a new
+follower.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+View counts: at most once, since a lost increment hardly matters and a cheap path is enough. Thumbnails: at least once, since rewriting a thumbnail
+is idempotent. The charge: effectively once, with an idempotency key the payment provider accepts. Notifications: at least once, accepting a rare
+duplicate, which Liu allows for notifications: "it may be ok to have the occasional minor end-user annoyance" [@liuSystemDesignInterview2020,
+Ch. 5, "Delivery Semantics and Guarantees"].
+
+## Python
+
+The choices as a table.
+
+```{.python .run}
+choice = {"view count": ("at most once", "loss is cheap"),
+          "thumbnail": ("at least once", "rewriting is idempotent"),
+          "premium charge": ("effectively once", "idempotency key at the provider"),
+          "follower notification": ("at least once", "a rare duplicate is tolerable")}
+for k, (sem, why) in choice.items(): print(f"{k:22s} {sem:17s} {why}")
+```
+
+```{.text .run-output}
+view count             at most once      loss is cheap
+thumbnail              at least once     rewriting is idempotent
+premium charge         effectively once  idempotency key at the provider
+follower notification  at least once     a rare duplicate is tolerable
+```
+::::
+:::
+
+The second exercise tests item 2 on six operations. Two checks on sample states settle each.
+
+::: {#exr-dl-which-idempotent}
+#### Which operations are idempotent
+
+Which of these are idempotent: set $x = 5$; add $1$ to $x$; add an element to a set; append an element to a list; delete a key; set $x$ to
+$\max(x, 7)$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Setting, adding to a set, deleting and taking a maximum are idempotent: a second application finds the result already there. Adding $1$ and
+appending are not: each application changes the state again.
+
+## Python
+
+The test $f(f(s)) = f(s)$ on a few states.
+
+```{.python .run}
+ops = {"set x=5": lambda s: {**s, "x": 5}, "x+=1": lambda s: {**s, "x": s["x"] + 1},
+       "set add": lambda s: {**s, "S": s["S"] | {3}}, "list append": lambda s: {**s, "L": s["L"] + [3]},
+       "delete k": lambda s: {k: v for k, v in s.items() if k != "k"}, "x=max(x,7)": lambda s: {**s, "x": max(s["x"], 7)}}
+states = [{"x": x, "S": {1}, "L": [1], "k": 0} for x in (0, 9)]
+for name, f in ops.items():
+    print(f"{name:12s}", all(f(f(s)) == f(s) for s in states))
+```
+
+```{.text .run-output}
+set x=5      True
+x+=1         False
+set add      True
+list append  False
+delete k     True
+x=max(x,7)   True
+```
+::::
+:::
+
+The third exercise tests three candidate keys against a client retry. Only one is the same in every copy.
+
+::: {#exr-dl-key-choice}
+#### Which identifier is a key
+
+A phone uploads a photo, times out and retries. Which of these catches the duplicate: the broker's message identifier, an identifier the phone
+generated once and stored before the first attempt, a hash of the photo's bytes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The broker assigns a new identifier to the retry, so it misses it, as in @exm-dl-saltzer-dupes. The stored client identifier is the same in both
+attempts and catches it. The hash catches it too, but also merges two deliberate uploads of the same photo, which may be wrong.
+
+## Python
+
+The three keys on two attempts and on a deliberate re-upload.
+
+```{.python .run}
+import hashlib, itertools
+broker_ids = itertools.count(100)
+photo = b"jpeg bytes"
+client_id = "phone-7:upload-42"            # chosen once, stored, reused on retry
+attempts = [("retry", client_id), ("retry", client_id), ("re-upload", "phone-7:upload-43")]
+for kind, cid in attempts:
+    print(kind, "broker", next(broker_ids), "| client", cid, "| hash", hashlib.sha256(photo).hexdigest()[:8])
+```
+
+```{.text .run-output}
+retry broker 100 | client phone-7:upload-42 | hash 1b48e212
+retry broker 101 | client phone-7:upload-42 | hash 1b48e212
+re-upload broker 102 | client phone-7:upload-43 | hash 1b48e212
+```
+::::
+:::
+
+The fourth exercise prices Gilbert's hash of the entity. A short hash collides.
+
+::: {#exr-dl-hash-collision}
+#### Collisions of hashed keys
+
+Gilbert notes that hashing the entity is simple "but there is a chance that it will generate collisions" [@gilbertSoftwareArchitecturePatterns2024,
+Ch. 5, "Deterministic identifiers"]. With @prp-id-collision, find the collision probability among a year of uploads with $64$-bit and $128$-bit
+hashes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $n = 7.3 \times 10^9$ keys and $b$ bits, the probability is about $1 - e^{-n^2/2^{b+1}}$: for $64$ bits about $0.76$, a likely collision that
+would silently drop an upload; for $128$ bits about $8 \times 10^{-20}$.
+
+## Python
+
+The approximation.
+
+```{.python .run}
+import math
+n = 2e7 * 365
+for b in (64, 128):
+    print(b, "bits:", f"{-math.expm1(-n * n / 2 ** (b + 1)):.2g}")
+```
+
+```{.text .run-output}
+64 bits: 0.76
+128 bits: 7.8e-20
+```
+::::
+:::
+
+The fifth exercise computes the performance remark of the end-to-end paper. Whole-file retries cost exponentially in the file's length.
+
+::: {#exr-dl-e2e-retry}
+#### End-to-end retry on a lossy network
+
+A network drops one packet in a hundred, independently. A file of $n$ packets is sent whole and checked end to end, and resent whole if the check
+fails. Find the expected number of packets sent for $n = 100$ and $n = 1000$, and compare with resending single packets.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An attempt succeeds with probability $0.99^n$, so the number of attempts is geometric with mean $0.99^{-n}$ and the expected packets sent are
+$n\,0.99^{-n}$: $273$ for $n = 100$ and $2.3 \times 10^7$ for $n = 1000$. Resending lost packets singly costs $n/0.99$. This is the paper's point that
+"the expected time to transmit the file grows exponentially with file length", so "some effort at the lower levels to improve network reliability can
+have a significant effect on application performance" [@saltzer1984end, "Performance aspects"]; the end-to-end check is still needed.
+
+## Python
+
+The formulas and a simulation for $n = 100$.
+
+```{.python .run}
+import numpy as np
+for n in (100, 1000):
+    print(f"n {n}: whole-file {n * 0.99 ** -n:.3g}, per-packet {n / 0.99:.0f}")
+rng = np.random.default_rng(2)
+attempts = rng.geometric(0.99 ** 100, 100000)
+print(f"simulated whole-file packets for n=100: {100 * attempts.mean():.0f}")
+```
+
+```{.text .run-output}
+n 100: whole-file 273, per-packet 101
+n 1000: whole-file 2.32e+07, per-packet 1010
+simulated whole-file packets for n=100: 274
+```
+::::
+:::
+
+The sixth exercise follows the paper's middle way. The receiver checks the file in pieces as it arrives.
+
+::: {#exr-dl-e2e-checkpoints}
+#### Checking the file in pieces
+
+The paper suggests that "the receiver ... can periodically compute the checksum of the portion of the file thus far received and transmit this back
+to the sender" [@saltzer1984end, "Performance aspects"]. With pieces of $k$ packets, each resent until its check passes, find the expected packets
+sent for a file of $1000$ packets at a loss rate of $0.01$, and the best $k$ if each check costs the equivalent of $2$ packets.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An attempt at a piece sends $k$ packets and a check, costing $k + 2$, and succeeds with probability $0.99^k$, so a piece costs $(k + 2)\,0.99^{-k}$
+in expectation and the file $(1000/k)(k + 2)\,0.99^{-k}$. The search finds $k = 13$, at $1315$ packets, against
+$2.3 \times 10^7$ for the whole file.
+
+## Python
+
+A search over $k$.
+
+```{.python .run}
+n, p, check = 1000, 0.01, 2
+cost = {k: n / k * (k + check) / (1 - p) ** k for k in range(1, 101)}
+k = min(cost, key=cost.get)
+print(f"best k {k}, expected packets {cost[k]:.0f}; k=1000: {n * (1 - p) ** -n:.3g}")
+```
+
+```{.text .run-output}
+best k 13, expected packets 1315; k=1000: 2.32e+07
+```
+::::
+:::
+
+The seventh exercise tests Liu's exactly-once queue. The queue's deduplication cannot see the consumer.
+
+::: {#exr-dl-queue-dedupe}
+#### Deduplicating in the queue
+
+Liu describes exactly once by "an idempotent key inside of the queue where if you try to insert multiple events into the queue, the queue will
+dedupe the messages" [@liuSystemDesignInterview2020, Ch. 5, "Delivery Semantics and Guarantees"]. Show that the consumer can still apply an effect
+twice, and where the deduplication must also happen.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The queue's deduplication removes producer retries, but a consumer that applies the effect and crashes before acknowledging gets the message again
+(@exm-dl-reis-ack). The consumer, which alone sees its effects, must deduplicate too: the end-to-end argument of item 4.
+
+## Python
+
+A deduplicating queue and a crashing consumer.
+
+```{.python .run}
+queue, seen_by_queue = [], set()
+def enqueue(key, body):
+    if key not in seen_by_queue: seen_by_queue.add(key); queue.append((key, body))
+enqueue("pay-1", 10); enqueue("pay-1", 10)          # producer retry removed
+balance = 0
+for attempt in ("crash before ack", "ok"):
+    key, amount = queue[0]
+    balance += amount                              # effect applied
+    if attempt == "ok": queue.pop(0)
+print("queue length", len(queue), "| charged", balance)
+```
+
+```{.text .run-output}
+queue length 0 | charged 20
+```
+::::
+:::
+
+The eighth exercise reads a producer's acknowledgement with the paper's eyes. It says the broker stored the message, nothing more.
+
+::: {#exr-dl-broker-ack}
+#### A broker's acknowledgement
+
+A producer receives the broker's acknowledgement for a thumbnail message; the broker keeps it only in memory and crashes before a worker takes it.
+What did the acknowledgement guarantee, and what acknowledgement would the uploading user need?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Only that the broker received the message. The message is lost with the broker, although acknowledged. The user needs the end-to-end one,
+"I did it" (@exm-dl-saltzer-ack): the thumbnail exists, which only the thumbnail service can say, for example by marking the photo's row.
+
+## Python
+
+The sequence of events.
+
+```{.python .run}
+broker_memory = []
+broker_memory.append("thumb:9"); producer_acked = True
+broker_memory.clear()                                 # crash
+print("producer acknowledged:", producer_acked, "| message still exists:", bool(broker_memory), "| thumbnail made: False")
+```
+
+```{.text .run-output}
+producer acknowledged: True | message still exists: False | thumbnail made: False
+```
+::::
+:::
+
+The ninth exercise reads the Kafka paper's guarantee together with its experiments. The two describe different ends.
+
+::: {#exr-dl-kafka-producer}
+#### Kafka's producer in 2011
+
+In its experiments the paper notes that "the Kafka producer currently doesn't wait for acknowledgements from the broker", so "there is no guarantee
+that every published message is actually received by the broker" [@kreps2011kafka, Sec. 5]. Reconcile this with "Kafka only guarantees
+at-least-once delivery" (@exm-dl-kafka).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The guarantee of Section 3.3 is about the path from the broker to consumers: a stored message reaches each consumer group at least once. The
+path from producer to broker was at most once, by firing and forgetting (@exm-dl-liu-at-most), and the paper accepted that for log data: "it is
+desirable to trade durability for throughput, as long as the number of dropped messages is relatively small" [@kreps2011kafka, Sec. 5]. End to end,
+the system was at most once for the producer's messages, with duplicates possible after consumer crashes: neither of item 1's guarantees.
+
+## Python
+
+A path with loss before the broker and duplication after it.
+
+```{.python .run}
+import random
+random.seed(3)
+sent = range(10000)
+stored = [m for m in sent if random.random() > 0.001]            # fire and forget
+delivered = stored + [m for m in stored if random.random() < 0.002]   # duplicates after crashes
+print("lost:", len(sent) - len(stored), "| duplicated:", len(delivered) - len(stored))
+```
+
+```{.text .run-output}
+lost: 11 | duplicated: 21
+```
+::::
+:::
+
+The tenth exercise applies the paper's own caution. The same bytes need different semantics for different ends.
+
+::: {#exr-dl-voice}
+#### Identifying the ends
+
+For a live voice call, the paper argues that low-level retransmission "will probably introduce uncontrolled delays", while for "a speech message
+system, in which the voice packets are stored in a file for later listening ... an end-to-end argument does apply to packet ordering and duplicate
+suppression" [@saltzer1984end, "Identifying the ends"]. Which semantics suits each, and why does the paper call the argument "not an absolute rule"?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The live call: at most once, since a late packet is worthless and a lost one is covered by "the natural redundancy of voice". The stored message:
+at least once with deduplication and ordering at the receiver, effectively once, since nobody can ask the speaker to repeat. The argument depends on
+identifying the ends, which here are a listener or a file.
+
+## Python
+
+The delay cost of retransmission for a live call: a $100\,\mathrm{ms}$ round trip against a $150\,\mathrm{ms}$ budget.
+
+```{.python .run}
+rtt, budget, one_way = 100, 150, 50
+for retries in range(3):
+    delay = one_way + retries * rtt
+    print(f"{retries} retransmissions: {delay} ms", "ok" if delay <= budget else "too late")
+```
+
+```{.text .run-output}
+0 retransmissions: 50 ms ok
+1 retransmissions: 150 ms ok
+2 retransmissions: 250 ms too late
+```
+::::
+:::
+
+::::
+
+## When duplicates do no harm
+
+An idempotent effect or a recorded key turns at-least-once delivery into effectively once. The proposition says exactly when, for crashes, keys,
+commuting effects and versions.
+
+:::: {.statement-box}
+::: {#prp-idempotent-consumer}
+#### Acknowledgement order, deduplication and idempotent effects
+
+Let a broker give messages $m_1, m_2, \dots$ to a consumer one at a time and give a message out again until it is acknowledged, and let processing
+message $m$ apply an effect $f_m$, a function on the consumer's state. The consumer may crash at any point and restart.
+
+(a) If the consumer acknowledges a message before applying its effect, every effect is applied at most once. If it applies the effect before
+acknowledging, every effect that is ever acknowledged has been applied, and if from some time on the consumer does not crash, every effect is
+applied at least once.
+
+(b) Let every copy of a message $m$ carry a key $k(m)$, with distinct keys for distinct messages, and let the consumer, in one atomic step, skip
+the copy if $k(m)$ is recorded and otherwise apply $f_m$ and record $k(m)$. If the first copies of the messages processed are those of
+$m_1, \dots, m_n$, in this order, the final state is $f_{m_n} \circ \cdots \circ f_{m_1}(s_0)$, whatever the duplicates.
+
+(c) If every $f_m$ is idempotent and any two commute, $f_m \circ f_{m'} = f_{m'} \circ f_m$, then any finite sequence of processed copies that
+contains each of $m_1, \dots, m_n$ at least once, and no other message, leaves the state $f_{m_n} \circ \cdots \circ f_{m_1}(s_0)$, in any order.
+
+(d) Let each message set a key $x(m)$ to a value $v(m)$ with a version $t(m)$, distinct messages for one key having distinct versions, and let the
+consumer apply a message only if $t(m)$ exceeds the version stored for $x(m)$ (none counting as $-\infty$), storing $v(m)$ and $t(m)$. After any
+finite sequence of processed copies, each key holds the value of the highest version among the messages for it that were processed, whatever
+their order and duplicates.
+:::
+
+::::
+
+*Proof.* (a) Acknowledging first: a copy whose processing applies the effect has acknowledged $m$ before, so the broker gives $m$ out no more; any
+earlier copy was abandoned by a crash before its acknowledgement, hence before its effect. So at most one copy applies $f_m$. Applying first: $m$
+is acknowledged only by a copy that has applied $f_m$. If from some time on there are no crashes, the next copy of an unacknowledged $m$ is processed
+to the end, applying and acknowledging it, so $f_m$ is applied at least once.
+
+(b) By induction on the number of processed copies, the recorded keys are those of the distinct messages processed so far, and the state is the
+composition of their effects in the order of their first copies. A copy of a new message applies its effect last and records its key; a copy of a
+recorded message changes nothing. A crash interrupts no atomic step, so it changes neither the state nor the keys. After all copies the claim is the
+statement.
+
+(c) The final state is the composition of the effects of the processed copies, in their order. Since the effects commute, they can be reordered so
+that the copies of each message are adjacent, and the copies of $m_i$ come $i$-th; since each is idempotent, $k \geq 1$ adjacent copies $f_m \circ
+\cdots \circ f_m$ equal $f_m$. What remains is $f_{m_n} \circ \cdots \circ f_{m_1}$, and by commutativity the order of the messages does not
+matter either.
+
+(d) Fix a key $x$; by induction on the processed copies, the stored version is the largest version among the processed messages for $x$, and the
+stored value is that message's value. A copy with a larger version replaces both, and its version is the new largest. A copy with a version no larger
+changes nothing; its version equals the stored one only if it is a copy of the stored message, since versions of distinct messages differ, so the
+largest is unchanged. Messages for other keys do not touch $x$. $\square$
+
+Part (a) explains Liu's two failure modes, (b) is the idempotency key of @def-delivery-semantics, (c) is idempotent effects, and (d) is the
+"inverse optimistic locking" of @gilbertSoftwareArchitecturePatterns2024 [Ch. 5, "Inverse optimistic locking"]: "we drop incoming events if
+the timestamp is older or equal to the current oplock value in the datastore". Parts (c) and (d) also tolerate reordering; part (b) does not.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) can be checked by crashing once at each point of processing. The two orders fail in opposite ways.
+
+::: {#exm-idc-crash-points}
+#### Crashing at every point
+
+One message is processed with a single crash at each possible point, then once without a crash. Acknowledging first loses the effect when the
+crash falls between the two steps; applying first duplicates it.
+
+```{.python .run}
+def run(order, crash_at):
+    applied, acked, step = 0, False, 0
+    while not acked:                       # one loop per copy given out
+        for op in order:
+            if step == crash_at:
+                step += 1; break           # crash: this copy is abandoned
+            step += 1
+            if op == "apply": applied += 1
+            else: acked = True
+    return applied
+for order in (("ack", "apply"), ("apply", "ack")):
+    print(order, "effects applied for a crash before step 0, 1, 2:", [run(order, c) for c in (0, 1, 2)])
+```
+
+```{.text .run-output}
+('ack', 'apply') effects applied for a crash before step 0, 1, 2: [1, 0, 1]
+('apply', 'ack') effects applied for a crash before step 0, 1, 2: [1, 2, 1]
+```
+:::
+
+Part (b) on a stream of payments with duplicates. The deduplicating consumer charges each payment once.
+
+::: {#exm-idc-keys}
+#### Duplicates with and without keys
+
+Five payments are delivered with three duplicates. Without keys the total is wrong by the duplicates; with keys it is right.
+
+```{.python .run}
+deliveries = [("p1", 10), ("p2", 5), ("p1", 10), ("p3", 7), ("p2", 5), ("p4", 1), ("p5", 2), ("p4", 1)]
+naive = sum(a for _, a in deliveries)
+seen, total = set(), 0
+for key, amount in deliveries:
+    if key in seen: continue
+    seen.add(key); total += amount
+print("without keys", naive, "| with keys", total, "| correct", 10 + 5 + 7 + 1 + 2)
+```
+
+```{.text .run-output}
+without keys 41 | with keys 25 | correct 25
+```
+:::
+
+Part (b) needs the key and the effect in one atomic step. A database transaction is one.
+
+::: {#exm-idc-sqlite}
+#### The atomic step in a database
+
+The consumer inserts the key into a table of processed keys and applies the effect in the same transaction; a duplicate fails the insert and the
+transaction does nothing.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:", isolation_level=None)
+db.executescript("CREATE TABLE processed (key TEXT PRIMARY KEY); CREATE TABLE account (id INT, balance INT); INSERT INTO account VALUES (1, 0);")
+def consume(key, amount):
+    db.execute("BEGIN")
+    if db.execute("INSERT OR IGNORE INTO processed VALUES (?)", (key,)).rowcount == 1:
+        db.execute("UPDATE account SET balance = balance + ? WHERE id = 1", (amount,))
+    db.execute("COMMIT")
+for key, amount in [("p1", 10), ("p2", 5), ("p1", 10)]: consume(key, amount)
+print(db.execute("SELECT balance FROM account").fetchone()[0])
+```
+
+```{.text .run-output}
+15
+```
+:::
+
+Without atomicity part (b) fails. A crash between the effect and the record lets a duplicate through.
+
+::: {#exm-idc-not-atomic}
+#### When the step is not atomic
+
+The consumer applies the effect, crashes before recording the key, and receives the message again.
+
+```{.python .run}
+seen, balance = set(), 0
+def consume(key, amount, crash=False):
+    global balance
+    if key in seen: return
+    balance += amount               # effect
+    if crash: return                # crash before the key is recorded
+    seen.add(key)
+consume("p1", 10, crash=True); consume("p1", 10)
+print("balance", balance, "(should be 10)")
+```
+
+```{.text .run-output}
+balance 20 (should be 10)
+```
+:::
+
+Gilbert shows why stream processors need part (b) or (c). A failing batch is retried whole.
+
+::: {#exm-idc-gilbert-batch}
+#### Retried batches
+
+With a poison event at position $60$ of a batch of $100$, the processor "will retry the batch over and over again until the poison event expires
+from the stream. In the meantime, the first 59 events will update the target over and over again. This is one reason why we need to implement
+idempotent transactions" [@gilbertSoftwareArchitecturePatterns2024, Ch. 4, "Poison events"].
+:::
+
+Part (d) on shuffled and duplicated updates. Every order gives the same result.
+
+::: {#exm-idc-versions}
+#### Versions in any order
+
+Four versions of a caption are delivered in random orders with duplicates. With the version check the final caption is always the newest; with
+plain overwriting it is whichever arrived last.
+
+```{.python .run}
+import random
+random.seed(1)
+updates = [(1, "a"), (2, "b"), (3, "c"), (4, "d")]
+guarded, naive = set(), set()
+for _ in range(200):
+    seq = updates + random.sample(updates, 2); random.shuffle(seq)
+    ver, val = -1, None
+    for t, v in seq:
+        if t > ver: ver, val = t, v
+    guarded.add(val); naive.add(seq[-1][1])
+print("with versions:", guarded, "| overwrite:", sorted(naive))
+```
+
+```{.text .run-output}
+with versions: {'d'} | overwrite: ['a', 'b', 'c', 'd']
+```
+:::
+
+Liu's file parser is part (c). Writing a record by its identifier is idempotent, and different files commute.
+
+::: {#exm-idc-liu-file}
+#### Overwriting by identifier
+
+"Even if the job runs twice, the same file will be parsed and overwrites the record by file_id" [@liuSystemDesignInterview2020, Ch. 5,
+"Delivery Semantics and Guarantees"]. Each effect sets one key to a value that depends only on the file, so it is idempotent, and effects on different
+keys commute.
+:::
+
+A counter is the standard effect that is not idempotent. Storing the set of likers makes it so.
+
+::: {#exm-idc-likes}
+#### Counting likes
+
+"Add $1$ to the likes of photo $x$" is not idempotent; "add the pair (user, photo) to the set of likes" is, and such additions commute, so by
+part (c) any delivery sequence gives the right count, which is the size of the set.
+
+```{.python .run}
+deliveries = [("u1", "x"), ("u2", "x"), ("u1", "x"), ("u3", "x"), ("u2", "x")]
+counter, likes = 0, set()
+for d in deliveries:
+    counter += 1; likes.add(d)
+print("counter", counter, "| set size", len(likes))
+```
+
+```{.text .run-output}
+counter 5 | set size 3
+```
+:::
+
+The end-to-end paper reports part (d) in a storage system of its time. Versions made duplicate suppression in the network unnecessary.
+
+::: {#exm-idc-swallow}
+#### Versions in an old storage system
+
+In SWALLOW "the underlying message communication system does not suppress duplicate messages, since a) the object identifier plus the version
+information suffices to detect duplicate writes, and b) the effect of a duplicate read request message is only to generate a duplicate response, which
+is easily discarded by the originator" [@saltzer1984end, "Transaction management"].
+:::
+
+Tan notes that tools copying database changes duplicate events too. The remedy is this proposition's.
+
+::: {#exm-idc-tan-cdc}
+#### Duplicates from change capture
+
+"Transaction log miners may generate duplicate events. One way to handle duplicate events is to use the message broker's mechanisms for exactly-once
+delivery. Another way is for the events to be defined and processed idempotently" [@tanAcingSystemDesign2024, Sec. 5.3, p. 113]. The second way is
+part (b), (c) or (d).
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise shows that part (c) needs commutation. Two idempotent effects can give an order-dependent result.
+
+::: {#exr-idc-commute}
+#### Idempotent but not commuting
+
+Let $f_1$ set $x = 1$ and $f_2$ set $x = 2$. Both are idempotent. Give two delivery sequences, each containing both messages, with different final
+states, and say which part of the proposition still applies.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(f_1, f_2)$ ends with $x = 2$ and $(f_2, f_1, f_2, f_1)$ ends with $x = 1$; the effects do not commute, $f_1 \circ f_2 \neq f_2 \circ f_1$. Part (d)
+applies if the messages carry versions: then both sequences end with the higher version's value.
+
+## Python
+
+Both sequences, with and without versions.
+
+```{.python .run}
+f = {1: (1, 1), 2: (2, 2)}            # message -> (version, value)
+for seq in ([1, 2], [2, 1, 2, 1]):
+    plain = [f[m][1] for m in seq][-1]
+    ver, val = -1, None
+    for m in seq:
+        if f[m][0] > ver: ver, val = f[m]
+    print(seq, "plain", plain, "| versioned", val)
+```
+
+```{.text .run-output}
+[1, 2] plain 2 | versioned 2
+[2, 1, 2, 1] plain 1 | versioned 2
+```
+::::
+:::
+
+The second exercise sizes the record of part (b). Keys cannot be kept for ever, and dropping them early lets duplicates through.
+
+::: {#exr-idc-key-store}
+#### How many keys to keep
+
+The thumbnail consumer records $40$-byte keys. Find the size of a week of keys at the mean upload rate. Duplicates arrive at most a day after the
+original. What happens if keys are kept for an hour?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1.4 \times 10^8$ keys, $5.6\,\mathrm{GB}$; a day is enough, $0.8\,\mathrm{GB}$. Kept for an hour, a duplicate arriving later finds no key and is processed
+again: Gilbert warns "not to remove old data too aggressively as this can have an impact on the idempotence" [@gilbertSoftwareArchitecturePatterns2024,
+Ch. 5, "Implementing idempotence and order tolerance"].
+
+## Python
+
+Sizes, and a duplicate after expiry.
+
+```{.python .run}
+rate, size = 2e7 / 86400, 40
+print(f"week {rate * 7 * 86400 * size / 1e9:.1f} GB, day {rate * 86400 * size / 1e9:.1f} GB")
+keys = {"k1": 0.0}                         # key -> time recorded (hours)
+ttl, dup_time = 1.0, 5.0
+expired = {k for k, t in keys.items() if dup_time - t > ttl}
+print("duplicate at 5 h processed again:", "k1" in expired)
+```
+
+```{.text .run-output}
+week 5.6 GB, day 0.8 GB
+duplicate at 5 h processed again: True
+```
+::::
+:::
+
+The third exercise acknowledges every $k$ messages. Part (a)'s argument bounds the duplicates.
+
+::: {#exr-idc-ack-batch}
+#### Acknowledging in batches
+
+A consumer applies effects one by one and acknowledges the last $k$ messages together. If it crashes, all unacknowledged messages are given out
+again. How many effects are applied twice at most, and on average for a crash at a random point?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every message is acknowledged after its effect, so part (a) gives at least once. A crash repeats the effects applied since the last acknowledgement:
+at most $k$, when it falls just before the batch's acknowledgement, and $(k + 1)/2$ on average if it falls after $1, \dots, k$ of the batch's
+effects with equal probability.
+
+## Python
+
+A simulation with $k = 10$.
+
+```{.python .run}
+import random
+random.seed(6)
+k = 10
+dups = [random.randint(1, k) for _ in range(100000)]   # effects applied since the last acknowledgement
+print("max", max(dups), "| mean", sum(dups) / len(dups))
+```
+
+```{.text .run-output}
+max 10 | mean 5.50143
+```
+::::
+:::
+
+The fourth exercise changes part (d)'s comparison. With ties, the order matters again.
+
+::: {#exr-idc-ties}
+#### Greater or greater-or-equal
+
+Two producers write the same key with the same version $5$ and different values. What does part (d)'s rule give, and what does "apply if $t \geq$
+stored" give?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (d) assumes distinct versions for distinct messages; here it fails, and the first to arrive wins under "$>$", the last under "$\geq$". Either
+way the result depends on order. Versions must be unique per key, for example a counter kept by the key's single writer, or a pair (time, writer).
+
+## Python
+
+Both rules in both orders.
+
+```{.python .run}
+msgs = [(5, "from A"), (5, "from B")]
+for rule in (">", ">="):
+    for seq in (msgs, msgs[::-1]):
+        ver, val = -1, None
+        for t, v in seq:
+            if (t > ver) if rule == ">" else (t >= ver): ver, val = t, v
+        print(rule, [v for _, v in seq], "->", val)
+```
+
+```{.text .run-output}
+> ['from A', 'from B'] -> from A
+> ['from B', 'from A'] -> from B
+>= ['from A', 'from B'] -> from B
+>= ['from B', 'from A'] -> from A
+```
+::::
+:::
+
+The fifth exercise takes versions from wall clocks. A skewed clock makes an old write win.
+
+::: {#exr-idc-clock}
+#### Versions from clocks
+
+Two servers stamp updates of a caption with their clocks; the second runs $2\,\mathrm{s}$ behind. A user edits on the first at true time $10$ and
+again on the second at true time $11$. Which edit does part (d) keep? What versions avoid this?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The second edit is stamped $9 < 10$ and is dropped although it is newer: Liu's warning about last-write-wins, "due to clock skew, a later timestamp
+doesn't always mean it's happened later" [@liuSystemDesignInterview2020, Ch. 5, "Conflict Resolution"]. A version counter kept by the key's leader
+(@def-leader-follower), or a Lamport clock carried with the caption (@thm-logical-clocks), orders the two edits correctly.
+
+## Python
+
+Both stamps.
+
+```{.python .run}
+edits = [("server 1", 10, 10, "first"), ("server 2", 11, 11 - 2, "second")]   # (where, true time, stamp, text)
+ver, val = -1, None
+for _, true_t, stamp, text in edits:
+    if stamp > ver: ver, val = stamp, text
+print("kept:", val, "| a counter would keep: second")
+```
+
+```{.text .run-output}
+kept: first | a counter would keep: second
+```
+::::
+:::
+
+The sixth exercise shows why part (b) speaks of the order of first copies. Deduplication does not reorder.
+
+::: {#exr-idc-first-order}
+#### Order of first copies
+
+Messages $m_1$: set $x = 1$ and $m_2$: double $x$, from $x = 0$, arrive as $m_2, m_1, m_2$ at a deduplicating consumer. What is the final state, and
+what would processing in the producer's order give?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+First copies in the order $m_2, m_1$ give $f_1(f_2(0)) = 1$; the producer's order gives $f_2(f_1(0)) = 2$. Deduplication removes the third copy but
+cannot restore the order: that needs ordered delivery, or part (d).
+
+## Python
+
+Both orders.
+
+```{.python .run}
+f = {"m1": lambda x: 1, "m2": lambda x: 2 * x}
+def dedupe(seq, x=0):
+    seen = set()
+    for m in seq:
+        if m not in seen: seen.add(m); x = f[m](x)
+    return x
+print("delivered m2, m1, m2:", dedupe(["m2", "m1", "m2"]), "| producer order:", dedupe(["m1", "m2"]))
+```
+
+```{.text .run-output}
+delivered m2, m1, m2: 1 | producer order: 2
+```
+::::
+:::
+
+The seventh exercise makes the metadata insert of an upload idempotent. The client's key is the primary key.
+
+::: {#exr-idc-upsert}
+#### An idempotent insert
+
+The upload consumer inserts a row (photo id, owner, caption). Make the insert idempotent with the client-generated photo identifier, and show the
+effect of a duplicate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Make the client's identifier the primary key and use `INSERT ... ON CONFLICT DO NOTHING`: a duplicate finds the key and does nothing, so the effect is
+idempotent, and inserts of different photos commute, as part (c) requires.
+
+## Python
+
+Two copies of one upload and one of another.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE photos (id TEXT PRIMARY KEY, owner TEXT, caption TEXT)")
+for row in [("phone-7:42", "u7", "sea"), ("phone-7:42", "u7", "sea"), ("phone-3:8", "u3", "cat")]:
+    db.execute("INSERT INTO photos VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING", row)
+print(db.execute("SELECT * FROM photos ORDER BY id").fetchall())
+```
+
+```{.text .run-output}
+[('phone-3:8', 'u3', 'cat'), ('phone-7:42', 'u7', 'sea')]
+```
+::::
+:::
+
+The eighth exercise faces Liu's hardest case. A third party that does not deduplicate cannot be wrapped safely.
+
+::: {#exr-idc-third-party}
+#### A payment provider without keys
+
+A consumer charges a card through a provider that does not accept idempotency keys. Show that recording "charge sent" before the call and after the
+call both fail under a crash, and say what is needed.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Recording first, then crashing before the call: on redelivery the record says "sent", the call is skipped, and the card is never charged, which is at
+most once. Calling first, then crashing before the record: the call is made again, and the card is charged twice, which is at least once. Part (b) needs
+the effect and the record in one atomic step, which a remote call cannot share; the provider must deduplicate, by a key it accepts.
+
+## Python
+
+Both orders with a crash in between.
+
+```{.python .run}
+def run(order):
+    charges, record = 0, False
+    for crash in (True, False):            # the first copy crashes after one step
+        if record: continue                # the record says the charge was sent
+        for op in order:
+            if op == "record": record = True
+            else: charges += 1
+            if crash: break
+    return charges
+print("record then call:", run(("record", "call")), "charges | call then record:", run(("call", "record")), "charges")
+```
+
+```{.text .run-output}
+record then call: 0 charges | call then record: 2 charges
+```
+::::
+:::
+
+The ninth exercise counts the duplicates that an external effect leaves. They are as frequent as crashes at the wrong moment.
+
+::: {#exr-idc-email}
+#### Duplicate emails
+
+The notification consumer sends an email, then records the key. A crash falls between the two in one message out of $10^6$. How many duplicate emails
+a day for $2 \times 10^7$ notifications?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each crash in the window repeats one email, so on average $20$ a day. Sending an email cannot join the record's transaction, so part (b) does not
+apply; the duplicates are as rare as the window.
+
+## Python
+
+The product and a simulation.
+
+```{.python .run}
+import numpy as np
+n, p = 2e7, 1e-6
+print("expected", n * p, "| simulated days:", np.random.default_rng(9).binomial(int(n), p, 5))
+```
+
+```{.text .run-output}
+expected 20.0 | simulated days: [25 17 21 23 22]
+```
+::::
+:::
+
+The tenth exercise checks part (d)'s invariant on random sequences. The proof's induction is the loop.
+
+::: {#exr-idc-proof-d}
+#### Part (d) by machine
+
+Prove that the stored version in part (d) never decreases, and check the final state on random sequences of versioned updates to three keys.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A copy either leaves the stored version or replaces it by a larger one, so it never decreases; by the induction in the proof, the final version of each
+key is the largest processed. The check compares the consumer's state with the maximum computed directly.
+
+## Python
+
+Random sequences with duplicates and shuffling.
+
+```{.python .run}
+import random
+random.seed(11)
+ok = True
+for _ in range(2000):
+    msgs = [(random.choice("xyz"), t, f"v{t}") for t in random.sample(range(100), 8)]
+    seq = msgs + random.choices(msgs, k=4); random.shuffle(seq)
+    store = {}
+    for x, t, v in seq:
+        if t > store.get(x, (-1, None))[0]: store[x] = (t, v)
+    best = {}
+    for x, t, v in msgs:
+        if t > best.get(x, (-1, None))[0]: best[x] = (t, v)
+    ok &= store == best
+print("final state equals the highest versions:", ok)
+```
+
+```{.text .run-output}
+final state equals the highest versions: True
+```
+::::
+:::
+
+::::

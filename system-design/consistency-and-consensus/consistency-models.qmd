@@ -1,0 +1,1066 @@
+---
+pagetitle: "Consistency models"
+---
+
+# Consistency models {#sec-consistency-models}
+
+"Strong consistency" and "eventual consistency" are the two models the benchmark books name. Sinha's strong consistency "ensures all nodes in
+the system observe the same order of updates", "providing a linearizable view of the system", while eventual consistency "allows for temporary
+inconsistencies in the system but guarantees that eventually, all replicas or nodes will converge" [@sinhaSystemDesignGuide2024, Ch. 2,
+"Strong consistency" and "Eventual consistency"]. Between the two lie several precise models, each a condition on what clients may observe. This
+section defines them on histories of operations, and proves that linearisability, the strongest, implies sequential consistency and makes every
+read see the writes that completed before it began.
+
+For more on this topic, see @gilbert2002brewer [Sec. 2.1], @sinhaSystemDesignGuide2024 [Ch. 2], @SystemDesignInterview2021 [Ch. 6,
+"Consistency models"] and @tanAcingSystemDesign2024 [Sec. 3.5].
+
+## Histories and the models
+
+A model is judged on what clients see, not on how replicas are built. What clients see is a history: each operation is invoked at some time and
+returns at a later one, and operations of different clients may overlap.
+
+:::: {.statement-box}
+::: {#def-consistency-models}
+#### Consistency models
+
+1. A **history** is a set of operations on shared **registers**, each operation $o$ issued by one client with an **invocation** time $\mathrm{inv}(o)$ and a
+   **response** time $\mathrm{res}(o) > \mathrm{inv}(o)$; a client issues its operations one at a time. Operation $o$ **precedes** $o'$ in real time,
+   $o \prec o'$, if $\mathrm{res}(o) < \mathrm{inv}(o')$. A total order of operations is **legal** if every read returns the value of the last write to its
+   register before it in the order (or the initial value if there is none).
+2. A history is **linearisable** (atomic) if there is a legal total order of its operations that extends $\prec$: each operation appears to take effect at an
+   instant between its invocation and its response.
+3. It is **sequentially consistent** if there is a legal total order that extends each client's own order of operations (but not necessarily $\prec$).
+4. It is **causally consistent** if, for each client, there is a legal order of all writes and that client's reads that extends the **causal order**: the
+   smallest transitive relation containing each client's own order and the relation from a write to every read that returns its value.
+5. A replicated store is **eventually consistent** if, whenever writes stop, all replicas eventually return the same value for every register.
+6. The **session guarantees** for one client are: **read-your-writes** (a read reflects the client's earlier writes), **monotonic reads** (a read never returns
+   an older value than an earlier read by the client), **monotonic writes** (the client's writes are applied in the order issued) and **writes-follow-reads**
+   (a write is ordered after the writes the client has read).
+:::
+
+::::
+
+Item 2 is the model of Gilbert and Lynch: "there must exist a total order on all operations such that each operation looks as if it were completed at a
+single instant. This is equivalent to requiring requests of the distributed shared memory to act as if they were executing on a single node"
+[@gilbert2002brewer, Sec. 2.1]. Items 3 to 6 are the standard weaker models; the benchmark books name only the two ends of the range.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A brute-force checker decides item 2 for small histories. It tries every order.
+
+::: {#exm-cmod-checker}
+#### A linearisability checker
+
+A history is a list of operations `(client, kind, register, value, inv, res)`. The checker searches the orders that extend $\prec$ and tests legality; the
+first history is linearisable, the second is not, because the read of $0$ starts after the write of $1$ has returned.
+
+```{.python .run}
+from itertools import permutations
+def legal(order):
+    reg = {}
+    for c, kind, r, v, i, s in order:
+        if kind == "w": reg[r] = v
+        elif reg.get(r, 0) != v: return False
+    return True
+def linearisable(h):
+    return any(legal(p) for p in permutations(h)
+               if all(not (b[5] < a[4]) for k, a in enumerate(p) for b in p[k + 1:]))
+h1 = [("A", "w", "x", 1, 0, 3), ("B", "r", "x", 1, 2, 4)]
+h2 = [("A", "w", "x", 1, 0, 1), ("B", "r", "x", 0, 2, 3)]
+print("h1:", linearisable(h1), "| h2:", linearisable(h2))
+```
+
+```{.text .run-output}
+h1: True | h2: False
+```
+:::
+
+Overlap gives freedom. A read concurrent with a write may return either value.
+
+::: {#exm-cmod-overlap}
+#### A read during a write
+
+If a read of $x$ overlaps a write of $1$, both $0$ and $1$ are linearisable answers: the write may take effect before or after the read. Only reads that start after
+the write returns are constrained.
+:::
+
+Sequential consistency drops real time. A stale read becomes acceptable.
+
+::: {#exm-cmod-sequential}
+#### Sequential but not linearisable
+
+The history $h_2$ of @exm-cmod-checker is sequentially consistent: order B's read before A's write; each client's single operation is trivially in program order.
+It is not linearisable, since the read starts after the write returns.
+:::
+
+Causal consistency orders only related writes. Unrelated writes may be seen in different orders.
+
+::: {#exm-cmod-causal}
+#### Two concurrent posts
+
+Clients A and B post $x = 1$ and $y = 1$ without reading each other. C may see $x$ first and D $y$ first, and the history is causally consistent; it is not
+sequentially consistent if C reads $x = 1, y = 0$ and D reads $y = 1, x = 0$, since no single order explains both.
+:::
+
+A reply depends on its question. Causal consistency keeps them in order.
+
+::: {#exm-cmod-reply}
+#### A reply before its question
+
+A writes a question, B reads it and writes a reply. Under causal consistency no client may see the reply without the question, because the question's write
+precedes B's read, which precedes B's write. Eventual consistency alone allows a reader to see the reply first.
+:::
+
+Xu's three models are items 2 and 5 and a weak one between. Strong means linearisable.
+
+::: {#exm-cmod-xu}
+#### Xu's spectrum
+
+"Strong consistency: any read operation returns a value corresponding to the result of the most updated write data item. A client never sees out-of-date data";
+"weak consistency: subsequent read operations may not see the most updated value"; "eventual consistency: this is a specific form of weak consistency. Given
+enough time, all updates are propagated" [@SystemDesignInterview2021, Ch. 6, "Consistency models"].
+:::
+
+Liu's photo upload needs read-your-writes. It is item 6.
+
+::: {#exm-cmod-ryw}
+#### Seeing one's own photo
+
+A user who uploads and then opens the profile page must see the photo: read-your-writes for that user. The previous chapter's remedy of reading from the leader
+after a write (@exr-lf-ryw-routing) provides it without making the whole store linearisable.
+:::
+
+Round-robin replicas break monotonic reads. A sticky replica restores them.
+
+::: {#exm-cmod-monotonic}
+#### Going back in time
+
+Reading a counter as $5$ from one replica and $4$ from another violates monotonic reads; pinning the client to one replica, whose state only grows, restores the
+guarantee (@exr-lf-monotonic).
+:::
+
+Eventual consistency promises nothing while writes continue. Convergence is the whole guarantee.
+
+::: {#exm-cmod-eventual}
+#### Only convergence
+
+Sinha: "the key characteristic of eventual consistency is that given enough time, without further updates or conflicts, all replicas will eventually converge to
+the same value" [@sinhaSystemDesignGuide2024, Ch. 2]. A store that returns $0$ for every read during a busy day and the correct value at night is eventually
+consistent.
+:::
+
+A bank needs the strongest model. Sinha gives the example.
+
+::: {#exm-cmod-bank}
+#### Balances
+
+"A good example of a system that would require a strong consistency model is a banking system", since inconsistency could "lead to financial losses or incorrect
+accounting" [@sinhaSystemDesignGuide2024, Ch. 2]. A balance read after a completed transfer must reflect it, which is linearisability of the balance register.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise classifies a history by hand and by the checker. It has three clients.
+
+::: {#exr-cmod-classify}
+#### Three clients
+
+A writes $x = 1$ during $[0, 2]$; B reads $x = 1$ during $[1, 3]$; C reads $x = 0$ during $[4, 5]$. Is the history linearisable, sequentially consistent?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Not linearisable: C's read starts after A's write returned and must see $1$. Sequentially consistent: the order C's read, A's write, B's read is legal and respects
+each client's (single-operation) order.
+
+## Python
+
+Both checks.
+
+```{.python .run}
+from itertools import permutations
+def legal(order):
+    reg = {}
+    for c, kind, r, v, i, s in order:
+        if kind == "w": reg[r] = v
+        elif reg.get(r, 0) != v: return False
+    return True
+def check(h, realtime):
+    def ok(p):
+        for k, a in enumerate(p):
+            for b in p[k + 1:]:
+                if realtime and b[5] < a[4]: return False
+                if b[0] == a[0] and b[4] < a[4]: return False
+        return True
+    return any(legal(p) for p in permutations(h) if ok(p))
+h = [("A", "w", "x", 1, 0, 2), ("B", "r", "x", 1, 1, 3), ("C", "r", "x", 0, 4, 5)]
+print("linearisable:", check(h, True), "| sequentially consistent:", check(h, False))
+```
+
+```{.text .run-output}
+linearisable: False | sequentially consistent: True
+```
+::::
+:::
+
+The second exercise builds a causally consistent history that is not sequentially consistent. It is @exm-cmod-causal made explicit.
+
+::: {#exr-cmod-causal-not-seq}
+#### Two readers disagree
+
+Write the history of @exm-cmod-causal with four clients and verify with a search that no single legal order respects all clients' orders.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In a legal order, C's read of $x = 1$ comes after $w(x)$ and C's read of $y = 0$ before $w(y)$; with C's own order, $w(x) < r_C(x) < r_C(y) < w(y)$. D's reads give
+in the same way $w(y) < r_D(y) < r_D(x) < w(x)$. The two chains contradict each other, so no order exists.
+
+## Python
+
+The search over all orders of the six operations.
+
+```{.python .run}
+from itertools import permutations
+ops = [("A", "w", "x", 1), ("B", "w", "y", 1), ("C", "r", "x", 1), ("C", "r", "y", 0), ("D", "r", "y", 1), ("D", "r", "x", 0)]
+def legal(order):
+    reg = {}
+    for c, k, r, v in order:
+        if k == "w": reg[r] = v
+        elif reg.get(r, 0) != v: return False
+    return True
+def program_order(p):
+    return all(p.index(a) < p.index(b) for a in ops for b in ops if a[0] == b[0] and ops.index(a) < ops.index(b))
+print("sequentially consistent:", any(legal(p) and program_order(p) for p in permutations(ops)))
+```
+
+```{.text .run-output}
+sequentially consistent: False
+```
+::::
+:::
+
+The third exercise asks which session guarantees a single leader gives. Reading from it gives all four.
+
+::: {#exr-cmod-sessions-leader}
+#### Session guarantees from a leader
+
+Prove that if every client reads and writes at one leader that applies operations in the order received and acknowledges a write after applying it, all four session
+guarantees of item 6 hold.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The leader's state is a sequence of applied writes that only grows. A client's later read sees a longer prefix than any of its earlier operations saw, which gives
+read-your-writes and monotonic reads; its writes are applied in the order received, which is the order issued since a client waits for each acknowledgement; and a
+write issued after a read is applied after every write that read saw. The guarantees fail when reads go to lagging followers.
+
+## Python
+
+A leader log and one client's operations, checked against the four guarantees.
+
+```{.python .run}
+log, seen = [], []
+def write(v): log.append(v); return len(log)
+def read(): seen.append(len(log)); return log[-1] if log else None
+p1 = write("a"); r1 = read(); p2 = write("b"); r2 = read()
+print("read-your-writes:", r1 == "a" and r2 == "b", "| monotonic reads:", seen == sorted(seen), "| writes in order:", p1 < p2)
+```
+
+```{.text .run-output}
+read-your-writes: True | monotonic reads: True | writes in order: True
+```
+::::
+:::
+
+The fourth exercise checks Tan's description of linearisability. Its wording needs care.
+
+::: {#exr-cmod-tan}
+#### "The same data at a moment in time"
+
+Tan describes CAP consistency as "linearizability, defined as all nodes containing the same data at a moment in time, and changes in data must be linear; that is, nodes
+must start serving the changes at the same time" [@tanAcingSystemDesign2024, Sec. 3.5, p. 66]. Using item 2, say what is right in this description and what is not
+required.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Item 2 constrains only what clients observe: one legal order extending real-time precedence. Replicas need not hold the same data at any instant, nor switch at the
+same time; a lagging replica is fine if no client reads from it, or if reads through it wait or are redirected. What the description captures correctly is the effect:
+once any read has returned a new value, no later read returns the old one.
+
+## Python
+
+A store with a lagging replica that is never read is linearisable from the clients' point of view.
+
+```{.python .run}
+leader, lagging = [], []
+leader.append(1)                                  # write applied at the leader only
+reads = [leader[-1] for _ in range(3)]            # every client reads through the leader
+print("replicas differ:", leader != lagging, "| reads:", reads)
+```
+
+```{.text .run-output}
+replicas differ: True | reads: [1, 1, 1]
+```
+::::
+:::
+
+The fifth exercise counts the orders the checker tries. The search is exponential.
+
+::: {#exr-cmod-cost}
+#### The cost of brute force
+
+How many orders does the checker of @exm-cmod-checker examine for $n$ operations, and for which $n$ does that exceed $10^9$? What does this say about checking long
+histories?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At most $n!$, which passes $10^9$ at $n = 13$. Checking linearisability is NP-complete in general, so practical checkers prune the search using real-time order and
+register semantics, and keep histories short or split them by register.
+
+## Python
+
+The factorials.
+
+```{.python .run}
+from math import factorial
+print([(n, factorial(n)) for n in (8, 10, 12, 13)])
+```
+
+```{.text .run-output}
+[(8, 40320), (10, 3628800), (12, 479001600), (13, 6227020800)]
+```
+::::
+:::
+
+The sixth exercise relates eventual consistency to the previous chapter's version vectors. Convergence needs a merge.
+
+::: {#exr-cmod-eventual-merge}
+#### Converging replicas
+
+Prove that replicas that exchange states and merge them with an operation that is commutative, associative and idempotent are eventually consistent, provided every
+replica's state eventually reaches every other.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+After writes stop there are finitely many states. Once every replica has received every other's final state, each replica's state is the merge of the same set of
+states, which by the three properties does not depend on order or repetition (@exr-hb-gcounter-converge). So all replicas hold the same state and return the same
+value.
+
+## Python
+
+Three replicas merging maximum-timestamp registers in random orders.
+
+```{.python .run}
+import random
+random.seed(1)
+states = [(3, "a"), (5, "b"), (4, "c")]                     # (timestamp, value)
+finals = set()
+for _ in range(100):
+    order = states * 2; random.shuffle(order)
+    finals.add(max(order))
+print("final states over 100 orders:", finals)
+```
+
+```{.text .run-output}
+final states over 100 orders: {(5, 'b')}
+```
+::::
+:::
+
+The seventh exercise shows that read-your-writes does not imply monotonic reads. Two guarantees, two failures.
+
+::: {#exr-cmod-ryw-not-mr}
+#### Independent guarantees
+
+Construct a history of one client in which read-your-writes holds and monotonic reads fails, and one in which the reverse holds.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Read-your-writes without monotonic reads: the client writes nothing; it reads $x = 2$ (written by another client) and then $x = 1$ from a staler replica. Monotonic
+reads without read-your-writes: the client writes $x = 5$ and then reads the older value $x = 3$, twice. The guarantees constrain different pairs of operations.
+
+## Python
+
+Both histories, with the two checks.
+
+```{.python .run}
+def ryw(ops):
+    last_w = None
+    for k, v in ops:
+        if k == "w": last_w = v
+        elif last_w is not None and v != last_w: return False
+    return True
+def mr(ops, version):
+    seen = [version[v] for k, v in ops if k == "r"]
+    return seen == sorted(seen)
+version = {1: 1, 2: 2, 3: 3, 5: 4}
+h1 = [("r", 2), ("r", 1)]; h2 = [("w", 5), ("r", 3), ("r", 3)]
+print("h1: ryw", ryw(h1), "mr", mr(h1, version), "| h2: ryw", ryw(h2), "mr", mr(h2, version))
+```
+
+```{.text .run-output}
+h1: ryw True mr False | h2: ryw False mr True
+```
+::::
+:::
+
+The eighth exercise checks the quorum store of the previous chapter against item 2. Concurrent reads can disagree.
+
+::: {#exr-cmod-quorum}
+#### Quorums are not linearisable
+
+With the history of @exr-thq-xu-strong (a write that has reached one replica, a read from $\{1, 2\}$ returning new, then a read from $\{2, 3\}$ returning old), show with
+the checker that the history is not linearisable, and say which change makes it so.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The second read starts after the first returned new, so in any order extending $\prec$ the old value is read after the new one was read, and no write of the old value
+lies between: illegal. Read repair before returning (writing the new value to a quorum) makes the first read effectively complete the write, and the second read then
+sees it.
+
+## Python
+
+The history with the write still pending at the end.
+
+```{.python .run}
+from itertools import permutations
+def legal(order):
+    reg = {}
+    for c, kind, r, v, i, s in order:
+        if kind == "w": reg[r] = v
+        elif reg.get(r, 0) != v: return False
+    return True
+def linearisable(h):
+    return any(legal(p) for p in permutations(h)
+               if all(not (b[5] < a[4]) for k, a in enumerate(p) for b in p[k + 1:]))
+h = [("W", "w", "x", 1, 0, 10), ("A", "r", "x", 1, 1, 2), ("B", "r", "x", 0, 3, 4)]
+print("linearisable:", linearisable(h))
+```
+
+```{.text .run-output}
+linearisable: False
+```
+::::
+:::
+
+The ninth exercise shows causal consistency at work with the reply of @exm-cmod-reply. Version vectors detect the dependency.
+
+::: {#exr-cmod-reply-vv}
+#### Delaying the reply
+
+A replica receives B's reply before A's question. Using version vectors (@def-happens-before), describe a rule that delays showing the reply until the question has
+arrived, and show it on the example.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Attach to each write the vector of the writes its author had seen. A replica applies a write only when it has applied every write in that vector's past; the reply
+carries $(A{:}1, B{:}1)$, so the replica holds it until A's first write arrives. This is how causally consistent stores are built.
+
+## Python
+
+The delivery rule.
+
+```{.python .run}
+pending = [("reply", {"A": 1, "B": 1}), ("question", {"A": 1})]          # arrive in this order
+applied, have = [], {"A": 0, "B": 0}
+while pending:
+    for w in list(pending):
+        name, vv = w; author = "A" if name == "question" else "B"
+        deps = dict(vv); deps[author] -= 1
+        if all(have[k] >= v for k, v in deps.items()):
+            applied.append(name); have[author] += 1; pending.remove(w)
+print("applied in order:", applied)
+```
+
+```{.text .run-output}
+applied in order: ['question', 'reply']
+```
+::::
+:::
+
+The tenth exercise chooses models for the photo service. Different data, different needs.
+
+::: {#exr-cmod-photo}
+#### Models for the photo service
+
+Choose a consistency model for: a user's own profile page, the like counter, the feed, and the username registry.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Profile page: read-your-writes for the owner, eventual for others. Like counter: eventual (a CRDT counter). Feed: causal, so that a comment never appears before its
+photo. Username registry: linearisable, since two users must never both be told that a name is free and theirs.
+
+## Python
+
+The choices as a table.
+
+```{.python .run}
+for data, model in (("own profile", "read-your-writes"), ("like counter", "eventual (CRDT)"), ("feed", "causal"), ("usernames", "linearisable")):
+    print(f"{data:12s} -> {model}")
+```
+
+```{.text .run-output}
+own profile  -> read-your-writes
+like counter -> eventual (CRDT)
+feed         -> causal
+usernames    -> linearisable
+```
+::::
+:::
+::::
+
+## What linearisability guarantees
+
+Linearisability is the model the CAP theorem is about, and the one consensus provides. Its two most useful consequences are that it is stronger than sequential
+consistency and that it lets a read never go back in time.
+
+:::: {.statement-box}
+::: {#prp-linearisability}
+#### Consequences of linearisability
+
+(a) Every linearisable history is sequentially consistent.
+
+(b) There are sequentially consistent histories that are not linearisable.
+
+(c) In a linearisable history of one register, if a write $w$ precedes a read $r$ in real time, then $r$ returns the value of $w$ or of a write placed after $w$ in the
+linearisation; and if a read $r_1$ returns the value of a write $w'$ and $r_1 \prec r_2$, then $r_2$ returns the value of $w'$ or of a write placed after $w'$.
+:::
+
+::::
+
+*Proof.* (a) A client issues its operations one at a time, so each of its operations returns before the next is invoked: the client's order is contained in $\prec$.
+A legal order extending $\prec$ therefore extends every client's order.
+
+(b) The history $h_2$ of @exm-cmod-checker: a write of $1$ during $[0, 1]$ by A and a read of $0$ during $[2, 3]$ by B. The order (read, write) is legal and respects each
+client's order, so the history is sequentially consistent; every order extending $\prec$ puts the write first, and then the read must return $1$.
+
+(c) Let $\ell$ be a legal order extending $\prec$. Since $w \prec r$, $w$ comes before $r$ in $\ell$, and $r$ returns the value of the last write before it in $\ell$, which is
+$w$ or a write between $w$ and $r$. For the second statement, $r_1$'s value is that of the last write $w'$ before $r_1$ in $\ell$; $r_1 \prec r_2$ puts $r_2$ after $r_1$, so
+the last write before $r_2$ is $w'$ or a later one. $\square$
+
+The second part of (c) is the property that clients notice: once anyone has seen a value, nobody later sees an older one. It is exactly what @exr-thq-xu-strong
+violated, and what Gilbert and Lynch single out: "any read operation that begins after a write operation completes must return that value, or the result of a later write
+operation" [@gilbert2002brewer, Sec. 2.1].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (c) on a history with two writes. The read after both returns the second.
+
+::: {#exm-lin-two-writes}
+#### Two writes in sequence
+
+Writes of $1$ during $[0, 1]$ and of $2$ during $[2, 3]$, then a read during $[4, 5]$: in every legal order extending $\prec$ the writes come in that order before the read,
+which must return $2$.
+
+```{.python .run}
+from itertools import permutations
+def legal(order):
+    reg = {}
+    for c, kind, r, v, i, s in order:
+        if kind == "w": reg[r] = v
+        elif reg.get(r, 0) != v: return False
+    return True
+def linearisable(h):
+    return any(legal(p) for p in permutations(h)
+               if all(not (b[5] < a[4]) for k, a in enumerate(p) for b in p[k + 1:]))
+for v in (0, 1, 2):
+    h = [("A", "w", "x", 1, 0, 1), ("A", "w", "x", 2, 2, 3), ("B", "r", "x", v, 4, 5)]
+    print(f"read returns {v}: linearisable {linearisable(h)}")
+```
+
+```{.text .run-output}
+read returns 0: linearisable False
+read returns 1: linearisable False
+read returns 2: linearisable True
+```
+:::
+
+Concurrent writes may be ordered either way. Part (c) does not fix their order.
+
+::: {#exm-lin-concurrent}
+#### Concurrent writes
+
+Writes of $1$ and $2$ that overlap may be linearised in either order, so a later read may return either; but all later reads must then agree on the one chosen, by the
+second part of (c), once one of them has returned.
+:::
+
+Part (b) is why sequential consistency is cheaper. It allows stale reads.
+
+::: {#exm-lin-cheap}
+#### Why weaker is cheaper
+
+A sequentially consistent store may serve a read from a lagging replica as long as each client's own operations stay in order; linearisability forbids it whenever the
+missing write has completed. The difference is a round trip to a quorum or leader on every read.
+:::
+
+Part (a) means a linearisability checker also certifies sequential consistency. One search suffices.
+
+::: {#exm-lin-certify}
+#### One certificate for both
+
+The order found by the checker for $h_1$ of @exm-cmod-checker extends $\prec$, and by the proof of (a) it also extends each client's order, so it certifies sequential
+consistency as well.
+:::
+
+A leader that answers reads must still be the leader. A deposed one breaks part (c).
+
+::: {#exm-lin-leader-reads}
+#### A deposed leader
+
+If a leader is cut off and a new leader is chosen and commits a write, the old leader may still believe it leads and answer a read with the old value, after the write has completed: part (c) is
+violated. A leader must therefore confirm its position, for example by hearing from a majority, before answering a linearisable read.
+:::
+
+GFS's shadow masters serve slightly stale metadata. They are not linearisable.
+
+::: {#exm-lin-shadow}
+#### Shadow masters
+
+Shadow masters "may lag the primary slightly, typically fractions of a second", so "what could be stale within short windows is file metadata" [@ghemawat2003google, Sec. 5.1.3]: a directory listing read
+from a shadow after a completed create may miss the file, which part (c) forbids. GFS accepts this for read availability.
+:::
+
+Part (c) forbids flickering values. A user refreshing a page sees no regression.
+
+::: {#exm-lin-refresh}
+#### Refreshing a page
+
+If one user sees a caption change and then a friend refreshes and sees the old caption, the friend's read started after the user's read returned: part (c) is violated,
+and the store is not linearisable.
+:::
+
+Sequential consistency still forbids some histories. A client's own operations stay ordered.
+
+::: {#exm-lin-seq-forbids}
+#### What sequential consistency forbids
+
+A client that writes $x = 1$ and then reads $x = 0$ (with no other writes) violates sequential consistency, since any order extending its own order puts the write before the
+read.
+:::
+
+The definition allows pending operations. A write that never returns may or may not take effect.
+
+::: {#exm-lin-pending}
+#### A write that never returns
+
+If a client crashes during a write, the write is pending forever. A linearisation may include it at some point after its invocation or omit it; reads that returned the new
+value force its inclusion. @exr-cmod-quorum used this.
+:::
+
+Linearisability is not transaction isolation. Gilbert and Lynch draw the distinction.
+
+::: {#exm-lin-local}
+#### Not the A of ACID
+
+Gilbert and Lynch note that "atomic consistency refers only to a property of a single request/response operation sequence", and that it "has a different meaning than the
+Atomic in ACID, as it subsumes the database notions of both Atomic and Consistent" [@gilbert2002brewer, Sec. 2.1, note 3]. Linearisability is about single operations on
+single objects; the serialisability of @prp-serializability is about transactions over many.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (c) on random histories. The checker supplies the orders.
+
+::: {#exr-lin-random}
+#### Random histories
+
+Generate random histories of $3$ writes and $3$ reads on one register with random intervals, keep the linearisable ones, and check that every read that starts after a
+write returns has a value written by that write or by a write that does not return before that write starts.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (c) says the returned value comes from $w$ or from a write after $w$ in the linearisation; a write that returned before $w$ started is before $w$ in every linearisation,
+so it can never be the source. The check therefore never fails.
+
+## Python
+
+The random histories.
+
+```{.python .run}
+import random
+from itertools import permutations
+random.seed(2)
+def legal(order):
+    reg = None
+    for c, kind, v, i, s in order:
+        if kind == "w": reg = v
+        elif reg != v: return False
+    return True
+def linearisable(h):
+    return any(legal(p) for p in permutations(h) if all(not (b[4] < a[3]) for k, a in enumerate(p) for b in p[k + 1:]))
+kept = bad = 0
+for _ in range(400):
+    ws = [("w", "w", v, *sorted(random.sample(range(20), 2))) for v in (1, 2, 3)]
+    rs = [("r", "r", random.choice([1, 2, 3]), *sorted(random.sample(range(20), 2))) for _ in range(3)]
+    h = [(f"c{k}",) + o[1:] for k, o in enumerate(ws + rs)]
+    if not linearisable(h): continue
+    kept += 1
+    for r in h[3:]:
+        for w in h[:3]:
+            if w[4] < r[3]:
+                src = next(x for x in h[:3] if x[2] == r[2])
+                bad += src[4] < w[3]
+print(f"linearisable histories {kept}, violations of part (c) {bad}")
+```
+
+```{.text .run-output}
+linearisable histories 250, violations of part (c) 0
+```
+::::
+:::
+
+The second exercise proves that a single server is linearisable. It is the reference implementation of item 2.
+
+::: {#exr-lin-single-server}
+#### One server
+
+Prove that a single server that applies requests one at a time, in arrival order, and replies after applying each, produces linearisable histories.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Order operations by the instant the server applies them. Each instant lies between the operation's invocation (the request was sent) and its response (the reply was sent
+after applying), so if $o \prec o'$, $o$ was applied before $o'$ was even sent. The order is legal because the server is a register. Gilbert and Lynch's "as if they were
+executing on a single node" is this construction.
+
+## Python
+
+A simulated server with random network delays, checked.
+
+```{.python .run}
+import random
+from itertools import permutations
+random.seed(3)
+def legal(order):
+    reg = 0
+    for c, kind, v, i, s in order:
+        if kind == "w": reg = v
+        elif reg != v: return False
+    return True
+reg, h = 0, []
+for k in range(6):
+    inv = random.uniform(0, 10); apply = inv + random.uniform(0.1, 1); res = apply + random.uniform(0.1, 1)
+    h.append([f"c{k}", random.choice("wr"), random.randint(1, 3), inv, res, apply])
+for op in sorted(h, key=lambda o: o[5]):
+    if op[1] == "w": reg = op[2]
+    else: op[2] = reg
+h = [tuple(o[:5]) for o in h]
+print("linearisable:", any(legal(p) for p in permutations(h) if all(not (b[4] < a[3]) for k, a in enumerate(p) for b in p[k + 1:])))
+```
+
+```{.text .run-output}
+linearisable: True
+```
+::::
+:::
+
+The third exercise asks whether a primary with asynchronous followers is linearisable. Reads from followers are the problem.
+
+::: {#exr-lin-followers}
+#### Reading from followers
+
+A leader with asynchronous followers (@def-leader-follower) serves writes; reads go to followers. Use part (c) to show that the store is not linearisable, and say which
+reads must change.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A write acknowledged by the leader and not yet applied at a follower, followed by a read at that follower, returns the old value although the write preceded the read in
+real time: part (c) fails. Reads must go to the leader (with a check that it is still the leader), or wait until the follower has applied the leader's log up to the
+position current when the read began.
+
+## Python
+
+The history.
+
+```{.python .run}
+leader, follower = [0], [0]
+leader.append(1)                     # write acknowledged at t = 1
+read_at_follower = follower[-1]      # read at t = 2, follower not yet updated
+print("write precedes read; read returns", read_at_follower, "-> violates part (c)")
+```
+
+```{.text .run-output}
+write precedes read; read returns 0 -> violates part (c)
+```
+::::
+:::
+
+The fourth exercise proves locality for two registers. It justifies checking by register.
+
+::: {#exr-lin-locality}
+#### Locality
+
+Prove that if each register's sub-history of a history is linearisable, so is the whole history. (Merge the per-register orders.)
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+First, an order $o_1, \dots, o_k$ that extends $\prec$ can be realised by instants $t_1 < \dots < t_k$ with $t_i$ inside the interval of $o_i$: take $t_i$ slightly above
+$\max(\mathrm{inv}(o_i), t_{i-1})$. This stays below $\mathrm{res}(o_i)$ because every earlier $o_j$ has $\mathrm{inv}(o_j) < \mathrm{res}(o_i)$ (otherwise $o_i \prec o_j$,
+against the order); for intervals in general position the small margins can be chosen. Now realise each register's legal order by instants, and order all operations by
+their instants. This total order extends $\prec$, since an operation that returns before another is invoked has the earlier instant, and restricted to each register it
+is that register's legal order, so it is legal.
+
+## Python
+
+Two registers, each linearisable, and the whole.
+
+```{.python .run}
+from itertools import permutations
+def legal(order):
+    reg = {}
+    for c, kind, r, v, i, s in order:
+        if kind == "w": reg[r] = v
+        elif reg.get(r, 0) != v: return False
+    return True
+def lin(h):
+    return any(legal(p) for p in permutations(h) if all(not (b[5] < a[4]) for k, a in enumerate(p) for b in p[k + 1:]))
+h = [("A", "w", "x", 1, 0, 2), ("B", "r", "x", 1, 1, 3), ("A", "w", "y", 1, 3, 4), ("C", "r", "y", 0, 3.5, 5)]
+print("x:", lin([o for o in h if o[2] == "x"]), "y:", lin([o for o in h if o[2] == "y"]), "whole:", lin(h))
+```
+
+```{.text .run-output}
+x: True y: True whole: True
+```
+::::
+:::
+
+The fifth exercise finds the linearisation instants. They witness the order.
+
+::: {#exr-lin-points}
+#### Linearisation points
+
+For the linearisable history $h_1$ of @exm-cmod-checker, give instants inside each interval that realise the order, and explain why choosing such points is equivalent
+to item 2.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The write $[0, 3]$ and the read $[2, 4]$: points $2.5$ for the write and $3$ for the read put the write first, matching the read of $1$. Given points inside intervals, ordering
+operations by their points gives a total order extending $\prec$ (an operation that ends before another begins has an earlier point); conversely, an order extending $\prec$
+can be realised by points chosen inside the intervals in that order, since any two operations ordered against their intervals would contradict $\prec$.
+
+## Python
+
+The points and the order they induce.
+
+```{.python .run}
+ops = {"w(x,1)": (0, 3, 2.5), "r(x)=1": (2, 4, 3.0)}
+assert all(i <= p <= s for i, s, p in ops.values())
+print("order by points:", sorted(ops, key=lambda o: ops[o][2]))
+```
+
+```{.text .run-output}
+order by points: ['w(x,1)', 'r(x)=1']
+```
+::::
+:::
+
+The sixth exercise shows that part (c) is not sufficient for linearisability. A history can satisfy it and fail item 2.
+
+::: {#exr-lin-c-not-enough}
+#### Part (c) is not enough
+
+Give a history of one register in which no read returns a value older than a completed write or an earlier read, yet the history is not linearisable.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Writes of $1$ and $2$ overlap during $[0, 2]$, and reads by C and D during $[3, 5]$ return $1$ and $2$. Both reads follow both writes, so every order extending $\prec$ puts
+both writes before both reads, and the two reads must return the same last value: not linearisable. Part (c) holds, since each read returns the value of a write that is
+not before the other write in every order, and the reads overlap, so its second statement says nothing.
+
+## Python
+
+The history.
+
+```{.python .run}
+from itertools import permutations
+def legal(order):
+    reg = 0
+    for c, kind, v, i, s in order:
+        if kind == "w": reg = v
+        elif reg != v: return False
+    return True
+h = [("A", "w", 1, 0, 2), ("B", "w", 2, 0, 2), ("C", "r", 1, 3, 5), ("D", "r", 2, 3, 5)]
+print("linearisable:", any(legal(p) for p in permutations(h) if all(not (b[4] < a[3]) for k, a in enumerate(p) for b in p[k + 1:])))
+```
+
+```{.text .run-output}
+linearisable: False
+```
+::::
+:::
+
+The seventh exercise prices a linearisable read. A round trip to a majority is the cost.
+
+::: {#exr-lin-read-cost}
+#### The price of a linearisable read
+
+A leader in one data centre answers reads after a heartbeat exchange with a majority of five replicas, at round trips of $1$, $1$, $30$, $30$ and $80\,\mathrm{ms}$ (its own
+replica included at $0$). Compare the read latency with a read from the nearest replica.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A majority is three of five; the leader counts itself and needs the two fastest others, so it waits $1\,\mathrm{ms}$ (the third-fastest response including itself is the second
+$1\,\mathrm{ms}$ round trip). A read from the nearest replica also takes about $1\,\mathrm{ms}$ but may be stale. If the two nearby replicas are down, the leader waits $30\,\mathrm{ms}$.
+
+## Python
+
+The order statistic.
+
+```{.python .run}
+rtts = sorted([0, 1, 1, 30, 30])
+print("majority read waits", rtts[2], "ms; with the two nearby replicas down:", sorted([0, 30, 30, 80])[2], "ms")
+```
+
+```{.text .run-output}
+majority read waits 1 ms; with the two nearby replicas down: 30 ms
+```
+::::
+:::
+
+The eighth exercise shows that part (c) fails for sequential consistency. Real time is what part (c) uses.
+
+::: {#exr-lin-seq-c}
+#### Sequential consistency and stale reads
+
+Show that a sequentially consistent history can contain a read that starts after a write completes and returns the initial value, and identify the step of the proof of part
+(c) that fails.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$h_2$ of @exm-cmod-checker. The proof of (c) uses that $w \prec r$ places $w$ before $r$ in the order; a sequentially consistent order need only respect each client's order, and
+$w$ and $r$ belong to different clients.
+
+## Python
+
+The legal order for $h_2$ that ignores real time.
+
+```{.python .run}
+order = [("B", "r", 0), ("A", "w", 1)]
+reg = 0; ok = True
+for c, k, v in order:
+    if k == "w": reg = v
+    else: ok &= reg == v
+print("legal order exists:", ok)
+```
+
+```{.text .run-output}
+legal order exists: True
+```
+::::
+:::
+
+The ninth exercise relates causal consistency to sequential consistency. One implies the other.
+
+::: {#exr-lin-seq-causal}
+#### Sequential implies causal
+
+Prove that a sequentially consistent history is causally consistent.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\ell$ be a legal order extending each client's order. A read returns the value of the last write before it in $\ell$, so each write-to-read pair of the causal order is in
+$\ell$; client orders are in $\ell$ by assumption; and $\ell$ is transitive. So $\ell$ extends the causal order, and its restriction to all writes and one client's reads is legal
+and extends the causal order, for every client. (We assume, as usual, that written values are distinct.)
+
+## Python
+
+The causal pairs of a sequentially consistent history are respected by its order.
+
+```{.python .run}
+order = [("A", "w", "x", 1), ("B", "r", "x", 1), ("B", "w", "y", 1), ("C", "r", "y", 1)]
+causal = [(0, 1), (1, 2), (2, 3)]                  # writes-to-reads and program order
+print("order respects causality:", all(a < b for a, b in causal))
+```
+
+```{.text .run-output}
+order respects causality: True
+```
+::::
+:::
+
+The tenth exercise designs a linearisable username registry. Part (c) is what two signups need.
+
+::: {#exr-lin-usernames}
+#### Claiming a name
+
+Two users try to claim "ana" at the same time. Show with part (c) that if the registry is linearisable and a claim is a compare-and-set that succeeds only on an unset name, at
+most one claim succeeds and every later lookup returns the winner.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Linearise the two claims; the first in the order sees the name unset and sets it, the second sees it set and fails, as on a single server. A lookup that starts after the
+winning claim returned sees the winner or a later write, by part (c), and there is no later write to that name.
+
+## Python
+
+The two claims in both linearisation orders.
+
+```{.python .run}
+for order in (("u1", "u2"), ("u2", "u1")):
+    registry = {}
+    results = {u: registry.setdefault("ana", u) == u for u in order}
+    print("order", order, "-> success:", results, "| owner:", registry["ana"])
+```
+
+```{.text .run-output}
+order ('u1', 'u2') -> success: {'u1': True, 'u2': False} | owner: u1
+order ('u2', 'u1') -> success: {'u2': True, 'u1': False} | owner: u2
+```
+::::
+:::
+::::

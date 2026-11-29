@@ -1,0 +1,494 @@
+---
+pagetitle: "Advanced RL"
+---
+
+# Advanced RL {#sec-advanced-rl}
+
+The tabular methods of the previous sections store one number per state or state-action pair, which is impossible for the state
+spaces of games, robots and language. This section replaces the tables by parameterized functions, first linear ones and then the
+deep networks of DQN, and records what survives of the convergence theory.
+
+## Function Approximation
+
+Tabular methods that maintain separate values for each state or state-action pair become impractical for large or continuous state
+spaces. Function approximation addresses this by representing value functions with parameterized functions, enabling
+generalization across similar states.
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Secs. 9.2--9.4, eqs. 9.1, 9.14, pp. 199--207] and
+@zhao2025rl [Secs. 8.1--8.2, pp. 151--177].
+
+**The Function Approximation Problem:** Instead of maintaining a table $V(s)$ for each state, we approximate the value function
+with a parameterized function:
+
+$$\hat{v}(s, \mathbf{w}) \approx v_\pi(s)$$ $$\hat{q}(s, a, \mathbf{w}) \approx q_\pi(s,a)$$
+
+where $\mathbf{w} \in \mathbb{R}^d$ is a weight vector with $d \ll |\mathcal{S}|$. The goal is to find weights that minimize the
+error between the approximate and true value functions.
+
+**Benefits of Function Approximation:** 1. **Generalization:** Updates to one state affect similar states 2. **Scalability:**
+Handle large or continuous state spaces 3. **Memory efficiency:** Store $d$ parameters instead of $|\mathcal{S}|$ values 4.
+**Feature engineering:** Incorporate domain knowledge through features
+
+Since $d \ll |\mathcal{S}|$, the approximation cannot be exact everywhere, and one must say which states matter most. The mean
+squared value error below weights the errors by a state distribution.
+
+:::: {.statement-box}
+::: {#def-rl-mean-squared-value-error}
+#### Mean Squared Value Error
+
+A natural objective is to minimize the mean squared error:
+
+$$\overline{VE}(\mathbf{w}) = \sum_{s \in \mathcal{S}} \mu_\pi(s)[v_\pi(s) - \hat{v}(s, \mathbf{w})]^2$$
+
+where $\mu_\pi(s)$ is a state distribution (often the on-policy distribution).
+:::
+
+::::
+
+This objective is not always achievable, and different algorithms make different tradeoffs.
+
+**Linear Function Approximation:** The simplest form uses a linear combination of features:
+
+$$\hat{v}(s, \mathbf{w}) = \mathbf{w}^\top\boldsymbol{\phi}(s) = \sum_{i=1}^d w_i \phi_i(s)$$
+
+where $\boldsymbol{\phi}(s) = [\phi_1(s), \ldots, \phi_d(s)]^\top$ is a feature vector. Common feature constructions include:
+
+1. **Polynomial features:** $\boldsymbol{\phi}(s) = [1, s, s^2, s^3, \ldots]^\top$
+2. **Fourier basis:** $\phi_i(s) = \cos(i \pi s)$
+3. **Radial
+basis functions:** $\phi_i(s) = \exp(-\|s - c_i\|^2 / (2\sigma^2))$
+4. **Tile coding:** Binary features indicating which tiles
+contain $s$
+5. **Coarse coding:** Overlapping receptive fields
+
+**Gradient Descent Methods:** To minimize $\overline{VE}$, we use stochastic gradient descent. The gradient of the squared error
+for a single sample is:
+
+$$\nabla_{\mathbf{w}} [v_\pi(S_t) - \hat{v}(S_t, \mathbf{w})]^2 = -2[v_\pi(S_t) - \hat{v}(S_t,
+\mathbf{w})]\nabla_{\mathbf{w}}\hat{v}(S_t, \mathbf{w})$$
+
+The gradient descent update is:
+
+$$\mathbf{w}_{t+1} = \mathbf{w}_t + \alpha[v_\pi(S_t) - \hat{v}(S_t, \mathbf{w}_t)]\nabla_{\mathbf{w}}\hat{v}(S_t, \mathbf{w}_t)$$
+
+For linear approximation, $\nabla_{\mathbf{w}}\hat{v}(s, \mathbf{w}) = \boldsymbol{\phi}(s)$, giving:
+
+$$\mathbf{w}_{t+1} = \mathbf{w}_t + \alpha[v_\pi(S_t) - \mathbf{w}_t^\top\boldsymbol{\phi}(S_t)]\boldsymbol{\phi}(S_t)$$
+
+A linear approximator with one weight and two states already shows the trade-off the objective makes. The example minimizes it
+exactly.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+With a single scalar feature, the best approximation is a one-dimensional least-squares problem. The minimum is positive, because
+no single weight fits both states.
+
+::: {#exm-rl-ve-two-states}
+#### One weight, two states
+
+Let $\phi(A) = 1$, $\phi(B) = 2$, $\hat v(s, w) = w \boldsymbol{\phi}(s)$, $v_\pi(A) = 1$, $v_\pi(B) = 3$ and $\mu_\pi$ uniform. Then
+$\overline{VE}(w) = \frac12[(1 - w)^2 + (3 - 2w)^2]$, whose derivative $5w - 7$ vanishes at $w = 1.4$, with $\overline{VE}(1.4) =
+\frac12(0.16 + 0.04) = 0.1$.
+:::
+::::
+
+The exercise performs one stochastic-gradient step on the same problem, with a Monte Carlo return in place of the unknown
+$v_\pi(S_t)$. It shows how a sample from one state moves the shared weight.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+Stochastic gradient descent on @def-rl-mean-squared-value-error uses one state at a time. The reader computes one update.
+
+::: {#exr-rl-gradient-mc-step}
+#### One gradient Monte Carlo step
+
+In @exm-rl-ve-two-states, start from $w = 1$, observe $S_t = B$ with return $G_t = 3$, and apply $w \leftarrow w + \alpha[G_t -
+\hat v(S_t, w)] \boldsymbol{\phi}(S_t)$ with $\alpha = 0.1$. What happens to $\hat v(A, w)$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\hat v(B, 1) = 2$, so $w \leftarrow 1 + 0.1(3 - 2) \cdot 2 = 1.2$. The estimate of $A$ also changes, from $1$ to $1.2$, although
+$A$ was not visited: this is the generalization that function approximation provides, here in the wrong direction for $A$.
+:::
+::::
+
+**Semi-Gradient Methods:** In practice, we don't have access to the true value $v_\pi(S_t)$. We substitute a target based on
+observed rewards:
+
+**Semi-Gradient TD(0):**
+
+$$\mathbf{w}_{t+1} = \mathbf{w}_t + \alpha[R_{t+1} + \gamma \hat{v}(S_{t+1}, \mathbf{w}_t) - \hat{v}(S_t,
+\mathbf{w}_t)]\nabla_{\mathbf{w}}\hat{v}(S_t, \mathbf{w}_t)$$
+
+This is called "semi-gradient" because the target $R_{t+1} + \gamma \hat{v}(S_{t+1}, \mathbf{w}_t)$ depends on $\mathbf{w}_t$, but
+we don't differentiate through it. This is not true gradient descent, but it works well in practice.
+
+**Convergence Properties:** Because semi-gradient TD is not gradient descent on $\overline{VE}$, it does not find the minimum, but
+in the linear on-policy case it gets provably close. The bound is stated below.
+
+:::: {.statement-box}
+::: {#thm-rl-linear-td-bound}
+#### Linear TD(0) bound
+
+**Linear TD(0):** Converges to a point near the global minimum of $\overline{VE}$: $$\overline{VE}(\mathbf{w}_{TD}) \leq
+   \frac{1}{1-\gamma} \min_{\mathbf{w}} \overline{VE}(\mathbf{w})$$
+:::
+
+::::
+
+The remaining cases are less favorable:
+
+2. **Linear Semi-Gradient SARSA:** Converges under similar conditions
+
+3. **Nonlinear methods:** May diverge! The deadly triad of function approximation, bootstrapping, and off-policy learning can
+cause instability.
+
+The bound is therefore specific to the linear, on-policy case. The example puts numbers on its factor, which grows without limit
+as $\gamma \to 1$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The factor $\frac{1}{1-\gamma}$ in the bound depends only on the discount. The example evaluates it for typical values.
+
+::: {#exm-rl-td-bound-factor}
+#### Size of the bound
+
+For $\gamma = 0.9$ the TD fixed point may have up to $10$ times the smallest achievable error, for $\gamma = 0.99$ up to $100$
+times. In @exm-rl-ve-two-states, with $\min \overline{VE} = 0.1$ and $\gamma = 0.9$, the bound guarantees $\overline{VE}(w_{TD})
+\leq 1$.
+:::
+::::
+
+When the discount vanishes, TD(0) stops bootstrapping, and the bound should become tight. The exercise checks this limiting case.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+At $\gamma = 0$ the factor in @thm-rl-linear-td-bound is $1$. The reader explains why TD then attains the minimum.
+
+::: {#exr-rl-td-bound-gamma-zero}
+#### No discount, no bootstrapping
+
+Show that for $\gamma = 0$ semi-gradient TD(0) is stochastic gradient descent on $\overline{VE}$, so the bound with factor $1$ is
+consistent with it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+For $\gamma = 0$, $v_\pi(s) = \mathbb{E}[R_{t+1} \mid S_t = s]$ and the TD target is $R_{t+1}$, an unbiased sample of
+$v_\pi(S_t)$ that does not depend on $\mathbf{w}$. The update is then the gradient Monte Carlo update with an unbiased target, so
+it is true stochastic gradient descent on $\overline{VE}$ and converges to its minimizer, for which $\overline{VE}(\mathbf{w}_{TD})
+= \min_\mathbf{w} \overline{VE}(\mathbf{w})$.
+:::
+::::
+
+**The Deadly Triad:** The combination of: 1. **Function approximation:** Using parameterized functions 2. **Bootstrapping:** Using
+estimated values as targets (as in TD) 3. **Off-policy learning:** Learning about a different policy than the one being followed
+
+can lead to divergence. Q-learning with function approximation is particularly susceptible.
+
+**Example of Divergence (Baird's Counterexample):** A simple MDP with linear function approximation where off-policy TD diverges,
+with parameters growing without bound.
+
+**Solutions to Instability:**
+
+1. **Gradient TD methods:** True gradient descent on the projected Bellman error - **TD(0) with gradient correction (TDC)** -
+   **GTD2:** Gradient temporal-difference learning
+
+2. **Emphatic TD:** Reweights updates to ensure convergence
+
+3. **Experience replay:** Store and reuse transitions (used in DQN)
+
+4. **Target networks:** Use separate, slowly updated network for targets
+
+**Feature Construction:** The choice of features is critical:
+
+**Tile Coding:** Partition state space into overlapping tilings: - Multiple tilings offset from each other - Each tiling provides
+binary features - Provides good generalization and discrimination - Computational efficiency: sparse features
+
+**Coarse Coding:** Similar to tile coding but with more flexible shapes: - Circular or elliptical receptive fields - Overlapping
+regions provide generalization - Density of features controls resolution
+
+**Radial Basis Functions (RBFs):** Gaussian-like features centered at prototypes:
+
+$$\phi_i(s) = \exp\left(-\frac{\|s - c_i\|^2}{2\sigma_i^2}\right)$$
+
+Provides smooth interpolation but can be expensive to compute.
+
+**Nonlinear Function Approximation:** Neural networks provide powerful nonlinear approximation:
+
+$$\hat{v}(s, \mathbf{w}) = f_{\mathbf{w}}(s)$$
+
+where $f_{\mathbf{w}}$ is a neural network. Backpropagation computes gradients:
+
+$$\nabla_{\mathbf{w}}\hat{v}(s, \mathbf{w}) = \nabla_{\mathbf{w}} f_{\mathbf{w}}(s)$$
+
+**Batch Methods:** Instead of online updates, batch methods use the entire dataset:
+
+**Least-Squares TD (LSTD):** Directly solves for the TD fixed point:
+
+$$\mathbf{w}_{LSTD} = \mathbf{A}^{-1}\mathbf{b}$$
+
+where: $$\mathbf{A} = \sum_{t=1}^T \boldsymbol{\phi}(S_t)[\boldsymbol{\phi}(S_t) - \gamma\boldsymbol{\phi}(S_{t+1})]^\top$$ $$\mathbf{b} = \sum_{t=1}^T R_{t+1}\boldsymbol{\phi}(S_t)$$
+
+LSTD finds the exact solution to the linear TD fixed point but requires $O(d^2)$ memory and $O(d^3)$ computation.
+
+**Least-Squares Policy Iteration (LSPI):** Combines LSTD with policy iteration for control.
+
+**Fitted Q-Iteration:** Batch Q-learning using supervised learning: 1. Collect dataset of transitions 2. Form targets: $y_i = R_i
++ \gamma \max_a \hat{q}(S_i', a, \mathbf{w})$
+3. Train $\hat{q}$ to minimize $\sum_i (y_i - \hat{q}(S_i, A_i, \mathbf{w}))^2$
+4.
+Repeat
+
+**Practical Considerations:**
+
+1. **Feature scaling:** Normalize features to similar ranges 2. **Learning rate:** Critical for stability; often needs tuning 3.
+**Feature selection:** More features aren't always better 4. **Regularization:** L2 regularization can improve stability 5.
+**Initialization:** Can significantly affect learning
+
+Function approximation is essential for scaling reinforcement learning to real-world problems, but requires careful attention to
+stability and convergence [@zhao2025rl, Ch. 8, pp. 151--190; @suttonReinforcementLearningIntroduction2018, Secs. 9.1--9.4, 11.3].
+
+## Deep Q-Networks (DQN)
+
+Deep Q-Networks (DQN) represent a watershed moment in reinforcement learning. In 2013, DeepMind demonstrated that a single
+algorithm could learn to play dozens of Atari games directly from pixels, achieving human-level or superhuman performance without
+game-specific engineering. This breakthrough showed that the combination of deep learning (@sec-neural-networks) and reinforcement
+learning could tackle problems previously thought intractable.
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Sec. 16.5, pp. 436--441], @zhao2025rl [Sec. 8.4, pp. 181--186], @aggarwalNeuralNetworksDeep2023 [Sec. 11.5.2, pp. 400--402] and @zai2020deeprl [Secs. 3.3--3.4, pp. 75--86].
+
+The key insight was not just using neural networks for function approximation—researchers had tried this before with limited
+success. Rather, DQN introduced two critical innovations (experience replay and target networks) that stabilized training,
+overcoming the instability that had plagued earlier attempts to combine Q-learning with neural networks.
+
+**The Challenge:** Recall from @sec-rl-temporal-difference that Q-learning learns the optimal action-value function $q_*(s,a)$
+through the Bellman optimality equation. For small state spaces, we can store Q-values in a table. But consider Atari games: -
+State space: $84 \times 84 \times 4$ grayscale frames = 28,224 dimensions - Each pixel can take 256 values - Total states:
+$256^{28,224}$ ≈ $10^{67,000}$ (more than atoms in the universe!)
+
+Clearly, we cannot store a table. We need function approximation.
+
+**The DQN Architecture:** DQN uses a deep convolutional neural network (see @sec-neural-networks for CNN details) to approximate
+the action-value function:
+
+$$\hat{q}(s,a, \boldsymbol{\theta}) \approx q_*(s,a)$$
+
+where $\boldsymbol{\theta}$ represents all network parameters (weights and biases). The network takes raw pixels as input and
+outputs Q-values for each possible action.
+
+**Network Architecture (Atari DQN):** 1. **Input:** $84 \times 84 \times 4$ (4 stacked grayscale frames to capture motion) 2.
+**Conv1:** 32 filters, $8 \times 8$ kernel, stride 4, ReLU → Output: $20 \times 20 \times 32$
+3. **Conv2:** 64 filters, $4 \times
+4$ kernel, stride 2, ReLU → Output: $9 \times 9 \times 64$
+4. **Conv3:** 64 filters, $3 \times 3$ kernel, stride 1, ReLU → Output:
+$7 \times 7 \times 64$
+5. **Flatten:** $7 \times 7 \times 64 = 3,136$ units 6. **FC1:** 512 units, ReLU 7. **Output:**
+$|\mathcal{A}|$ units (one Q-value per action, typically 4-18 for Atari)
+
+**Why this architecture?** The convolutional layers extract hierarchical features: - **Conv1:** Detects edges, simple patterns
+(large receptive field due to stride 4) - **Conv2:** Combines patterns into game objects (paddles, balls, enemies) - **Conv3:**
+Recognizes spatial relationships between objects - **FC layers:** Integrate information across the entire screen to estimate
+action values
+
+Total parameters: approximately 1.7 million. Compare this to the $10^{67,000}$ states we're approximating!
+
+**Key Innovation 1: Experience Replay**
+
+Naive online Q-learning with neural networks fails because: 1. **Correlated samples:** Consecutive frames are highly similar,
+leading to overfitting 2. **Non-stationary targets:** Q-values change as the policy changes, creating a moving target 3.
+**Catastrophic forgetting:** Learning new experiences overwrites old knowledge
+
+**Solution:** Store experiences in a replay buffer and learn from random mini-batches.
+
+**Replay Buffer $\mathcal{B}$:** A circular buffer storing transitions $(S_t, A_t, R_{t+1}, S_{t+1}, \text{done}_t)$ with capacity $N$
+(typically $N = 10^6$). When full, oldest transitions are discarded (FIFO).
+
+**Training Process:** 1. Agent interacts with environment, storing transitions in $\mathcal{B}$
+2. Sample random mini-batch of 32
+transitions from $\mathcal{B}$
+3. Compute loss and update network using backpropagation (@sec-neural-networks) 4. Repeat steps 2-3
+multiple times per environment step
+
+**Benefits:** - **Breaks correlations:** Random sampling decorrelates training samples, reducing variance - **Data efficiency:**
+Each transition used multiple times (typically 8-10 times) - **Smooths learning:** Averages over many past behaviors, stabilizing
+updates - **Enables mini-batch SGD:** Efficient GPU utilization (@sec-optimization)
+
+**Key Innovation 2: Target Network**
+
+Using the same network for both current Q-values and target values creates instability. Consider the Q-learning update:
+
+$$Q(s,a) \leftarrow Q(s,a) + \alpha[r + \gamma \max_{a'} Q(s',a') - Q(s,a)]$$
+
+If we use the same network for both $Q(s,a)$ and $\max_{a'} Q(s',a')$, updating one affects the other, creating a "chasing its own
+tail" problem. The target keeps moving as we try to reach it!
+
+**Solution:** Maintain two networks: - **Online network $\boldsymbol{\theta}$:** Updated every step, used for action selection -
+**Target network $\boldsymbol{\theta}^-$:** Updated every $C$ steps (typically $C = 10,000$), used for computing targets
+
+**Target Computation:** $$y_i = r_i + \gamma \max_{a'} \hat{q}(s_i', a', \boldsymbol{\theta}^-)$$
+
+The target network $\boldsymbol{\theta}^-$ is frozen for $C$ steps, providing a stable target. Every $C$ steps:
+$$\boldsymbol{\theta}^- \leftarrow \boldsymbol{\theta}$$
+
+**Intuition:** Imagine learning to shoot a basketball while the hoop keeps moving. Target networks "freeze" the hoop for a while,
+letting you practice, then move it to a better position based on what you've learned.
+
+The two innovations meet in the loss that DQN minimizes: replay supplies the distribution of transitions, and the target network
+supplies the frozen target. The definition below writes it out.
+
+:::: {.statement-box}
+::: {#def-rl-dqn-loss}
+#### DQN loss function
+
+DQN minimizes the squared temporal difference error:
+
+$$L(\boldsymbol{\theta}) = \mathbb{E}_{(s,a,r,s') \sim \mathcal{B}}\left[\left(r + \gamma \max_{a'} \hat{q}(s', a', \boldsymbol{\theta}^-) - \hat{q}(s,a, \boldsymbol{\theta})\right)^2\right]$$
+:::
+
+::::
+
+The gradient (computed via backpropagation, see @sec-neural-networks) is:
+
+$$\nabla_{\boldsymbol{\theta}} L(\boldsymbol{\theta}) = \mathbb{E}\left[\left(r + \gamma \max_{a'} \hat{q}(s', a', \boldsymbol{\theta}^-) - \hat{q}(s,a, \boldsymbol{\theta})\right) \nabla_{\boldsymbol{\theta}} \hat{q}(s,a, \boldsymbol{\theta})\right]$$
+
+Note: We don't differentiate through the target $\max_{a'} \hat{q}(s', a', \boldsymbol{\theta}^-)$, making this a semi-gradient method
+(similar to TD learning).
+
+**DQN Training Algorithm:** ``` Initialize replay buffer D with capacity N = 1,000,000 Initialize Q-network with random weights θ
+Initialize target network θ⁻ = θ Set ε = 1.0 (exploration rate)
+
+For episode = 1 to M: Observe initial state s (4 stacked frames) For t = 1 to T: With probability ε: select random action a
+    (explore) Otherwise: select a = argmax_a Q(s,a;θ) (exploit) Execute action a in emulator Observe reward r and next state s'
+    Store transition (s,a,r,s',done) in D
+
+        If D has enough samples: Sample random mini-batch of 32 transitions from D For each transition i: If episode ended: y_i =
+            r_i Else: y_i = r_i + γ max_{a'} Q(s'_i,a';θ⁻) Perform gradient descent on (y_i - Q(s_i,a_i;θ))²
+
+        Every C = 10,000 steps: θ⁻ ← θ Decay ε linearly from 1.0 to 0.1 over 1M frames s ← s' ```
+
+Training on the loss of @def-rl-dqn-loss is best understood on a concrete game. The examples below follow Breakout from the
+contents of the replay buffer to the Q-values the network ends up with.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Breakout is the standard illustration of DQN. The first example shows what the replay buffer holds during training, and therefore
+which transitions the expectation in the loss averages over.
+
+::: {#exm-rl-dqn-replay-breakout}
+#### Experience replay in Breakout
+
+In Breakout, the agent might: - Store 1M transitions (about 1 hour of gameplay at 60 fps) - Sample 32 random
+transitions: some from early game (learning to hit ball), some from late game (breaking bricks) - Learn from this diverse batch,
+rather than just the current situation
+:::
+
+The second example looks at the result of minimizing the loss. After training, the learned Q-values rank the actions in a way that
+matches the game's logic.
+
+::: {#exm-rl-dqn-breakout}
+#### Concrete example - Breakout
+
+- **State:** 4 frames showing paddle position, ball trajectory - **Actions:** {no-op, fire, left,
+right} - **Rewards:** +1 for each brick destroyed - **Episode:** Ends when all lives lost
+
+Initially, Q-values are random. After 1M frames: - $Q(\text{ball approaching}, \text{move left}) \approx 5.2$ (good - will hit
+ball) - $Q(\text{ball approaching}, \text{move right}) \approx 0.3$ (bad - will miss) - $Q(\text{ball far away}, \text{move left})
+\approx 2.1$ (neutral - doesn't matter much)
+
+The network has learned that moving toward the ball is valuable!
+:::
+::::
+
+The exercise computes the regression targets of the loss for one transition, with and without termination. It also computes the
+Double DQN target defined below, to show how the two differ.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The target in @def-rl-dqn-loss is computed from the target network and is cut off at episode ends. The reader computes it, and the
+Double DQN variant, for a three-action problem.
+
+::: {#exr-rl-dqn-targets}
+#### Computing DQN targets
+
+A transition has $r = 1$, $\gamma = 0.99$, target-network values $\hat{q}(s', \cdot, \boldsymbol\theta^-) = (2, 5, 3)$ and online values
+$\hat{q}(s', \cdot, \boldsymbol\theta) = (4, 1, 6)$. Compute the DQN target if $s'$ is not terminal and if it is, and the Double DQN
+target $r + \gamma \hat{q}(s', \arg\max_{a'} \hat{q}(s', a', \boldsymbol\theta), \boldsymbol\theta^-)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+Non-terminal: $y = 1 + 0.99 \cdot 5 = 5.95$. Terminal: $y = r = 1$. Double DQN: the online network selects the third action
+(value $6$), and the target network evaluates it at $3$, so $y = 1 + 0.99 \cdot 3 = 3.97$, smaller than the DQN target, in line
+with the reduced overestimation.
+:::
+::::
+
+**Double DQN (DDQN):** Addresses overestimation bias in DQN by decoupling action selection and evaluation:
+
+$$y_i = r_i + \gamma \hat{q}(s_i', \arg\max_{a'} \hat{q}(s_i', a', \boldsymbol{\theta}), \boldsymbol{\theta}^-)$$
+
+The online network $\boldsymbol{\theta}$ selects the action, while the target network $\boldsymbol{\theta}^-$ evaluates it. This
+simple change significantly reduces overestimation and improves performance.
+
+**Analysis of Overestimation:** Standard Q-learning overestimates values because (@prp-rl-maximization-bias):
+
+$$\mathbb{E}[\max(X_1, X_2, \ldots, X_n)] \geq \max(\mathbb{E}[X_1], \mathbb{E}[X_2], \ldots, \mathbb{E}[X_n])$$
+
+When Q-values have estimation errors, the max operator selects overestimated values more often, leading to systematic
+overestimation that propagates through the Bellman updates.
+
+**Dueling DQN:** Decomposes the Q-function into state value and advantage:
+
+$$\hat{q}(s,a, \boldsymbol{\theta}) = \hat{v}(s, \boldsymbol{\theta}_V) + \hat{a}(s,a, \boldsymbol{\theta}_A)$$
+
+However, this decomposition is not unique. To ensure identifiability, we force the advantage to have zero mean:
+
+$$\hat{q}(s,a, \boldsymbol{\theta}) = \hat{v}(s, \boldsymbol{\theta}_V) + \left(\hat{a}(s,a, \boldsymbol{\theta}_A) - \frac{1}{|\mathcal{A}|}\sum_{a'}
+\hat{a}(s,a', \boldsymbol{\theta}_A)\right)$$
+
+Alternatively, we can subtract the maximum advantage:
+
+$$\hat{q}(s,a, \boldsymbol{\theta}) = \hat{v}(s, \boldsymbol{\theta}_V) + \left(\hat{a}(s,a, \boldsymbol{\theta}_A) - \max_{a'}
+\hat{a}(s,a', \boldsymbol{\theta}_A)\right)$$
+
+**Architecture:** The network splits into two streams after the convolutional layers: - **Value stream:** Outputs scalar $\hat{v}(s, \boldsymbol{\theta}_V)$
+-
+**Advantage stream:** Outputs vector $\hat{a}(s,a, \boldsymbol{\theta}_A)$ for each action
+
+These are combined using the formula above to produce Q-values.
+
+**Intuition:** In many states, the choice of action doesn't matter much (e.g., in Atari, when no enemies are nearby). The dueling
+architecture allows the value stream to learn state values without needing to learn the effect of each action, improving learning
+efficiency.
+
+**Rainbow DQN:** Combines six extensions to DQN: 1. **Double Q-learning:** Reduces overestimation 2. **Prioritized replay:**
+Samples important transitions 3. **Dueling networks:** Separate value and advantage 4. **Multi-step learning:** Uses n-step
+returns 5. **Distributional RL:** Models return distribution 6. **Noisy networks:** Learned exploration
+
+Rainbow achieves state-of-the-art performance on Atari, demonstrating that these improvements are complementary.
+
+**Distributional RL (C51):** Instead of estimating expected return, model the full distribution:
+
+$$Z(s,a) = \text{distribution of } G_t \mid S_t=s, A_t=a$$
+
+Represent the distribution using discrete atoms:
+
+$$Z_{\boldsymbol{\theta}}(s,a) = \sum_{i=1}^{N} p_i(s,a) \delta_{z_i}$$
+
+where $z_i$ are fixed support points and $p_i(s,a)$ are learned probabilities. The Bellman update becomes a distribution:
+
+$$Z(s,a) \stackrel{D}{=} R(s,a) + \gamma Z(s',a')$$
+
+C51 uses 51 atoms and minimizes the KL divergence between the projected Bellman distribution and the current distribution.
+
+**Noisy Networks:** Replace $\varepsilon$-greedy exploration with learned stochastic parameters:
+
+$$\boldsymbol{\theta} = \boldsymbol{\mu} + \boldsymbol{\sigma} \odot \boldsymbol{\varepsilon}$$
+
+where $\boldsymbol{\mu}$ and $\boldsymbol{\sigma}$ are learned and $\boldsymbol{\varepsilon} \sim \mathcal{N}(0,1)$ is noise. This
+provides state-dependent exploration that improves over $\varepsilon$-greedy.
+
+**Limitations of DQN:** 1. **Sample inefficiency:** Requires millions of frames 2. **Discrete actions only:** Cannot handle
+continuous action spaces 3. **Overestimation:** Even with Double DQN 4. **Instability:** Can diverge or forget 5. **Hyperparameter
+sensitivity:** Performance varies with settings
+
+**Practical Tips:** 1. **Reward clipping:** Clip rewards to [-1, 1] for stability 2. **Frame stacking:** Use 4 consecutive frames
+for temporal information 3. **Frame skipping:** Repeat actions for 4 frames to reduce computation 4. **Gradient clipping:** Clip
+gradients to prevent exploding gradients 5. **Huber loss:** More robust to outliers than squared error 6. **Warm-up period:** Fill
+replay buffer before training
+
+DQN demonstrated that deep reinforcement learning could achieve human-level performance on complex tasks, opening the door to
+modern deep RL [@zhao2025rl, Sec. 8.4, pp. 181--186; @suttonReinforcementLearningIntroduction2018, Sec. 16.5, pp. 436--441].

@@ -1,0 +1,606 @@
+---
+pagetitle: "Location services"
+---
+
+# Location services {#sec-location}
+
+Location services answer "what is near this point": restaurants near a user, drivers near a rider. Sinha's food-delivery design asks for restaurants near a user [@sinhaSystemDesignGuide2024, Ch. 10]; Liu's ridesharing design matches
+riders with drivers who report their position "every 10 seconds" [@liuSystemDesignInterview2020, Ch. 6, "Driver Location Update"]. This section designs both from spatial indexes, caches (@def-cache-patterns), partitioning
+(@def-partitioning) and conditional writes (@prp-reservation).
+
+For more on this topic, see @sinhaSystemDesignGuide2024 [Ch. 10] and @liuSystemDesignInterview2020 [Ch. 6, "Ridesharing Service"].
+
+## The design
+
+@fig-loc-arch shows the location path and the matching path.
+
+![Location services: drivers send positions to a location service that updates an in-memory spatial index of geohash cells, sharded by region; a rider's request goes to a matching service that reads candidates from the query cell and its neighbours, ranks them by distance, and assigns one driver with a conditional write.](figures/location.svg){#fig-loc-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-location-service}
+#### Location services
+
+1. A **geohash** of precision $n$ encodes a point by $5n$ bits that alternately halve the longitude and latitude ranges, longitude first, written $5$ bits at a time in the base-32 alphabet `0123456789bcdefghjkmnpqrstuvwxyz`; points with
+   the same geohash lie in one rectangular **cell**, and a longer common prefix means a smaller common cell.
+2. A **quadtree** recursively divides a region into four quadrants, splitting a quadrant while it holds more than $N$ entities; its leaves list the entities.
+3. A **proximity search** for radius $\rho$ around a point reads the entities in the point's cell, at a precision whose cells are at least $\rho$ wide and high, and in the eight neighbouring cells, and keeps those within distance $\rho$.
+4. In **ride matching**, drivers report positions every $\Delta$ seconds to a location store that updates the index; a request reads candidates by proximity search and assigns one driver by a conditional write that succeeds only
+   if the driver is still free, or by a dispatcher that matches batches of requests and drivers per region.
+5. Indexes and dispatch are **sharded by region**.
+:::
+
+::::
+
+Items 1 and 2 follow Sinha: a quadtree with "less than N number of restaurants (where N=500, let's say)", rectangles with "a different 16-digit label in base 4" stored in "base 32, which is how it's usually stored", using "the numerals 0-9 and
+all lower case alphabet letters except (a, i, l and o)" [@sinhaSystemDesignGuide2024, Ch. 10, "Option B"]. The bit interleaving of item 1 is the standard geohash, which Sinha does not spell out; it reproduces the value Sinha quotes for
+San Francisco, "9q8yyk8yt" [@sinhaSystemDesignGuide2024, Ch. 10]. Item 4 is Liu's: "Each driver updates every 10 seconds", a quadtree index whose box "will have a list of driver IDs", and "Option 4: Optimistic Locking. Whenever a
+driver is selected for a rider, do a conditional commit to the rider table" against "Option 2: Serially Batch" [@liuSystemDesignInterview2020, Ch. 6, "Driver Location Update", "Location Storage Search" and "Match Making Concurrency"].
+Item 5 is Liu's "Shard Based on Locality" [@liuSystemDesignInterview2020, Ch. 6, "Bursty Requests"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu's numbers by @def-load-estimate. Location writes dominate.
+
+::: {#exm-loc-estimate}
+#### The estimate
+
+Liu: $10^7$ drivers each updating "every 10 seconds, so that's 1,000,000 QPS", needing "100-2000+ instances, assuming a database happens 500 QPS and SSD handles 10,000 QPS" [@liuSystemDesignInterview2020, Ch. 6]; the two ends are
+$10^6/10^4 = 100$ and $10^6/500 = 2000$. Ride requests: $10^8 \times 2 \times 10/10^5 = 2 \times 10^4$ a second at the peak, with a day rounded to $10^5$ seconds.
+
+```{.python .run}
+print(1e7 / 10, 1e6 / 1e4, 1e6 / 500, 1e8 * 2 * 10 / 1e5, round(1e8 * 2 * 10 / 86400))
+```
+
+```{.text .run-output}
+1000000.0 100.0 2000.0 20000.0 23148
+```
+:::
+
+The algorithmic core: item 1's encoding and item 3's search. The search agrees with a full scan.
+
+::: {#exm-loc-geohash}
+#### Geohash and proximity search
+
+San Francisco's geohash at precision $9$, the cell size at precision $6$ in degrees, then $2 \times 10^4$ seeded points and a $0.5\,\mathrm{km}$ search: candidates read, matches, and agreement with brute force:
+
+```{.python .run}
+import math
+B32 = "0123456789bcdefghjkmnpqrstuvwxyz"
+def geohash(lat, lon, n):
+    """Interleave longitude and latitude bits, longitude first, and write them 5 at a time in base 32."""
+    lo, la, bits, even = [-180.0, 180.0], [-90.0, 90.0], [], True
+    while len(bits) < 5 * n:
+        rng, v = (lo, lon) if even else (la, lat)
+        mid = (rng[0] + rng[1]) / 2
+        if v >= mid: bits.append(1); rng[0] = mid
+        else: bits.append(0); rng[1] = mid
+        even = not even
+    return "".join(B32[int("".join(map(str, bits[i:i + 5])), 2)] for i in range(0, 5 * n, 5))
+def cell_size(n):
+    lon_bits = (5 * n + 1) // 2; lat_bits = 5 * n // 2
+    return 360 / 2 ** lon_bits, 180 / 2 ** lat_bits                # degrees of longitude, latitude
+def neighbours(lat, lon, n):
+    dlon, dlat = cell_size(n)
+    return {geohash(max(-90, min(90, lat + i * dlat)), (lon + j * dlon + 180) % 360 - 180, n) for i in (-1, 0, 1) for j in (-1, 0, 1)}
+def km(a, b):
+    (p1, l1), (p2, l2) = [(math.radians(x), math.radians(y)) for x, y in (a, b)]
+    h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin((l2 - l1) / 2) ** 2
+    return 2 * 6371 * math.asin(math.sqrt(h))
+import random
+print(geohash(37.7749, -122.4194, 9), cell_size(6))
+rng = random.Random(1508)
+pts = [(37.7 + rng.random() * 0.2, -122.5 + rng.random() * 0.25) for _ in range(20000)]
+idx = {}
+for k, p in enumerate(pts): idx.setdefault(geohash(*p, 6), []).append(k)
+q, r = (37.7749, -122.4194), 0.5
+cand = [k for c in neighbours(*q, 6) for k in idx.get(c, [])]
+near = sorted(k for k in cand if km(q, pts[k]) <= r)
+print(len(cand), len(near), near == sorted(k for k, p in enumerate(pts) if km(q, p) <= r))
+```
+
+```{.text .run-output}
+9q8yyk8yt (0.010986328125, 0.0054931640625)
+198 32 True
+```
+:::
+
+Item 3 needs cells at least $\rho$ wide. Precision sets the size.
+
+::: {#exm-loc-cell-km}
+#### Cell sizes
+
+At latitude $37.8°$, the cells of precision $5$, $6$ and $7$ in kilometres; a $0.5\,\mathrm{km}$ search uses precision $6$, whose cells are about $0.97 \times 0.61\,\mathrm{km}$:
+
+```{.python .run}
+import math
+B32 = "0123456789bcdefghjkmnpqrstuvwxyz"
+def geohash(lat, lon, n):
+    """Interleave longitude and latitude bits, longitude first, and write them 5 at a time in base 32."""
+    lo, la, bits, even = [-180.0, 180.0], [-90.0, 90.0], [], True
+    while len(bits) < 5 * n:
+        rng, v = (lo, lon) if even else (la, lat)
+        mid = (rng[0] + rng[1]) / 2
+        if v >= mid: bits.append(1); rng[0] = mid
+        else: bits.append(0); rng[1] = mid
+        even = not even
+    return "".join(B32[int("".join(map(str, bits[i:i + 5])), 2)] for i in range(0, 5 * n, 5))
+def cell_size(n):
+    lon_bits = (5 * n + 1) // 2; lat_bits = 5 * n // 2
+    return 360 / 2 ** lon_bits, 180 / 2 ** lat_bits                # degrees of longitude, latitude
+def neighbours(lat, lon, n):
+    dlon, dlat = cell_size(n)
+    return {geohash(max(-90, min(90, lat + i * dlat)), (lon + j * dlon + 180) % 360 - 180, n) for i in (-1, 0, 1) for j in (-1, 0, 1)}
+def km(a, b):
+    (p1, l1), (p2, l2) = [(math.radians(x), math.radians(y)) for x, y in (a, b)]
+    h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin((l2 - l1) / 2) ** 2
+    return 2 * 6371 * math.asin(math.sqrt(h))
+for n in (5, 6, 7):
+    dlon, dlat = cell_size(n)
+    print(n, round(dlon * 111.32 * math.cos(math.radians(37.8)), 2), round(dlat * 110.57, 2))
+```
+
+```{.text .run-output}
+5 3.87 4.86
+6 0.97 0.61
+7 0.12 0.15
+```
+:::
+
+Item 2 on clustered points. Dense areas get deep leaves.
+
+::: {#exm-loc-quadtree}
+#### A quadtree with Sinha's $N$
+
+$2 \times 10^4$ points, half in a dense centre, split while a quadrant holds more than $500$:
+
+```{.python .run}
+import random
+rng = random.Random(1509)
+pts = [(rng.random(), rng.random()) for _ in range(10000)] + [(0.5 + rng.gauss(0, 0.02), 0.5 + rng.gauss(0, 0.02)) for _ in range(10000)]
+def build(ps, x0, y0, s, N=500, depth=0):
+    if len(ps) <= N or depth > 20: return [(depth, len(ps))]
+    h = s / 2; out = []
+    for dx in (0, 1):
+        for dy in (0, 1):
+            sub = [p for p in ps if x0 + dx * h <= p[0] < x0 + (dx + 1) * h and y0 + dy * h <= p[1] < y0 + (dy + 1) * h]
+            out += build(sub, x0 + dx * h, y0 + dy * h, h, N, depth + 1)
+    return out
+leaves = build(pts, 0, 0, 1)
+print(len(leaves), max(d for d, n in leaves), max(n for d, n in leaves))
+```
+
+```{.text .run-output}
+112 7 481
+```
+:::
+
+Item 2's grid on Sinha's world map. Halving sixteen times.
+
+::: {#exm-loc-sinha-grid}
+#### Sinha's sixteen levels
+
+Sinha: "the whole world map is 25,000 miles x 12,500 miles. If we divide this into 16 recursive levels, we will have rectangles of .38 miles x 0.19 miles" [@sinhaSystemDesignGuide2024, Ch. 10]; indeed $25\,000/2^{16} = 0.38$ and
+$12\,500/2^{16} = 0.19$.
+
+```{.python .run}
+print(round(25000 / 2**16, 2), round(12500 / 2**16, 2))
+```
+
+```{.text .run-output}
+0.38 0.19
+```
+:::
+
+Item 4's store by Liu's options. A cache, accepting loss.
+
+::: {#exm-loc-update-store}
+#### Where positions go
+
+Liu chooses the cache: "even if we lose an update, it will be fine because the next update will make the lost location obsolete" [@liuSystemDesignInterview2020, Ch. 6, "Driver Location Update"]; at "50,000 QPS+" per cache node, $10^6$
+updates a second need $20$ nodes, $29$ at $70\%$.
+
+```{.python .run}
+import math
+print(1e6 / 5e4, math.ceil(1e6 / (0.7 * 5e4)))
+```
+
+```{.text .run-output}
+20.0 29
+```
+:::
+
+Item 4's index update. Only a change of cell touches the index.
+
+::: {#exm-loc-move}
+#### Moving between cells
+
+A driver at $40\,\mathrm{km/h}$ moves $111\,\mathrm{m}$ in $10\,\mathrm{s}$; in cells about $1\,\mathrm{km}$ across, about one update in nine changes cell, so most updates only overwrite the position.
+
+```{.python .run}
+print(round(40 / 3.6 * 10), round(1000 / (40 / 3.6 * 10), 1))
+```
+
+```{.text .run-output}
+111 9.0
+```
+:::
+
+Item 4's conditional write by @prp-reservation (a). Two riders, one driver.
+
+::: {#exm-loc-assign}
+#### Assigning a driver
+
+Two riders' requests pick the same free driver; the conditional write "set driver's rider if it is none" succeeds once:
+
+```{.python .run}
+driver = {"d1": None}
+def assign(d, rider):
+    if driver[d] is None: driver[d] = rider; return True
+    return False
+print(assign("d1", "r1"), assign("d1", "r2"), driver)
+```
+
+```{.text .run-output}
+True False {'d1': 'r1'}
+```
+:::
+
+Item 5 with Liu's hotspot warning. Cities are not equal.
+
+::: {#exm-loc-shards}
+#### Sharding by region
+
+Liu: "if all the 1s are San Francisco, shard 1 will be hot" [@liuSystemDesignInterview2020, Ch. 6, "Bursty Requests"]; sharding by cells of geohash prefixes, and splitting busy prefixes further, evens the load as the quadtree does.
+:::
+
+Items 3 and 4 as service code. One write path, one read path.
+
+::: {#exm-loc-api}
+#### The location endpoints
+
+Illustrative service code:
+
+```{.python .illustrative}
+@app.put("/drivers/{driver_id}/location")
+def update_location(driver_id, loc: LatLon):
+    cell = geohash(loc.lat, loc.lon, 6)
+    old = positions.getset(driver_id, (loc, cell))
+    if old is None or old[1] != cell:
+        index.move(driver_id, old and old[1], cell)          # only on a change of cell
+
+@app.post("/rides")
+def request_ride(req: RideRequest):
+    for d in sorted(index.near(req.pickup, radius_km=2), key=lambda d: km(req.pickup, positions[d])):
+        if drivers.assign_if_free(d, req.rider):              # conditional write
+            return {"driver": d}
+    raise HTTPException(503, "no driver nearby")
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks Sinha's estimate. The units are wrong.
+
+::: {#exr-loc-sinha-qps}
+#### Sinha's order rate
+
+Sinha writes: "10M DAU placing orders within 6 hours means that QPS = 10M/6*60*24 ~= 1200 QPS" [@sinhaSystemDesignGuide2024, Ch. 10, "Estimates and calculations"]. Correct it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Six hours are $6 \times 3600 = 21\,600$ seconds, so $10^7/21\,600 = 463$ orders a second; the expression as written multiplies by $60 \times 24$ after dividing by $6$, giving $2.4 \times 10^9$; dividing by $6$, $60$ and $24$ gives $1157$, which rounds to Sinha's $1200$ but spreads the orders over the minutes of a day rather than the seconds of six hours.
+
+## Python
+
+The three numbers.
+
+```{.python .run}
+print(round(10e6 / (6 * 3600)), 10e6 / 6 * 60 * 24, round(10e6 / 6 / 60 / 24))
+```
+
+```{.text .run-output}
+463 2400000000.0 1157
+```
+::::
+:::
+
+The second exercise checks Sinha's next line. A factor of ten slips in.
+
+::: {#exr-loc-sinha-spike}
+#### Sinha's spike
+
+Sinha continues: "I think 5x is a good assumption: 5 * 1200 ~ 60000 QPS" [@sinhaSystemDesignGuide2024, Ch. 10]. Correct it, and the search rate, which Sinha sets to "ordering QPS *5 = 60000 QPS".
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 \times 1200 = 6000$, not $60\,000$. With the corrected average of $463$, the spike is $2315$ orders a second, and searches at five times that $11\,575$.
+
+## Python
+
+The products.
+
+```{.python .run}
+print(5 * 1200, 5 * 463, 5 * 5 * 463)
+```
+
+```{.text .run-output}
+6000 2315 11575
+```
+::::
+:::
+
+The third exercise checks Sinha's example. Both steps are off.
+
+::: {#exr-loc-sinha-base}
+#### Sinha's base conversion
+
+Sinha converts "0231 0101 0131 0131 (in base 4)" to "121610608" and then to "2mtt6s" [@sinhaSystemDesignGuide2024, Ch. 10]. Check both steps with the base-32 alphabet Sinha lists, and say how the result relates to a geohash.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In base 10 the label is $756\,096\,285$, not $121\,610\,608$; in base 32 it is "qj278x". Sinha's own steps also map remainder $7$ to "6" and $3$ to "2", whereas the alphabet maps them to "7" and "3". A geohash groups the bits $5$ at
+a time from the left, and $32$ bits are not a multiple of $5$, so the division from the right of Sinha's method gives a different string from the geohash of the same cell, which is $6.4$ characters long.
+
+## Python
+
+The conversions.
+
+```{.python .run}
+B32 = "0123456789bcdefghjkmnpqrstuvwxyz"
+v = int("0231010101310131", 4); s, x = "", v
+while x: s, x = B32[x % 32] + s, x // 32
+print(v, s, B32[7], B32[3])
+```
+
+```{.text .run-output}
+756096285 qj278x 7 3
+```
+::::
+:::
+
+The fourth exercise checks Sinha's SQL. One character is wrong.
+
+::: {#exr-loc-sinha-query}
+#### Sinha's prefix query
+
+Sinha's query for a user at geohash "9q8yyk" is `select restaurant_ids where geohash like "9a8yy%"` [@sinhaSystemDesignGuide2024, Ch. 10]. What does it return, and what should it be?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Nothing near San Francisco: no geohash contains "a", which the alphabet omits. It should be `like '9q8yy%'`, which Sinha's next sentence names, and it should include the eight neighbouring cells, item 3, since a prefix alone misses points
+just across a cell edge.
+
+## Python
+
+The alphabet.
+
+```{.python .run}
+print("a" in "0123456789bcdefghjkmnpqrstuvwxyz")
+```
+
+```{.text .run-output}
+False
+```
+::::
+:::
+
+The fifth exercise proves item 3's rule. A disk smaller than a cell meets at most the $3 \times 3$ block.
+
+::: {#exr-loc-neighbours}
+#### Why neighbours are needed
+
+Treat cells as a grid of rectangles of width $w$ and height $h$ in a plane. Prove that if $\rho \leq \min(w, h)$, every point within $\rho$ of a point $x$ lies in $x$'s cell or one of its eight neighbours.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $x$ lie in the cell $[iw, (i + 1)w) \times [jh, (j + 1)h)$ and let $y$ be within $\rho$ of $x$. Then $|y_1 - x_1| \leq \rho \leq w$, so $y_1 \in [(i - 1)w, (i + 2)w)$ up to the boundary point $(i+2)w$, which lies outside only if
+$|y_1 - x_1| = w$ exactly with $x_1 = (i+1)w$, impossible as $x_1 < (i + 1)w$. So $y_1$ lies in column $i - 1$, $i$ or $i + 1$, and likewise $y_2$ in row $j - 1$, $j$ or $j + 1$: $y$ is in one of the nine cells. On the sphere,
+geohash cells are rectangles in longitude and latitude, and the rule holds with $w$ and $h$ the cell's extent in kilometres at that latitude. $\square$
+
+## Python
+
+A random check in the plane.
+
+```{.python .run}
+import random, math
+rng = random.Random(5); w = h = 1.0; ok = True
+for _ in range(10**5):
+    x = (rng.random() * 10, rng.random() * 10); a = rng.random() * 2 * math.pi; r = rng.random() * w
+    y = (x[0] + r * math.cos(a), x[1] + r * math.sin(a))
+    ok &= abs(math.floor(y[0]) - math.floor(x[0])) <= 1 and abs(math.floor(y[1]) - math.floor(x[1])) <= 1
+print(ok)
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The sixth exercise shows why the prefix alone fails. A cell edge separates neighbours.
+
+::: {#exr-loc-prefix-edge}
+#### Close points, different prefixes
+
+Find two points $10\,\mathrm{m}$ apart whose geohashes share no first character.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Points on either side of the equator at the prime meridian: the first bit of longitude agrees, the first bit of latitude differs, so the first characters differ.
+
+## Python
+
+Two points on either side of the equator.
+
+```{.python .run}
+import math
+B32 = "0123456789bcdefghjkmnpqrstuvwxyz"
+def geohash(lat, lon, n):
+    """Interleave longitude and latitude bits, longitude first, and write them 5 at a time in base 32."""
+    lo, la, bits, even = [-180.0, 180.0], [-90.0, 90.0], [], True
+    while len(bits) < 5 * n:
+        rng, v = (lo, lon) if even else (la, lat)
+        mid = (rng[0] + rng[1]) / 2
+        if v >= mid: bits.append(1); rng[0] = mid
+        else: bits.append(0); rng[1] = mid
+        even = not even
+    return "".join(B32[int("".join(map(str, bits[i:i + 5])), 2)] for i in range(0, 5 * n, 5))
+def cell_size(n):
+    lon_bits = (5 * n + 1) // 2; lat_bits = 5 * n // 2
+    return 360 / 2 ** lon_bits, 180 / 2 ** lat_bits                # degrees of longitude, latitude
+def neighbours(lat, lon, n):
+    dlon, dlat = cell_size(n)
+    return {geohash(max(-90, min(90, lat + i * dlat)), (lon + j * dlon + 180) % 360 - 180, n) for i in (-1, 0, 1) for j in (-1, 0, 1)}
+def km(a, b):
+    (p1, l1), (p2, l2) = [(math.radians(x), math.radians(y)) for x, y in (a, b)]
+    h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin((l2 - l1) / 2) ** 2
+    return 2 * 6371 * math.asin(math.sqrt(h))
+a, b = (0.00005, 0.00005), (-0.00004, 0.00005)
+print(geohash(*a, 6), geohash(*b, 6), round(km(a, b) * 1000), "m")
+```
+
+```{.text .run-output}
+s00000 kpbpbp 10 m
+```
+::::
+:::
+
+The seventh exercise compares item 4's two methods. Throughput against retries.
+
+::: {#exr-loc-liu-options}
+#### Liu's matching options
+
+Liu rejects serial matching and pessimistic locks and weighs optimistic locking against batches: optimistic "may lead to a poor user experience with a lot of retries" [@liuSystemDesignInterview2020, Ch. 6, "Match Making Concurrency"]. If
+$k$ riders contend for the best driver, how many attempts does optimistic assignment take (@prp-reservation (d))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$k(k + 1)/2$ in rounds where every remaining rider retries the best remaining driver; for $k = 10$ that is $55$, against one batch match per round for a dispatcher.
+
+## Python
+
+The attempts.
+
+```{.python .run}
+for k in (2, 10, 50): print(k, k * (k + 1) // 2)
+```
+
+```{.text .run-output}
+2 3
+10 55
+50 1275
+```
+::::
+:::
+
+The eighth exercise prices Liu's third option. Halving the rate halves the load.
+
+::: {#exr-loc-update-rate}
+#### Lowering the update rate
+
+Liu's "Option 3: Lower the Update Frequency" moves from $10$ to $20\,\mathrm{s}$. What does it save, and what does it cost in position error at $40\,\mathrm{km/h}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Writes halve to $5 \times 10^5$ a second; the worst-case age of a position doubles from $10$ to $20\,\mathrm{s}$, $111$ to $222\,\mathrm{m}$, which Liu judges acceptable: "It would just take 10 more seconds to come back"
+[@liuSystemDesignInterview2020, Ch. 6].
+
+## Python
+
+The numbers.
+
+```{.python .run}
+for d in (10, 20): print(d, 1e7 / d, round(40 / 3.6 * d))
+```
+
+```{.text .run-output}
+10 1000000.0 111
+20 500000.0 222
+```
+::::
+:::
+
+The ninth exercise weighs Sinha's choice. Static restaurants, moving drivers.
+
+::: {#exr-loc-quadtree-vs-geohash}
+#### Quadtree or geohash
+
+Sinha picks the quadtree for restaurants because "restaurant locations do not change frequently" [@sinhaSystemDesignGuide2024, Ch. 10, "Making the right choice for the solution"]. Which suits drivers?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Geohash cells: an update computes a string and moves the driver between two sets when the cell changes, with no rebalancing, and the cells shard easily by prefix; a quadtree must split and merge nodes as drivers gather and disperse,
+the "complexity of frequent updates" Sinha names.
+
+## Python
+
+Updates per second that change cell, from @exm-loc-move.
+
+```{.python .run}
+print(round(1e6 / 9))
+```
+
+```{.text .run-output}
+111111
+```
+::::
+:::
+
+The tenth exercise summarises location services. Estimate, index, search, matching, shards.
+
+::: {#exr-loc-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10^6$ location writes and $2 \times 10^4$ ride requests a second at the peak; positions in an in-memory cache of about $29$ nodes, accepting loss; a geohash index at precision $6$ updated on change of cell; proximity search over the
+cell and its neighbours, filtered by distance; assignment by conditional write or batch dispatch; shards by geohash prefix, split where busy; restaurants in a quadtree with $N = 500$.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"loc_writes/s": 1e6, "rides/s": 2e4, "cache_nodes": 29, "geohash_precision": 6, "assign": "conditional write"})
+```
+
+```{.text .run-output}
+{'loc_writes/s': 1000000.0, 'rides/s': 20000.0, 'cache_nodes': 29, 'geohash_precision': 6, 'assign': 'conditional write'}
+```
+::::
+:::
+
+::::

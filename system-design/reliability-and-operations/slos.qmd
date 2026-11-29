@@ -1,0 +1,1053 @@
+---
+pagetitle: "Service level objectives and error budgets"
+---
+
+# Service level objectives and error budgets {#sec-slos}
+
+Reliability needs a number before it can be managed. The SRE book: "we define availability in terms of the request success rate" rather than uptime, because a
+globally distributed service is almost never entirely down [@beyer2016site, Ch. 3, "Measuring Service Risk"]. This section defines faults and failures, service level
+indicators, objectives and error budgets, building on the time-based availability of @def-availability, and proves how fast a budget burns and how much of it an alert
+lets go before it fires.
+
+For more on this topic, see @beyer2016site [Ch. 3, "Measuring Service Risk" and "Motivation for Error Budgets"; Ch. 4] and @tanAcingSystemDesign2024 [Secs. 3.2-3.3,
+pp. 59-61].
+
+## Faults, failures, indicators and budgets
+
+A fault in one component becomes a failure of the service only if nothing contains it. Faults strike failure domains, which nest as in @fig-slo-domains; the
+service level indicator counts the failures users see.
+
+![Nested failure domains: hosts in racks, racks in zones, zones in a region. A fault takes down everything inside the smallest domain that contains it.](figures/failure_domains.svg){#fig-slo-domains width=85%}
+
+:::: {.statement-box}
+::: {#def-slo}
+#### Faults, failures, service level indicators, objectives and error budgets
+
+1. A **fault** is a defect or an adverse event in a component: a crash, a lost packet, a full disk, a bug. A **failure** is a response, or a missing response, that
+   deviates from what the service promises its users. A system is **fault tolerant** if it keeps providing its service, possibly degraded, when some of its components
+   fail. A **failure domain** is a set of components that a single fault can take down together, such as a host, a rack, a zone or a region; the **blast radius** of a
+   fault is the set of users or requests whose service it affects.
+2. A **service level indicator** (SLI) is a measured quantity of the service. A **request-based** SLI over a window counts the $N$ valid requests and the $G$ good ones,
+   those answered correctly and within a stated latency, and is $G/N$; its **error rate** is $1 - G/N$.
+3. A **service level objective** (SLO) is a target $A^*$ for an SLI over windows of a stated length $\Delta$: $G/N \geq A^*$. Its **error budget** for a window with $N$
+   valid requests is the number of failures the objective allows, $(1 - A^*)N$; a failure **spends** $1/((1 - A^*)N)$ of it.
+4. The **burn rate** over a time interval is the interval's error rate divided by $1 - A^*$: a burn rate of $1$ spends exactly the budget over the window, a burn rate of
+   $\beta$ spends it $\beta$ times as fast.
+:::
+
+::::
+
+Item 1's fault tolerance is Tan's: "the ability of a system to continue operating if some of its components fail" [@tanAcingSystemDesign2024, Sec. 3.3, p. 60]; for
+Sinha, a reliable system "can consistently provide its intended functionality, despite the occurrence of various failures and errors such as hardware failures, network
+issues, software bugs, and human errors" [@sinhaSystemDesignGuide2024, Ch. 2, "Reliability"]. Items 2 and 3 are the SRE book's: "An SLI is a service level
+indicator—a carefully defined quantitative measure of some aspect of the level of service that is provided", availability "is often defined in terms of the fraction
+of well-formed requests that succeed, sometimes called yield", and "An SLO is a service level objective: a target value or range of values for a service level that
+is measured by an SLI" [@beyer2016site, Ch. 4, "Indicators" and "Objectives"]. Its error budget is "a clear, objective metric that determines how unreliable the service
+is allowed to be within a single quarter" [@beyer2016site, Ch. 3, "Forming Your Error Budget"]. The fault-failure distinction and the burn rate of item 4 are standard
+terms that the sources read do not define.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The feed API's objective, as item 3 writes it. A month of requests sets the budget.
+
+::: {#exm-slo-feed}
+#### An SLO for the feed
+
+The feed SLO is: $99.9\%$ of valid feed requests over $30$ days succeed within $300\,\mathrm{ms}$. With $5 \times 10^8$ requests a day, $N = 1.5 \times 10^{10}$ and the
+budget is $1.5 \times 10^7$ failed or slow requests a month.
+
+```{.python .run}
+N = 5e8 * 30
+print(f"N = {N:.2e}, budget = {(1 - 0.999) * N:.2e} requests")
+```
+
+```{.text .run-output}
+N = 1.50e+10, budget = 1.50e+07 requests
+```
+:::
+
+The SRE book turns a target into a count. The count is item 3's budget.
+
+::: {#exm-slo-sre-yield}
+#### The SRE book's daily example
+
+"A system that serves 2.5M requests in a day with a daily availability target of 99.99% can serve up to 250 errors and still hit its target for that given day"
+[@beyer2016site, Ch. 3, "Measuring Service Risk"]: $(1 - 0.9999) \times 2.5 \times 10^6 = 250$.
+
+```{.python .run}
+print(round((1 - 0.9999) * 2.5e6))
+```
+
+```{.text .run-output}
+250
+```
+:::
+
+The SRE book's quarterly example spends part of a budget. The fraction is the ratio of error rates.
+
+::: {#exm-slo-spend}
+#### Spending a fifth of the budget
+
+With an SLO of $99.999\%$ of queries per quarter, a problem that fails $0.0002\%$ of the quarter's queries "spends 20% of the service's quarterly error budget"
+[@beyer2016site, Ch. 3, "Forming Your Error Budget"]: $0.000002/0.00001 = 0.2$.
+
+```{.python .run}
+print(round(0.000002 / (1 - 0.99999), 6))
+```
+
+```{.text .run-output}
+0.2
+```
+:::
+
+A latency SLI counts requests that were fast enough. The SRE book writes such objectives with several thresholds.
+
+::: {#exm-slo-latency-sli}
+#### Latency as an SLI
+
+The SRE book's example: "90% of Get RPC calls will complete in less than 1 ms. 99% of Get RPC calls will complete in less than 10 ms. 99.9% of Get RPC calls will
+complete in less than 100 ms" [@beyer2016site, Ch. 4, "Defining Objectives"]. Each line is an SLO of item 3 on a different SLI: the fraction of calls under a threshold.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1201)
+t = rng.lognormal(np.log(0.4), 0.6, 100000)        # milliseconds
+for thr, target in ((1, 0.90), (10, 0.99), (100, 0.999)):
+    print(thr, "ms:", round((t < thr).mean(), 4), ">=", target, (t < thr).mean() >= target)
+```
+
+```{.text .run-output}
+1 ms: 0.9372 >= 0.9 True
+10 ms: 1.0 >= 0.99 True
+100 ms: 1.0 >= 0.999 True
+```
+:::
+
+The two measures agree when traffic is steady. An outage at the peak costs more requests.
+
+::: {#exm-slo-time-vs-request}
+#### Time-based and request-based availability
+
+A one-hour outage in a day is $1 - 1/24 = 95.8\%$ time-based availability (@def-availability). If the hour is the busiest, with $10\%$ of the day's requests, the
+request-based SLI is $90\%$.
+
+```{.python .run}
+print(round(1 - 1/24, 4), 1 - 0.10)
+```
+
+```{.text .run-output}
+0.9583 0.9
+```
+:::
+
+Item 4 in numbers. An error rate ten times the allowed one burns the month in three days.
+
+::: {#exm-slo-burn}
+#### Burn rates
+
+With $A^* = 99.9\%$, an error rate of $1\%$ is a burn rate of $10$: at that rate the $30$-day budget lasts $3$ days. An error rate of $0.05\%$ is a burn rate of $0.5$.
+
+```{.python .run}
+for e in (0.01, 0.0005):
+    beta = e / (1 - 0.999); print(f"error rate {e}: burn {beta:.1f}, budget lasts {30 / beta:.1f} days")
+```
+
+```{.text .run-output}
+error rate 0.01: burn 10.0, budget lasts 3.0 days
+error rate 0.0005: burn 0.5, budget lasts 60.0 days
+```
+:::
+
+An SLO is a target, not a minimum to beat by as much as possible. The SRE book's Chubby story shows why.
+
+::: {#exm-slo-chubby}
+#### Not exceeding the objective
+
+Global Chubby was so reliable that "service owners began to add dependencies to Chubby assuming that it would never go down"; so SRE "makes sure that global Chubby
+meets, but does not significantly exceed, its service level objective", synthesising a controlled outage in a quarter without a real one [@beyer2016site, Ch. 4, "The
+Global Chubby Planned Outage"].
+:::
+
+Item 1's failure domains nest. A fault's domain bounds its blast radius.
+
+::: {#exm-slo-failure-domains}
+#### Failure domains of the photo service
+
+A feed server's host is in a rack, the rack in a zone, the zone in a region. A crashed host takes out its own feed process; a rack's power fault takes out every host
+in the rack; a zone's network fault every rack in it. Placing replicas in different racks or zones keeps each replica set from sharing a failure domain
+(@fig-slo-domains).
+:::
+
+The window length is part of the objective. The SRE book uses quarters tracked weekly.
+
+::: {#exm-slo-quarterly}
+#### Why quarters
+
+"Most often, we set quarterly availability targets for a service and track our performance against those targets on a weekly, or even daily, basis"
+[@beyer2016site, Ch. 3, "Measuring Service Risk"]. A $99.9\%$ quarterly SLO on $4.5 \times 10^{10}$ requests allows $4.5 \times 10^7$ failures, three times a month's.
+
+```{.python .run}
+print(f"{(1 - 0.999) * 5e8 * 90:.1e}")
+```
+
+```{.text .run-output}
+4.5e+07
+```
+:::
+
+The error budget decides when to ship. Releases continue while budget remains.
+
+::: {#exm-slo-releases}
+#### The budget as a release policy
+
+"As long as the uptime measured is above the SLO—in other words, as long as there is error budget remaining—new releases can be pushed"
+[@beyer2016site, Ch. 3, "Forming Your Error Budget"]. A team that has spent $80\%$ of the month's budget by day $10$ slows its releases; one that has spent $10\%$ may take
+more risk.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise sizes budgets. Each nine divides the budget by ten.
+
+::: {#exr-slo-budget-sizes}
+#### Budgets for three targets
+
+For the feed's $1.5 \times 10^{10}$ monthly requests, compute the error budget for $A^* = 99\%$, $99.9\%$ and $99.99\%$, and the equivalent downtime of a total outage
+at average traffic.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1.5 \times 10^8$, $1.5 \times 10^7$ and $1.5 \times 10^6$ requests; at $5787$ requests a second these are $7.2$ hours, $43$ minutes and $4.3$ minutes of total outage, Tan's
+table of downtime per month [@tanAcingSystemDesign2024, Sec. 3.2, Table 3.1, p. 59].
+
+## Python
+
+The budgets and their downtime.
+
+```{.python .run}
+N, rate = 1.5e10, 5e8 / 86400
+for A in (0.99, 0.999, 0.9999):
+    B = (1 - A) * N; print(f"{A}: {B:.1e} requests, {B / rate / 60:.1f} min")
+```
+
+```{.text .run-output}
+0.99: 1.5e+08 requests, 432.0 min
+0.999: 1.5e+07 requests, 43.2 min
+0.9999: 1.5e+06 requests, 4.3 min
+```
+::::
+:::
+
+The second exercise spends budget with a partial failure. Only the failed fraction counts.
+
+::: {#exr-slo-partial-outage}
+#### A partial outage
+
+Search is down for $2$ hours, and the feed degrades: $30\%$ of feed requests during those hours fail. What fraction of the month's $99.9\%$ budget is spent, at average
+traffic?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.3 \times 5787 \times 7200 = 1.25 \times 10^7$ failures, $83\%$ of the $1.5 \times 10^7$ budget.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+f = 0.3 * 5e8 / 86400 * 7200
+print(f"{f:.3e}, {f / 1.5e7:.2f} of the budget")
+```
+
+```{.text .run-output}
+1.250e+07, 0.83 of the budget
+```
+::::
+:::
+
+The third exercise chooses what to count. The SLI should measure what users see.
+
+::: {#exr-slo-sli-choice}
+#### Choosing the SLI
+
+The feed's servers report $99.95\%$ success, but $0.5\%$ of requests time out at the load balancer before reaching a server. Which SLI should the SLO use, and what is
+it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Count at the load balancer, closer to the user: $(1 - 0.005) \times 0.9995 = 99.45\%$. The SRE book notes that "client-side latency is often the more user-relevant
+metric, but it might only be possible to measure latency at the server" [@beyer2016site, Ch. 4, "Indicators"]; the server's SLI misses the timeouts entirely.
+
+## Python
+
+The combined success rate.
+
+```{.python .run}
+print(round((1 - 0.005) * 0.9995, 5))
+```
+
+```{.text .run-output}
+0.9945
+```
+::::
+:::
+
+The fourth exercise compares a mean and a percentile. The SRE book's figure has a typical request at 50 ms and one in twenty twenty times slower.
+
+::: {#exr-slo-average-hides}
+#### Averages hide the tail
+
+Requests take $50\,\mathrm{ms}$, except $5\%$ which take $1\,\mathrm{s}$. Compute the mean, the median and the $99$th percentile, and say which an SLO should use.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Mean $97.5\,\mathrm{ms}$, median $50\,\mathrm{ms}$, $99$th percentile $1\,\mathrm{s}$. The SRE book: "a typical request is served in about 50 ms, 5% of requests are
+20 times slower!" and an average "would show no change in behavior" [@beyer2016site, Ch. 4, "Aggregation"]; an SLO on the fraction of fast requests sees the slow
+$5\%$.
+
+## Python
+
+The statistics.
+
+```{.python .run}
+import numpy as np
+t = np.array([50] * 95 + [1000] * 5)
+print(t.mean(), np.median(t), np.percentile(t, 99, method="inverted_cdf"))
+```
+
+```{.text .run-output}
+97.5 50.0 1000
+```
+::::
+:::
+
+The fifth exercise derives a target for a dependency. Each dependency's failures add up.
+
+::: {#exr-slo-composite}
+#### An SLO across dependencies
+
+A feed request needs Accounts, Search and Notify, whose failures make it fail and are independent. If the feed's own code fails $0.02\%$ of requests, what availability
+must each dependency have, equally, for the feed to meet $99.9\%$ (@prp-series-parallel-availability)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.9998\,a^3 \geq 0.999$ gives $a \geq 0.99973$: each dependency needs a tighter objective than the feed's. Equivalently, the feed's $0.1\%$ budget is shared among four
+sources.
+
+## Python
+
+The required availability.
+
+```{.python .run}
+print(round((0.999 / 0.9998) ** (1 / 3), 6))
+```
+
+```{.text .run-output}
+0.999733
+```
+::::
+:::
+
+The sixth exercise uses item 4. A burn rate is a speed.
+
+::: {#exr-slo-burn-days}
+#### How long a budget lasts
+
+Over the first $5$ days of the month the feed failed $0.2\%$ of requests. What is the burn rate, how much budget is left, and at that rate when is it exhausted?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\beta = 0.002/0.001 = 2$; five days at burn $2$ spend $10/30 = 1/3$ of the budget, leaving $2/3$, which lasts another $10$ days at the same rate: day $15$.
+
+## Python
+
+The arithmetic.
+
+```{.python .run}
+beta = 0.002 / 0.001; spent = beta * 5 / 30
+print(beta, round(1 - spent, 3), round(5 + (1 - spent) * 30 / beta, 1))
+```
+
+```{.text .run-output}
+2.0 0.667 15.0
+```
+::::
+:::
+
+The seventh exercise writes an SLO for a write path. Durability is a separate indicator.
+
+::: {#exr-slo-uploads}
+#### An SLO for uploads
+
+Write an SLO for uploads with an availability target and a latency threshold, compute its monthly budget, and name a second indicator a storage service needs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For example: $99.95\%$ of valid uploads over $30$ days are acknowledged within $2\,\mathrm{s}$; with $6 \times 10^8$ uploads, the budget is $3 \times 10^5$. The second
+indicator is durability, "the likelihood that data will be retained over a long period of time", which the SRE book calls "equally important for data storage
+systems" [@beyer2016site, Ch. 4, "Indicators"].
+
+## Python
+
+The budget.
+
+```{.python .run}
+print(f"{(1 - 0.9995) * 2e7 * 30:.1e}")
+```
+
+```{.text .run-output}
+3.0e+05
+```
+::::
+:::
+
+The eighth exercise prunes a list of objectives. The SRE book argues for few.
+
+::: {#exr-slo-few}
+#### As few SLOs as possible
+
+A team proposes eight SLOs for the feed: availability, p50, p90, p99, p99.9 latency, CPU below $70\%$, memory below $80\%$, and cache hit ratio above $90\%$. Which keep?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keep availability and one or two latency objectives (p99, perhaps p50); CPU, memory and hit ratio are causes, not what users see, and belong to monitoring. The SRE
+book: "Have as few SLOs as possible ... if you can't ever win a conversation about priorities by quoting a particular SLO, it's probably not worth having that SLO"
+[@beyer2016site, Ch. 4, "Choosing Targets"].
+
+## Python
+
+Classifying the proposals.
+
+```{.python .run}
+user_visible = {"availability", "p50", "p90", "p99", "p99.9"}
+proposals = ["availability", "p50", "p90", "p99", "p99.9", "cpu", "memory", "hit ratio"]
+print([p for p in proposals if p in user_visible], [p for p in proposals if p not in user_visible])
+```
+
+```{.text .run-output}
+['availability', 'p50', 'p90', 'p99', 'p99.9'] ['cpu', 'memory', 'hit ratio']
+```
+::::
+:::
+
+The ninth exercise compares blast radii. Spreading users across domains shrinks each fault's share.
+
+::: {#exr-slo-blast}
+#### Blast radius by domain
+
+The feed runs on $40$ hosts in $8$ racks, $5$ hosts a rack, and each request goes to a random host. What fraction of requests does a host fault affect, and a rack fault?
+How should a rack's capacity be planned?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1/40 = 2.5\%$ and $5/40 = 12.5\%$, until the load balancer stops routing to the failed hosts (@def-load-balancer). The other seven racks must absorb an eighth more load,
+so each runs below $7/8$ of its capacity.
+
+## Python
+
+The fractions.
+
+```{.python .run}
+print(1 / 40, 5 / 40, 7 / 8)
+```
+
+```{.text .run-output}
+0.025 0.125 0.875
+```
+::::
+:::
+
+The tenth exercise turns the budget into rules. The SRE book suggests slowing rather than stopping.
+
+::: {#exr-slo-budget-policy}
+#### A budget policy
+
+Write a three-tier release policy for the feed in terms of the fraction of the month's budget spent and the fraction of the month elapsed.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For example: spent below elapsed, release freely; spent above elapsed but below $100\%$, release only fixes and low-risk changes, more slowly; spent $100\%$, freeze
+features until the window rolls. The SRE book prefers such graded measures to "this simple on/off technique: for instance, slowing down releases or rolling them back
+when the SLO-violation error budget is close to being used up" [@beyer2016site, Ch. 3, "Benefits"].
+
+## Python
+
+The policy as a function.
+
+```{.python .run}
+def policy(spent, elapsed):
+    return "freeze" if spent >= 1 else "slow" if spent > elapsed else "normal"
+print(policy(0.2, 0.5), policy(0.7, 0.5), policy(1.0, 0.8))
+```
+
+```{.text .run-output}
+normal slow freeze
+```
+::::
+:::
+
+::::
+
+## How budgets burn and when alerts fire
+
+An alert on the burn rate watches how fast the budget goes, not whether it is gone. The proposition computes the spending of an incident, the time a budget lasts,
+the budget an averaging alert lets go before it fires, and the gap between time-based and request-based availability.
+
+:::: {.statement-box}
+::: {#prp-error-budget}
+#### Spending, burning and detecting
+
+Let a window of length $\Delta$ have $N$ valid requests, an SLO $A^*$ and budget $B = (1 - A^*)N$, and let requests arrive at the constant rate $\lambda = N/\Delta$ unless
+stated otherwise.
+
+(a) An incident that fails a fraction $\varphi$ of requests for a time $\tau$ spends the fraction $\varphi\tau/((1 - A^*)\Delta)$ of the budget.
+
+(b) If the error rate is the constant $e$ from time $0$, with burn rate $\beta = e/(1 - A^*)$, the fraction of the budget spent by time $t$ is $\beta t/\Delta$, and the budget
+is exhausted at $\Delta/\beta$.
+
+(c) Let an alert fire at the first time $t$ at which the burn rate averaged over $[t - w, t]$ is at least $\beta_0$, where the burn rate is $0$ before time $0$ and the constant
+$\beta \geq \beta_0$ from time $0$. Then it fires at $t = w\beta_0/\beta$, having let the fraction $\beta_0w/\Delta$ of the budget be spent, whatever $\beta$ is.
+
+(d) If requests arrive at a rate $\lambda(t) > 0$ and a request fails exactly when the service is down, $X(t) = 0$ in the notation of @def-availability, then the
+request-based SLI over $[0, \Delta]$ is $\int_0^\Delta\lambda(t)X(t)\,dt/\int_0^\Delta\lambda(t)\,dt$. It equals the time-based availability $A_\Delta$ when $\lambda$ is
+constant, and is smaller than it when the downtime falls where $\lambda$ is above its average, in the sense that $\lambda(t) > N/\Delta$ for almost every $t$ with $X(t) = 0$.
+:::
+
+::::
+
+*Proof.* (a) The incident fails $\varphi\lambda\tau = \varphi N\tau/\Delta$ requests, each spending $1/B$; the total is $\varphi N\tau/(\Delta(1 - A^*)N)$.
+
+(b) By time $t$, $e\lambda t$ requests have failed, the fraction $e\lambda t/((1 - A^*)N) = \beta t/\Delta$ of the budget, which reaches $1$ at $t = \Delta/\beta$.
+
+(c) For $0 \leq t \leq w$ the average burn rate over $[t - w, t]$ is $(\beta t + 0 \cdot (w - t))/w = \beta t/w$, increasing in $t$, and for $t \geq w$ it is $\beta$. It first reaches
+$\beta_0 \leq \beta$ at $t = w\beta_0/\beta \leq w$. By (b) the fraction spent is $\beta t/\Delta = \beta_0w/\Delta$.
+
+(d) A request arriving at $t$ is good if and only if $X(t) = 1$, so $G = \int\lambda X$ and $N = \int\lambda$. If $\lambda \equiv \bar\lambda$, the ratio is $\int X/\Delta = A_\Delta$. In
+general, with $\bar\lambda = N/\Delta$, $N(1 - G/N) = \int\lambda(1 - X) > \bar\lambda\int(1 - X) = N(1 - A_\Delta)$ when $\lambda > \bar\lambda$ almost everywhere on $\{X = 0\}$ and
+that set has positive length, so $G/N < A_\Delta$. $\square$
+
+Part (c) is why fast-burn alerts use short windows and high thresholds: the budget an alert lets go is $\beta_0w/\Delta$, set by the alert's own parameters. Part (d) is the SRE
+book's reason for preferring request counts: an hour down at night and an hour down at the peak are the same in time and very different to users.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The outage of @exr-slo-partial-outage, by the formula. The result matches the count.
+
+::: {#exm-eb-incident}
+#### Part (a) for the search outage
+
+$\varphi = 0.3$, $\tau = 2\,\mathrm{h}$, $\Delta = 720\,\mathrm{h}$, $1 - A^* = 0.001$: $0.3 \times 2/(0.001 \times 720) = 0.83$ of the budget.
+
+```{.python .run}
+print(round(0.3 * 2 / (0.001 * 720), 3))
+```
+
+```{.text .run-output}
+0.833
+```
+:::
+
+A steady error rate exhausts the budget at a predictable time. The time is the window divided by the burn rate.
+
+::: {#exm-eb-lasts}
+#### Part (b): days until exhaustion
+
+Burn rates $1$, $2$, $14.4$ and $36$ exhaust a $30$-day budget in $30$ days, $15$ days, $50$ hours and $20$ hours.
+
+```{.python .run}
+for beta in (1, 2, 14.4, 36): print(beta, round(30 * 24 / beta, 1), "hours")
+```
+
+```{.text .run-output}
+1 720.0 hours
+2 360.0 hours
+14.4 50.0 hours
+36 20.0 hours
+```
+:::
+
+Two alerts watch different speeds. Each lets a fixed fraction go before it fires.
+
+::: {#exm-eb-alert}
+#### Part (c) for two alerts
+
+A fast alert with $w = 1\,\mathrm{h}$ and $\beta_0 = 14.4$ lets $14.4/720 = 2\%$ of a $30$-day budget go; a slow one with $w = 6\,\mathrm{h}$ and $\beta_0 = 6$ lets $6 \times 6/720 = 5\%$
+go. For a burn rate of $36$ the fast one fires after $24$ minutes.
+
+```{.python .run}
+for w, b0 in ((1, 14.4), (6, 6)): print(w, b0, "spent at firing:", round(b0 * w / 720, 3))
+print("fires after", 1 * 14.4 / 36 * 60, "min at burn 36")
+```
+
+```{.text .run-output}
+1 14.4 spent at firing: 0.02
+6 6 spent at firing: 0.05
+fires after 24.0 min at burn 36
+```
+:::
+
+Traffic follows the day. An outage at the peak costs twice an outage at the trough.
+
+::: {#exm-eb-peak}
+#### Part (d) with a daily cycle
+
+With $\lambda(t) = \bar\lambda(1 + 0.5\sin(2\pi t/24\,\mathrm{h}))$, one hour down at the peak and one at the trough both give $A_\Delta = 0.9583$ over a day; the request-based
+SLIs are $0.9376$ and $0.9791$.
+
+```{.python .run}
+import numpy as np
+t = np.linspace(0, 24, 240001)[:-1]; lam = 1 + 0.5 * np.sin(2 * np.pi * t / 24)
+for name, centre in (("peak", 6), ("trough", 18)):
+    up = np.abs(t - centre) >= 0.5
+    print(name, round(up.mean(), 4), round((lam * up).sum() / lam.sum(), 4))
+```
+
+```{.text .run-output}
+peak 0.9583 0.9376
+trough 0.9583 0.9791
+```
+:::
+
+Part (b) with random failures. The spent fraction tracks the formula.
+
+::: {#exm-eb-simulated}
+#### A budget burned by a simulated day
+
+Simulating $5 \times 10^8$ requests a day failing independently at $0.2\%$ for $5$ days spends a third of the $99.9\%$ budget, as part (b) predicts for $\beta = 2$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1202)
+fails = rng.binomial(int(5e8), 0.002, size=5).sum()
+print(round(fails / (0.001 * 5e8 * 30), 4), "vs", round(2 * 5 / 30, 4))
+```
+
+```{.text .run-output}
+0.3333 vs 0.3333
+```
+:::
+
+Part (a) for the SRE book's daily target. A ten-minute total outage exceeds it.
+
+::: {#exm-eb-sre-yield-day}
+#### A one-day window
+
+With $2.5 \times 10^6$ requests a day and $99.99\%$, a total outage of $10$ minutes fails $17\,361$ requests, $69$ times the budget of $250$.
+
+```{.python .run}
+lam = 2.5e6 / 86400
+print(round(lam * 600), round(lam * 600 / 250, 1))
+```
+
+```{.text .run-output}
+17361 69.4
+```
+:::
+
+Part (c) suggests two kinds of alert. Fast burns page; slow burns open tickets.
+
+::: {#exm-eb-ticket-page}
+#### Pages and tickets
+
+A burn rate of $14.4$ exhausts the month in $50$ hours: someone must act now, so the fast alert pages. A burn rate of $1.5$ exhausts it in $20$ days: a ticket handled in working
+hours suffices. The SRE book distinguishes alerts that are "pages" from "tickets" [@beyer2016site, Ch. 6, "Definitions"].
+:::
+
+Part (c)'s alert written as a rule. The expression divides an error rate by the allowed one.
+
+::: {#exm-eb-prometheus}
+#### The alert as a monitoring rule
+
+A rule in the Prometheus style; the metric names are illustrative.
+
+```{.yaml .illustrative}
+groups:
+- name: feed-slo
+  rules:
+  - alert: FeedErrorBudgetFastBurn
+    expr: |
+      (sum(rate(http_requests_total{job="feed",code=~"5.."}[1h]))
+        / sum(rate(http_requests_total{job="feed"}[1h]))) / 0.001 > 14.4
+    labels: {severity: page}
+```
+
+:::
+
+Combining parts (a) and (b). Incidents subtract from what a steady rate would leave.
+
+::: {#exm-eb-remaining}
+#### Budget remaining in the middle of the month
+
+A background error rate of $0.03\%$ (burn $0.3$) for $15$ days spends $15\%$; the search outage of @exm-eb-incident adds $83\%$; $2\%$ remains for the second half.
+
+```{.python .run}
+print(round(1 - 0.3 * 15 / 30 - 0.833, 3))
+```
+
+```{.text .run-output}
+0.017
+```
+:::
+
+Part (c) has a trade-off. A longer window fires later on a fast burn but is less noisy.
+
+::: {#exm-eb-window-tradeoff}
+#### Window length and detection time
+
+For $\beta = 36$ and $\beta_0 = 14.4$: $w = 5\,\mathrm{min}$ fires after $2$ minutes, $w = 1\,\mathrm{h}$ after $24$ minutes. With few requests per window, a short window's
+error rate is noisy, and an alert on it fires by chance.
+
+```{.python .run}
+for w in (5, 60): print(w, "min window fires after", round(w * 14.4 / 36, 1), "min")
+```
+
+```{.text .run-output}
+5 min window fires after 2.0 min
+60 min window fires after 24.0 min
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise adds incidents. Spending is additive.
+
+::: {#exr-eb-two-incidents}
+#### Two incidents
+
+In a $30$-day $99.9\%$ window, a deploy fails $5\%$ of requests for $20$ minutes and a database failover fails all requests for $90$ seconds. What fraction of the budget is spent?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (a), $0.05 \times 20/(0.001 \times 43\,200) = 0.023$ and $1 \times 1.5/(0.001 \times 43\,200) = 0.035$: $5.8\%$ in all.
+
+## Python
+
+The sum.
+
+```{.python .run}
+D = 30 * 24 * 60
+print(round(0.05 * 20 / (0.001 * D) + 1 * 1.5 / (0.001 * D), 4))
+```
+
+```{.text .run-output}
+0.0579
+```
+::::
+:::
+
+The second exercise varies part (c). A short burst may never fire the alert.
+
+::: {#exr-eb-proof-c-late}
+#### Part (c) when the burn stops
+
+Show that if the burn rate is $\beta$ on $[0, \delta]$ and $0$ afterwards, an alert of part (c) fires if and only if $\beta\min(\delta, w) \geq \beta_0w$, and compute the budget a
+burst that just fails to fire can spend.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The average over $[t - w, t]$ is $\beta|[0, \delta] \cap [t - w, t]|/w$, whose maximum over $t$ is $\beta\min(\delta, w)/w$; the alert fires iff this is at least $\beta_0$. A burst
+with $\delta \leq w$ and $\beta\delta < \beta_0w$ never fires and spends $\beta\delta/\Delta < \beta_0w/\Delta$: below the same fraction as in part (c). Bursts above it fire.
+
+## Python
+
+Scanning bursts of burn $100$ for a one-hour window with threshold $14.4$.
+
+```{.python .run}
+w, b0, beta = 60, 14.4, 100
+for delta in (5, 8, 9, 30):
+    fires = beta * min(delta, w) >= b0 * w; print(delta, "min:", fires, "spent", round(beta * delta / 43200, 4))
+```
+
+```{.text .run-output}
+5 min: False spent 0.0116
+8 min: False spent 0.0185
+9 min: True spent 0.0208
+30 min: True spent 0.0694
+```
+::::
+:::
+
+The third exercise picks parameters. Each alert's lost budget is fixed by part (c).
+
+::: {#exr-eb-design-alerts}
+#### Designing a pair of alerts
+
+Choose $(w, \beta_0)$ for a paging alert that lets at most $2\%$ of a $30$-day budget go and fires within $5$ minutes for a total outage ($\beta = 1000$), and for a ticket alert that
+lets at most $10\%$ go.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Paging: $\beta_0w \leq 0.02 \times 720\,\mathrm{h} = 14.4\,\mathrm{h}$ and $w\beta_0/1000 \leq 5\,\mathrm{min}$; $w = 1\,\mathrm{h}$, $\beta_0 = 14.4$ fires in $52\,\mathrm{s}$. Ticket:
+$\beta_0w \leq 72\,\mathrm{h}$, for example $w = 3$ days, $\beta_0 = 1$.
+
+## Python
+
+Checking both.
+
+```{.python .run}
+for w, b0 in ((1, 14.4), (72, 1)): print(w, b0, "spent", b0 * w / 720, "fires at burn 1000 after", round(w * b0 / 1000 * 3600), "s")
+```
+
+```{.text .run-output}
+1 14.4 spent 0.02 fires at burn 1000 after 52 s
+72 1 spent 0.1 fires at burn 1000 after 259 s
+```
+::::
+:::
+
+The fourth exercise prices noise. Few requests make the measured error rate jumpy.
+
+::: {#exr-eb-noise}
+#### Noise in a short window
+
+With $10^3$ requests in a $5$-minute window and a true error rate of $0.1\%$, how often does the measured burn rate reach $14.4$, that is $15$ or more failures (@prp-quantile-estimate (d) gives the count's law)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The failures are $\operatorname{Bin}(1000, 0.001)$ with mean $1$; $\mathbb P(\geq 15) \approx 2.7 \times 10^{-13}$: never. At $10$ requests in the window, one failure is a burn rate of $100$, and
+a threshold on so few requests fires on chance alone.
+
+## Python
+
+The binomial tail.
+
+```{.python .run}
+from math import comb
+p = sum(comb(1000, k) * 0.001**k * 0.999**(1000 - k) for k in range(15, 1001))
+print(f"{p:.1e}", "| with 10 requests, P(>=1 failure) =", round(1 - 0.999**10, 4))
+```
+
+```{.text .run-output}
+2.7e-13 | with 10 requests, P(>=1 failure) = 0.01
+```
+::::
+:::
+
+The fifth exercise applies part (d). Weekends are quieter than weekdays.
+
+::: {#exr-eb-request-weighted}
+#### Part (d) for a weekly outage
+
+Traffic on weekdays is twice that on weekends. A $4$-hour maintenance on Saturday and one on Tuesday: compare the week's time-based and request-based availabilities.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Time-based: $1 - 4/168 = 97.6\%$ either way. Weekly requests $\propto 5 \times 2 + 2 \times 1 = 12$ days of weekend traffic; Saturday's outage costs $4/24$ of one weekend day,
+$1.4\%$; Tuesday's costs $2 \times 4/24$, $2.8\%$. Maintenance belongs on Saturday.
+
+## Python
+
+The fractions.
+
+```{.python .run}
+print(round(1 - 4 / 168, 4), round(1 - (4 / 24) / 12, 4), round(1 - (2 * 4 / 24) / 12, 4))
+```
+
+```{.text .run-output}
+0.9762 0.9861 0.9722
+```
+::::
+:::
+
+The sixth exercise asks when the two availabilities agree. Constant traffic is sufficient but not necessary.
+
+::: {#exr-eb-proof-d-equality}
+#### When part (d) is an equality
+
+Show that the request-based SLI equals $A_\Delta$ if and only if the average of $\lambda$ over the downtime equals its average over the window.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$1 - G/N = \int\lambda(1 - X)/\int\lambda$ and $1 - A_\Delta = \int(1 - X)/\Delta$. Their ratio is $\bigl(\int\lambda(1 - X)/\int(1 - X)\bigr)/\bigl(\int\lambda/\Delta\bigr)$, the mean
+of $\lambda$ over the downtime divided by its mean over the window; the two are equal iff this is $1$.
+
+## Python
+
+An outage straddling the peak symmetrically, with the mean rate over it equal to the day's.
+
+```{.python .run}
+import numpy as np
+t = np.linspace(0, 24, 240001)[:-1]; lam = 1 + 0.5 * np.sin(2 * np.pi * t / 24)
+down = (t < 0.5) | (t >= 23.5) | (t >= 11.5) & (t < 12.5)   # centred on the zero crossings: mean rate exactly 1
+X = ~down
+print(round(X.mean(), 5), round((lam * X).sum() / lam.sum(), 5))
+```
+
+```{.text .run-output}
+0.91667 0.91667
+```
+::::
+:::
+
+The seventh exercise compares window lengths. A long window forgives a bad week.
+
+::: {#exr-eb-budget-quarter}
+#### Monthly and quarterly windows
+
+A bad week spends $60\%$ of a monthly $99.9\%$ budget. What fraction of a quarterly budget with the same target is that, and what is the risk of a long window?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The quarter's budget is three months', so $20\%$. The risk is the converse: a long window lets a service stay poor for weeks while still within its objective, which is why
+the SRE book tracks quarterly targets "on a weekly, or even daily, basis" [@beyer2016site, Ch. 3, "Measuring Service Risk"].
+
+## Python
+
+The ratio.
+
+```{.python .run}
+print(round(0.6 / 3, 3))
+```
+
+```{.text .run-output}
+0.2
+```
+::::
+:::
+
+The eighth exercise budgets slow requests. The same arithmetic applies to latency SLIs.
+
+::: {#exr-eb-latency-budget}
+#### A latency budget
+
+The feed's latency SLO is $99\%$ of requests within $300\,\mathrm{ms}$ over a month. A deploy makes $8\%$ of requests slow for $3$ hours. What fraction of the latency budget is
+spent?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (a) with $1 - A^* = 0.01$: $0.08 \times 3/(0.01 \times 720) = 3.3\%$.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+print(round(0.08 * 3 / (0.01 * 720), 4))
+```
+
+```{.text .run-output}
+0.0333
+```
+::::
+:::
+
+The ninth exercise checks part (c) with random failures. The alert fires near the predicted time.
+
+::: {#exr-eb-sim-alert}
+#### Part (c) by simulation
+
+Simulate per-minute failure counts at $100$ requests a second, a burn rate of $36$ starting at minute $0$, and a one-hour averaging alert with threshold $14.4$; compare its firing
+time with part (c)'s $24$ minutes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The counts are binomial around their means, so the averaged burn crosses $14.4$ within a minute or so of $24$.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1203)
+n = 6000                                       # requests per minute
+fails = np.concatenate([rng.binomial(n, 0.0001, 60), rng.binomial(n, 0.036, 120)])   # an hour of normal traffic, then burn 36
+for t in range(60, 180):
+    if fails[t - 59:t + 1].sum() / (60 * n) / 0.001 >= 14.4:
+        print("fires at minute", t - 59); break
+```
+
+```{.text .run-output}
+fires at minute 24
+```
+::::
+:::
+
+The tenth exercise assigns spending to a cause. A dependency's outage spends the caller's budget too.
+
+::: {#exr-eb-upstream}
+#### Whose budget
+
+Notify was down for $1$ hour and the feed, which calls it synchronously, failed all requests meanwhile. How much of the feed's month is spent, and what design change would
+have spent none?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1/(0.001 \times 720) = 1.39$: more than the whole budget. The SRE book is explicit that outages outside the team's control "also eat into the error budget"
+[@beyer2016site, Ch. 3, "Benefits"]. Calling Notify asynchronously, or degrading to a feed without notifications, would have spent nothing.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+print(round(1 / (0.001 * 720), 3))
+```
+
+```{.text .run-output}
+1.389
+```
+::::
+:::
+
+::::

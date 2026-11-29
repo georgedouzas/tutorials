@@ -1,0 +1,943 @@
+---
+pagetitle: "The CAP theorem"
+---
+
+# The CAP theorem {#sec-cap}
+
+The CAP theorem is the best-known statement about distributed systems and one of the most loosely quoted. Xu states it as "it is impossible for a distributed system
+to simultaneously provide more than two of these three guarantees: consistency, availability, and partition tolerance" [@SystemDesignInterview2021, Ch. 6, "CAP
+theorem"]. Brewer conjectured it and Gilbert and Lynch proved it, with each term made precise: consistency means linearisability, availability means that every
+request to a working node is answered, and partitions are losses of messages. This section defines the three properties, the CP and AP classes and PACELC, and proves
+the theorem in both of Gilbert and Lynch's network models.
+
+For more on this topic, see @gilbert2002brewer [Secs. 2-4], @SystemDesignInterview2021 [Ch. 6, "CAP theorem"], @sinhaSystemDesignGuide2024 [Ch. 3, "CAP theorem" and
+"PACELC theorem"] and @tanAcingSystemDesign2024 [Sec. 3.5, pp. 66-67].
+
+## Consistency, availability and partition tolerance
+
+The three properties concern a read/write object implemented by nodes that exchange messages. Partitions are not a property the system provides but a condition it must
+survive.
+
+:::: {.statement-box}
+::: {#def-cap}
+#### The CAP properties and PACELC
+
+1. A read/write object implemented on nodes is **atomically consistent** if all its histories are linearisable (@def-consistency-models).
+2. It is **available** if every request received by a node that has not failed eventually receives a response.
+3. A **partition** is the loss of all messages between two disjoint non-empty sets of nodes, $G_1$ and $G_2$; the object is required to be **partition tolerant** if
+   consistency and availability must hold in executions in which arbitrary messages are lost.
+4. In the **asynchronous** network model there are no clocks and no bounds on message delay; in the **partially synchronous** model every node has a clock running at the
+   common rate, and every message is delivered within a known time $t_{\mathrm{msg}}$ or lost.
+5. A system that keeps consistency and gives up availability during partitions is **CP**; one that keeps availability and gives up consistency is **AP**. **PACELC**
+   classifies a system by its choice under a partition (P) between availability (A) and consistency (C), and else (E), with no partition, between latency (L) and
+   consistency (C).
+:::
+
+::::
+
+Items 1 to 4 are Gilbert and Lynch's: "every request received by a non-failing node in the system must result in a response", and "in order to model partition tolerance,
+the network will be allowed to lose arbitrarily many messages sent from one node to another" [@gilbert2002brewer, Secs. 2.2-2.3]. Item 5's PACELC follows Sinha:
+"in the presence of a network partition, we must choose between consistency and availability (as in the CAP theorem). However, even without a network partition, a trade-off
+emerges between latency and consistency" [@sinhaSystemDesignGuide2024, Ch. 3, "PACELC theorem"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Gilbert and Lynch's availability has no deadline. A response a year later counts.
+
+::: {#exm-cap-availability}
+#### Weak and strong availability
+
+"In some ways this is a weak definition of availability: it puts no bound on how long the algorithm may run before terminating ... On the other hand, when qualified by the need
+for partition tolerance, this can be seen as a strong definition of availability: even when severe network failures occur, every request must terminate"
+[@gilbert2002brewer, Sec. 2.2]. A service whose requests time out after $5\,\mathrm{s}$ with an error is not available in this sense during a partition.
+:::
+
+Any loss of messages is a partition. Gilbert and Lynch reduce all losses to this case.
+
+::: {#exm-cap-loss}
+#### Losses as partitions
+
+"Any pattern of message loss can be modeled as a temporary partition separating the communicating nodes at the exact instant the message is lost" [@gilbert2002brewer,
+Sec. 2.3]. A single dropped packet between two replicas is a partition for as long as it takes.
+:::
+
+Xu classifies key-value stores by the pair they keep. CA is ruled out in practice.
+
+::: {#exm-cap-xu-classes}
+#### CP, AP and CA
+
+Xu: CP stores support "consistency and partition tolerance while sacrificing availability", AP stores "availability and partition tolerance while sacrificing consistency",
+and "since network failure is unavoidable, a distributed system must tolerate network partition. Thus, a CA system cannot exist in real-world applications"
+[@SystemDesignInterview2021, Ch. 6].
+:::
+
+A bank prefers CP. Xu's example returns errors rather than stale balances.
+
+::: {#exm-cap-bank}
+#### A bank during a partition
+
+"If inconsistency occurs due to a network partition, the bank system returns an error before the inconsistency is resolved" [@SystemDesignInterview2021, Ch. 6]: requests
+to the cut-off replica get errors, which is a loss of item 2's availability in exchange for item 1.
+:::
+
+Dynamo chooses AP. Its writes are never refused.
+
+::: {#exm-cap-dynamo}
+#### An always-writeable store
+
+Dynamo's sloppy quorums keep writes possible "as long as a single node in the system has durably written the key" [@decandia2007dynamo, Sec. 4.6], and divergent versions are
+reconciled later: availability kept, linearisability given up.
+:::
+
+Tan tabulates systems by their choice. The table uses the CAP vocabulary.
+
+::: {#exm-cap-tan-table}
+#### Tan's table
+
+"MongoDB, HBase, and Redis trade off availability for linearizability, while CouchDB, Cassandra, Dynamo, Hadoop, and Riak trade off linearizability for availability"
+[@tanAcingSystemDesign2024, Sec. 3.5, p. 66]. Such labels describe default configurations; many of these systems can be configured either way.
+:::
+
+Gilbert and Lynch construct the CP case. One node holds the value.
+
+::: {#exm-cap-central}
+#### A central node
+
+"A single designated node maintains the value of an object. A node receiving a request forwards the request to the designated node, which sends a response"; when no message
+is lost, the system is available and atomic, and when messages are lost, requests wait [@gilbert2002brewer, Sec. 3.2.1]. It is the single server of @exr-lin-single-server.
+:::
+
+The AP case can be trivial. A constant answer is available and partition tolerant.
+
+::: {#exm-cap-trivial-ap}
+#### Returning the initial value
+
+"If there are no consistency requirements, the service can trivially return $v_0$, the initial value, in response to every request" [@gilbert2002brewer, Sec. 3.2.3]. Useful
+AP systems return weakly consistent values, "web caches are one example".
+:::
+
+PACELC adds the latency trade-off of normal operation. Quorum reads pay it.
+
+::: {#exm-cap-pacelc}
+#### Latency without partitions
+
+With no partition, a linearisable read waits for a majority (@exr-lin-read-cost), while a read from the nearest replica is fast but may be stale: the "else" branch of PACELC.
+Dynamo, which is AP under partitions and chooses low latency otherwise, is PA/EL; a single-leader store with majority reads is PC/EC.
+:::
+
+A partition of one node is a crash. Gilbert and Lynch note it.
+
+::: {#exm-cap-one-node}
+#### One-node partitions
+
+"Brewer pointed out in the talk that partitions of one node are irrelevant: they are equivalent to that node failing" [@gilbert2002brewer, Sec. 2.3, note 5]. The interesting
+partitions split the system into groups that each keep serving clients.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise corrects Xu's partition example. A crashed node is not a partition.
+
+::: {#exr-cap-xu-n3}
+#### A node that goes down
+
+Xu illustrates a partition with "n3 goes down and cannot communicate with n1 and n2" [@SystemDesignInterview2021, Ch. 6]. Using item 2 and @exm-cap-one-node, explain why a node
+that goes down does not force the CAP choice, and give the scenario that does.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Item 2 asks only nodes that have not failed to respond. A crashed n3 receives no requests, and n1 and n2 can serve consistently between themselves with majority quorums. The
+choice is forced when n3 is alive, cut off, and receives requests: it must either answer (possibly stale, AP) or refuse (CP).
+
+## Python
+
+A majority quorum on $\{n_1, n_2\}$ answers consistently while n3 is down.
+
+```{.python .run}
+replicas = {"n1": 0, "n2": 0}            # n3 crashed
+for r in replicas: replicas[r] = 1       # write to the majority {n1, n2}
+print("read from the majority:", max(replicas.values()))
+```
+
+```{.text .run-output}
+read from the majority: 1
+```
+::::
+:::
+
+The second exercise classifies the previous chapter's systems with PACELC. Each needs two letters.
+
+::: {#exr-cap-pacelc-classify}
+#### PACELC labels
+
+Classify: (i) Dynamo with sloppy quorums; (ii) a leader with synchronous followers and reads at the leader; (iii) a leader with asynchronous followers and reads at followers.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) PA/EL. (ii) PC/EC: under a partition the side without the leader refuses writes, and normally every write waits for the followers. (iii) Normally low latency with stale reads,
+EL; under a partition the followers keep answering stale reads but writes on the far side fail, so it is PA for reads and PC for writes: labels apply per operation.
+
+## Python
+
+The labels.
+
+```{.python .run}
+for name, label in (("Dynamo", "PA/EL"), ("sync leader", "PC/EC"), ("async leader, follower reads", "PA/EL for reads, PC for writes")):
+    print(f"{name:30s} {label}")
+```
+
+```{.text .run-output}
+Dynamo                         PA/EL
+sync leader                    PC/EC
+async leader, follower reads   PA/EL for reads, PC for writes
+```
+::::
+:::
+
+The third exercise corrects Sinha's acronym. PACELC has six letters and four choices.
+
+::: {#exr-cap-sinha-acronym}
+#### The letters of PACELC
+
+Sinha expands PACELC as "Partition tolerance (P)", "Availability (A)", "Consistency (C)", "Else (E)", "Latency (L)" and "Consistency Level (C)" [@sinhaSystemDesignGuide2024, Ch. 3].
+Reread the acronym as a conditional, as item 5 does.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It reads "if there is a Partition, choose Availability or Consistency; Else, choose Latency or Consistency". P is the condition, not a property to provide, and the second C is the same
+consistency as the first, not a separate "consistency level". Sinha's following paragraph states the conditional correctly.
+
+## Python
+
+The two branches as a function.
+
+```{.python .run}
+def pacelc(partition, prefer_consistency):
+    return ("C" if prefer_consistency else "A") if partition else ("C" if prefer_consistency else "L")
+print({(p, c): pacelc(p, c) for p in (True, False) for c in (True, False)})
+```
+
+```{.text .run-output}
+{(True, True): 'C', (True, False): 'A', (False, True): 'C', (False, False): 'L'}
+```
+::::
+:::
+
+The fourth exercise times the central node's answers in the partially synchronous model. Timeouts make it available.
+
+::: {#exr-cap-timeout}
+#### A timeout on the central node
+
+In Gilbert and Lynch's partially synchronous variant, a node that gets no answer from the central node within $2t_{\mathrm{msg}} + t_{\mathrm{local}}$ "concludes that the message was
+lost" and returns its best known value [@gilbert2002brewer, Sec. 4.3]. With $t_{\mathrm{msg}} = 50\,\mathrm{ms}$ and $t_{\mathrm{local}} = 1\,\mathrm{ms}$, find the longest response time, and
+say what is given up.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every request is answered within $101\,\mathrm{ms}$, so the system is available; when messages are lost the answer may be stale, so atomic consistency holds only in executions without
+loss. This is the partially synchronous escape from Corollary 1.1, not from the theorem.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(f"longest response {2 * 50 + 1} ms")
+```
+
+```{.text .run-output}
+longest response 101 ms
+```
+::::
+:::
+
+The fifth exercise runs a two-node store through a partition. Both strategies are simulated.
+
+::: {#exr-cap-two-node}
+#### Two nodes, two strategies
+
+Two replicas $G_1$ and $G_2$ lose all messages between them. A client writes $x = 1$ at $G_1$ and another reads at $G_2$. Simulate an AP strategy (answer locally) and a CP strategy
+(answer only after contacting the other node, waiting while the partition lasts), and report what each read returns.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+AP: the read returns $0$ immediately, which is not linearisable since the write completed first. CP: the read waits until the partition heals and then returns $1$; while the partition
+lasts it has no response, so availability fails.
+
+## Python
+
+Both strategies in one run.
+
+```{.python .run}
+def run(strategy, heal_at=10):
+    g1, g2, t = {"x": 0}, {"x": 0}, 0
+    g1["x"] = 1                                    # write completes at G1 at t = 0
+    if strategy == "AP":
+        return g2["x"], t
+    while t < heal_at: t += 1                      # wait for the partition to heal
+    g2["x"] = g1["x"]; return g2["x"], t
+for s in ("AP", "CP"):
+    v, t = run(s); print(f"{s}: read returns {v} at t = {t}")
+```
+
+```{.text .run-output}
+AP: read returns 0 at t = 0
+CP: read returns 1 at t = 10
+```
+::::
+:::
+
+The sixth exercise asks whether CA exists. The answer depends on the network.
+
+::: {#exr-cap-ca}
+#### CA systems
+
+Gilbert and Lynch show that "if there are no partitions, it is clearly possible to provide atomic, available data" [@gilbert2002brewer, Sec. 3.2.2]. Reconcile this with Xu's "a CA system
+cannot exist in real-world applications".
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A CA system is one that assumes no message is lost; it exists, for example on a single machine or on a reliable local network, but when a loss does happen it must break one of the two.
+Xu's claim is about wide-area systems in which losses are certain to happen eventually: there, "CA" is not a choice but an assumption that will be violated.
+
+## Python
+
+The probability that a network with independent loss probability $10^{-6}$ per message loses at least one of $10^9$ messages.
+
+```{.python .run}
+import math
+print(f"{1 - math.exp(1e9 * math.log1p(-1e-6)):.6f}")
+```
+
+```{.text .run-output}
+1.000000
+```
+::::
+:::
+
+The seventh exercise checks the CP construction for linearisability. It is the single server again.
+
+::: {#exr-cap-central-lin}
+#### The central node is linearisable
+
+Prove that the central-node algorithm of @exm-cap-central produces linearisable histories whenever every request is answered.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each operation takes effect when the designated node processes it, between the client's request and the response, which is sent only after the designated node's reply arrives. Ordering
+operations by those instants extends $\prec$ and is legal, as in @exr-lin-single-server.
+
+## Python
+
+A simulation with random forwarding delays.
+
+```{.python .run}
+import random
+from itertools import permutations
+random.seed(4)
+def legal(order):
+    reg = 0
+    for c, k, v, i, s in order:
+        if k == "w": reg = v
+        elif reg != v: return False
+    return True
+ops, reg = [], 0
+for k in range(6):
+    inv = random.uniform(0, 5); at = inv + random.uniform(0.1, 1); res = at + random.uniform(0.1, 1)
+    ops.append([f"c{k}", random.choice("wr"), random.randint(1, 3), inv, res, at])
+for o in sorted(ops, key=lambda o: o[5]):
+    if o[1] == "w": reg = o[2]
+    else: o[2] = reg
+h = [tuple(o[:5]) for o in ops]
+print("linearisable:", any(legal(p) for p in permutations(h) if all(not (b[4] < a[3]) for k, a in enumerate(p) for b in p[k + 1:])))
+```
+
+```{.text .run-output}
+linearisable: True
+```
+::::
+:::
+
+The eighth exercise estimates how often partitions force the choice. Rare but certain.
+
+::: {#exr-cap-frequency}
+#### How often
+
+A link between two data centres fails on average twice a year for $10$ minutes. What fraction of a year is spent partitioned, and how many requests at $10^4$ per second does a CP
+system refuse in a year if half the requests reach the cut-off side?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$20$ minutes a year is $3.8 \times 10^{-5}$ of the time; at $10^4$ requests per second half of them, $5 \times 10^3$ per second, are refused for $1200\,\mathrm{s}$: $6 \times 10^6$ requests.
+An AP system answers them all, some stale.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+seconds = 2 * 10 * 60
+print(f"fraction {seconds / (365 * 86_400):.1e}, refused {0.5 * 1e4 * seconds:.1e}")
+```
+
+```{.text .run-output}
+fraction 3.8e-05, refused 6.0e+06
+```
+::::
+:::
+
+The ninth exercise corrects a common reading of CAP. The choice is per partition, not per system.
+
+::: {#exr-cap-not-always}
+#### Not all the time
+
+Sinha notes that CAP "doesn't imply an all-or-nothing sacrifice of properties in every situation" [@sinhaSystemDesignGuide2024, Ch. 3]. Using item 3, say when a CP system is available
+and when an AP system is consistent.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both are both, whenever no partition separates the nodes a request needs: the CP system answers every request and the AP system's answers are linearisable if its replicas are kept in sync.
+CAP constrains only executions with losses, which is why PACELC adds the other branch.
+
+## Python
+
+The choices of a CP and an AP system with and without a partition.
+
+```{.python .run}
+for partition in (False, True):
+    print(f"partition {partition}: CP -> {'refuse' if partition else 'answer, consistent'}; AP -> {'answer, maybe stale' if partition else 'answer, consistent'}")
+```
+
+```{.text .run-output}
+partition False: CP -> answer, consistent; AP -> answer, consistent
+partition True: CP -> refuse; AP -> answer, maybe stale
+```
+::::
+:::
+
+The tenth exercise places the photo service's data. Each part chooses differently.
+
+::: {#exr-cap-photo}
+#### CP or AP for each kind of data
+
+Choose CP or AP for the username registry, the like counters and the feed, and justify each with what goes wrong under the other choice.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Usernames: CP, since AP could give one name to two users. Like counters: AP with a CRDT, since a refused like is worse than a count that is briefly low. Feed: AP, since a stale feed is acceptable
+and an unavailable one is not.
+
+## Python
+
+The choices.
+
+```{.python .run}
+for d, c in (("usernames", "CP"), ("like counters", "AP (CRDT)"), ("feed", "AP")):
+    print(f"{d:14s} {c}")
+```
+
+```{.text .run-output}
+usernames      CP
+like counters  AP (CRDT)
+feed           AP
+```
+::::
+:::
+::::
+
+## The theorem
+
+The proof is short: cut the nodes into two groups that cannot hear each other, write in one, read in the other. @fig-capt-partition draws the execution.
+
+![The execution of the proof: all messages between the two groups are lost, a write of $v_1$ completes in $G_1$, and a later read in $G_2$ cannot learn of it.](figures/cap_partition.svg){#fig-capt-partition width=80%}
+
+:::: {.statement-box}
+::: {#thm-cap}
+#### The CAP theorem
+
+Let a read/write object be implemented on at least two nodes.
+
+(a) In the asynchronous model, no algorithm guarantees both availability and atomic consistency in all fair executions, including those in which messages are lost.
+
+(b) The same holds in the partially synchronous model.
+
+(c) Any two of the three properties can be had: atomic consistency with partition tolerance (by giving up availability during losses), atomic consistency with availability (when no messages
+are lost), and availability with partition tolerance (by giving up atomic consistency).
+
+(d) (Quoted from @gilbert2002brewer [Sec. 3.1, Corollary 1.1].) In the asynchronous model it is impossible to guarantee availability in all fair executions together with atomic consistency in
+the fair executions in which no messages are lost.
+:::
+
+::::
+
+*Proof.* (a) Suppose an algorithm $A$ guarantees both. Split the nodes into non-empty disjoint sets $G_1$ and $G_2$ and consider executions in which every message between them is lost. Let
+$\alpha_1$ be an execution in which a single client writes $v_1 \neq v_0$ at a node of $G_1$ and no other request occurs; by availability the write completes. Let $\alpha_2$ be an execution in
+which a single client reads at a node of $G_2$ and no other request occurs; by availability the read returns, and since no write occurs in $\alpha_2$ and the object is atomic, it returns $v_0$.
+Let $\alpha$ be $\alpha_1$ followed by $\alpha_2$. The nodes of $G_2$ receive no message from $G_1$ in $\alpha$, and $\alpha_1$ contains no request at $G_2$, so to $G_2$ the execution $\alpha$ is
+indistinguishable from $\alpha_2$, and the read returns $v_0$. But in $\alpha$ the read begins after the write has completed, so atomic consistency requires $v_1$ (@prp-linearisability (c)): a
+contradiction.
+
+(b) Clocks do not help when all messages between $G_1$ and $G_2$ are lost. Let $\alpha_2'$ begin with an idle interval at least as long as $\alpha_1$ and then run the read of $\alpha_2$; superimpose
+$\alpha_1$ and $\alpha_2'$. The write completes before the read begins, the nodes of $G_2$ see the same messages (none) and the same clock readings as in $\alpha_2'$, and the read returns $v_0$ again.
+
+(c) Atomic and partition tolerant: the central node of @exm-cap-central is linearisable whenever it answers (@exr-cap-central-lin) and simply waits when messages are lost. Atomic and available
+without losses: the same algorithm answers every request when every message is delivered. Available and partition tolerant: answer every read locally, for example with $v_0$. $\square$
+
+Part (d), which Gilbert and Lynch derive from (a) by extending a prefix of a bad execution to one with no lost messages, rests on the asynchronous model's inability to tell a lost message from a slow
+one; in the partially synchronous model it fails, and the timeout algorithm of @exr-cap-timeout is atomic in every execution without losses.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The proof's execution runs as a script. The read cannot see the write.
+
+::: {#exm-capt-script}
+#### The construction as a script
+
+Two nodes run any algorithm that answers locally when no message arrives; with all messages lost, the read at $G_2$ returns $v_0$ after the write at $G_1$ has completed.
+
+```{.python .run}
+class Node:
+    def __init__(self): self.value, self.inbox = 0, []
+    def write(self, v, peer, deliver): self.value = v; (peer.inbox.append(v) if deliver else None); return "ok"
+    def read(self):
+        while self.inbox: self.value = self.inbox.pop(0)
+        return self.value
+g1, g2 = Node(), Node()
+print("write at G1:", g1.write(1, g2, deliver=False), "| later read at G2:", g2.read(), "(atomic consistency needs 1)")
+```
+
+```{.text .run-output}
+write at G1: ok | later read at G2: 0 (atomic consistency needs 1)
+```
+:::
+
+Availability forces the read to return. Waiting is not allowed.
+
+::: {#exm-capt-why-return}
+#### Why the read must return
+
+The proof uses availability twice: the write in $\alpha_1$ completes, and the read in $\alpha_2$ returns. A CP system escapes by letting the read in $G_2$ wait for $G_1$, which violates availability
+while the partition lasts.
+:::
+
+Part (b) needs the idle interval. It makes the read start after the write ends.
+
+::: {#exm-capt-idle}
+#### The idle interval
+
+In the partially synchronous model, the read must begin after the write completes in real time, and nodes of $G_2$ must not be able to distinguish the combined execution from $\alpha_2'$. Waiting
+before the read achieves the first; losing all messages achieves the second, even though $G_2$'s clocks are accurate.
+:::
+
+Part (c)'s CP algorithm loses availability only during losses. Gilbert and Lynch call it a stronger liveness.
+
+::: {#exm-capt-liveness}
+#### Liveness when messages arrive
+
+The central algorithm satisfies "a stronger liveness criterion: if all the messages in an execution are delivered, the system is available and all operations terminate", and "many distributed databases
+provide this type of guarantee, especially algorithms based on distributed locking or quorums" [@gilbert2002brewer, Sec. 3.2.1].
+:::
+
+Majority quorums are CP. The minority side refuses.
+
+::: {#exm-capt-majority}
+#### Majorities under a partition
+
+With five replicas split $3/2$, the side with three can still form majorities and serve linearisable operations; the side with two cannot and must refuse. Item 2 fails at the minority, as the
+theorem requires of any linearisable design.
+:::
+
+The theorem holds for any object that includes a read/write register. Locks are such objects.
+
+::: {#exm-capt-locks}
+#### A lock service
+
+A lock acquired in $G_1$ and then requested in $G_2$ during a partition is the write and the read of the proof: either $G_2$ refuses (CP) or it may grant the lock twice.
+:::
+
+Corollary (d) explains why asynchronous systems cannot wait for losses. They cannot detect them.
+
+::: {#exm-capt-cannot-detect}
+#### No way to tell
+
+"In the asynchronous model an algorithm has no way of determining whether a message has been lost, or has been arbitrarily delayed in the transmission channel" [@gilbert2002brewer, Sec. 3.1]. So an
+algorithm cannot be atomic exactly when there are no losses and fall back to stale answers otherwise; with timeouts it can, which is (b)'s model.
+:::
+
+Delayed-$t$ consistency quantifies what an AP system can promise. Gilbert and Lynch define it.
+
+::: {#exm-capt-delayed-t}
+#### Bounded staleness
+
+Gilbert and Lynch's Delayed-$t$ consistency requires atomicity when all messages are delivered and that an operation started after an interval longer than $t$ "in which no messages are lost" is not
+ordered before operations completed before that interval [@gilbert2002brewer, Sec. 4.4, Definition 3]: stale data, but for a bounded time after the partition heals.
+:::
+
+Two nodes suffice for the proof. Larger systems contain two groups.
+
+::: {#exm-capt-two-nodes}
+#### Why "at least two nodes"
+
+With one node there is nothing to partition and the single server is linearisable and available. With $n \geq 2$ nodes, any split into $G_1$ and $G_2$ gives the proof's execution.
+:::
+
+The theorem is about a single object. Transactions only make it harder.
+
+::: {#exm-capt-transactions}
+#### Beyond registers
+
+A database whose transactions must be serialisable in real-time order contains a linearisable register (one-row transactions), so the theorem applies to it: a serialisable, always-available,
+partition-tolerant database cannot exist either.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise finds the step where a quorum algorithm escapes the proof. It refuses to answer.
+
+::: {#exr-capt-quorum-escape}
+#### Where quorums escape
+
+Run the proof against a majority-quorum register with three nodes split into $G_1 = \{1, 2\}$ and $G_2 = \{3\}$. Which hypothesis of (a) fails?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The write at $G_1$ completes with a majority. The read at node 3 cannot reach a majority and does not return: availability fails, so the construction of $\alpha_2$ (a read that returns) is impossible.
+
+## Python
+
+The quorum check at each side.
+
+```{.python .run}
+N = 3
+for side in ({1, 2}, {3}):
+    print(f"side {sorted(side)}: can form a majority: {len(side) > N // 2}")
+```
+
+```{.text .run-output}
+side [1, 2]: can form a majority: True
+side [3]: can form a majority: False
+```
+::::
+:::
+
+The second exercise proves part (c)'s AP algorithm satisfies session guarantees. Weak consistency can still help users.
+
+::: {#exr-capt-ap-sessions}
+#### An AP store with sessions
+
+An AP store answers locally and pins each client to one node. Prove that it is available and partition tolerant and that each client gets read-your-writes and monotonic reads (@def-consistency-models).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every request is answered by the client's node without messages, so availability holds whatever is lost. The client's node applies its writes before answering and its state only grows, which gives
+the two session guarantees; other clients' writes arrive whenever messages do.
+
+## Python
+
+A pinned client during a partition.
+
+```{.python .run}
+node = {"x": 0}
+node["x"] = 5; r1 = node["x"]; r2 = node["x"]
+print("read-your-writes:", r1 == 5, "| monotonic:", r2 >= r1)
+```
+
+```{.text .run-output}
+read-your-writes: True | monotonic: True
+```
+::::
+:::
+
+The third exercise asks which part of the proof fails for one-node partitions. Failed nodes need not answer.
+
+::: {#exr-capt-one-node}
+#### A partition of one
+
+Show that if $G_2$ is a single node that has crashed, the proof of (a) does not apply, in line with @exm-cap-one-node.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The read in $\alpha_2$ must be received by a non-failing node of $G_2$ for availability to force a response; a crashed node receives no request and owes no response, so $\alpha_2$ does not exist.
+
+## Python
+
+The availability obligation for alive and crashed nodes.
+
+```{.python .run}
+for alive in (True, False):
+    print(f"node alive {alive}: must respond {alive}")
+```
+
+```{.text .run-output}
+node alive True: must respond True
+node alive False: must respond False
+```
+::::
+:::
+
+The fourth exercise derives part (d) in Gilbert and Lynch's way. Prefixes carry the bad response.
+
+::: {#exr-capt-corollary}
+#### From (a) to (d)
+
+Follow the sketch quoted in the section: given an algorithm that is available in all fair executions, (a) yields a fair execution with a non-atomic response. Explain why its prefix up to that
+response can be extended to an execution with no lost messages, and why this proves (d) in the asynchronous model.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In the asynchronous model, a message that has not arrived by the end of the prefix may simply be slow; the extension delivers all of them afterwards. The extended execution has no lost messages and
+still contains the non-atomic response, so atomicity fails in an execution without losses. In the partially synchronous model the extension is not allowed, since a message not delivered within
+$t_{\mathrm{msg}}$ is lost by definition.
+
+## Python
+
+A prefix with an undelivered message, extended by delivering it later.
+
+```{.python .run}
+prefix = [("write v1 at G1", "msg to G2 in flight"), ("read at G2 returns v0", "-")]
+extension = [("deliver msg to G2", "no message lost")]
+print(prefix + extension)
+```
+
+```{.text .run-output}
+[('write v1 at G1', 'msg to G2 in flight'), ('read at G2 returns v0', '-'), ('deliver msg to G2', 'no message lost')]
+```
+::::
+:::
+
+The fifth exercise measures staleness in the AP strategy. Bounded by the partition length.
+
+::: {#exr-capt-staleness}
+#### How stale
+
+In the AP strategy of @exr-cap-two-node with anti-entropy every $5\,\mathrm{s}$ after the partition heals, bound how long after healing a read at $G_2$ may still return $0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Until the first anti-entropy exchange after healing, at most $5\,\mathrm{s}$, plus its transfer time: the system is Delayed-$t$ consistent (@exm-capt-delayed-t) with $t$ slightly above $5\,\mathrm{s}$.
+
+## Python
+
+The worst case over healing times.
+
+```{.python .run}
+import numpy as np
+heal = np.random.default_rng(5).uniform(0, 100, 10**5)
+next_sync = np.ceil(heal / 5) * 5
+print(f"max staleness after healing {np.max(next_sync - heal):.2f} s")
+```
+
+```{.text .run-output}
+max staleness after healing 5.00 s
+```
+::::
+:::
+
+The sixth exercise generalises the proof to any split. Every group must be cut off.
+
+::: {#exr-capt-groups}
+#### Any two groups
+
+Prove that the proof of (a) works for every partition of the nodes into two non-empty groups, and conclude that a CP system must refuse requests on all but at most one side of any partition.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The proof used only that $G_1$ and $G_2$ are non-empty and disjoint. For any two sides, if both answered, the write on one and the read on the other would contradict atomicity; so at most one side may
+answer, and a CP design picks which (for example the side with a majority).
+
+## Python
+
+All splits of three nodes.
+
+```{.python .run}
+from itertools import combinations
+nodes = {1, 2, 3}
+splits = [(set(a), nodes - set(a)) for k in (1, 2) for a in combinations(sorted(nodes), k) if 1 in a]
+print(splits)
+```
+
+```{.text .run-output}
+[({1}, {2, 3}), ({1, 2}, {3}), ({1, 3}, {2})]
+```
+::::
+:::
+
+The seventh exercise checks the theorem with the linearisability checker. The proof's history fails it.
+
+::: {#exr-capt-checker}
+#### Checking the proof's history
+
+Record the history of @exm-capt-script (a write $[0, 1]$, a read of $0$ in $[2, 3]$) and confirm with the checker of @exm-cmod-checker that it is not linearisable.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It is $h_2$ of @exm-cmod-checker, which the checker rejects: the read follows the write in real time and returns the old value.
+
+## Python
+
+The check.
+
+```{.python .run}
+from itertools import permutations
+def legal(order):
+    reg = 0
+    for c, k, v, i, s in order:
+        if k == "w": reg = v
+        elif reg != v: return False
+    return True
+h = [("A", "w", 1, 0, 1), ("B", "r", 0, 2, 3)]
+print("linearisable:", any(legal(p) for p in permutations(h) if all(not (b[4] < a[3]) for k, a in enumerate(p) for b in p[k + 1:])))
+```
+
+```{.text .run-output}
+linearisable: False
+```
+::::
+:::
+
+The eighth exercise asks what the theorem says about latency. PACELC's other branch.
+
+::: {#exr-capt-latency}
+#### Latency without partitions
+
+The theorem says nothing about executions without losses. Use @exr-lin-read-cost to explain why a linearisable store still pays in latency when the network is healthy.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A linearisable read must learn the latest completed write, which requires a message round to a quorum or leader, at least the round-trip time to the slowest member needed; a local read needs none.
+With replicas in distant data centres this is tens of milliseconds per operation, which is PACELC's latency-consistency choice.
+
+## Python
+
+The extra delay for a five-replica cluster with two distant members, when one nearby replica is down.
+
+```{.python .run}
+print("majority read with a nearby replica down waits", sorted([0, 1, 30, 80])[2], "ms")
+```
+
+```{.text .run-output}
+majority read with a nearby replica down waits 30 ms
+```
+::::
+:::
+
+The ninth exercise computes availability under random partitions for a majority design. CP is not always unavailable.
+
+::: {#exr-capt-availability}
+#### How available is CP
+
+Five replicas; each is cut off from the others independently with probability $0.01$. A request reaches a random replica and is served if that replica is in a connected group of at least three. Estimate
+the fraction served.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A replica that is not cut off is in the group of the others not cut off; requests are served when that group has at least three members. The request fails if its replica is cut off (probability $0.01$)
+or if fewer than two of the other four remain: about $0.0100$ in all, so a CP design here still serves about $99\%$ of requests.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(6)
+cut = rng.random((10**6, 5)) < 0.01
+target = rng.integers(0, 5, 10**6)
+group = (~cut).sum(axis=1)
+served = ~cut[np.arange(10**6), target] & (group >= 3)
+print(f"served {served.mean():.5f}")
+```
+
+```{.text .run-output}
+served 0.98995
+```
+::::
+:::
+
+The tenth exercise applies the theorem to a majority-leader store. It is CP.
+
+::: {#exr-capt-majority-leader}
+#### A leader that needs a majority
+
+A store of five replicas has a leader that commits a write only after a majority stores it and answers a read only after a majority confirms it is still leader. Using the theorem, say what happens
+when the replicas are partitioned $2/3$ with the leader on the side of two.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The leader cannot commit or confirm reads, so its side stops serving; if the side of three can choose a new leader, it serves. Availability is lost at the minority, as part (a) requires of a linearisable
+design; no stale or divergent answer is given.
+
+## Python
+
+Which side can make progress.
+
+```{.python .run}
+for side in ({1, 2}, {3, 4, 5}):
+    print(f"side {sorted(side)}: majority {len(side) >= 3} -> {'serves' if len(side) >= 3 else 'refuses'}")
+```
+
+```{.text .run-output}
+side [1, 2]: majority False -> refuses
+side [3, 4, 5]: majority True -> serves
+```
+::::
+:::
+::::

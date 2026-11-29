@@ -1,0 +1,1045 @@
+---
+pagetitle: "Leader-follower replication"
+---
+
+# Leader-follower replication {#sec-leader-follower}
+
+Replication keeps a copy of the data on more than one machine, and Liu lists what it buys: availability ("when one database is
+down, the system can use another database"), durability, latency, bandwidth and throughput [@liuSystemDesignInterview2020, Ch. 5,
+"Replication"]. The simplest arrangement has one machine that takes all writes and passes them on. Xu describes it in the
+terms of MySQL: "a master database generally only supports write operations. A slave database gets copies of the data from the
+master database and only supports read operations" [@SystemDesignInterview2021, Ch. 1, "Database replication"]. This section
+defines leader-follower replication, its synchronous and asynchronous forms and failover, and proves exactly which writes a
+failover can lose.
+
+For more on this topic, see @liuSystemDesignInterview2020 [Ch. 5, "Leader-Follower Replication"], @tanAcingSystemDesign2024
+[Sec. 4.3.2, pp. 80-83], @SystemDesignInterview2021 [Ch. 1] and @ghemawat2003google [Secs. 2.6.3 and 5.1.3].
+
+## Leaders, followers and the replication log
+
+A leader turns writes into an ordered log, and a follower is a copy that replays the log. Everything else, how long the leader
+waits and what happens when it fails, is a choice about that log.
+
+:::: {.statement-box}
+::: {#def-leader-follower}
+#### Leader-follower replication
+
+1. **Replication** keeps copies, the **replicas**, of the same data on several nodes. In **leader-follower** (single-leader,
+   primary-secondary) replication one replica, the **leader**, accepts all writes. It applies each write and appends it to a
+   **replication log**, a sequence of entries $e_1, e_2, \dots$; the other replicas, the **followers**, apply the entries in log
+   order. Reads may go to any replica.
+2. Replication is **synchronous** if the leader acknowledges a write only after every follower has stored its entry durably,
+   **asynchronous** if it acknowledges after storing the entry itself, and **semi-synchronous** if it waits for $k$ followers.
+3. A follower that has applied $e_1, \dots, e_j$ while the leader's log has $\ell$ entries **lags** by $\ell - j$ entries; its
+   **replication lag** is the time from a write's acknowledgement to its application at the follower. A system gives
+   **read-after-write** (read-your-writes) consistency if a read by a client reflects every write that client has had
+   acknowledged.
+4. **Failover** promotes a follower to leader after the leader fails, and redirects clients and the remaining followers to it.
+   **Split brain** is a state in which two nodes act as leader at once.
+:::
+
+::::
+
+The log is what makes replicas comparable: each follower's state is described by one number, the length of the prefix it has
+applied. GFS replicates its master this way: "a mutation to the state is considered committed only after its log record has
+been flushed to disk locally and on all master replicas" [@ghemawat2003google, Sec. 5.1.3].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's master-slave arrangement is item 1 with reads spread over the followers. Most services read far more than they write.
+
+::: {#exm-lf-xu-master-slave}
+#### Master and slaves
+
+"All the data-modifying commands like insert, delete, or update must be sent to the master database. Most applications require a
+much higher ratio of reads to writes; thus, the number of slave databases in a system is usually larger than the number of master
+databases" [@SystemDesignInterview2021, Ch. 1, "Database replication"]. The photo service reads $50$ feed pages for each $0.2$
+uploads per user (@exm-req-workload-assumptions), a ratio of $250$.
+:::
+
+Liu contrasts the two forms of item 2 by what the leader waits for. Synchronous waits for the followers.
+
+::: {#exm-lf-liu-sync-async}
+#### Synchronous and asynchronous
+
+For synchronous replication "the write query to the leader must wait for the leader and follower to commit", which is "slow and
+relatively unavailable"; for asynchronous replication the leader "fires and forgets", which is faster, but readers see
+"inconsistent data between the leader and the followers" [@liuSystemDesignInterview2020, Ch. 5, "Synchronous Replication" and
+"Asynchronous Replication"].
+:::
+
+Tan's figure keeps one follower ready to take over. It is item 4 prepared in advance.
+
+::: {#exm-lf-tan-secondary}
+#### A secondary leader
+
+"All writes ... occur on the primary leader node and are replicated to its followers, including the secondary leader. If the primary
+leader fails, the failover process promotes the secondary leader to primary. When the failed leader is restored, it becomes the
+secondary leader" [@tanAcingSystemDesign2024, Sec. 4.3.2, p. 81].
+:::
+
+GFS replicates its master's operation log synchronously. Clients see a change only after it is on every log replica.
+
+::: {#exm-lf-gfs-log}
+#### The GFS operation log
+
+The master's operation log is "the only persistent record of metadata" and "a logical time line that defines the order of
+concurrent operations"; GFS replicates it "on multiple remote machines and respond[s] to a client operation only after flushing the
+corresponding log record to disk both locally and remotely" [@ghemawat2003google, Sec. 2.6.3]. Synchronous replication of a log is
+what lets GFS replace a failed master "with the replicated operation log" (Sec. 5.1.3).
+:::
+
+GFS also has asynchronous followers. They serve reads and lag a little.
+
+::: {#exm-lf-gfs-shadow}
+#### Shadow masters
+
+"'Shadow' masters provide read-only access to the file system even when the primary master is down. They are shadows, not mirrors,
+in that they may lag the primary slightly, typically fractions of a second"; a shadow "reads a replica of the growing operation log
+and applies the same sequence of changes to its data structures exactly as the primary does" [@ghemawat2003google, Sec. 5.1.3].
+:::
+
+Log shipping between two SQLite files shows item 1 at work. The follower is a second database that replays the leader's log table.
+
+::: {#exm-lf-sqlite-shipping}
+#### Log shipping between two files
+
+The leader applies each write and appends the SQL statement to a `log` table in the same transaction; the follower copies the
+entries it has not yet applied and replays them in order. After three writes and one shipping round the follower lags by the entries
+written since.
+
+```{.python .run}
+import sqlite3, tempfile, os
+d = tempfile.mkdtemp()
+leader = sqlite3.connect(os.path.join(d, "leader.db"), isolation_level=None)
+follower = sqlite3.connect(os.path.join(d, "follower.db"), isolation_level=None)
+for db in (leader, follower):
+    db.execute("CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, caption TEXT)")
+leader.execute("CREATE TABLE log(lsn INTEGER PRIMARY KEY, stmt TEXT, args TEXT)")
+follower.execute("CREATE TABLE applied(lsn INT)"); follower.execute("INSERT INTO applied VALUES (0)")
+def write(stmt, *args):
+    leader.execute("BEGIN"); leader.execute(stmt, args)
+    leader.execute("INSERT INTO log(stmt, args) VALUES (?, ?)", (stmt, repr(args))); leader.execute("COMMIT")
+def ship():
+    done = follower.execute("SELECT lsn FROM applied").fetchone()[0]
+    for lsn, stmt, args in leader.execute("SELECT * FROM log WHERE lsn > ? ORDER BY lsn", (done,)).fetchall():
+        follower.execute("BEGIN"); follower.execute(stmt, eval(args)); follower.execute("UPDATE applied SET lsn = ?", (lsn,))
+        follower.execute("COMMIT")
+for i, cap in enumerate(["harbour", "market", "night"], 1):
+    write("INSERT INTO photos VALUES (?, ?)", i, cap)
+ship(); write("UPDATE photos SET caption = ? WHERE photo_id = ?", "night market", 3)
+lag = leader.execute("SELECT MAX(lsn) FROM log").fetchone()[0] - follower.execute("SELECT lsn FROM applied").fetchone()[0]
+print("leader:", leader.execute("SELECT * FROM photos").fetchall())
+print("follower:", follower.execute("SELECT * FROM photos").fetchall(), "| lag:", lag, "entry")
+```
+
+```{.text .run-output}
+leader: [(1, 'harbour'), (2, 'market'), (3, 'night market')]
+follower: [(1, 'harbour'), (2, 'market'), (3, 'night')] | lag: 1 entry
+```
+:::
+
+A follower that lags breaks read-after-write consistency. Liu's photo upload is the case.
+
+::: {#exm-lf-read-your-writes}
+#### The missing upload
+
+"For photo upload, if you claim the metadata query is from read-replicas and a user just uploaded an image, you may run into a
+replication lag where the user doesn't see their newest image" [@liuSystemDesignInterview2020, Ch. 5, "Read Your Own Write"]. A common
+remedy routes a user's reads to the leader for a short time after each of their writes.
+:::
+
+Followers can feed further followers. Tan's pyramid adds the lags.
+
+::: {#exm-lf-tan-multilevel}
+#### Multi-level replication
+
+To scale reads beyond what one leader can feed, "there are multiple levels of followers, like a pyramid. Each level replicates to the
+one below", "with the tradeoff that consistency is further delayed" [@tanAcingSystemDesign2024, Sec. 4.3.2, pp. 81-82]. A follower at
+depth $d$ trails the leader by the sum of the $d$ lags on its path.
+:::
+
+A failed follower is easy to replace but its load is not. Liu warns of a cascade.
+
+::: {#exm-lf-follower-failure}
+#### Follower failure
+
+If a follower fails, "the system needs to detect the follower is faulty and stop forwarding requests to that follower. However, this may
+lead to a snowball effect": "if the followers are close to capacity, forwarding additional traffic to other followers may bring down more
+followers" [@liuSystemDesignInterview2020, Ch. 5, "Follower Failure"]. With $f$ followers at utilisation $\rho$, losing one raises the
+others to $\rho f/(f - 1)$.
+:::
+
+Failover takes time. Liu names the two parts.
+
+::: {#exm-lf-failover-time}
+#### The cost of a failover
+
+After a leader failure "nobody will be available to handle writes"; detecting it "using timeouts" and electing a successor means that "the
+system could be down for a couple of seconds or more" [@liuSystemDesignInterview2020, Ch. 5, "Leader Failure"]. Xu adds that the promoted
+slave's data "might not be up to date" and "the missing data needs to be updated by running data recovery scripts"
+[@SystemDesignInterview2021, Ch. 1, "Database replication"].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise prices synchronous replication. The slowest follower sets the latency.
+
+::: {#exr-lf-sync-latency}
+#### What synchronous costs
+
+A leader replicates synchronously to two followers whose acknowledgement times are exponential with means $1\,\mathrm{ms}$ (same rack) and
+$20\,\mathrm{ms}$ (another region). Find the mean time to acknowledge a write, and the availability of writes if each follower is up with
+probability $0.999$, using @prp-series-parallel-availability.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The write waits for the maximum of the two times. For independent exponentials of rates $a$ and $b$, $\mathbb E\max = 1/a + 1/b - 1/(a +
+b) = 1 + 20 - 0.952 = 20.05\,\mathrm{ms}$: the remote follower dominates. Writes need both followers up, a series system with availability
+$0.999^2 = 0.998$, so synchronous replication lowers write availability, as Liu says.
+
+## Python
+
+The formula and a simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1)
+t = np.maximum(rng.exponential(1, 10**6), rng.exponential(20, 10**6))
+print(f"mean ack {t.mean():.2f} ms (formula {1 + 20 - 1 / (1 + 1 / 20):.2f}); write availability {0.999**2:.4f}")
+```
+
+```{.text .run-output}
+mean ack 20.07 ms (formula 20.05); write availability 0.9980
+```
+::::
+:::
+
+The second exercise counts what an asynchronous failover loses. Lag times rate is the answer.
+
+::: {#exr-lf-async-loss}
+#### Writes lost at failover
+
+A leader acknowledges $\lambda = 2000$ writes per second and replicates asynchronously with a mean lag of $50\,\mathrm{ms}$. Estimate the
+writes lost if it crashes and the follower is promoted.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The lost writes are those acknowledged but not yet applied at the follower. By [Little's law](../performance-and-queueing/littles-law.qmd#thm-littles-law),
+the mean number of writes "in transit" is $\lambda$ times their mean time in transit: $2000 \times 0.05 = 100$ writes.
+
+## Python
+
+A simulation of a Poisson write stream with exponential lags, counting writes in transit at a random crash time.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2)
+lam, lag, T = 2000, 0.05, 200.0
+arrivals = np.cumsum(rng.exponential(1 / lam, int(lam * T * 1.1)))
+arrivals = arrivals[arrivals < T]; applied = arrivals + rng.exponential(lag, arrivals.size)
+crashes = rng.uniform(10, T, 500)
+lost = [np.count_nonzero((arrivals <= c) & (applied > c)) for c in crashes]
+print(f"mean writes lost {np.mean(lost):.1f} (Little: {lam * lag:.0f})")
+```
+
+```{.text .run-output}
+mean writes lost 100.3 (Little: 100)
+```
+::::
+:::
+
+The third exercise compares semi-synchronous replication with the two extremes. Waiting for one of two followers is the common choice.
+
+::: {#exr-lf-semi-sync}
+#### One of two
+
+With the followers of @exr-lf-sync-latency and $k = 1$ (item 2), find the mean acknowledgement time and the write availability, and say
+which writes a failover can lose if the promoted follower is the one with the longer log.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The leader waits for the minimum, with mean $1/(a + b) = 0.95\,\mathrm{ms}$, and writes stay available while either follower is up: $1 -
+0.001^2$. Every acknowledged write is on at least one follower, and that follower holds the whole log up to the write, so promoting the
+follower with the longer log loses none, provided both can be compared.
+
+## Python
+
+The minimum of the two acknowledgement times.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(3)
+t = np.minimum(rng.exponential(1, 10**6), rng.exponential(20, 10**6))
+print(f"mean ack {t.mean():.3f} ms; write availability {1 - 0.001**2:.6f}")
+```
+
+```{.text .run-output}
+mean ack 0.954 ms; write availability 0.999999
+```
+::::
+:::
+
+The fourth exercise implements read-after-write consistency by routing. It uses the lag to choose a window.
+
+::: {#exr-lf-ryw-routing}
+#### Reading from the leader after a write
+
+Route a user's reads to the leader for $w$ seconds after each of their writes, and to a follower otherwise. With exponential lags of mean
+$0.1\,\mathrm{s}$, how large must $w$ be for a read to see the user's own write with probability $0.999$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+After $w$ seconds a follower has the write unless its lag exceeds $w$, which has probability $e^{-w/0.1}$. Setting it to $10^{-3}$ gives $w = 0.1
+\ln 1000 = 0.69\,\mathrm{s}$. Reads before $w$ go to the leader and always see the write.
+
+## Python
+
+The window and a check by simulation.
+
+```{.python .run}
+import numpy as np
+w = 0.1 * np.log(1000)
+lags = np.random.default_rng(4).exponential(0.1, 10**6)
+print(f"w = {w:.3f} s; fraction of follower reads after w that miss the write: {(lags > w).mean():.5f}")
+```
+
+```{.text .run-output}
+w = 0.691 s; fraction of follower reads after w that miss the write: 0.00102
+```
+::::
+:::
+
+The fifth exercise simulates replication lag under load. The follower is a queue.
+
+::: {#exr-lf-lag-queue}
+#### Lag as a queue
+
+A follower applies entries one at a time with exponential service of mean $0.4\,\mathrm{ms}$ while the leader writes $2000$ entries per second.
+Model it as an [M/M/1 queue](../performance-and-queueing/mm1.qmd#thm-mm1) and find the mean lag in time; what happens at $2600$ writes per
+second?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mu = 2500$ per second and $\rho = 0.8$, so the mean time from arrival to application is $1/(\mu - \lambda) = 2\,\mathrm{ms}$. At $2600$ writes per
+second $\rho > 1$: the follower falls further behind without bound, and its lag grows linearly in time.
+
+## Python
+
+A simulation of the apply queue.
+
+```{.python .run}
+import numpy as np
+def mean_lag(lam, mu=2500, n=200_000, seed=5):
+    rng = np.random.default_rng(seed)
+    a = np.cumsum(rng.exponential(1 / lam, n)); s = rng.exponential(1 / mu, n)
+    done = np.empty(n); free = 0.0
+    for i in range(n):
+        free = max(free, a[i]) + s[i]; done[i] = free
+    return (done - a)[n // 10:].mean(), (done - a)[-1]
+for lam in (2000, 2600):
+    m, last = mean_lag(lam)
+    print(f"lambda = {lam}: mean lag {1e3 * m:.2f} ms, lag of the last entry {1e3 * last:.1f} ms")
+```
+
+```{.text .run-output}
+lambda = 2000: mean lag 2.04 ms, lag of the last entry 0.2 ms
+lambda = 2600: mean lag 1852.41 ms, lag of the last entry 3304.1 ms
+```
+::::
+:::
+
+The sixth exercise bounds the number of followers one leader can feed. Tan states the limit.
+
+::: {#exr-lf-fan-out}
+#### How many followers?
+
+"A single node has a maximum throughput that must be shared by its followers, imposing a maximum number of followers" [@tanAcingSystemDesign2024,
+Sec. 4.3.2, p. 81]. A leader can send $1\,\mathrm{Gb/s}$ of log and writes $5\,\mathrm{MB/s}$ of log entries. How many direct followers can it feed,
+and how many readers does a two-level pyramid with that fan-out reach?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1\,\mathrm{Gb/s} = 125\,\mathrm{MB/s}$, so at most $25$ followers; with every follower feeding $25$ more, $25 + 625 = 650$ replicas, at the price of
+two lags for the second level (@exm-lf-tan-multilevel).
+
+## Python
+
+The counts.
+
+```{.python .run}
+fan = int(125 / 5)
+print(f"direct followers {fan}, two levels {fan + fan**2}")
+```
+
+```{.text .run-output}
+direct followers 25, two levels 650
+```
+::::
+:::
+
+The seventh exercise shows that round-robin reads can go back in time. Liu names the problem; a sticky replica fixes it.
+
+::: {#exr-lf-monotonic}
+#### Reads that go back in time
+
+Liu notes "inconsistent results from different read replicas if you have a load balancer that round robins between read replicas"
+[@liuSystemDesignInterview2020, Ch. 5, "Inconsistent Read from Different Read Replicas"]. With two followers at different lags, show a user reading a
+counter as $5$ and then $4$, and show that pinning each user to one follower makes successive reads non-decreasing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each follower's state is a prefix of the log, and a single follower's prefix only grows, so successive reads from one follower never go back.
+Two followers have different prefixes, and alternating between them can read a longer prefix and then a shorter one.
+
+## Python
+
+Prefix lengths over time for two followers, and the two routing rules.
+
+```{.python .run}
+applied = {"f1": [5, 6, 8, 9], "f2": [3, 4, 6, 7]}            # counter value applied at four read times
+round_robin = [applied["f1" if t % 2 == 0 else "f2"][t] for t in range(4)]
+sticky = [applied["f1"][t] for t in range(4)]
+print("round robin:", round_robin, "| sticky:", sticky)
+```
+
+```{.text .run-output}
+round robin: [5, 4, 8, 7] | sticky: [5, 6, 8, 9]
+```
+::::
+:::
+
+The eighth exercise prevents split brain with epochs. The old leader's writes are refused.
+
+::: {#exr-lf-epochs}
+#### Fencing a stale leader
+
+Give each leader an epoch number, increased at every failover, and have replicas refuse entries from an epoch older than the newest they have seen.
+Show that after a failover a stale leader that still believes it leads cannot get a write accepted by a replica that knows the new epoch.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The promoted leader has epoch $e + 1$ and its first entry carries it; every replica that applies that entry records $e + 1$ and from then on rejects
+epoch $e$. The stale leader's writes are refused by those replicas, so split brain can produce writes only at replicas that have not heard of the
+failover; requiring a write to be accepted by a majority of replicas closes that gap.
+
+## Python
+
+Replicas with an epoch check.
+
+```{.python .run}
+class Replica:
+    def __init__(self):
+        self.epoch, self.log = 0, []
+    def append(self, epoch, entry):
+        if epoch < self.epoch:
+            return False
+        self.epoch = epoch; self.log.append(entry); return True
+r = [Replica() for _ in range(3)]
+for x in r: x.append(1, "w1")                                  # old leader, epoch 1
+for x in r[1:]: x.append(2, "failover")                        # new leader reaches two replicas
+print("stale leader's write accepted by:", [i for i, x in enumerate(r) if x.append(1, "w-stale")])
+```
+
+```{.text .run-output}
+stale leader's write accepted by: [0]
+```
+::::
+:::
+
+The ninth exercise sizes a lag alarm. The threshold must not fire under normal load.
+
+::: {#exr-lf-lag-alarm}
+#### An alarm on lag
+
+Under normal load the lag of @exr-lf-lag-queue is exponential with mean $2\,\mathrm{ms}$. Choose an alarm threshold that a single sample exceeds
+with probability $10^{-6}$, and say why a sustained overload trips it quickly.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbb P(\text{lag} > x) = e^{-x/2}$ for $x$ in milliseconds, so $x = 2\ln 10^6 = 27.6\,\mathrm{ms}$. Under overload the lag grows linearly in time
+(@exr-lf-lag-queue), at $(\lambda - \mu)/\mu$ seconds per second, and crosses any fixed threshold in finite time.
+
+## Python
+
+The threshold, and the time to cross it at $2600$ writes per second.
+
+```{.python .run}
+import math
+x = 2 * math.log(1e6)
+rate = (2600 - 2500) / 2500
+print(f"threshold {x:.1f} ms; crossed after about {x / 1e3 / rate:.2f} s of overload")
+```
+
+```{.text .run-output}
+threshold 27.6 ms; crossed after about 0.69 s of overload
+```
+::::
+:::
+
+The tenth exercise promotes the right follower in the shipping example. The longest applied prefix is the best candidate.
+
+::: {#exr-lf-promote}
+#### Choosing whom to promote
+
+Extend @exm-lf-sqlite-shipping to two followers that have shipped different numbers of entries, crash the leader, and promote the one with the larger
+applied position. Which entries does the other follower need to copy from the new leader?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both followers hold prefixes of the same log, so the one with the larger position holds everything the other has and more. The other follower copies
+the entries between its position and the new leader's, and the two agree again; entries beyond the new leader's position are lost.
+
+## Python
+
+Prefixes as lists, which is what the shipped tables hold.
+
+```{.python .run}
+log = [f"e{i}" for i in range(1, 9)]                     # the crashed leader's log
+followers = {"f1": log[:5], "f2": log[:7]}
+new = max(followers, key=lambda f: len(followers[f]))
+other = "f1" if new == "f2" else "f2"
+print("promote", new, "| other copies", followers[new][len(followers[other]):], "| lost", log[len(followers[new]):])
+```
+
+```{.text .run-output}
+promote f2 | other copies ['e6', 'e7'] | lost ['e8']
+```
+::::
+:::
+::::
+
+## What a failover loses
+
+A failover is safe exactly when the promoted follower holds every acknowledged write. Because followers hold prefixes of one log, this reduces to
+comparing positions, and the waiting rule of item 2 decides whether a safe candidate exists.
+
+:::: {.statement-box}
+::: {#prp-failover-loss}
+#### Writes lost by a failover
+
+Let replicas start in the same state and apply the entries of one log in order, each entry being a deterministic function of the state, and let
+the leader acknowledge entry $e_i$ only after storing it durably on itself and on $k \geq 0$ followers.
+
+(a) A replica that has applied $e_1, \dots, e_j$ is in the state the leader was in after $e_j$.
+
+(b) If the leader fails and a follower with applied prefix $j$ is promoted, the acknowledged writes that are lost are exactly the acknowledged
+entries $e_i$ with $i > j$.
+
+(c) If $k \geq 1$ and the promoted follower has the longest log among a set $F$ of reachable followers, where $|F| > f - k$ and $f$ is the number of
+followers, no acknowledged write is lost. With $k = 0$ (asynchronous replication) every acknowledged entry beyond the promoted prefix is lost.
+:::
+
+::::
+
+*Proof.* (a) By induction on $j$. For $j = 0$ the states agree. If after $e_1, \dots, e_{j-1}$ the replica and the leader were in the same state $s$,
+both then apply $e_j$, a deterministic function of the state, and reach the same state.
+
+(b) The new leader continues from its prefix $e_1, \dots, e_j$, so by (a) its state reflects exactly those entries; an entry $e_i$ with $i > j$ is not
+reflected, and an acknowledged one is lost. Entries with $i \leq j$ are kept.
+
+(c) Let $e_i$ be acknowledged. It is stored on a set $S$ of $k$ followers, and every follower that has $e_i$ has the whole prefix $e_1, \dots, e_i$.
+Since $|F| + |S| > f$, the sets $F$ and $S$ share a follower, which has a prefix of length at least $i$. The promoted follower has the longest prefix
+in $F$, so its prefix also has length at least $i$, and by (b) $e_i$ is kept. With $k = 0$ nothing beyond the leader is guaranteed, and (b) gives the
+loss. $\square$
+
+Part (c) is the first appearance of the counting argument behind quorums: two sets of followers that are together larger than the whole must meet.
+GFS takes $k$ equal to the number of log replicas, which needs no choice at failover; MySQL-style asynchronous replication takes $k = 0$, which is
+why Xu's promoted slave "might not be up to date".
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) is what lets a follower serve reads at all. Its state is a past state of the leader.
+
+::: {#exm-fl-past-state}
+#### A follower shows a past
+
+After shipping in @exm-lf-sqlite-shipping the follower showed `(3, 'night')` while the leader showed `(3, 'night market')`: the follower is in the
+leader's state after entry $3$, a state the leader really had, not a mixture.
+:::
+
+Determinism is needed in part (a). A statement that reads the clock breaks it.
+
+::: {#exm-fl-nondeterministic}
+#### A nondeterministic entry
+
+If the log holds the statement `INSERT INTO photos VALUES (4, datetime('now'))`, a follower replaying it later stores a different time from the
+leader's. Shipping the resulting row values instead of the statement, as row-based replication does, makes each entry deterministic again.
+
+```{.python .run}
+import sqlite3, time
+a, b = sqlite3.connect(":memory:"), sqlite3.connect(":memory:")
+stmt = "SELECT strftime('%f', 'now')"
+x = a.execute(stmt).fetchone()[0]; time.sleep(0.01); y = b.execute(stmt).fetchone()[0]
+print("same entry, same result on both replicas:", x == y)
+```
+
+```{.text .run-output}
+same entry, same result on both replicas: False
+```
+:::
+
+Part (b) counts the loss in the shipping example. It is the tail of the log.
+
+::: {#exm-fl-tail}
+#### The tail of the log
+
+In @exr-lf-promote the leader had $8$ entries and the promoted follower $7$, so only $e_8$ is lost, and only if it was acknowledged; with $k = 0$ it
+would have been.
+:::
+
+GFS acknowledges a mutation only when every log replica has it. Part (c) then holds with any one reachable replica.
+
+::: {#exm-fl-gfs}
+#### Every replica
+
+For GFS's master, $k$ is the number of log replicas, $f$, so $|F| > f - k = 0$: any single reachable replica of the operation log has every committed
+mutation, and a new master can start from it [@ghemawat2003google, Sec. 5.1.3].
+:::
+
+Semi-synchronous replication with one of two followers satisfies part (c) only if both followers are compared. One reachable follower is not enough.
+
+::: {#exm-fl-semi-two}
+#### One of two followers
+
+With $f = 2$ and $k = 1$, part (c) needs $|F| > 1$: both followers must be reachable and the longer one promoted. If only one is reachable, it may be
+the one that did not acknowledge the last write.
+:::
+
+Three followers with $k = 2$ tolerate one unreachable follower. The arithmetic is $|F| > 1$.
+
+::: {#exm-fl-three}
+#### Two of three
+
+With $f = 3$ and $k = 2$, any two reachable followers include one of the two that stored each acknowledged write, so the longer of any two can be
+promoted. The run checks all placements.
+
+```{.python .run}
+from itertools import combinations
+f, k = 3, 2
+ok = all(set(F) & set(S) for S in combinations(range(f), k) for F in combinations(range(f), f - k + 1))
+print("every reachable set of size", f - k + 1, "meets every acknowledging set of size", k, ":", ok)
+```
+
+```{.text .run-output}
+every reachable set of size 2 meets every acknowledging set of size 2 : True
+```
+:::
+
+With asynchronous replication the loss is the lag. Part (c) quantifies Xu's recovery scripts.
+
+::: {#exm-fl-async-scripts}
+#### Recovery scripts
+
+The writes that Xu's "data recovery scripts" must recover are, by part (b), the acknowledged entries beyond the promoted slave's prefix; at $2000$
+writes per second and $50\,\mathrm{ms}$ of lag that is about $100$ writes (@exr-lf-async-loss), which can be recovered only if the old leader's disk
+survives.
+:::
+
+Part (c) needs the followers to hold prefixes. A follower that skips an entry breaks it.
+
+::: {#exm-fl-prefix-needed}
+#### Why prefixes matter
+
+If a follower could store $e_5$ without $e_4$, the longest log could miss $e_4$ although $e_4$ was acknowledged by another follower. Applying entries
+strictly in order, as item 1 requires, is what makes one number describe a follower.
+:::
+
+A promoted follower must truncate the old leader's extra entries. Otherwise two histories mix.
+
+::: {#exm-fl-truncate}
+#### Rejoining the old leader
+
+When the old leader of @exr-lf-promote returns, its log has $e_8$, which the new leader never had. It must discard $e_8$ and copy the new leader's
+entries, or its state would differ from every other replica's; Tan's restored leader "becomes the secondary leader"
+[@tanAcingSystemDesign2024, Sec. 4.3.2, p. 81].
+:::
+
+The proposition turns durability into counting. The photo service can pick $k$.
+
+::: {#exm-fl-photo}
+#### The photo service
+
+The metadata leader with three followers and $k = 1$ loses no acknowledged upload as long as all three followers can be compared at failover
+($|F| > 2$); with $k = 2$ two reachable followers suffice, at the cost of waiting for the second-fastest acknowledgement on every write.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise tests part (c) by simulation. Random acknowledgements and random reachable sets are drawn.
+
+::: {#exr-fl-simulate}
+#### Checking part (c)
+
+With $f = 5$ followers, simulate $10^4$ writes each acknowledged after $k$ random followers store it (other followers receive it later or not at all,
+keeping prefixes), then a random reachable set $F$; check that whenever $|F| > f - k$ the longest log in $F$ contains every acknowledged write.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (c) says the check never fails. The simulation keeps each follower's prefix length and records, for each acknowledged entry, that $k$ followers
+reached at least that length.
+
+## Python
+
+The simulation over $k = 1, \dots, 4$.
+
+```{.python .run}
+import random
+random.seed(6)
+f, fails, trials = 5, 0, 0
+for k in range(1, 5):
+    for _ in range(2000):
+        pos = [0] * f; acked = 0
+        for i in range(1, 6):                                        # five entries
+            for j in random.sample(range(f), k):
+                pos[j] = i                                           # prefix i stored on k followers
+            for j in range(f):                                       # others may lag at any earlier position
+                pos[j] = max(pos[j], random.randint(0, i - 1))
+            acked = i
+        F = random.sample(range(f), random.randint(f - k + 1, f))
+        trials += 1; fails += max(pos[j] for j in F) < acked
+print(f"{trials} trials, failures {fails}")
+```
+
+```{.text .run-output}
+8000 trials, failures 0
+```
+::::
+:::
+
+The second exercise shows that part (c)'s bound on $|F|$ is tight. One fewer reachable follower can lose a write.
+
+::: {#exr-fl-tight}
+#### Tightness
+
+Prove that if $|F| = f - k$, there is a placement in which the longest log in $F$ misses an acknowledged write.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let the last acknowledged entry $e_i$ be stored on exactly the $k$ followers outside $F$, and let the followers in $F$ hold only $e_1, \dots, e_{i-1}$.
+Then $F$ has $f - k$ followers, its longest log has length $i - 1$, and promoting it loses $e_i$ by part (b).
+
+## Python
+
+The placement for $f = 5$, $k = 2$.
+
+```{.python .run}
+f, k, i = 5, 2, 7
+pos = [i - 1] * (f - k) + [i] * k                    # F = first f - k followers
+print("longest log in F:", max(pos[: f - k]), "| acknowledged entry:", i)
+```
+
+```{.text .run-output}
+longest log in F: 6 | acknowledged entry: 7
+```
+::::
+:::
+
+The third exercise asks what part (a) needs when entries are not deterministic. The fix is to log effects.
+
+::: {#exr-fl-effects}
+#### Logging effects
+
+Prove that if each log entry records the new values of the rows it changes (its effect) rather than the statement, part (a) holds even when the
+statement read a clock or a random number.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Applying an effect, "set these rows to these values", is a deterministic function of the state: it depends only on the entry. The induction of part (a)
+goes through with the effect in place of the statement, whatever the leader computed to produce it.
+
+## Python
+
+An entry with a random value, logged as its effect and replayed.
+
+```{.python .run}
+import random
+random.seed(7)
+leader, follower, log = {}, {}, []
+v = random.random(); leader["x"] = v; log.append(("x", v))       # the effect, not "x = random()"
+for key, val in log:
+    follower[key] = val
+print("replicas agree:", leader == follower)
+```
+
+```{.text .run-output}
+replicas agree: True
+```
+::::
+:::
+
+The fourth exercise computes the probability that an asynchronous failover loses nothing. It needs the follower to be caught up.
+
+::: {#exr-fl-caught-up}
+#### A lucky failover
+
+With writes at rate $\lambda$ and the follower an M/M/1 queue of service rate $\mu$ (@exr-lf-lag-queue), the number of entries the follower lags at a
+random time has the stationary law of @thm-mm1. Find the probability that a crash at a random time loses no write, for $\lambda = 2000$, $\mu = 2500$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Nothing is lost if the follower has applied everything, that is, the queue is empty: probability $1 - \rho = 0.2$. Four crashes in five lose at least one
+acknowledged write, and the mean loss is the mean queue length $\rho/(1 - \rho) = 4$ entries.
+
+## Python
+
+The two numbers.
+
+```{.python .run}
+rho = 2000 / 2500
+print(f"P(no loss) = {1 - rho:.2f}, mean entries lost = {rho / (1 - rho):.1f}")
+```
+
+```{.text .run-output}
+P(no loss) = 0.20, mean entries lost = 4.0
+```
+::::
+:::
+
+The fifth exercise extends part (c) to a chain. A follower of a follower holds a prefix of a prefix.
+
+::: {#exr-fl-chain}
+#### Chained followers
+
+In Tan's pyramid (@exm-lf-tan-multilevel), prove that every replica holds a prefix of the leader's log, and that a second-level replica's prefix is no
+longer than its parent's.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A first-level follower applies a prefix of the leader's log. A second-level replica applies, in order, entries of its parent's applied sequence, so it
+holds a prefix of a prefix, which is a prefix of the leader's log no longer than its parent's. By induction on the depth the same holds at every level.
+
+## Python
+
+Prefix lengths along a chain.
+
+```{.python .run}
+import random
+random.seed(8)
+leader = 100
+level1 = random.randint(0, leader); level2 = random.randint(0, level1)
+print(f"leader {leader} >= level 1 {level1} >= level 2 {level2}")
+```
+
+```{.text .run-output}
+leader 100 >= level 1 29 >= level 2 11
+```
+::::
+:::
+
+The sixth exercise relates the choice of $k$ to latency. The $k$-th fastest follower sets it.
+
+::: {#exr-fl-kth}
+#### Waiting for the $k$-th acknowledgement
+
+Three followers acknowledge after independent exponential times of mean $2\,\mathrm{ms}$. Find the mean acknowledgement time for $k = 1, 2, 3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $k$-th smallest of three exponentials of rate $\mu$ has mean $\frac{1}{\mu}\big(\frac13 + \dots + \frac{1}{4-k}\big)$, by the memoryless property
+of the [exponential distribution](../performance-and-queueing/mm1.qmd#def-poisson-process): after each acknowledgement the remaining times start
+afresh. With mean $2$: $0.67$, $1.67$ and $3.67\,\mathrm{ms}$.
+
+## Python
+
+Formula and simulation.
+
+```{.python .run}
+import numpy as np
+t = np.sort(np.random.default_rng(9).exponential(2, (10**6, 3)), axis=1)
+for k in (1, 2, 3):
+    print(f"k = {k}: simulated {t[:, k - 1].mean():.3f} ms, formula {2 * sum(1 / j for j in range(3, 3 - k, -1)):.3f} ms")
+```
+
+```{.text .run-output}
+k = 1: simulated 0.666 ms, formula 0.667 ms
+k = 2: simulated 1.667 ms, formula 1.667 ms
+k = 3: simulated 3.667 ms, formula 3.667 ms
+```
+::::
+:::
+
+The seventh exercise counts the durability of an acknowledged write. More copies, fewer losses.
+
+::: {#exr-fl-durability}
+#### Surviving disk failures
+
+An acknowledged write is on the leader and $k$ followers. If each of these disks is lost independently with probability $10^{-3}$ before the write
+propagates further, find the probability that the write is lost, for $k = 0, 1, 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The write is lost only if all $k + 1$ copies are, which by [independence](../../fundamentals-of-mathematics-for-physicists/probability/probability-spaces.qmd#def-independence)
+has probability $10^{-3(k+1)}$: $10^{-3}$, $10^{-6}$, $10^{-9}$.
+
+## Python
+
+The three probabilities.
+
+```{.python .run}
+print({k: 1e-3**(k + 1) for k in (0, 1, 2)})
+```
+
+```{.text .run-output}
+{0: 0.001, 1: 1e-06, 2: 1e-09}
+```
+::::
+:::
+
+The eighth exercise shows that part (c) fails without prefixes. Out-of-order application is the cause.
+
+::: {#exr-fl-no-prefix}
+#### Without prefixes
+
+Construct a case with $f = 2$, $k = 1$, $|F| = 2$ in which followers may apply entries out of order and the follower with the most entries misses an
+acknowledged one.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Let follower 1 hold $\{e_1, e_2, e_4\}$ and follower 2 hold $\{e_1, e_3\}$, with $e_3$ acknowledged by follower 2. Follower 1 has more entries and is
+promoted, and $e_3$ is lost although $|F| > f - k$. With prefixes, follower 1 could not hold $e_4$ without $e_3$.
+
+## Python
+
+The two sets.
+
+```{.python .run}
+f1, f2 = {1, 2, 4}, {1, 3}
+promoted = max((f1, f2), key=len)
+print("promoted holds", sorted(promoted), "| acknowledged e3 kept:", 3 in promoted)
+```
+
+```{.text .run-output}
+promoted holds [1, 2, 4] | acknowledged e3 kept: False
+```
+::::
+:::
+
+The ninth exercise turns part (c) into a rule for operators. It says how many followers must be checked.
+
+::: {#exr-fl-rule}
+#### How many to check
+
+For $f$ followers and semi-synchronous $k$, state the smallest number of followers an operator must reach before promoting, and tabulate it for $f = 2,
+\dots, 5$ and $k = 1, \dots, f$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (c) needs $|F| \geq f - k + 1$, and @exr-fl-tight shows that fewer may lose a write. Larger $k$ costs latency on every write and saves checks at the
+rare failover.
+
+## Python
+
+The table.
+
+```{.python .run}
+for f in range(2, 6):
+    print(f"f = {f}: " + ", ".join(f"k={k}: {f - k + 1}" for k in range(1, f + 1)))
+```
+
+```{.text .run-output}
+f = 2: k=1: 2, k=2: 1
+f = 3: k=1: 3, k=2: 2, k=3: 1
+f = 4: k=1: 4, k=2: 3, k=3: 2, k=4: 1
+f = 5: k=1: 5, k=2: 4, k=3: 3, k=4: 2, k=5: 1
+```
+::::
+:::
+
+The tenth exercise applies the proposition to the shipping example with two acknowledgements. The SQLite files hold the prefixes.
+
+::: {#exr-fl-sqlite}
+#### Semi-synchronous shipping
+
+Change @exm-lf-sqlite-shipping so that a write is acknowledged only after one of two follower files has applied it, crash the leader after five writes,
+and check that the follower with the larger applied position has all five.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each acknowledged write was applied by some follower, and that follower's prefix includes it; the larger of the two positions is therefore at least
+the index of the last acknowledged write, as part (c) says with $f = 2$, $k = 1$ and both followers reachable.
+
+## Python
+
+Two follower files, each shipped by a random amount, one of them always up to date for acknowledgement.
+
+```{.python .run}
+import sqlite3, random
+random.seed(10)
+followers = [sqlite3.connect(":memory:") for _ in range(2)]
+for db in followers:
+    db.execute("CREATE TABLE photos(photo_id INTEGER PRIMARY KEY)")
+for i in range(1, 6):
+    j = random.randrange(2)                                  # the follower that acknowledges e_i
+    for db in (followers[j],) + ((followers[1 - j],) if random.random() < 0.5 else ()):
+        have = db.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+        for e in range(have + 1, i + 1):                     # apply the missing prefix in order
+            db.execute("INSERT INTO photos VALUES (?)", (e,))
+counts = [db.execute("SELECT COUNT(*) FROM photos").fetchone()[0] for db in followers]
+print("applied positions", counts, "| promoted has all five:", max(counts) == 5)
+```
+
+```{.text .run-output}
+applied positions [5, 5] | promoted has all five: True
+```
+::::
+:::
+::::

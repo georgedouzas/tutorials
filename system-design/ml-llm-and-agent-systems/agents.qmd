@@ -1,0 +1,1168 @@
+---
+pagetitle: "Agents"
+---
+
+# Agents {#sec-agents}
+
+An agent is a model in a loop that can act. Yao and co-authors' ReAct interleaves the two: "we augment the agent's action space to $\hat A = A \cup L$, where $L$ is the space of language. An action $\hat a_t \in L$ in the
+language space, which we will refer to as a thought or a reasoning trace, does not affect the external environment" [@react2023, Sec. 2]. This section defines the agent loop, tools, planning and reflection,
+workflows, the Model Context Protocol, durable and idempotent tool calls, budgets and multi-agent patterns, building on the idempotent consumers of @prp-idempotent-consumer and the sagas of @def-saga, and
+proves how reliability compounds over steps and what budgets and idempotency keys guarantee.
+
+For more on this topic, see @react2023 [Secs. 1-2], @reflexion2023 [Secs. 1 and 3], @toolformer2023 [Sec. 1], @wangSurveyLargeLanguage2024 [Sec. 2], @vAgenticArtificialIntelligence2026 [Sec. 1],
+@HttpsModelcontextprotocolioSpecification and @berrymanPromptEngineeringLLMs2025 [Ch. 9].
+
+## The loop, tools, protocols and budgets
+
+The agent's model decides; the runtime around it executes, records and limits. @fig-agt-loop shows the parts.
+
+![The agent loop: the host sends the context to the model, the model returns a thought, a tool call or a final answer, and the host executes tool calls through a protocol client against tool servers, recording each call and its result before the next step.](figures/agent_loop.svg){#fig-agt-loop width=95%}
+
+:::: {.statement-box}
+::: {#def-agent}
+#### The agent loop, tools, planning and reflection, workflows, the Model Context Protocol, durable tool calls, budgets and multi-agent systems
+
+1. An **agent** runs a **loop**: at step $t$ its model receives the **context** $c_t = (o_1, a_1, \dots, o_{t-1}, a_{t-1}, o_t)$ of observations and actions so far and chooses an action $a_t$, which is a **tool call**, a
+   **thought** that only extends the context, or a **final answer** that ends the loop.
+2. A **tool** is an operation the runtime exposes to the model, with a name, a description and an input schema; the model emits a call with arguments, the runtime executes it and returns the result as the next
+   observation.
+3. **Planning** decomposes a task into steps before or during execution; **reflection** turns feedback on a failed attempt into text kept in the agent's memory for later attempts. An agent's architecture is often
+   described by its **profile**, **memory**, **planning** and **action** modules.
+4. A **workflow** fixes the sequence of tasks in code, calling a model within each task; an **autonomous agent** lets the model choose the sequence. Between them, **controlled orchestration** fixes the allowed states
+   and transitions and lets the model decide within them.
+5. The **Model Context Protocol** (MCP) connects a **host** application, through one **client** per connection, to **servers** that offer tools, resources and prompts, with JSON-RPC 2.0 messages; a client lists a
+   server's tools with `tools/list` and invokes one with `tools/call`, and a failed execution is reported in the result with `isError: true`, distinct from protocol errors.
+6. A tool call is **durable** if the agent's progress, including the call and its result, is recorded so that a crashed run can resume without repeating completed steps, and **idempotent** if repeating it with the
+   same **idempotency key** has the effect of a single call.
+7. A **budget** bounds a run's steps, tokens, time or cost; each tool call has a timeout (@def-fault-tolerance (1)).
+8. A **multi-agent system** has several agents, with distinct profiles or roles, that exchange messages to solve a task together.
+:::
+
+::::
+
+Item 1 is ReAct's: "At time step $t$, an agent receives an observation $o_t \in O$ from the environment and takes an action $a_t \in A$ following some policy $\pi(a_t|c_t)$, where $c_t = (o_1, a_1, \dots, o_{t-1}, a_{t-1},
+o_t)$ is the context to the agent", with thoughts as above [@react2023, Sec. 2]. Item 2 follows Toolformer, "a model trained to decide which APIs to call, when to call them, what arguments to pass, and how to best
+incorporate the results into future token prediction" [@toolformer2023, Abstract], and the MCP tool definition: "name: Unique identifier for the tool ... description: Human-readable description of functionality
+inputSchema: JSON Schema defining expected parameters" [@HttpsModelcontextprotocolioSpecification, "Server Features: Tools"]. Item 3's reflection is Reflexion's: agents "verbally reflect on task feedback signals,
+then maintain their own reflective text in an episodic memory buffer to induce better decision-making in subsequent trials" [@reflexion2023, Abstract]; the four modules are Wang and co-authors' framework, "composed of
+a profiling module, a memory module, a planning module, and an action module" [@wangSurveyLargeLanguage2024, Sec. 2]. Item 4's workflow is Berryman and Ziegler's: "you break down a large task into small, well-defined
+tasks that can be executed with high fidelity. A supervisor process (which might or might not make use of an LLM) coordinates the tasks" [@berrymanPromptEngineeringLLMs2025, Ch. 9, p. 200]; controlled orchestration is
+Arunkumar and co-authors' "controllable orchestration, where developers specify explicit state transitions and guardrails, and models fill in local decisions" [@vAgenticArtificialIntelligence2026, Sec. 1]. Item 5 is
+the MCP specification's: "The protocol uses JSON-RPC 2.0 messages to establish communication between: Hosts: LLM applications that initiate connections Clients: Connectors within the host application Servers:
+Services that provide context and capabilities", with tool execution errors "Reported in tool results with isError: true" [@HttpsModelcontextprotocolioSpecification, "Overview" and "Server Features: Tools"]. Items
+6 and 7 are the patterns of @prp-idempotent-consumer, @def-outbox and @def-fault-tolerance applied to tool calls; the sources read do not define them for agents. Item 8 follows Wang and co-authors' multi-agent
+applications [@wangSurveyLargeLanguage2024, Sec. 3].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 1 for the photo agent. Thoughts, tool calls and observations alternate.
+
+::: {#exm-agt-trace}
+#### A ReAct-style trace
+
+Goal: "make an album of my Lisbon trip and order prints of the best five".
+
+```{.code .illustrative}
+Thought: find the trip's photos first.
+Action: search_photos(place="Lisbon", user=u42)        Observation: 148 photos, 2025-06-03..09
+Action: create_album(title="Lisbon 2025", photos=[...]) Observation: album a17 created
+Thought: rank by quality, keep five.
+Action: rank_photos(album=a17, k=5)                     Observation: [p3, p19, p40, p77, p102]
+Action: order_prints(photos=[...], size="10x15")        Observation: order o881 placed, total 7.50
+Final: Album "Lisbon 2025" created; five prints ordered (o881).
+```
+
+:::
+
+Items 1, 2, 6 and 7 in code. A scripted model, tools that may time out, retries and a step budget.
+
+::: {#exm-agt-run-stub}
+#### The loop on a stub model
+
+The stub plans four tool calls; the tools fail $20\%$ of attempts before any effect; each call is retried up to three times under one idempotency key:
+
+```{.python .run}
+import random
+class StubModel:
+    """A scripted 'model': proposes the next tool call from the goal and what it has observed."""
+    def __init__(self, plan): self.plan = plan
+    def next_action(self, observations):
+        done = len(observations)
+        return ("final", f"done after {done} steps") if done >= len(self.plan) else self.plan[done]
+class Tools:
+    def __init__(self, fail_p=0.0, seed=1330):
+        self.rnd, self.fail_p, self.effects, self.idem = random.Random(seed), fail_p, [], {}
+    def call(self, name, args, key):
+        if key in self.idem: return self.idem[key]                     # idempotency table: replay the stored result
+        if self.rnd.random() < self.fail_p: raise TimeoutError(name)   # the call may fail before any effect
+        result = f"{name}({args}) ok"; self.effects.append(result); self.idem[key] = result
+        return result
+def run_agent(model, tools, max_steps=10, attempts=3):
+    obs, steps = [], 0
+    while steps < max_steps:
+        kind, *rest = model.next_action(obs)
+        if kind == "final": return rest[0], obs
+        name, args = rest; key = f"run1-step{len(obs)}"
+        for a in range(attempts):
+            try: obs.append(tools.call(name, args, key)); break
+            except TimeoutError: continue
+        else: return "gave up", obs
+        steps += 1
+    return "budget exhausted", obs
+plan = [("call", "search_photos", "Lisbon"), ("call", "create_album", "Lisbon 2025"),
+        ("call", "rank_photos", "a17"), ("call", "order_prints", "5 photos")]
+tools = Tools(fail_p=0.2)
+print(run_agent(StubModel(plan), tools)[0], "| effects:", len(tools.effects))
+```
+
+```{.text .run-output}
+done after 4 steps | effects: 4
+```
+:::
+
+Item 2 in MCP's form. The schema tells the model what arguments to give.
+
+::: {#exm-agt-tool-def}
+#### A tool definition
+
+A `tools/list` result for the print-ordering tool:
+
+```{.code .illustrative}
+{"name": "order_prints",
+ "description": "Order prints of photos in the user's library. Charges the user's card.",
+ "inputSchema": {"type": "object",
+                 "properties": {"photo_ids": {"type": "array", "items": {"type": "string"}},
+                                "size": {"type": "string", "enum": ["10x15", "13x18", "20x30"]},
+                                "idempotency_key": {"type": "string"}},
+                 "required": ["photo_ids", "size", "idempotency_key"]}}
+```
+
+:::
+
+Item 5's messages. A tool failure is a result, not a protocol error.
+
+::: {#exm-agt-mcp-call}
+#### A tools/call exchange
+
+The specification's example: a request with `"method": "tools/call"` and `"params": {"name": "get_weather", "arguments": {"location": "New York"}}`, and a result whose `content` holds text and
+`"isError": false`; an unknown tool instead yields a JSON-RPC error with code $-32602$ [@HttpsModelcontextprotocolioSpecification, "Server Features: Tools"].
+
+```{.python .run}
+import json
+req = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "order_prints", "arguments": {"photo_ids": ["p3"], "size": "10x15", "idempotency_key": "r1-s4"}}}
+res = {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "Failed: card declined"}], "isError": True}}
+print(json.dumps(req)[:60], "...", res["result"]["isError"])
+```
+
+```{.text .run-output}
+{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params" ... True
+```
+:::
+
+Item 3's reflection in Reflexion's terms. Feedback becomes text in memory.
+
+::: {#exm-agt-reflexion}
+#### Reflection across attempts
+
+After a failed attempt the agent writes "The order failed because the size 9x13 does not exist; use one of the listed sizes" into its memory, and the next attempt's context contains it. Reflexion reports $91\%$
+pass@1 on HumanEval with this scheme against $80\%$ for its base model [@reflexion2023, Abstract].
+:::
+
+Item 4's workflow for the same goal. The code fixes the order; the model fills in each task.
+
+::: {#exm-agt-workflow}
+#### A workflow for prints
+
+Search, then album, then rank, then order: four fixed tasks, the model asked only to choose the five photos. Berryman and Ziegler: "A workflow will not handle arbitrary user requests. Instead, it is designed for a
+specific task, and it will therefore be more capable of completing that task than a conversational agent would be" [@berrymanPromptEngineeringLLMs2025, Ch. 9, p. 200].
+
+```{.python .run}
+def workflow(model_choose):
+    photos = [f"p{i}" for i in range(148)]
+    album = "a17"; best = model_choose(photos, 5)
+    return album, best, "order o881"
+print(workflow(lambda ph, k: ph[:k]))
+```
+
+```{.text .run-output}
+('a17', ['p0', 'p1', 'p2', 'p3', 'p4'], 'order o881')
+```
+:::
+
+Item 6's durability. A checkpointed run skips completed steps.
+
+::: {#exm-agt-durable}
+#### Resuming a crashed run
+
+The run's log records each step's call and result; after a crash at step $3$, a new worker reads the log, finds steps $1$ and $2$ complete, and resumes at step $3$ with the same idempotency key, so a call that
+reached the tool before the crash is not repeated.
+
+```{.python .run}
+log = [("search_photos", "ok"), ("create_album", "ok")]
+plan = ["search_photos", "create_album", "rank_photos", "order_prints"]
+print("resume at", plan[len(log)])
+```
+
+```{.text .run-output}
+resume at rank_photos
+```
+:::
+
+Item 7's limits. A loop that does not converge must stop.
+
+::: {#exm-agt-budget}
+#### Budgets on a run
+
+Limits of $15$ steps, $60\,000$ tokens, $120\,\mathrm{s}$ and $\$0.30$ per run, and $10\,\mathrm{s}$ per tool call; Arunkumar and co-authors list "infinite loops" among agents' open challenges
+[@vAgenticArtificialIntelligence2026, Abstract].
+
+```{.python .run}
+used = {"steps": 9, "tokens": 61000, "seconds": 48, "dollars": 0.21}
+limit = {"steps": 15, "tokens": 60000, "seconds": 120, "dollars": 0.30}
+print([k for k in used if used[k] > limit[k]])
+```
+
+```{.text .run-output}
+['tokens']
+```
+:::
+
+Item 5's architecture keeps servers apart. The host holds the conversation.
+
+::: {#exm-agt-isolation}
+#### Isolation between servers
+
+"Servers should not be able to read the whole conversation, nor 'see into' other servers ... Full conversation history stays with the host ... Cross-server interactions are controlled by the host"
+[@HttpsModelcontextprotocolioSpecification, "Architecture"]. The print-ordering server sees the photo IDs it is given, not the user's questions.
+:::
+
+Item 8 for the photo service. A planner and a checker.
+
+::: {#exm-agt-multi}
+#### Two agents for a task
+
+A planner agent proposes the album and print order; a checker agent, with the order policy as its profile, verifies sizes, prices and the user's spending limit before the order tool is called. The checker is a
+verification step that catches the planner's failures before they take effect.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies item 4. Fixed tasks favour workflows.
+
+::: {#exr-agt-workflow-or-agent}
+#### Workflow or agent
+
+Choose a workflow, an agent or controlled orchestration for (i) the nightly caption backfill, (ii) "help me plan a photo book", (iii) print ordering.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) A workflow, or no model in the control flow at all: a batch pipeline (@def-pipeline). (ii) An agent: open-ended, conversational. (iii) Controlled orchestration: fixed states (choose, confirm, pay), the model choosing photos
+and sizes within them, with payment behind a confirmation.
+
+## Python
+
+The choices.
+
+```{.python .run}
+print({"backfill": "workflow", "photo book": "agent", "prints": "controlled orchestration"})
+```
+
+```{.text .run-output}
+{'backfill': 'workflow', 'photo book': 'agent', 'prints': 'controlled orchestration'}
+```
+::::
+:::
+
+The second exercise designs item 6's key. It must identify the intended effect, not the attempt.
+
+::: {#exr-agt-idem-key}
+#### Choosing an idempotency key
+
+Why is a random UUID per attempt a wrong idempotency key for `order_prints`, and what is a right one?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each retry would carry a new key, so the tool could not tell a retry from a new order. The key must be fixed per intended effect: for example the run's identifier and the step number, as in @exm-agt-run-stub, so that every
+retry of that step carries it.
+
+## Python
+
+Two retries with per-attempt keys place two orders.
+
+```{.python .run}
+import random
+class StubModel:
+    """A scripted 'model': proposes the next tool call from the goal and what it has observed."""
+    def __init__(self, plan): self.plan = plan
+    def next_action(self, observations):
+        done = len(observations)
+        return ("final", f"done after {done} steps") if done >= len(self.plan) else self.plan[done]
+class Tools:
+    def __init__(self, fail_p=0.0, seed=1330):
+        self.rnd, self.fail_p, self.effects, self.idem = random.Random(seed), fail_p, [], {}
+    def call(self, name, args, key):
+        if key in self.idem: return self.idem[key]                     # idempotency table: replay the stored result
+        if self.rnd.random() < self.fail_p: raise TimeoutError(name)   # the call may fail before any effect
+        result = f"{name}({args}) ok"; self.effects.append(result); self.idem[key] = result
+        return result
+def run_agent(model, tools, max_steps=10, attempts=3):
+    obs, steps = [], 0
+    while steps < max_steps:
+        kind, *rest = model.next_action(obs)
+        if kind == "final": return rest[0], obs
+        name, args = rest; key = f"run1-step{len(obs)}"
+        for a in range(attempts):
+            try: obs.append(tools.call(name, args, key)); break
+            except TimeoutError: continue
+        else: return "gave up", obs
+        steps += 1
+    return "budget exhausted", obs
+t = Tools()
+t.call("order_prints", "5", "uuid-1"); t.call("order_prints", "5", "uuid-2"); t.call("order_prints", "5", "run1-step4"); t.call("order_prints", "5", "run1-step4")
+print(len(t.effects))
+```
+
+```{.text .run-output}
+3
+```
+::::
+:::
+
+The third exercise checks the model's call against item 2's schema. Invalid calls should not reach the tool.
+
+::: {#exr-agt-schema-validation}
+#### Validating tool arguments
+
+The model calls `order_prints` with `size="9x13"`. Where should this be caught, and what should the model see?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In the runtime or the server, by validating against the input schema, before any effect; the model should see a tool execution error with a readable message, so it can correct the call, rather than a protocol failure
+that ends the run.
+
+## Python
+
+A minimal check against the enum.
+
+```{.python .run}
+allowed = {"10x15", "13x18", "20x30"}
+call = {"photo_ids": ["p3"], "size": "9x13", "idempotency_key": "r1-s4"}
+print({"isError": call["size"] not in allowed, "text": f"size must be one of {sorted(allowed)}"})
+```
+
+```{.text .run-output}
+{'isError': True, 'text': "size must be one of ['10x15', '13x18', '20x30']"}
+```
+::::
+:::
+
+The fourth exercise fits item 7's per-call timeouts into the run's time budget. Retries multiply them.
+
+::: {#exr-agt-timeouts}
+#### Timeouts inside a budget
+
+A run of up to $8$ tool calls, each with a $10\,\mathrm{s}$ timeout and $3$ attempts, must finish within $120\,\mathrm{s}$. Is that guaranteed, and how can it be?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+No: the worst case is $8 \times 3 \times 10 = 240\,\mathrm{s}$. Propagate the run's deadline to each call (@prp-retry-load (d)), so a call gets the remaining time, and stop retrying when the remainder is short.
+
+## Python
+
+Worst case and a deadline-aware schedule.
+
+```{.python .run}
+print(8 * 3 * 10)
+left = 120
+for call in range(8):
+    t = min(10, left); left -= t
+print("time left after 8 slow calls with a propagated deadline:", left)
+```
+
+```{.text .run-output}
+240
+time left after 8 slow calls with a propagated deadline: 40
+```
+::::
+:::
+
+The fifth exercise classifies item 5's errors. Protocol errors are the runtime's; tool errors are the model's to handle.
+
+::: {#exr-agt-mcp-errors}
+#### Two kinds of error
+
+Classify: (i) the tool name is misspelt, (ii) the print lab's API is rate-limited, (iii) the arguments do not match the schema, (iv) the card is declined.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The specification lists "Unknown tools Invalid arguments Server errors" as protocol errors and "API failures Invalid input data Business logic errors" as tool execution errors [@HttpsModelcontextprotocolioSpecification,
+"Server Features: Tools", "Error Handling"]: (i) and (iii) protocol, (ii) and (iv) execution errors.
+
+## Python
+
+The table.
+
+```{.python .run}
+print({"misspelt tool": "protocol", "rate limited": "tool (isError)", "bad arguments": "protocol", "card declined": "tool (isError)"})
+```
+
+```{.text .run-output}
+{'misspelt tool': 'protocol', 'rate limited': 'tool (isError)', 'bad arguments': 'protocol', 'card declined': 'tool (isError)'}
+```
+::::
+:::
+
+The sixth exercise treats a run as a saga. A late failure undoes earlier effects.
+
+::: {#exr-agt-saga}
+#### Compensating an agent's steps
+
+If `order_prints` fails permanently after `create_album`, should the album be deleted? Describe the compensations (@def-saga).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It depends on the user's intent: the album is useful on its own, so keep it and report; a reserved print slot or a payment authorisation would be compensated by releasing it. Each tool with an effect needs a declared
+compensation, or a confirmation before it, if the run may be abandoned.
+
+## Python
+
+A saga's compensation list.
+
+```{.python .run}
+done = ["create_album", "authorize_payment"]
+comp = {"authorize_payment": "void_authorization", "create_album": None}
+print([comp[s] for s in reversed(done) if comp[s]])
+```
+
+```{.text .run-output}
+['void_authorization']
+```
+::::
+:::
+
+The seventh exercise prices item 1's thoughts. Thoughts cost tokens, and tokens cost money.
+
+::: {#exr-agt-planning-cost}
+#### The cost of thinking
+
+Each step's context grows by $400$ tokens; the prompt starts at $2000$. What are the input tokens of a $10$-step run, and its cost at $\$3$ per million input tokens?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Step $t$ reads $2000 + 400(t - 1)$ tokens: $38\,000$ in all, $\$0.114$ per run; contexts grow quadratically in total with the number of steps.
+
+## Python
+
+The sum.
+
+```{.python .run}
+tok = sum(2000 + 400 * (t - 1) for t in range(1, 11))
+print(tok, round(tok * 3e-6, 3))
+```
+
+```{.text .run-output}
+38000 0.114
+```
+::::
+:::
+
+The eighth exercise reads Toolformer's criterion. A call is kept if it helps prediction.
+
+::: {#exr-agt-toolformer}
+#### Choosing when to call a tool
+
+Toolformer keeps a sampled API call if it lowers the model's loss on the following tokens. What does this suggest for a runtime deciding whether to expose a tool to an agent?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Expose a tool when its results help the task more than they cost: a calculator for arithmetic, a search for facts; Toolformer's tools are "a calculator, a Q&A system, a search engine, a translation system, and a
+calendar" [@toolformer2023, Abstract]. Each exposed tool also adds to the context and to what an injected instruction could invoke.
+
+## Python
+
+Tokens added to every request by tool descriptions.
+
+```{.python .run}
+print(12 * 150, "tokens for 12 tools of 150 tokens each")
+```
+
+```{.text .run-output}
+1800 tokens for 12 tools of 150 tokens each
+```
+::::
+:::
+
+The ninth exercise designs item 3's memory. Memory is a store with retention rules.
+
+::: {#exr-agt-memory}
+#### What an agent remembers
+
+Which of the photo agent's memories should persist across runs, and where?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The user's stated preferences (print size, spending limit) in a profile store; reflections on recurring failures in a per-user memory with a time to live; raw tool outputs only in the run's log. Wang and co-authors'
+memory module "stores information perceived from the environment and leverages the recorded memories to facilitate future actions" [@wangSurveyLargeLanguage2024, Sec. 2.1.2].
+
+## Python
+
+A memory store with expiry.
+
+```{.python .run}
+mem = {"pref:size": ("10x15", None), "reflect:sizes": ("use listed sizes", 30)}
+print({k: v[0] for k, v in mem.items()})
+```
+
+```{.text .run-output}
+{'pref:size': '10x15', 'reflect:sizes': 'use listed sizes'}
+```
+::::
+:::
+
+The tenth exercise combines the items. Loop, tools, protocol, durability and budgets.
+
+::: {#exr-agt-design}
+#### Designing the photo agent
+
+Design the photo agent.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Controlled orchestration over four tools served by MCP servers (photos, albums, ranking, prints); every effectful call with an idempotency key from the run and step; the run's log in a durable store, resumable; budgets of
+$15$ steps, $60\,000$ tokens, $120\,\mathrm{s}$, $\$0.30$; a checker before payment; confirmation by the user for orders above a limit.
+
+## Python
+
+The configuration.
+
+```{.python .run}
+print({"orchestration": "states: choose, confirm, pay", "servers": 4, "idempotency": "run-step", "budget": {"steps": 15, "tokens": 60000, "s": 120, "usd": 0.30}})
+```
+
+```{.text .run-output}
+{'orchestration': 'states: choose, confirm, pay', 'servers': 4, 'idempotency': 'run-step', 'budget': {'steps': 15, 'tokens': 60000, 's': 120, 'usd': 0.3}}
+```
+::::
+:::
+
+::::
+
+## How reliability compounds
+
+Every step of an agent can fail, and failures compound. The proposition computes the reliability of a chain with and without verification and retries, the steps a budgeted loop takes, the guarantee of an
+idempotency table, and the effect of voting.
+
+:::: {.statement-box}
+::: {#prp-agent-reliability}
+#### Compounding steps, verification, budgets, idempotency and voting
+
+(a) If a task needs $n$ steps that succeed independently with probability $p$ each, it succeeds with probability $p^n$. If each step is attempted up to $r$ times, a failed attempt is detected with probability $v$ and then
+retried, and an undetected failure ends the step as a silent failure, each step succeeds with probability
+$$
+q = p\,\frac{1 - ((1 - p)v)^r}{1 - (1 - p)v} ,
+$$
+and the task with probability $q^n$.
+
+(b) If each step completes the task with probability $g \in (0, 1)$, independently, and the loop is stopped after $S$ steps, the run hits the budget with probability $(1 - g)^S$ and takes $(1 - (1 - g)^S)/g$ steps on average.
+
+(c) Let an executor, for a call with key $k$, in one atomic transaction look $k$ up in a table and either return the stored result or apply the call's effect and store $(k, \text{result})$. Then however often the call is
+repeated with key $k$, and whatever crashes occur between transactions, its effect is applied at most once, and exactly once if some attempt's transaction commits.
+
+(d) If $k$ agents answer a yes-or-no question independently, each correctly with probability $p$, and $k$ is odd, the majority is correct with probability $\mathbb P(\operatorname{Bin}(k, p) > k/2)$; for $k = 3$ this is
+$3p^2 - 2p^3$, which exceeds $p$ if and only if $p > 1/2$.
+:::
+
+::::
+
+*Proof.* (a) By independence the chain succeeds with probability $p^n$. Within a step, attempt $j + 1$ happens only if the first $j$ attempts failed and were detected, probability $((1 - p)v)^j$, and it then succeeds with probability $p$;
+summing over $j = 0, \dots, r - 1$ gives a geometric sum equal to $q$. Steps are independent, so the task succeeds with probability $q^n$.
+
+(b) Let $G$ be the step at which the task completes, geometric with parameter $g$. The budget is hit if $G > S$, probability $(1 - g)^S$. The steps taken are $\min(G, S)$, whose mean is $\sum_{j = 0}^{S - 1}\mathbb P(G > j) =
+\sum_{j = 0}^{S - 1}(1 - g)^j = (1 - (1 - g)^S)/g$.
+
+(c) Transactions on the table are serialisable, so they can be ordered. The first committed transaction that applies the effect stores $k$; every later transaction with $k$ finds it and applies nothing. A crash aborts the
+transaction in progress, which leaves neither the effect nor the record, since both are in it. Hence at most one committed transaction applies the effect, and exactly one if any commits.
+
+(d) The majority is correct when more than $k/2$ agents are, and the number correct is $\operatorname{Bin}(k, p)$. For $k = 3$, $\mathbb P(\geq 2) = 3p^2(1 - p) + p^3 = 3p^2 - 2p^3$, and $3p^2 - 2p^3 - p = -p(2p - 1)(p - 1) =
+p(1 - p)(2p - 1)$, positive exactly when $p > 1/2$ for $0 < p < 1$. $\square$
+
+Part (a) is the compounding the outline of this chapter promised: ten steps at $95\%$ succeed $60\%$ of the time, and only verification with retries restores the chain. Part (c) needs the effect and the record in one
+transaction; when the effect is in another system, the outbox of @def-outbox or the tool's own idempotency support provides it. Part (d) depends on independence, which agents sharing a model and a prompt do not have.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Ten steps at $95\%$. The chain loses two in five.
+
+::: {#exm-agr-chain}
+#### Part (a) for the print agent
+
+$0.95^{10} = 0.60$; at $99\%$, $0.90$; at $99.9\%$, $0.99$.
+
+```{.python .run}
+for p in (0.95, 0.99, 0.999): print(p, round(p ** 10, 3))
+```
+
+```{.text .run-output}
+0.95 0.599
+0.99 0.904
+0.999 0.99
+```
+:::
+
+Verification and retries restore the chain. A checker that catches four failures in five, and three attempts.
+
+::: {#exm-agr-verify}
+#### Part (a) with a checker
+
+$p = 0.95$, $v = 0.8$, $r = 3$: $q = 0.9895$ per step, $0.900$ for ten steps, against $0.60$.
+
+```{.python .run}
+p, v, r, n = 0.95, 0.8, 3, 10
+q = p * (1 - ((1 - p) * v) ** r) / (1 - (1 - p) * v)
+print(round(q, 4), round(q ** n, 3))
+```
+
+```{.text .run-output}
+0.9895 0.9
+```
+:::
+
+Ten-step runs of a stub agent. The simulated success rate matches $q^{10}$.
+
+::: {#exm-agr-sim}
+#### Part (a) by simulation
+
+Simulating $10^5$ runs with the parameters of @exm-agr-verify:
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1331)
+p, v, r, n, runs = 0.95, 0.8, 3, 10, 100000
+ok = np.ones(runs, bool)
+for step in range(n):
+    step_ok = np.zeros(runs, bool); alive = np.ones(runs, bool)
+    for a in range(r):
+        succ = alive & (rng.random(runs) < p); step_ok |= succ
+        caught = alive & ~succ & (rng.random(runs) < v); alive = caught
+    ok &= step_ok
+print(round(ok.mean(), 4))
+```
+
+```{.text .run-output}
+0.9001
+```
+:::
+
+A loop that finishes with probability $0.2$ per step. A cap of $15$ rarely binds.
+
+::: {#exm-agr-budget}
+#### Part (b) for a step cap
+
+$g = 0.2$, $S = 15$: the cap binds with probability $0.035$, and runs average $4.8$ steps.
+
+```{.python .run}
+g, S = 0.2, 15
+print(round((1 - g) ** S, 4), round((1 - (1 - g) ** S) / g, 2))
+```
+
+```{.text .run-output}
+0.0352 4.82
+```
+:::
+
+Retries with one key apply one effect. The table replays the result.
+
+::: {#exm-agr-idempotent}
+#### Part (c) in the stub
+
+Calling `order_prints` five times with the key `run1-step4`, on tools that fail $30\%$ of attempts before any effect, places one order:
+
+```{.python .run}
+import random
+class StubModel:
+    """A scripted 'model': proposes the next tool call from the goal and what it has observed."""
+    def __init__(self, plan): self.plan = plan
+    def next_action(self, observations):
+        done = len(observations)
+        return ("final", f"done after {done} steps") if done >= len(self.plan) else self.plan[done]
+class Tools:
+    def __init__(self, fail_p=0.0, seed=1330):
+        self.rnd, self.fail_p, self.effects, self.idem = random.Random(seed), fail_p, [], {}
+    def call(self, name, args, key):
+        if key in self.idem: return self.idem[key]                     # idempotency table: replay the stored result
+        if self.rnd.random() < self.fail_p: raise TimeoutError(name)   # the call may fail before any effect
+        result = f"{name}({args}) ok"; self.effects.append(result); self.idem[key] = result
+        return result
+def run_agent(model, tools, max_steps=10, attempts=3):
+    obs, steps = [], 0
+    while steps < max_steps:
+        kind, *rest = model.next_action(obs)
+        if kind == "final": return rest[0], obs
+        name, args = rest; key = f"run1-step{len(obs)}"
+        for a in range(attempts):
+            try: obs.append(tools.call(name, args, key)); break
+            except TimeoutError: continue
+        else: return "gave up", obs
+        steps += 1
+    return "budget exhausted", obs
+t = Tools(fail_p=0.3, seed=1332); results = []
+for _ in range(5):
+    try: results.append(t.call("order_prints", "5 photos", "run1-step4"))
+    except TimeoutError: results.append("timeout")
+print(results.count("timeout"), len(t.effects))
+```
+
+```{.text .run-output}
+1 1
+```
+:::
+
+Majority voting with independent agents. It helps when each is better than chance.
+
+::: {#exm-agr-vote}
+#### Part (d) for three agents
+
+$p = 0.8$: three agents are right $0.896$ of the time, five $0.942$; at $p = 0.4$, three are right $0.352$, worse than one.
+
+```{.python .run}
+from math import comb
+maj = lambda k, p: sum(comb(k, i) * p**i * (1 - p)**(k - i) for i in range(k // 2 + 1, k + 1))
+print(round(maj(3, 0.8), 3), round(maj(5, 0.8), 3), round(maj(3, 0.4), 3))
+```
+
+```{.text .run-output}
+0.896 0.942 0.352
+```
+:::
+
+Part (d)'s independence fails for copies of one model. Shared errors do not cancel.
+
+::: {#exm-agr-correlated}
+#### Correlated agents
+
+Suppose half the questions are hard and all three copies err on them together, while on the other half each copy is right with probability $0.9$ independently. One agent is right $0.45$ of the time; the majority
+$0.486$, gaining only on the easy half, while three independent agents of accuracy $0.45$ would fall to $0.425$: part (d)'s formula does not apply to correlated agents.
+
+```{.python .run}
+easy = 3 * 0.9**2 * 0.1 + 0.9**3
+print(round(0.5 * 0.9, 3), round(0.5 * easy, 3))
+```
+
+```{.text .run-output}
+0.45 0.486
+```
+:::
+
+Part (a)'s undetected failures end steps silently. They are the dangerous ones.
+
+::: {#exm-agr-silent}
+#### Silent failures
+
+With $p = 0.95$, $v = 0.8$, $r = 3$ the per-step probability of a silent failure is $(1 - p)(1 - v)\sum_{j < r}((1 - p)v)^j = 0.0104$, almost all of the step's failure probability: detected failures are retried away.
+
+```{.python .run}
+p, v, r = 0.95, 0.8, 3
+print(round((1 - p) * (1 - v) * sum(((1 - p) * v) ** j for j in range(r)), 4))
+```
+
+```{.text .run-output}
+0.0104
+```
+:::
+
+The mean steps of part (b) priced with @exr-agt-planning-cost. Budgets cap the tail of the cost.
+
+::: {#exm-agr-cost}
+#### Part (b) in money
+
+With $4.8$ steps on average at about $\$0.011$ per step, a run costs $\$0.05$ on average; the cap of $15$ steps bounds it at $\$0.17$.
+
+```{.python .run}
+print(round(4.8 * 0.011, 3), round(15 * 0.011, 3))
+```
+
+```{.text .run-output}
+0.053 0.165
+```
+:::
+
+Part (a) rewards shorter plans. A workflow that removes steps raises reliability.
+
+::: {#exm-agr-shorter}
+#### Fewer steps, fewer failures
+
+Replacing three model-driven lookups by one fixed query turns a $10$-step run into $8$: at $p = 0.95$, success rises from $0.60$ to $0.66$.
+
+```{.python .run}
+print(round(0.95 ** 10, 3), round(0.95 ** 8, 3))
+```
+
+```{.text .run-output}
+0.599 0.663
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise takes $r \to \infty$. Retries cannot recover undetected failures.
+
+::: {#exr-agr-proof-a-limit}
+#### Part (a) with unlimited retries
+
+Show that as $r \to \infty$, $q \to p/(1 - (1 - p)v)$, which is less than $1$ unless $v = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$((1 - p)v)^r \to 0$ since $(1 - p)v < 1$; the limit is $p/(1 - (1 - p)v)$, and $p < 1 - (1 - p)v$ is $(1 - p)(1 - v) > 0$.
+
+## Python
+
+The limit for $v = 0.8$.
+
+```{.python .run}
+p, v = 0.95, 0.8
+print(round(p / (1 - (1 - p) * v), 4))
+```
+
+```{.text .run-output}
+0.9896
+```
+::::
+:::
+
+The second exercise inverts part (a). A task target sets the step target.
+
+::: {#exr-agr-required-p}
+#### How reliable must a step be
+
+For a $12$-step task to succeed $95\%$ of the time without verification, how reliable must each step be?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$p^{12} \geq 0.95$ gives $p \geq 0.95^{1/12} = 0.9957$.
+
+## Python
+
+The root.
+
+```{.python .run}
+print(round(0.95 ** (1 / 12), 5))
+```
+
+```{.text .run-output}
+0.99573
+```
+::::
+:::
+
+The third exercise checks part (b)'s limit. Without a cap the mean is $1/g$.
+
+::: {#exr-agr-proof-b-mean}
+#### Part (b) without a cap
+
+Show that the mean of part (b) tends to $1/g$ as $S \to \infty$, and that the cap reduces the mean by $(1 - g)^S/g$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(1 - (1 - g)^S)/g = 1/g - (1 - g)^S/g$, and $(1 - g)^S \to 0$.
+
+## Python
+
+The reduction for $g = 0.2$, $S = 15$.
+
+```{.python .run}
+g, S = 0.2, 15
+print(1 / g, round((1 - g) ** S / g, 4))
+```
+
+```{.text .run-output}
+5.0 0.1759
+```
+::::
+:::
+
+The fourth exercise breaks part (c)'s single transaction. Effect and record in different systems can disagree.
+
+::: {#exr-agr-proof-c-two-stores}
+#### Part (c) across two systems
+
+Show that if the effect is applied by an external print lab and the key is recorded afterwards in the agent's database, a crash between the two can apply the effect twice, and give a remedy.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The first attempt applies the effect and crashes before recording $k$; the retry finds no record and applies it again. Remedies: send $k$ to the print lab, which deduplicates on it in its own transaction, so part (c) holds there;
+or record the intent first and reconcile with the lab before retrying, as in @prp-outbox (d).
+
+## Python
+
+The bad interleaving in the stub.
+
+```{.python .run}
+effects, table = [], {}
+def attempt(k, crash):
+    effects.append("order")                 # external effect
+    if crash: return
+    table[k] = "ok"
+attempt("k1", crash=True); attempt("k1", crash=False)
+print(len(effects))
+```
+
+```{.text .run-output}
+2
+```
+::::
+:::
+
+The fifth exercise computes part (d) for $k = 5$. More voters help more when each is good.
+
+::: {#exr-agr-vote-five}
+#### Part (d) for five agents
+
+Compute the majority's accuracy for $k = 5$ at $p = 0.6$ and $0.9$, and its cost in model calls.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.683$ and $0.991$, at five times the calls of one agent; worth it only where errors are costly and agents are independent enough.
+
+## Python
+
+The values.
+
+```{.python .run}
+from math import comb
+maj = lambda k, p: sum(comb(k, i) * p**i * (1 - p)**(k - i) for i in range(k // 2 + 1, k + 1))
+print(round(maj(5, 0.6), 3), round(maj(5, 0.9), 3))
+```
+
+```{.text .run-output}
+0.683 0.991
+```
+::::
+:::
+
+The sixth exercise prices part (a)'s verification. Each check costs a model call.
+
+::: {#exr-agr-checker-value}
+#### Is a checker worth its cost
+
+A checker call costs as much as a step. For ten steps at $p = 0.95$, compare the success per unit cost with and without a checker ($v = 0.8$, $r = 3$).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without: success $0.60$ for $10$ calls. With: each step costs $1 + 1$ calls for the first attempt and checker, plus retries, about $2.1$ on average; $0.90$ for about $21$ calls. Per call the plain chain does better, $0.060$ against $0.043$ successes; the checker wins when a failed task costs more than the extra
+calls, as with a wrong print order.
+
+## Python
+
+Expected calls per step with the checker.
+
+```{.python .run}
+p, v, r = 0.95, 0.8, 3
+calls = sum(((1 - p) * v) ** j * 2 for j in range(r))
+q = p * (1 - ((1 - p) * v) ** r) / (1 - (1 - p) * v)
+print(round(calls, 3), round(0.95 ** 10 / 10, 4), round(q ** 10 / (10 * calls), 4))
+```
+
+```{.text .run-output}
+2.083 0.0599 0.0432
+```
+::::
+:::
+
+The seventh exercise inverts part (b). A tolerance for hitting the cap sets it.
+
+::: {#exr-agr-budget-choice}
+#### Choosing $S$
+
+With $g = 0.15$, what cap $S$ makes the budget bind in at most $1\%$ of runs?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.85^S \leq 0.01$ gives $S \geq 28.3$: $29$ steps.
+
+## Python
+
+The cap.
+
+```{.python .run}
+import math
+print(math.ceil(math.log(0.01) / math.log(0.85)))
+```
+
+```{.text .run-output}
+29
+```
+::::
+:::
+
+The eighth exercise runs @exm-agt-run-stub many times. Retries and keys keep effects single.
+
+::: {#exr-agr-run-sim}
+#### The stub agent's reliability
+
+Run the stub agent $1000$ times with tools failing $20\%$ of attempts and $3$ attempts per call; report completed runs and the largest number of effects of any step.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each call succeeds within three attempts with probability $1 - 0.2^3 = 0.992$, so four calls complete with probability $0.968$; no step's effect is ever applied twice, by part (c).
+
+## Python
+
+The runs.
+
+```{.python .run}
+import random
+class StubModel:
+    """A scripted 'model': proposes the next tool call from the goal and what it has observed."""
+    def __init__(self, plan): self.plan = plan
+    def next_action(self, observations):
+        done = len(observations)
+        return ("final", f"done after {done} steps") if done >= len(self.plan) else self.plan[done]
+class Tools:
+    def __init__(self, fail_p=0.0, seed=1330):
+        self.rnd, self.fail_p, self.effects, self.idem = random.Random(seed), fail_p, [], {}
+    def call(self, name, args, key):
+        if key in self.idem: return self.idem[key]                     # idempotency table: replay the stored result
+        if self.rnd.random() < self.fail_p: raise TimeoutError(name)   # the call may fail before any effect
+        result = f"{name}({args}) ok"; self.effects.append(result); self.idem[key] = result
+        return result
+def run_agent(model, tools, max_steps=10, attempts=3):
+    obs, steps = [], 0
+    while steps < max_steps:
+        kind, *rest = model.next_action(obs)
+        if kind == "final": return rest[0], obs
+        name, args = rest; key = f"run1-step{len(obs)}"
+        for a in range(attempts):
+            try: obs.append(tools.call(name, args, key)); break
+            except TimeoutError: continue
+        else: return "gave up", obs
+        steps += 1
+    return "budget exhausted", obs
+plan = [("call", t, "x") for t in ("search_photos", "create_album", "rank_photos", "order_prints")]
+done = maxdup = 0
+for seed in range(1000):
+    tools = Tools(fail_p=0.2, seed=seed); out, obs = run_agent(StubModel(plan), tools)
+    done += out.startswith("done"); maxdup = max(maxdup, max([tools.effects.count(e) for e in tools.effects] or [0]))
+print(done, maxdup, round(0.992 ** 4, 3))
+```
+
+```{.text .run-output}
+975 1 0.968
+```
+::::
+:::
+
+The ninth exercise checks part (d)'s direction numerically. Majorities amplify the side of one half.
+
+::: {#exr-agr-proof-d-general}
+#### Part (d) for larger $k$
+
+For $p = 0.55$ and $0.45$, compute the majority's accuracy for $k = 1, 3, \dots, 21$ and describe the trend.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $p = 0.55$ it rises toward $1$, slowly; for $p = 0.45$ it falls toward $0$: independent voting amplifies whichever side of one half the agents are on.
+
+## Python
+
+The sequences.
+
+```{.python .run}
+from math import comb
+maj = lambda k, p: sum(comb(k, i) * p**i * (1 - p)**(k - i) for i in range(k // 2 + 1, k + 1))
+print([round(maj(k, 0.55), 3) for k in (1, 5, 11, 21)], [round(maj(k, 0.45), 3) for k in (1, 5, 11, 21)])
+```
+
+```{.text .run-output}
+[0.55, 0.593, 0.633, 0.679] [0.45, 0.407, 0.367, 0.321]
+```
+::::
+:::
+
+The tenth exercise sets targets for the photo agent. Steps, verification and budgets together.
+
+::: {#exr-agr-design}
+#### A reliability budget for the agent
+
+The print agent should complete $95\%$ of runs of $8$ steps. With step reliability $0.97$, what verification is needed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without it, $0.97^8 = 0.78$. With $v = 0.9$ and $r = 3$, $q = 0.9968$ and $q^8 = 0.975$, above the target; with $v = 0.5$, $q = 0.9847$ and $0.884$, below it.
+
+## Python
+
+The values.
+
+```{.python .run}
+def q(p, v, r): return p * (1 - ((1 - p) * v) ** r) / (1 - (1 - p) * v)
+print(round(0.97 ** 8, 3), round(q(0.97, 0.9, 3) ** 8, 3), round(q(0.97, 0.5, 3) ** 8, 3))
+```
+
+```{.text .run-output}
+0.784 0.975 0.884
+```
+::::
+:::
+
+::::

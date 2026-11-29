@@ -1,0 +1,1197 @@
+---
+pagetitle: "The Bak-Sneppen model"
+---
+
+# The Bak-Sneppen model {#sec-bak-sneppen}
+
+Bak and Sneppen carried self-organised criticality into evolution. Species sit on fitness peaks separated from better ones by barriers, the species with the lowest barrier mutates first, and its mutation changes the landscape of the
+species it interacts with. Gros derives the mean-field solution [@grosComplexAdaptiveDynamical2015, Sec. 6.6, pp. 206-213], and Thurner and coauthors present the model as a "model of models" for co-evolving fitness landscapes that
+produces punctuated equilibria [@thurnerIntroductionTheoryComplex2018, Sec. 5.4.4, pp. 261-263].
+
+:::: {.statement-box}
+::: {#def-bak-sneppen}
+#### The Bak-Sneppen model
+
+Let $N \geq 2$ species carry barriers, or fitnesses, $B_i \in [0, 1]$, drawn independently and uniformly at the start, and let $K \geq 2$.
+
+1. In every update the species with the lowest barrier, together with $K - 1$ other species, receives new barriers drawn independently and uniformly from $[0, 1]$.
+2. On a graph, the other species are the neighbours of the lowest one; on a ring, $K = 3$ and they are its two neighbours. In the **random-neighbour model** they are $K - 1$ species drawn uniformly at random, afresh at every update.
+3. The **minimum** at update $u$ is $m_u = \min_iB_i$ before the update, and the **gap** $G_u = \max_{v \leq u}m_v$ is its running maximum.
+:::
+
+::::
+
+Gros's species mutates together with $K - 1$ neighbours [@grosComplexAdaptiveDynamical2015, p. 208]; Thurner's is coupled to $S$ species, $S = 2$ on the ring [@thurnerIntroductionTheoryComplex2018, p. 262], so $K = S + 1$. Thurner
+motivates the rule by the time to mutation $T_i \sim e^{B_i/\lambda}$ for a mutation rate $\lambda$, eq. 5.29, which makes the lowest barrier exponentially more likely to be crossed first. The package's
+`BakSneppenSystem(size, graph=None, updates=None)` runs (1) on a ring, or on a graph, with `size` updates per step by default, the fitnesses `species.fitness` recorded every $10$ steps and an `extinction` event with the site and the
+minimum of every update. It has no random-neighbour model, in which the neighbours change at every update (scikit-complexity #79), so that model is written out below.
+
+@fig-bak-sneppen-barriers shows the barriers of a ring before and after self-organisation.
+
+![The barriers of $200$ species on a ring at the start, uniform on $[0, 1]$, and after $2000$ updates per species. In the stationary state almost all barriers lie above a threshold near $2/3$, dashed, and the few below it belong to the current avalanche.](figures/bak_sneppen_barriers.svg){#fig-bak-sneppen-barriers width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example finds the threshold on the ring. The minima settle below about $2/3$.
+
+::: {#exm-bs-threshold}
+#### The threshold on a ring
+
+After a transient, the largest minimum over $10^5$ updates of $200$ species on a ring is close to $2/3$, the value Thurner quotes from simulations [@thurnerIntroductionTheoryComplex2018, p. 262], and almost all fitnesses lie above it.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+tr = simulate(BakSneppenSystem(200, random_state=61), until=2000, random_state=61)
+m = np.array([e.value for e in tr.events])
+x = np.asarray(tr.get_values("species.fitness"))[-1]
+print(round(float(m[-100000:].max()), 4), round(float((x < 0.66).mean()), 3))
+```
+
+```{.text .run-output}
+0.6655 0.045
+```
+:::
+
+The gap rises in steps. Each new record of the minimum starts a period in which the minimum stays below it.
+
+::: {#exm-bs-gap}
+#### The gap
+
+The gap $G_u$ climbs quickly at first and then ever more slowly towards the threshold, as in Gros's snapshots after $50$, $200$ and $1600$ updates of $100$ species [@grosComplexAdaptiveDynamical2015, Fig. 6.14].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+tr = simulate(BakSneppenSystem(100, random_state=62), until=3000, random_state=62)
+G = np.maximum.accumulate(np.array([e.value for e in tr.events]))
+print([round(float(G[u]), 3) for u in (50, 200, 1600, 10000, 100000, 299999)])
+```
+
+```{.text .run-output}
+[0.267, 0.443, 0.594, 0.637, 0.66, 0.666]
+```
+:::
+
+The mean fitness rises with the gap. The stationary distribution is flat above the threshold.
+
+::: {#exm-bs-mean}
+#### Mean fitness
+
+The mean fitness on the ring rises from $1/2$ to about $0.81$, a little below the midpoint $0.83$ of $[2/3, 1]$ because a few barriers lie below the threshold at any time.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+x = np.asarray(simulate(BakSneppenSystem(200, random_state=61), until=2000, random_state=61).get_values("species.fitness"))
+print(round(float(x[0].mean()), 3), round(float(x[-50:].mean()), 3))
+```
+
+```{.text .run-output}
+0.507 0.812
+```
+:::
+
+Avalanches are runs of minima below a level. Below the threshold the runs are short; close to it they have all lengths.
+
+::: {#exm-bs-avalanches}
+#### Avalanches below a level
+
+The runs of consecutive minima below $\lambda$, found with the package's `events`, have a mean length that grows steeply as $\lambda$ approaches the threshold.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import events
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+m = np.array([e.value for e in simulate(BakSneppenSystem(200, random_state=61), until=2000, random_state=61).events])[50000:]
+for lam in (0.5, 0.6, 0.65):
+    runs = events(lam - m, threshold=0.0)
+    print(lam, len(runs.durations), round(float(runs.durations.mean()), 1))
+```
+
+```{.text .run-output}
+0.5 15143 22.0
+0.6 1760 197.8
+0.65 58 6033.4
+```
+:::
+
+Mutations are local in space. On the ring the next lowest species is usually near the last one.
+
+::: {#exm-bs-locality}
+#### Local activity
+
+The distance on the ring between successive sites of the minimum is $1$ in a large fraction of the updates, and its median is small.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+site = np.array([e.site for e in simulate(BakSneppenSystem(200, random_state=61), until=2000, random_state=61).events])[50000:]
+d = np.abs(np.diff(site))
+d = np.minimum(d, 200 - d)
+print(round(float((d == 1).mean()), 3), int(np.median(d)))
+```
+
+```{.text .run-output}
+0.531 1
+```
+:::
+
+The random-neighbour model has a lower threshold. Gros's mean-field value is $1/K$.
+
+::: {#exm-bs-random}
+#### Random neighbours
+
+With $N = 100$ and $K = 3$, the random-neighbour model has almost all fitnesses above $1/3$ and is roughly uniform above it.
+
+```{.python .run}
+# The package has no random-neighbour model (scikit-complexity #79), so the updates are written out.
+import numpy as np
+rng = np.random.default_rng(1071)
+N, K = 100, 3
+B = rng.random(N)
+for u in range(100000):
+    i = B.argmin()
+    j = rng.choice(N - 1, K - 1, replace=False)
+    j += j >= i
+    B[i] = rng.random()
+    B[j] = rng.random(K - 1)
+print(round(float((B < 1 / 3).mean()), 3), np.histogram(B, bins=[1 / 3, 0.5, 2 / 3, 5 / 6, 1])[0])
+```
+
+```{.text .run-output}
+0.01 [21 25 28 25]
+```
+:::
+
+A random graph gives a third behaviour. Its neighbours are fixed, as on the ring, but there is no geometry.
+
+::: {#exm-bs-graph}
+#### A random regular graph
+
+On a random regular graph of degree $2$, a union of rings, and of degree $4$, the thresholds are near $2/3$ and near $0.32$: more neighbours renew more species per update and lower the threshold.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+for k in (2, 4):
+    g = nx.random_regular_graph(k, 200, seed=63)
+    m = np.array([e.value for e in simulate(BakSneppenSystem(graph=g, random_state=63), until=1000, random_state=63).events])
+    print(k, round(float(m[-50000:].max()), 3))
+```
+
+```{.text .run-output}
+2 0.653
+4 0.329
+```
+:::
+
+The first minimum is small. It is the smallest of $N$ uniforms.
+
+::: {#exm-bs-first}
+#### The first update
+
+The first recorded minimum of $200$ species is close to $1/(N + 1) \approx 0.005$ on average; over $20$ runs its mean is of that order.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+first = [simulate(BakSneppenSystem(200, updates=1, random_state=s), until=1, random_state=s).events[0].value for s in range(64, 84)]
+print(round(float(np.mean(first)), 4), round(1 / 201, 4))
+```
+
+```{.text .run-output}
+0.0044 0.005
+```
+:::
+
+Thurner's time scale turns updates into punctuated time. Low barriers are crossed fast, high ones slowly.
+
+::: {#exm-bs-punctuated}
+#### Punctuated equilibrium
+
+With $T \propto e^{B/\lambda}$ and $\lambda = 0.05$, the waiting time at the threshold $B = 0.66$ is $e^{10}$ times longer than at $B = 0.16$: avalanches of low minima pass in a moment, and the system then waits at the threshold.
+
+```{.python .run}
+import math
+print(round(math.exp((0.66 - 0.16) / 0.05), 1))
+```
+
+```{.text .run-output}
+22026.5
+```
+:::
+
+The number of updates per step is a parameter. The default renews each species once per step on average.
+
+::: {#exm-bs-updates}
+#### Updates per step
+
+With `updates=1` the package records one extinction event per step; by default it records `size` events per step.
+
+```{.python .run}
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+print(len(simulate(BakSneppenSystem(50, updates=1, random_state=65), until=40, random_state=65).events), len(simulate(BakSneppenSystem(50, random_state=65), until=40, random_state=65).events))
+```
+
+```{.text .run-output}
+40 2000
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the mean of the first minimum. It is a beta mean.
+
+::: {#exr-bs-min}
+#### The smallest of $N$ uniforms
+
+Show that the minimum of $N$ independent uniforms has mean $1/(N + 1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$P(\min > x) = (1 - x)^N$, so the mean is $\int_0^1(1 - x)^Ndx = 1/(N + 1)$.
+
+## Python
+
+The integral.
+
+```{.python .run}
+import sympy as sp
+x, N = sp.symbols("x N", positive=True)
+print(sp.simplify(sp.integrate((1 - x) ** N, (x, 0, 1))))
+```
+
+```{.text .run-output}
+1/(N + 1)
+```
+::::
+:::
+
+The second exercise explains why the fitness rises at first. Replacing the minimum raises the mean.
+
+::: {#exr-bs-rise}
+#### The initial rise
+
+Show that the first update raises the expected sum of barriers by about $K/2 - (K - 1)/2 - 1/(N + 1) = 1/2 - 1/(N + 1)$ for $N \gg K$, and give it for $N = 200$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $K$ new barriers have mean $K/2$; the removed ones are the minimum, mean $1/(N + 1)$, and $K - 1$ others, mean close to $1/2$ each when $N \gg K$. The difference is about $0.495$.
+
+## Python
+
+The value.
+
+```{.python .run}
+print(round(0.5 - 1 / 201, 4))
+```
+
+```{.text .run-output}
+0.495
+```
+::::
+:::
+
+The third exercise checks the number of species changed per update on the ring. It is three.
+
+::: {#exr-bs-three}
+#### Three species per update
+
+Show from the package's fitnesses with `updates=1` that one update changes exactly three neighbouring fitnesses on a ring.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The minimum and its two neighbours receive new values and the others keep theirs; with frames every $10$ steps, ten updates change at most $30$ values.
+
+## Python
+
+The number of changed fitnesses between the first two frames, ten updates apart.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+x = np.asarray(simulate(BakSneppenSystem(50, updates=1, random_state=66), until=10, random_state=66).get_values("species.fitness"))
+print(x.shape[0], int((x[1] != x[0]).sum()))
+```
+
+```{.text .run-output}
+2 23
+```
+::::
+:::
+
+The fourth exercise compares the mean-field threshold with the ring. Mean field misses it.
+
+::: {#exr-bs-meanfield-ring}
+#### Mean field on a ring
+
+Compare the mean-field threshold $1/K$ for $K = 3$ with the ring threshold $2/3$ of @exm-bs-threshold, and say which assumption of mean field fails.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1/3$ against $2/3$. Mean field treats the renewed species as independent of the minimum, but on a ring the neighbours of a low species were renewed recently themselves and tend to be low: activity stays local, as @exm-bs-locality
+showed, and low barriers cluster. Gros notes that the mean-field solution does not predict the ring's threshold [@grosComplexAdaptiveDynamical2015, p. 211].
+
+## Python
+
+The two thresholds.
+
+```{.python .run}
+print(round(1 / 3, 4), round(2 / 3, 4))
+```
+
+```{.text .run-output}
+0.3333 0.6667
+```
+::::
+:::
+
+The fifth exercise fits the avalanche lengths near the threshold. They are heavy-tailed.
+
+::: {#exr-bs-fit}
+#### Fitting avalanche lengths
+
+Fit a discrete power law to the lengths of the runs below $\lambda = 0.62$ on the ring, between $2$ and $1000$ updates.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Close to the threshold the runs have lengths over several decades. The fitted exponent sits at $1$, the lower end of the range the estimator allows: the lengths spread so evenly over the decades that a few hundred runs cannot resolve an exponent near the literature value $1.07$ for the one-dimensional model. Closer to the threshold there are too few runs to fit.
+
+## Python
+
+The fit.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import events, fit_law
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+m = np.array([e.value for e in simulate(BakSneppenSystem(200, random_state=61), until=2000, random_state=61).events])[50000:]
+runs = events(0.62 - m, threshold=0.0)
+print(len(runs.durations), round(float(fit_law(runs.durations, law="power", discrete=True, minimum=2, maximum=1000, bootstrap=0).exponent), 3))
+```
+
+```{.text .run-output}
+724 1.0
+```
+::::
+:::
+
+The sixth exercise computes waiting times for several barriers. They span many decades.
+
+::: {#exr-bs-waiting}
+#### Waiting times
+
+With $T \propto e^{B/\lambda}$, compute the ratio of waiting times at $B = 0.66$ and $B = 0.2$ for $\lambda = 0.1$, $0.05$ and $0.02$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The ratio is $e^{0.46/\lambda}$: about $100$, $10^4$ and $10^{10}$. The smaller the mutation rate, the more the dynamics looks like long stasis broken by bursts.
+
+## Python
+
+The ratios.
+
+```{.python .run}
+import math
+print([f"{math.exp(0.46 / lam):.3g}" for lam in (0.1, 0.05, 0.02)])
+```
+
+```{.text .run-output}
+['99.5', '9.9e+03', '9.74e+09']
+```
+::::
+:::
+
+The seventh exercise shows that the gap never decreases. That is its definition.
+
+::: {#exr-bs-gap-monotone}
+#### The gap is non-decreasing
+
+Explain why $G_u$ is non-decreasing, and show that every value of $m$ above the current gap starts a new avalanche of the gap; count the gap's increases in the package run.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$G_{u + 1} = \max(G_u, m_{u + 1}) \geq G_u$. It increases exactly when the minimum exceeds all earlier minima, a record, and the updates between two increases form an avalanche in which the minimum stays below the old gap.
+The increases are records of the sequence $m_u$, the topic of the next section.
+
+## Python
+
+The number of increases of the gap in $4 \times 10^5$ updates.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+m = np.array([e.value for e in simulate(BakSneppenSystem(200, random_state=61), until=2000, random_state=61).events])
+G = np.maximum.accumulate(m)
+print(len(m), int((np.diff(G) > 0).sum()))
+```
+
+```{.text .run-output}
+400000 234
+```
+::::
+:::
+
+The eighth exercise renews only the minimum. Then nothing stops the barriers from rising to $1$.
+
+::: {#exr-bs-k1}
+#### No interaction
+
+If only the lowest species is renewed, $K = 1$, show that all barriers except the most recently renewed one pile up near $1$, and check with the random-neighbour code at $K = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For a level $x < 1$, while some barrier lies below $x$ each update removes one such barrier and adds one with probability $x$, so their number falls by $1 - x$ on average, and afterwards only the newest barrier can lie below $x$, until it is renewed itself. The bulk rises towards $1$, the mean-field threshold $1/K = 1$, while the minimum stays a fresh uniform draw.
+
+## Python
+
+The second smallest barrier and the median after $2 \times 10^4$ updates of $50$ species.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1072)
+B = rng.random(50)
+for u in range(20000):
+    B[B.argmin()] = rng.random()
+print(round(float(np.sort(B)[1]), 4), round(float(np.median(B)), 4))
+```
+
+```{.text .run-output}
+0.9982 0.9992
+```
+::::
+:::
+
+The ninth exercise compares two ring sizes. The threshold barely depends on $N$.
+
+::: {#exr-bs-size}
+#### Ring size
+
+Compare the largest minimum after the transient for rings of $100$ and $300$ species.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both are close to $0.66$: the threshold is a property of the dynamics, not of the size, as in self-organised criticality generally.
+
+## Python
+
+The two thresholds over the last $10^5$ updates.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+for n in (100, 300):
+    m = np.array([e.value for e in simulate(BakSneppenSystem(n, random_state=67), until=300000 // n * 3, random_state=67).events])
+    print(n, round(float(m[-100000:].max()), 4))
+```
+
+```{.text .run-output}
+100 0.6581
+300 0.6574
+```
+::::
+:::
+
+The last exercise relates the model to the sandpile. Thurner draws the analogy.
+
+::: {#exr-bs-sandpile}
+#### Slope and barrier
+
+Thurner identifies the slope of the sandpile with the lowest barrier of the Bak-Sneppen model [@thurnerIntroductionTheoryComplex2018, p. 263]. Name the analogue in each model of the slow drive, the threshold and the avalanche.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The drive is the grain added, or the renewal of the minimum; the threshold is the critical height, or the threshold barrier near $2/3$; an avalanche is a cascade of topplings, or a run of minima below a level. Both quantities rise
+during the transient and then fluctuate in a critical stationary state.
+
+## Python
+
+The mean height of the sandpile and the gap of the Bak-Sneppen model, both rising then saturating.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+from skcomplex.systems.physics.criticality import SandpileSystem
+h = np.asarray(simulate(SandpileSystem((16, 16), random_state=68), until=6000, random_state=68, initial_state={"pile.height": np.zeros(256)}).get_values("pile.height")).mean(axis=1)
+G = np.maximum.accumulate(np.array([e.value for e in simulate(BakSneppenSystem(100, random_state=68), until=1000, random_state=68).events]))
+print(np.round(h[::15], 2), [round(float(G[u]), 3) for u in (100, 1000, 10000, 99999)])
+```
+
+```{.text .run-output}
+[0.   2.1  2.04 2.01 2.07] [0.338, 0.577, 0.659, 0.664]
+```
+::::
+:::
+::::
+
+## The random-neighbour solution
+
+In the random-neighbour model the barriers that are renewed carry no memory of the minimum, and Gros's mean-field recursion for the distribution of barriers becomes exact in the limit of many species.
+
+:::: {.statement-box}
+::: {#prp-bak-sneppen-meanfield}
+#### Mean-field Bak-Sneppen
+
+Let $p(x, t)$ be a probability density on $[0, 1]$, $Q(x) = \int_x^1p$, and $p_1(x) = Np(x)Q^{N - 1}(x)$, and consider Gros's recursion
+$$
+p(x, t + 1) = p(x, t) - \frac1Np_1(x, t) - \frac{K - 1}{N - 1}\Big(p(x, t) - \frac1Np_1(x, t)\Big) + \frac KN .
+$$
+
+1. $p_1$ is a probability density, and the recursion preserves normalisation.
+2. A stationary solution satisfies $(N - K)Q^N(x) + (K - 1)NQ(x) + K(N - 1)(x - 1) = 0$.
+3. As $N \to \infty$ with $K$ fixed, the solutions of (2) converge to $Q(x) = 1$ for $x \leq 1/K$ and $Q(x) = \frac{K}{K - 1}(1 - x)$ for $x \geq 1/K$: the barriers are uniform on $[1/K, 1]$ with density $K/(K - 1)$, the threshold is
+   $x_c = 1/K$, and the minimum is uniform on $[0, 1/K]$.
+:::
+
+::::
+
+::: {.proof}
+(1) $\int_0^1Np\,Q^{N - 1}dx = \int_0^1-\frac{d}{dx}Q^N\,dx = Q^N(0) - Q^N(1) = 1$. Integrating the recursion gives $1 - \frac1N - \frac{K - 1}{N - 1}(1 - \frac1N) + \frac KN = 1$
+[@grosComplexAdaptiveDynamical2015, eq. 6.37, p. 210].
+
+(2) Setting $p(x, t + 1) = p(x, t)$ and multiplying by $N(N - 1)$ gives $0 = Np\,Q^{N - 1}(K - N) - p(K - 1)N + K(N - 1)$. With $p = -Q'$ this is $\frac{d}{dx}[(N - K)Q^N + (K - 1)NQ + K(N - 1)x] = 0$, and the
+boundary condition $Q(1) = 0$ fixes the constant [@grosComplexAdaptiveDynamical2015, eq. 6.38].
+
+(3) For each $x$, let $q_N(x) \in [0, 1]$ solve (2). Dividing by $N$, $(1 - K/N)q_N^N + (K - 1)q_N + K(1 - 1/N)(x - 1) = 0$. If $q_N(x) \leq c < 1$ along a subsequence, $q_N^N \to 0$ and $q_N \to \frac{K}{K - 1}(1 - x)$, which must
+then be at most $1$, that is $x \geq 1/K$. If $x < 1/K$, the term $q_N^N$ must stay of order one to balance $(K - 1)q_N - K(1 - x) < 0$, which forces $q_N \to 1$. This is Gros's limit, eqs. 6.39-6.42 [@grosComplexAdaptiveDynamical2015,
+p. 211]; the minimum, whose density is $p_1 = -\frac{d}{dx}Q^N$, then has $Q^N \to 1$ below $1/K$ and $\to 0$ above, and its density is $K$ on $[0, 1/K]$ by Gros's eq. 6.44.
+:::
+
+Gros's $1/N$ correction, a density $K/N$ below the threshold, eq. 6.43, means that to leading order about one barrier lies below $1/K$ at any time, the current minimum [@grosComplexAdaptiveDynamical2015, p. 211]. The threshold $1/K$ is the mean-field
+value; on the ring the correlations between neighbours raise it to about $2/3$ for $K = 3$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example iterates the recursion on a grid. It converges to the step of statement (3).
+
+::: {#exm-bm-iterate}
+#### Iterating the recursion
+
+With $N = 100$, $K = 3$ and $p$ on a grid of $1000$ points, $5000$ iterations from the uniform density give a density close to $0$ below $1/3$ and close to $1.5$ above.
+
+```{.python .run}
+import numpy as np
+N, K = 100, 3
+x = (np.arange(1000) + 0.5) / 1000
+dx = 1 / 1000
+p = np.ones(1000)
+for t in range(5000):
+    Q = np.clip(1 - np.cumsum(p) * dx + p * dx / 2, 0, 1)
+    p1 = N * p * Q ** (N - 1)
+    p = p - p1 / N - (K - 1) / (N - 1) * (p - p1 / N) + K / N
+print(round(float(p[x < 0.3].mean()), 3), round(float(p[x > 0.4].mean()), 3), round(float(p.sum() * dx), 4))
+```
+
+```{.text .run-output}
+0.069 1.485 1.0
+```
+:::
+
+The polynomial of statement (2) can be solved at each $x$. Its root approaches the limit as $N$ grows.
+
+::: {#exm-bm-polynomial}
+#### Solving for $Q$
+
+At $x = 0.2$ and $x = 0.5$, with $K = 3$, the root $Q$ in $[0, 1]$ of the polynomial tends to $1$ and to $\frac32 \cdot 0.5 = 0.75$ as $N$ goes from $10$ to $1000$.
+
+```{.python .run}
+from scipy.optimize import brentq
+K = 3
+for N in (10, 100, 1000):
+    f = lambda Q, x: (N - K) * Q ** N + (K - 1) * N * Q + K * (N - 1) * (x - 1)
+    print(N, [round(brentq(f, 0, 1, args=(x,)), 4) for x in (0.2, 0.5)])
+```
+
+```{.text .run-output}
+10 [0.923, 0.6687]
+100 [0.991, 0.7425]
+1000 [0.9991, 0.7493]
+```
+:::
+
+The random-neighbour simulation follows the solution. Its barriers are uniform above the threshold.
+
+::: {#exm-bm-simulation}
+#### Simulation and theory
+
+The density of barriers above $1/3$ in the random-neighbour simulation, averaged over snapshots, is close to $K/(K - 1) = 1.5$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1073)
+N, K = 100, 3
+B = rng.random(N)
+counts = np.zeros(6)
+for u in range(60000):
+    i = B.argmin()
+    j = rng.choice(N - 1, K - 1, replace=False)
+    j += j >= i
+    B[i] = rng.random()
+    B[j] = rng.random(K - 1)
+    if u > 10000 and u % 50 == 0:
+        counts += np.histogram(B, bins=np.linspace(0, 1, 7))[0]
+print(np.round(counts / counts.sum() * 6, 3))
+```
+
+```{.text .run-output}
+[0.039 0.201 1.309 1.507 1.487 1.458]
+```
+:::
+
+The mean barrier follows from the uniform law. It is the midpoint of $[1/K, 1]$.
+
+::: {#exm-bm-mean}
+#### Mean barrier
+
+For $K = 3$ the stationary mean barrier is $(1 + 1/3)/2 = 2/3$; the simulation gives a value close to it.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1074)
+N, K = 100, 3
+B = rng.random(N)
+means = []
+for u in range(60000):
+    i = B.argmin()
+    j = rng.choice(N - 1, K - 1, replace=False)
+    j += j >= i
+    B[i] = rng.random()
+    B[j] = rng.random(K - 1)
+    if u > 10000:
+        means.append(B.mean())
+print(round(float(np.mean(means)), 4), round(2 / 3, 4))
+```
+
+```{.text .run-output}
+0.6605 0.6667
+```
+:::
+
+The minimum is uniform below the threshold. Its mean is $1/(2K)$.
+
+::: {#exm-bm-minimum}
+#### The minimum
+
+The minima of the random-neighbour simulation have mean close to $1/6$, and $94$ per cent lie below $1/3$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1075)
+N, K = 100, 3
+B = rng.random(N)
+mins = []
+for u in range(60000):
+    i = B.argmin()
+    mins.append(B[i])
+    j = rng.choice(N - 1, K - 1, replace=False)
+    j += j >= i
+    B[i] = rng.random()
+    B[j] = rng.random(K - 1)
+mins = np.array(mins[10000:])
+print(round(float(mins.mean()), 4), round(float((mins < 1 / 3).mean()), 4))
+```
+
+```{.text .run-output}
+0.1708 0.9409
+```
+:::
+
+Other values of $K$ move the threshold. With $K = 2$ it is $1/2$.
+
+::: {#exm-bm-k2}
+#### Two species per update
+
+For $K = 2$ the density above $1/2$ is $2$; the recursion gives it.
+
+```{.python .run}
+import numpy as np
+N, K = 100, 2
+x = (np.arange(1000) + 0.5) / 1000
+dx = 1 / 1000
+p = np.ones(1000)
+for t in range(5000):
+    Q = np.clip(1 - np.cumsum(p) * dx + p * dx / 2, 0, 1)
+    p1 = N * p * Q ** (N - 1)
+    p = p - p1 / N - (K - 1) / (N - 1) * (p - p1 / N) + K / N
+print(round(float(p[x < 0.45].mean()), 3), round(float(p[x > 0.55].mean()), 3))
+```
+
+```{.text .run-output}
+0.048 1.98
+```
+:::
+
+About one barrier lies below the threshold. This is Gros's $1/N$ correction.
+
+::: {#exm-bm-below}
+#### One barrier below
+
+In the random-neighbour simulation the mean number of barriers below $1/3$, counted after each update, is about $3.9$, more than the $1$ of Gros's leading correction, a density $K/N$ over an interval of length $1/K$ times $N$: at $N = 100$ the corner of statement (3) is rounded, as the density $0.07$ below the threshold in @exm-bm-iterate shows, and the count includes the barriers just renewed.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1076)
+N, K = 100, 3
+B = rng.random(N)
+below = []
+for u in range(60000):
+    i = B.argmin()
+    j = rng.choice(N - 1, K - 1, replace=False)
+    j += j >= i
+    B[i] = rng.random()
+    B[j] = rng.random(K - 1)
+    if u > 10000:
+        below.append((B < 1 / 3).sum())
+print(round(float(np.mean(below)), 3))
+```
+
+```{.text .run-output}
+3.894
+```
+:::
+
+The recursion preserves normalisation at every step. Statement (1) can be checked numerically.
+
+::: {#exm-bm-normalisation}
+#### Normalisation
+
+Starting from an arbitrary density, the discretised recursion keeps its integral at $1$ to rounding error over $100$ iterations.
+
+```{.python .run}
+import numpy as np
+N, K = 50, 3
+dx = 1 / 2000
+x = (np.arange(2000) + 0.5) * dx
+p = 2 * x
+for t in range(100):
+    Q = np.clip(1 - np.cumsum(p) * dx + p * dx / 2, 0, 1)
+    p1 = N * p * Q ** (N - 1)
+    p = p - p1 / N - (K - 1) / (N - 1) * (p - p1 / N) + K / N
+print(round(float(p.sum() * dx), 3), round(float(p1.sum() * dx), 3))
+```
+
+```{.text .run-output}
+1.0 1.0
+```
+:::
+
+The cumulative $Q$ of the simulation matches statement (3). It is a broken line.
+
+::: {#exm-bm-Q}
+#### The broken line
+
+The fraction of barriers above $x$ in the random-neighbour simulation is close to $1$ at $x = 0.2$ and close to $1.5(1 - x)$ at $x = 0.5$ and $0.8$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1077)
+N, K = 200, 3
+B = rng.random(N)
+snaps = []
+for u in range(60000):
+    i = B.argmin()
+    j = rng.choice(N - 1, K - 1, replace=False)
+    j += j >= i
+    B[i] = rng.random()
+    B[j] = rng.random(K - 1)
+    if u > 20000 and u % 100 == 0:
+        snaps.append(B.copy())
+S = np.concatenate(snaps)
+print([(x, round(float((S > x).mean()), 3), round(min(1, 1.5 * (1 - x)), 3)) for x in (0.2, 0.5, 0.8)])
+```
+
+```{.text .run-output}
+[(0.2, 0.996, 1), (0.5, 0.748, 0.75), (0.8, 0.297, 0.3)]
+```
+:::
+
+The quenched random graph differs from the random-neighbour model. Fixed neighbours carry correlations.
+
+::: {#exm-bm-quenched}
+#### Fixed and fresh neighbours
+
+On a random regular graph of degree $2$, $K = 3$ as in the random-neighbour model, the package's threshold is near $0.66$, twice the mean-field $1/3$, because a graph of degree $2$ is a set of rings.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+g = nx.random_regular_graph(2, 200, seed=69)
+m = np.array([e.value for e in simulate(BakSneppenSystem(graph=g, random_state=69), until=1000, random_state=69).events])
+print(nx.number_connected_components(g), round(float(m[-50000:].max()), 3))
+```
+
+```{.text .run-output}
+2 0.664
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise derives the limit above the threshold. The power $Q^N$ vanishes.
+
+::: {#exr-bm-above}
+#### Above the threshold
+
+Show that if $Q^N(x) \to 0$, the polynomial of statement (2) divided by $N$ gives $Q(x) = \frac{K}{K - 1}(1 - x)$, and that this is at most $1$ exactly when $x \geq 1/K$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The remaining terms are $(K - 1)Q + K(x - 1) = 0$; and $\frac{K}{K - 1}(1 - x) \leq 1$ iff $1 - x \leq (K - 1)/K$ iff $x \geq 1/K$ [@grosComplexAdaptiveDynamical2015, eq. 6.40].
+
+## Python
+
+The solution.
+
+```{.python .run}
+import sympy as sp
+Q, K, x = sp.symbols("Q K x", positive=True)
+print(sp.solve((K - 1) * Q + K * (x - 1), Q), sp.solve(sp.Eq(K / (K - 1) * (1 - x), 1), x))
+```
+
+```{.text .run-output}
+[K*(1 - x)/(K - 1)] [1/K]
+```
+::::
+:::
+
+The second exercise derives the density of the minimum. It is the derivative of $Q^N$.
+
+::: {#exr-bm-p1}
+#### Density of the minimum
+
+Show that $p_1 = Np\,Q^{N - 1}$ is the density of the smallest of $N$ independent barriers with density $p$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$P(\min > x) = Q(x)^N$, so the density is $-\frac{d}{dx}Q^N = NQ^{N - 1}p$ [@grosComplexAdaptiveDynamical2015, eq. 6.36].
+
+## Python
+
+The derivative.
+
+```{.python .run}
+import sympy as sp
+x, N = sp.symbols("x N", positive=True)
+Q = sp.Function("Q")
+print(sp.simplify(-sp.diff(Q(x) ** N, x)))
+```
+
+```{.text .run-output}
+-N*Q(x)**(N - 1)*Derivative(Q(x), x)
+```
+::::
+:::
+
+The third exercise computes the number of barriers below the threshold. Gros's correction gives one.
+
+::: {#exr-bm-one}
+#### One below the threshold
+
+With the density $K/N$ below $1/K$ of Gros's eq. 6.43, compute the expected number of barriers below $1/K$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$N \times \frac KN \times \frac1K = 1$. @exm-bm-below finds about $4$ at $N = 100$; the correction is only the leading term.
+
+## Python
+
+The product for several $N$ and $K$.
+
+```{.python .run}
+print([N * (K / N) * (1 / K) for N in (50, 500) for K in (2, 3, 5)])
+```
+
+```{.text .run-output}
+[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+```
+::::
+:::
+
+The fourth exercise computes the variance of the stationary barriers. It is that of a uniform law.
+
+::: {#exr-bm-variance}
+#### Variance of the barriers
+
+Compute the stationary mean and variance of a barrier for $K = 3$ in the limit of statement (3).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Uniform on $[1/3, 1]$: mean $2/3$, variance $(2/3)^2/12 = 1/27 \approx 0.037$.
+
+## Python
+
+The values.
+
+```{.python .run}
+print(round(2 / 3, 4), round((2 / 3) ** 2 / 12, 4))
+```
+
+```{.text .run-output}
+0.6667 0.037
+```
+::::
+:::
+
+The fifth exercise asks what happens when $K$ grows with $N$. The limit then changes.
+
+::: {#exr-bm-large-k}
+#### Many neighbours
+
+The limit of statement (3) assumes $K/N \to 0$. With $K = N/2$, solve the polynomial at $x = 0.5$ for $N = 100$, and compare with the formula $\frac{K}{K - 1}(1 - x)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The formula gives $0.510$ for $K = 50$ and the root is $0.505$, while the threshold $1/K = 0.02$ is near $0$: when half the species are renewed at every update, barriers hardly accumulate, and the distribution stays close to uniform, $Q(0.5) \approx 0.5$.
+
+## Python
+
+The root of the polynomial.
+
+```{.python .run}
+from scipy.optimize import brentq
+N, K, x = 100, 50, 0.5
+print(round(brentq(lambda Q: (N - K) * Q ** N + (K - 1) * N * Q + K * (N - 1) * (x - 1), 0, 1), 4), round(K / (K - 1) * (1 - x), 4))
+```
+
+```{.text .run-output}
+0.5051 0.5102
+```
+::::
+:::
+
+The sixth exercise checks the stationary condition of the recursion. The limit solution satisfies it up to small terms.
+
+::: {#exr-bm-check}
+#### The limit is stationary
+
+Show that the step density of statement (3), with the minimum density $p_1 = K$ on $[0, 1/K]$, makes the right side of the recursion equal to $p$ up to terms of order $1/N$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Above $1/K$: $p_1 = 0$ and $p - \frac{K - 1}{N - 1}p + \frac KN = p + \frac1N(K - (K - 1)\frac{K}{K - 1}) + O(N^{-2}) = p + O(N^{-2})$. Below: $p = 0$, $p_1 = K$, and $-\frac KN + \frac{K - 1}{N - 1}\frac KN + \frac KN = O(N^{-2})$.
+
+## Python
+
+The change per step at $N = 1000$, $K = 3$, above and below the threshold.
+
+```{.python .run}
+N, K = 1000, 3
+above = -(K - 1) / (N - 1) * (K / (K - 1)) + K / N
+below = -K / N + (K - 1) / (N - 1) * K / N + K / N
+print(f"{above:.2e} {below:.2e}")
+```
+
+```{.text .run-output}
+-3.00e-06 6.01e-06
+```
+::::
+:::
+
+The seventh exercise estimates how long the transient lasts. It scales with $N$.
+
+::: {#exr-bm-transient}
+#### Length of the transient
+
+In the random-neighbour simulation with $K = 3$, measure the number of updates until the mean barrier first exceeds $0.65$ for $N = 50$ and $N = 200$, and explain the scaling.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every barrier below $1/3$ must be replaced, and each update renews only $K$ of $N$ barriers, so the transient takes at least of order $N$ updates; here the four-fold larger system takes nine times longer, and single runs fluctuate strongly.
+
+## Python
+
+The first passage of the mean above $0.65$.
+
+```{.python .run}
+import numpy as np
+for N in (50, 200):
+    rng = np.random.default_rng(1078)
+    B = rng.random(N)
+    u = 0
+    while B.mean() < 0.65:
+        i = B.argmin()
+        j = rng.choice(N - 1, 2, replace=False)
+        j += j >= i
+        B[i] = rng.random()
+        B[j] = rng.random(2)
+        u += 1
+    print(N, u)
+```
+
+```{.text .run-output}
+50 23
+200 212
+```
+::::
+:::
+
+The eighth exercise derives the minimum's density from statement (3). It is uniform.
+
+::: {#exr-bm-uniform-min}
+#### The minimum is uniform
+
+From $Q^N \to 1$ below $1/K$ and $Q^N \to 0$ above, explain why the minimum does not concentrate at $1/K$, and why Gros needs eq. 6.44 rather than the limit of $Q^N$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The limit of $Q^N$ is a step, whose derivative would put the whole minimum at $1/K$; but at finite $N$ the minimum is the one barrier below the threshold, renewed uniformly at each update, so its law is the uniform law on $[0, 1/K]$ that
+Gros's eq. 6.44 states, the $1/N$ correction of $p$ carrying it. @exm-bm-minimum confirms a mean near $1/(2K)$.
+
+## Python
+
+The quantiles of the minimum in a short simulation against those of the uniform law on $[0, 1/3]$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1079)
+N, K = 100, 3
+B = rng.random(N)
+mins = []
+for u in range(30000):
+    i = B.argmin()
+    mins.append(B[i])
+    j = rng.choice(N - 1, K - 1, replace=False)
+    j += j >= i
+    B[i] = rng.random()
+    B[j] = rng.random(K - 1)
+print(np.round(np.quantile(mins[10000:], [0.25, 0.5, 0.75]), 3), np.round(np.array([0.25, 0.5, 0.75]) / 3, 3))
+```
+
+```{.text .run-output}
+[0.085 0.169 0.255] [0.083 0.167 0.25 ]
+```
+::::
+:::
+
+The ninth exercise solves the recursion's polynomial for a small system. Finite $N$ rounds the corner.
+
+::: {#exr-bm-small}
+#### A small system
+
+Solve the polynomial of statement (2) for $N = 20$, $K = 3$ at $x = 0.25$, $1/3$ and $0.4$, and compare with the limit.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The limit is $1$, $1$ and $0.9$; at $N = 20$ the root lies below the limit at all three points, $0.94$, $0.90$ and $0.84$: a small system rounds the corner at $1/K$ and keeps more barriers below it.
+
+## Python
+
+The roots.
+
+```{.python .run}
+from scipy.optimize import brentq
+N, K = 20, 3
+f = lambda Q, x: (N - K) * Q ** N + (K - 1) * N * Q + K * (N - 1) * (x - 1)
+print([(x, round(brentq(f, 0, 1, args=(x,)), 4), round(min(1, 1.5 * (1 - x)), 4)) for x in (0.25, 1 / 3, 0.4)])
+```
+
+```{.text .run-output}
+[(0.25, 0.9415, 1), (0.3333333333333333, 0.8992, 1), (0.4, 0.8415, 0.9)]
+```
+::::
+:::
+
+The last exercise compares the random-neighbour and ring thresholds for $K = 3$ in the package-run and hand-written models. The geometry doubles the threshold.
+
+::: {#exr-bm-compare}
+#### Geometry matters
+
+From @exm-bs-threshold and @exm-bm-Q, state the thresholds of the ring and of the random-neighbour model with $K = 3$, and the fraction of barriers above $1/2$ in each.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+About $0.667$ on the ring and $1/3$ with random neighbours; above $1/2$ lie almost all ring barriers, uniform on $[2/3, 1]$, against $1.5 \times 0.5 = 0.75$ of the random-neighbour ones.
+
+## Python
+
+The two fractions.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.evolution import BakSneppenSystem
+x = np.asarray(simulate(BakSneppenSystem(200, random_state=61), until=2000, random_state=61).get_values("species.fitness"))[-50:]
+print(round(float((x > 0.5).mean()), 3), 0.75)
+```
+
+```{.text .run-output}
+0.988 0.75
+```
+::::
+:::
+::::

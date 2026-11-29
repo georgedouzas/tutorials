@@ -1,0 +1,1101 @@
+---
+pagetitle: "Observability"
+---
+
+# Observability {#sec-observability}
+
+A system that cannot be seen cannot be run. Tan defines observability as "a measure of how well-instrumented it is and how easily we can find out what's going on inside it",
+and adds: "Without logging, metrics, and tracing, our system is opaque" [@tanAcingSystemDesign2024, Sec. 2.5.2, p. 34]. This section defines monitoring, logs, metrics, traces,
+alerts and their methods, and proves what bucketed histograms, merged measurements, threshold alerts and anomaly thresholds can and cannot tell.
+
+For more on this topic, see @beyer2016site [Ch. 6], @tanAcingSystemDesign2024 [Sec. 2.5, pp. 34-40], @sinhaSystemDesignGuide2024 [Ch. 8, "Distributed systems logging" to
+"Distributed tracing"] and @gilbertSoftwareArchitecturePatterns2024 [Ch. 12].
+
+## Monitoring, signals and audits
+
+Monitoring answers two questions: what is broken, and why. Each instrument below serves one or both.
+
+:::: {.statement-box}
+::: {#def-observability}
+#### Monitoring, logs, metrics, traces, alerts and audits
+
+1. **Monitoring** is the collection, processing, aggregation and display of quantitative data about a system. **Black-box** monitoring tests the externally visible behaviour,
+   as a user would; **white-box** monitoring uses data the system exposes about its internals. A **symptom** is what is broken, as users see it; a **cause** is why.
+2. A **log** is a record of events; a **structured** log entry has named fields, including a timestamp in one format and time zone, a level, and a **request identifier** shared
+   by all entries of a request across services, and no secrets or personal data. A **metric** is a numerical measurement aggregated over time intervals: a **counter** (a
+   running total), a **gauge** (a current value) or a **histogram** (counts of values in fixed buckets). A **trace** records one request's path through the services as a set
+   of **spans**, one per unit of work, with its start, duration and parent.
+3. A **dashboard** summarises a service's main metrics. An **alert** is a notification meant for a person: a **page** for what needs action now, a **ticket** for what can wait. A
+   **runbook** lists alerts with their likely causes and the steps to diagnose and mitigate them; a **postmortem** records an incident, its causes and the actions that will
+   prevent its recurrence, without blame.
+4. The **four golden signals** of a user-facing service are latency, traffic, errors and saturation. The **USE method** monitors each resource's utilisation, saturation and
+   errors; the **RED method** monitors each service's rate of requests, errors and duration.
+5. **Synthetic monitoring** runs scripted transactions against the system continuously, as black-box checks. **Anomaly detection** flags values of a metric that deviate from a
+   model of its normal behaviour.
+6. A **data-quality audit** is a batch or streaming job that checks stored data against expectations; it detects **silent errors**, failures that returned success.
+:::
+
+::::
+
+Item 1 is the SRE book's: monitoring is "Collecting, processing, aggregating, and displaying real-time quantitative data about a system"; black-box monitoring is "Testing
+externally visible behavior as a user would see it", white-box monitoring is "based on metrics exposed by the internals of the system"; and "The 'what's broken' indicates the
+symptom; the 'why' indicates a (possibly intermediate) cause" [@beyer2016site, Ch. 6, "Definitions" and "Symptoms Versus Causes"]. Item 2 follows Tan's logging considerations, "Log
+entries should be structured ... Each entry should contain a unique identifier to trace requests across services ... Timestamps should use the same time zone and time format ...
+Do not log private or sensitive information" [@tanAcingSystemDesign2024, Sec. 2.5.2, p. 35], and Sinha's metrics, "a numerical representation of data measured over intervals of
+time", and traces: "Each step in the request's journey is recorded as a span. A collection of spans forms a trace" [@sinhaSystemDesignGuide2024, Ch. 8, "Metrics in a distributed
+system" and "Distributed tracing"]. The counter, gauge and histogram kinds are standard and not defined in the sources read. Item 3's alerts, pages and tickets are the SRE book's
+[@beyer2016site, Ch. 6, "Definitions"]; runbooks and blameless postmortems are Tan's [@tanAcingSystemDesign2024, Sec. 2.5.3, pp. 36-37]. Item 4's golden signals are the SRE book's:
+"The four golden signals of monitoring are latency, traffic, errors, and saturation" [@beyer2016site, Ch. 6]; USE and RED are Gilbert's, after Gregg and Wilkie
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 12, "The USE method" and "The RED method"]. Item 5 is Gilbert's synthetics, "we automate a set of synthetic transactions and execute
+them continuously" [@gilbertSoftwareArchitecturePatterns2024, Ch. 12, "Synthetics"], and Tan's anomaly detection [@tanAcingSystemDesign2024, Sec. 2.5.6, p. 39]. Item 6 is Tan's
+audits of "recently added and modified data" to "detect silent errors" [@tanAcingSystemDesign2024, Secs. 2.5.5 and 2.5.7, pp. 39-40].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 4 for the feed API. Each signal gets a metric.
+
+::: {#exm-obs-golden-feed}
+#### The golden signals of the feed
+
+Latency: the histogram of request durations, successes and failures apart; traffic: requests a second; errors: the rate of $5xx$ and of responses that miss the latency threshold;
+saturation: thread-pool use and queue length. The SRE book insists on separating failed requests' latency: "a slow error is even worse than a fast error!" [@beyer2016site, Ch. 6].
+:::
+
+Item 2's fields in one entry. The request identifier ties it to the trace.
+
+::: {#exm-obs-structured}
+#### A structured log entry
+
+One JSON line per event, with the request identifier propagated in a header.
+
+```{.python .run}
+import json
+entry = {"ts": "2026-11-28T10:15:02.314Z", "level": "error", "service": "feed", "request_id": "f3a9c1",
+         "route": "/feed", "status": 504, "latency_ms": 250, "dependency": "search", "msg": "search timeout"}
+print(json.dumps(entry, sort_keys=True))
+```
+
+```{.text .run-output}
+{"dependency": "search", "latency_ms": 250, "level": "error", "msg": "search timeout", "request_id": "f3a9c1", "route": "/feed", "service": "feed", "status": 504, "ts": "2026-11-28T10:15:02.314Z"}
+```
+:::
+
+Item 2's spans for one request. The critical path shows where the time went.
+
+::: {#exm-obs-trace}
+#### A trace of a feed request
+
+A feed request of $212\,\mathrm{ms}$ with spans for Accounts ($18$), Search ($160$, of which the index $140$) and Notify ($9$), called in parallel after $20\,\mathrm{ms}$ of the feed's own work:
+Search is the critical path.
+
+```{.python .run}
+spans = {"feed": (0, 212, None), "accounts": (20, 38, "feed"), "search": (20, 180, "feed"),
+         "index": (30, 170, "search"), "notify": (20, 29, "feed")}
+for name, (a, b, parent) in spans.items(): print(f"{name:9s} {a:4d}-{b:4d} ms  parent={parent}")
+```
+
+```{.text .run-output}
+feed         0- 212 ms  parent=None
+accounts    20-  38 ms  parent=feed
+search      20- 180 ms  parent=feed
+index       30- 170 ms  parent=search
+notify      20-  29 ms  parent=feed
+```
+:::
+
+Item 1's distinction in the SRE book's table. Pages should be about symptoms.
+
+::: {#exm-obs-symptom-cause}
+#### Symptoms and causes
+
+"I'm serving HTTP 500s or 404s" is a symptom, "Database servers are refusing connections" its cause; "My responses are slow" a symptom, "CPUs are overloaded by a bogosort"
+a cause [@beyer2016site, Ch. 6, Table 6-1]. Pages fire on the first kind; dashboards and logs explain with the second.
+:::
+
+Item 4's two methods applied. One is for resources, the other for services.
+
+::: {#exm-obs-use-red}
+#### USE for the database, RED for the feed
+
+The feed's database: CPU and disk utilisation, connection-pool saturation (requests waiting for a connection), disk and replication errors. The feed service: requests a second,
+errors a second, and the duration histogram. Gilbert treats a BFF's RED metrics as "work metrics" whose anomalies "represent the symptoms of a problem"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 12].
+:::
+
+The SRE book suggests buckets growing by about three. A histogram shows the tail an average hides.
+
+::: {#exm-obs-histogram}
+#### Latency in buckets
+
+Counts "bucketed by latencies ... between 0 ms and 10 ms, between 10 ms and 30 ms, between 30 ms and 100 ms, between 100 ms and 300 ms, and so on" [@beyer2016site, Ch. 6, "Worrying
+About Your Tail"], for a seeded sample of feed latencies:
+
+```{.python .run}
+import bisect
+BOUNDS = [10, 30, 100, 300, 1000, 3000, 10000]          # ms, factors of about 3
+def histogram(values):
+    counts = [0] * (len(BOUNDS) + 1)
+    for v in values: counts[bisect.bisect_left(BOUNDS, v)] += 1     # bucket j holds (BOUNDS[j-1], BOUNDS[j]]
+    return counts
+def bucket_quantile(counts, q):                          # upper bound of the bucket holding the q-quantile
+    n, acc = sum(counts), 0
+    for j, c in enumerate(counts):
+        acc += c
+        if acc >= q * n: return BOUNDS[j] if j < len(BOUNDS) else float("inf")
+import numpy as np
+rng = np.random.default_rng(1224)
+lat = np.concatenate([rng.lognormal(np.log(40), 0.5, 99000), rng.lognormal(np.log(900), 0.4, 1000)])
+print(histogram(lat), "mean", round(lat.mean()), "ms")
+```
+
+```{.text .run-output}
+[261, 27906, 67513, 3321, 604, 395, 0, 0] mean 55 ms
+```
+:::
+
+Item 5's black-box probe. It runs whether or not users are active.
+
+::: {#exm-obs-synthetic}
+#### A synthetic check
+
+Every minute from three regions, load the feed for a test account, check status $200$ and a non-empty list, and record the latency. Gilbert: "At a bare minimum, we should implement
+an uptime check" [@gilbertSoftwareArchitecturePatterns2024, Ch. 12, "Synthetics"]. At night, when few users are active, the probe still produces data.
+:::
+
+Item 6 for uploads. Every acknowledged upload should have a stored object.
+
+::: {#exm-obs-audit}
+#### An audit for silent errors
+
+A nightly job compares the day's upload records with the object store and alerts on any record without its object; a bug that returned $200$ before writing would otherwise go
+unseen. Tan: "Silent errors may occur due to bugs where an endpoint may return status code 200 even though errors occurred" [@tanAcingSystemDesign2024, Sec. 2.5.7, p. 40].
+
+```{.python .run}
+records = {f"p{i}" for i in range(1000)}
+objects = records - {"p17", "p404"}
+print(sorted(records - objects))
+```
+
+```{.text .run-output}
+['p17', 'p404']
+```
+:::
+
+Item 4's signals as monitoring queries. The names are illustrative.
+
+::: {#exm-obs-promql}
+#### Queries for the golden signals
+
+In the Prometheus query language:
+
+```{.code .illustrative}
+sum(rate(http_requests_total{job="feed"}[5m]))                                   # traffic
+sum(rate(http_requests_total{job="feed",code=~"5.."}[5m]))
+  / sum(rate(http_requests_total{job="feed"}[5m]))                               # error ratio
+histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{job="feed"}[5m])))  # p99
+max(thread_pool_active{job="feed"} / thread_pool_size{job="feed"})               # saturation
+```
+
+:::
+
+Item 3's runbook for one alert. Steps that are always the same should be automated.
+
+::: {#exm-obs-runbook}
+#### A runbook entry
+
+Alert FeedErrorBudgetFastBurn: check the dashboard's error ratio by dependency; if Search's errors dominate, check Search's own dashboard and recent deploys; mitigate by enabling the
+feed's degraded mode. Tan: steps that "can easily be copied and pasted to solve the problem ... should be automated in the application" [@tanAcingSystemDesign2024, Sec. 2.5.3,
+p. 37].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise classifies checks. Each kind sees what the other cannot.
+
+::: {#exr-obs-black-white}
+#### Black-box or white-box
+
+Classify: (i) the synthetic check of @exm-obs-synthetic, (ii) the feed's thread-pool gauge, (iii) retries counted inside the Search client, (iv) a customer's complaint. Which can
+detect a failure masked by retries?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) black-box, (ii) and (iii) white-box, (iv) black-box of the worst kind. Only white-box data such as (iii) sees failures masked by retries: the SRE book notes that white-box monitoring
+"allows detection of imminent problems, failures masked by retries" [@beyer2016site, Ch. 6, "Black-Box Versus White-Box"].
+
+## Python
+
+The classification.
+
+```{.python .run}
+print({"synthetic": "black", "thread pool": "white", "client retries": "white", "complaint": "black"})
+```
+
+```{.text .run-output}
+{'synthetic': 'black', 'thread pool': 'white', 'client retries': 'white', 'complaint': 'black'}
+```
+::::
+:::
+
+The second exercise sizes logs. Sampling cuts the cost.
+
+::: {#exr-obs-log-volume}
+#### The cost of request logs
+
+Each feed request writes a $600$-byte log entry. How much is that a day, and how much if successful requests are sampled at $1\%$ and failures ($0.1\%$) kept in full?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 \times 10^8 \times 600 = 300\,\mathrm{GB}$ a day; sampled, about $3.3\,\mathrm{GB}$, with every failure kept.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+n, size = 5e8, 600
+print(n * size / 1e9, round((n * 0.999 * 0.01 + n * 0.001) * size / 1e9, 2))
+```
+
+```{.text .run-output}
+300.0 3.3
+```
+::::
+:::
+
+The third exercise applies the SRE book's questions. A page must be urgent, actionable and user-visible.
+
+::: {#exr-obs-alert-questions}
+#### Is this a good alert
+
+Should these page: (i) CPU above $80\%$ on one host, (ii) the fast-burn alert of @exm-eb-prometheus, (iii) a disk that will fill in $4$ hours, (iv) a nightly audit failure?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) No: a cause, often benign. (ii) Yes. (iii) Yes, it is imminent: the SRE book counts "It looks like your database will fill its hard drive in 4 hours" as saturation to act on. (iv) A
+ticket. The test is the SRE book's: "Does this rule detect an otherwise undetected condition that is urgent, actionable, and actively or imminently user-visible?" [@beyer2016site,
+Ch. 6, "The Four Golden Signals" and "Tying These Principles Together"].
+
+## Python
+
+The decisions.
+
+```{.python .run}
+print({"cpu 80%": "no", "fast burn": "page", "disk in 4 h": "page", "audit": "ticket"})
+```
+
+```{.text .run-output}
+{'cpu 80%': 'no', 'fast burn': 'page', 'disk in 4 h': 'page', 'audit': 'ticket'}
+```
+::::
+:::
+
+The fourth exercise keeps traces affordable. Rare slow requests must not be sampled away.
+
+::: {#exr-obs-trace-sampling}
+#### Sampling traces
+
+Tracing every feed request is too expensive; tracing $0.1\%$ at random keeps how many traces of the slowest $0.01\%$ a day? What would keep more?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 \times 10^8 \times 10^{-4} \times 10^{-3} = 50$ a day; deciding at the end of a request (tail-based sampling) to keep all slow or failed ones keeps all $5 \times 10^4$.
+
+## Python
+
+The counts.
+
+```{.python .run}
+print(5e8 * 1e-4 * 1e-3, 5e8 * 1e-4)
+```
+
+```{.text .run-output}
+50.0 50000.0
+```
+::::
+:::
+
+The fifth exercise counts time series. A label per user explodes them.
+
+::: {#exr-obs-cardinality}
+#### Metric cardinality
+
+A request counter with labels route ($20$ values), status ($8$), region ($3$) and host ($120$) makes how many series? What if a user-ID label ($10^7$ values) is added?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$20 \times 8 \times 3 \times 120 = 57\,600$ series; with user IDs, $5.8 \times 10^{11}$, beyond any metrics store. Per-user detail belongs in logs and traces.
+
+## Python
+
+The products.
+
+```{.python .run}
+base = 20 * 8 * 3 * 120
+print(base, f"{base * 1e7:.1e}")
+```
+
+```{.text .run-output}
+57600 5.8e+11
+```
+::::
+:::
+
+The sixth exercise writes the actions of a postmortem. Each cause gets an action.
+
+::: {#exr-obs-postmortem}
+#### A postmortem's actions
+
+The Notify outage of @exr-eb-upstream spent the feed's whole budget. List actions for a blameless postmortem.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Make the Notify call asynchronous or add a breaker with a fallback (@def-fault-tolerance); add a burn-rate alert on the feed that names the failing dependency; add a runbook entry; test
+the degraded path regularly. Tan: postmortems "should be blameless, or employees may attempt to downplay or hide problems" [@tanAcingSystemDesign2024, Sec. 2.5.3, p. 37].
+
+## Python
+
+The action list.
+
+```{.python .run}
+for a in ["async Notify or breaker + fallback", "dependency-labelled burn alert", "runbook entry", "exercise degraded mode"]: print("-", a)
+```
+
+```{.text .run-output}
+- async Notify or breaker + fallback
+- dependency-labelled burn alert
+- runbook entry
+- exercise degraded mode
+```
+::::
+:::
+
+The seventh exercise uses the M/M/1 queue. Latency climbs before utilisation reaches one.
+
+::: {#exr-obs-saturation-lead}
+#### Latency leads saturation
+
+For an M/M/1 server with service rate $1000$ a second (@thm-mm1), compute the mean response time at utilisation $0.5$, $0.8$, $0.9$ and $0.95$. Why does the SRE book call latency "a leading
+indicator of saturation"?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$W = 1/(\mu - \lambda)$: $2$, $5$, $10$ and $20\,\mathrm{ms}$. Latency doubles between $0.9$ and $0.95$ while utilisation rises by $5\%$, so a latency alert fires before a utilisation
+alert at $100\%$ could [@beyer2016site, Ch. 6, "The Four Golden Signals"].
+
+## Python
+
+The waits.
+
+```{.python .run}
+for rho in (0.5, 0.8, 0.9, 0.95): print(rho, round(1000 / (1000 - 1000 * rho), 1), "ms")
+```
+
+```{.text .run-output}
+0.5 2.0 ms
+0.8 5.0 ms
+0.9 10.0 ms
+0.95 20.0 ms
+```
+::::
+:::
+
+The eighth exercise budgets a data-quality audit. Sampling keeps it cheap and still catches common errors.
+
+::: {#exr-obs-audit-rate}
+#### Sizing an audit
+
+Auditing $1\%$ of the day's $2 \times 10^7$ uploads, what is the chance of catching a bug that silently loses $0.01\%$ of them?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2 \times 10^5$ audited, each lost with probability $10^{-4}$: the chance of at least one is $1 - (1 - 10^{-4})^{2 \times 10^5} = 1 - e^{-20}$, essentially certain.
+
+## Python
+
+The probability.
+
+```{.python .run}
+print(1 - (1 - 1e-4) ** 2e5)
+```
+
+```{.text .run-output}
+0.9999999979409067
+```
+::::
+:::
+
+The ninth exercise compares sampling intervals. A coarse average hides spikes.
+
+::: {#exr-obs-resolution}
+#### Measurement resolution
+
+A server is at $100\%$ CPU for $5\,\mathrm{s}$ in every minute and $40\%$ otherwise. What does a one-minute average show, and what does the SRE book say about it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$45\%$: the spikes vanish. "Observing CPU load over the time span of a minute won't reveal even quite long-lived spikes that drive high tail latencies" [@beyer2016site, Ch. 6,
+"Choosing an Appropriate Resolution for Measurements"].
+
+## Python
+
+The average.
+
+```{.python .run}
+print(round((5 * 100 + 55 * 40) / 60, 1))
+```
+
+```{.text .run-output}
+45.0
+```
+::::
+:::
+
+The tenth exercise designs the feed's observability. Each item of the definition gets a concrete choice.
+
+::: {#exr-obs-instrument-feed}
+#### Instrumenting the feed
+
+List, for the feed, one choice for each of items 1-6.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(1) Black-box: the synthetic check; white-box: per-dependency client metrics. (2) Structured logs with request IDs, RED metrics with a duration histogram, traces sampled by tail.
+(3) A dashboard of the golden signals; burn-rate pages and tickets; a runbook. (4) RED for the feed, USE for its database and caches. (5) Synthetics from three regions; anomaly
+detection on traffic. (6) A nightly audit of uploads against stored objects.
+
+## Python
+
+The plan as data.
+
+```{.python .run}
+plan = {1: "synthetic + client metrics", 2: "logs, RED, tail-sampled traces", 3: "dashboard, burn alerts, runbook",
+        4: "RED + USE", 5: "synthetics, traffic anomalies", 6: "nightly upload audit"}
+print(len(plan), plan[4])
+```
+
+```{.text .run-output}
+6 RED + USE
+```
+::::
+:::
+
+::::
+
+## What histograms and alerts can tell
+
+Measurements are summaries, and summaries lose information. The proposition bounds the error of a bucketed quantile, says what merging measurements preserves, and computes the
+false-alarm and detection rates of threshold alerts and anomaly thresholds.
+
+:::: {.statement-box}
+::: {#prp-monitoring}
+#### Histogram quantiles, merged measurements and alert rates
+
+(a) Let $n$ measured values be counted in buckets $(b_{j - 1}, b_j]$, $j = 1, \dots, m$, with $0 = b_0 < b_1 < \dots < b_m$ and all values at most $b_m$, and let $j^*$ be the first bucket at
+which the cumulative count reaches $qn$. Then the empirical $q$-quantile $\hat t_q$ of @def-response-time lies in $(b_{j^* - 1}, b_{j^*}]$, so reporting $b_{j^*}$ overestimates it by less
+than $b_{j^*} - b_{j^* - 1}$. If $b_j = \rho b_{j - 1}$ for $j \geq 2$ and $j^* \geq 2$, then $b_{j^*} < \rho\,\hat t_q$.
+
+(b) If hosts $h = 1, \dots, H$ count values in the same buckets, the sums of their counts are the counts of all values together, so (a) applies to the global quantile. The global empirical
+$q$-quantile lies between the smallest and the largest of the hosts' empirical $q$-quantiles.
+
+(c) Let an alert fire when at least $k$ of $n$ requests fail, failures being independent with probability $e$. It fires with probability $\mathbb P(\operatorname{Bin}(n, e) \geq k)$, which
+is increasing in $e$ and decreasing in $k$.
+
+(d) Let a metric's value $Y$ have mean $\mu_Y$ and standard deviation $\sigma_Y > 0$ under normal operation, and let it be flagged when $|Y - \mu_Y| \geq z\sigma_Y$. Under normal operation the
+probability of a flag is at most $1/z^2$, whatever the distribution of $Y$; if $Y$ is normal, it is $2(1 - \Phi(z))$.
+:::
+
+::::
+
+*Proof.* (a) The cumulative count first reaches $qn$ in bucket $j^*$, so fewer than $qn$ values are at most $b_{j^* - 1}$ and at least $qn$ are at most $b_{j^*}$. The empirical quantile is the
+smallest measured value $t$ with at least $qn$ values at most $t$; hence $b_{j^* - 1} < \hat t_q \leq b_{j^*}$, and $b_{j^*} - \hat t_q < b_{j^*} - b_{j^* - 1}$. With geometric bounds,
+$b_{j^*} = \rho b_{j^* - 1} < \rho\,\hat t_q$.
+
+(b) A value falls in one bucket whichever host measured it, so counts add. Let $\hat F_h$ be host $h$'s empirical distribution function on $n_h$ values and $\hat F = \sum_h(n_h/n)\hat F_h$
+the global one. At $t = \max_h\hat t_q^{(h)}$ every $\hat F_h(t) \geq q$, so $\hat F(t) \geq q$ and the global quantile is at most $t$. For $t < \min_h\hat t_q^{(h)}$ every $\hat F_h(t) < q$,
+so $\hat F(t) < q$ and the global quantile exceeds $t$.
+
+(c) The number of failures is $\operatorname{Bin}(n, e)$, and the alert fires when it is at least $k$. For $e < e'$, let $U_1, \dots, U_n$ be independent uniform on $[0, 1]$ and call request $i$
+failed under $e$ if $U_i < e$; the failures under $e$ are a subset of those under $e'$, so at least $k$ under $e$ implies at least $k$ under $e'$, and the probability is increasing in $e$.
+It is decreasing in $k$ because $\{\geq k + 1\} \subseteq \{\geq k\}$.
+
+(d) By Chebyshev's inequality ([Probability and statistics](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-chebyshev-inequality), item 2), $\mathbb P(|Y - \mu_Y|
+\geq z\sigma_Y) \leq 1/z^2$. For normal $Y$, $(Y - \mu_Y)/\sigma_Y$ is standard normal, and by symmetry the probability is $2(1 - \Phi(z))$. $\square$
+
+Part (a) is why the SRE book's buckets grow geometrically: a factor of $3$ bounds the relative error of a reported percentile by $3$ everywhere, with a few buckets. Part (b) is why
+histograms, not per-host percentiles, should be aggregated; averaging hosts' p99s has no such guarantee. Parts (c) and (d) are the trade-off every alert makes between false pages and missed
+incidents.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The p99 of @exm-obs-histogram, from its buckets and exactly. The bucket brackets the truth.
+
+::: {#exm-mon-bucket-p99}
+#### Part (a) on the seeded latencies
+
+The buckets put the $99$th percentile in $(100, 300]$; the exact value, $290$, lies there, and reporting $300$ overestimates it by less than the bucket's width and, since the bounds grow by about
+$3$, by at most a factor of about $3$.
+
+```{.python .run}
+import bisect
+BOUNDS = [10, 30, 100, 300, 1000, 3000, 10000]          # ms, factors of about 3
+def histogram(values):
+    counts = [0] * (len(BOUNDS) + 1)
+    for v in values: counts[bisect.bisect_left(BOUNDS, v)] += 1     # bucket j holds (BOUNDS[j-1], BOUNDS[j]]
+    return counts
+def bucket_quantile(counts, q):                          # upper bound of the bucket holding the q-quantile
+    n, acc = sum(counts), 0
+    for j, c in enumerate(counts):
+        acc += c
+        if acc >= q * n: return BOUNDS[j] if j < len(BOUNDS) else float("inf")
+import numpy as np
+rng = np.random.default_rng(1224)
+lat = np.concatenate([rng.lognormal(np.log(40), 0.5, 99000), rng.lognormal(np.log(900), 0.4, 1000)])
+print(bucket_quantile(histogram(lat), 0.99), round(float(np.quantile(lat, 0.99, method="inverted_cdf"))))
+```
+
+```{.text .run-output}
+300 290
+```
+:::
+
+Two hosts, one slow. The merged quantile lies between theirs; the average of theirs is not it.
+
+::: {#exm-mon-merge}
+#### Part (b): merging hosts
+
+Host A's p99 is $80\,\mathrm{ms}$, host B's (with a tenth of the traffic) $892\,\mathrm{ms}$; the global p99 is $624$, between them, and not their average $486$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1225)
+a = rng.lognormal(np.log(40), 0.3, 90000); b = rng.lognormal(np.log(400), 0.35, 10000)
+q = lambda x: round(float(np.quantile(x, 0.99, method="inverted_cdf")))
+print(q(a), q(b), q(np.concatenate([a, b])), (q(a) + q(b)) // 2)
+```
+
+```{.text .run-output}
+80 892 624 486
+```
+:::
+
+An alert on failures among the last thousand requests. Raising the threshold trades false pages for missed incidents.
+
+::: {#exm-mon-threshold}
+#### Part (c) for a page
+
+With baseline $e = 0.1\%$ and an incident at $e = 2\%$, over $n = 1000$: threshold $k = 5$ fires falsely with probability $3.6 \times 10^{-3}$ per window and detects with
+probability $1.000$; $k = 10$, $1.1 \times 10^{-7}$ and $0.995$.
+
+```{.python .run}
+def tail(n, k, e):                       # P(Bin(n, e) >= k), summing the probabilities from k up
+    pmf = (1 - e) ** n; total = 0.0
+    for i in range(n + 1):
+        if i >= k: total += pmf
+        pmf *= (n - i) / (i + 1) * e / (1 - e)
+    return total
+for k in (5, 10): print(k, f"{tail(1000, k, 0.001):.1e}", round(tail(1000, k, 0.02), 4))
+```
+
+```{.text .run-output}
+5 3.6e-03 1.0
+10 1.1e-07 0.9953
+```
+:::
+
+A three-sigma rule on traffic. Chebyshev bounds its false alarms for any distribution.
+
+::: {#exm-mon-chebyshev}
+#### Part (d) for traffic anomalies
+
+Flagging minutes whose traffic is $3\sigma$ from the mean: at most $1/9 = 11\%$ of normal minutes for any distribution, $0.27\%$ for a normal one. For a heavy-tailed traffic model the truth
+lies between.
+
+```{.python .run}
+import math
+print(round(1 / 9, 4), round(math.erfc(3 / math.sqrt(2)), 5))
+```
+
+```{.text .run-output}
+0.1111 0.0027
+```
+:::
+
+Part (a)'s factor sets the bucket count. A wide range needs few geometric buckets.
+
+::: {#exm-mon-geometric-buckets}
+#### How many buckets
+
+From $1\,\mathrm{ms}$ to $60\,\mathrm{s}$ with factor $3$ needs $\lceil\log_3 60\,000\rceil = 11$ buckets; with factor $1.1$ for a $10\%$ error, $116$.
+
+```{.python .run}
+import math
+for rho in (3, 1.1): print(rho, math.ceil(math.log(60000) / math.log(rho)))
+```
+
+```{.text .run-output}
+3 11
+1.1 116
+```
+:::
+
+Part (b) explains why a frontend's median can be a backend's tail. The SRE book's remark is about fan-out.
+
+::: {#exm-mon-tail-host}
+#### One slow host
+
+"If your users depend on several such web services to render their page, the 99th percentile of one backend can easily become the median response of your frontend" [@beyer2016site, Ch. 6,
+"Worrying About Your Tail"]: with $70$ backends called in parallel, $1 - 0.99^{70} = 0.5$ of pages wait for some backend's slowest $1\%$ (@prp-fan-out-tail).
+
+```{.python .run}
+print(round(1 - 0.99 ** 70, 3))
+```
+
+```{.text .run-output}
+0.505
+```
+:::
+
+False pages add up over windows. A rare per-window rate is a daily nuisance.
+
+::: {#exm-mon-alert-window}
+#### Alerts per day from part (c)
+
+At $5800$ requests a second, a $1000$-request window passes every $0.17\,\mathrm{s}$: $5 \times 10^5$ windows a day. The $k = 5$ alert of @exm-mon-threshold would page about $1800$ times a day
+falsely (overlapping windows aside); $k = 10$ about $0.06$ times.
+
+```{.python .run}
+w = 5800 * 86400 / 1000
+print(round(w), round(w * 3.6e-3), round(w * 1.1e-7, 3))
+```
+
+```{.text .run-output}
+501120 1804 0.055
+```
+:::
+
+Part (d) needs a model of normal. Traffic's normal depends on the hour.
+
+::: {#exm-mon-baseline}
+#### A seasonal baseline
+
+Compare each minute's traffic with the same minute last week rather than with the day's mean: the daily cycle then no longer looks anomalous. On a seeded day, a three-sigma rule against
+the day's mean (with Poisson noise as $\sigma$) flags most minutes, the rule against last week flags a handful, about the $0.27\% \times 1440 = 4$ expected by chance. Gilbert's Netflix example uses "double
+exponential smoothing to calculate the range of expected values" [@gilbertSoftwareArchitecturePatterns2024, Ch. 12, "Anomaly detection"].
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1226)
+t = np.arange(1440); base = 5800 * (1 + 0.5 * np.sin(2 * np.pi * t / 1440))
+week_ago, today = rng.poisson(base * 60), rng.poisson(base * 60)
+z_day = np.abs(today - today.mean()) / np.sqrt(today.mean()); z_week = np.abs(today - week_ago) / np.sqrt(2 * base * 60)
+print((z_day > 3).sum(), (z_week > 3).sum())
+```
+
+```{.text .run-output}
+1429 3
+```
+:::
+
+Part (a) applies to each class separately. Failed requests need their own histogram.
+
+::: {#exm-mon-error-buckets}
+#### Errors in the latency histogram
+
+Fast $500$s pull a combined p99 down. Keeping separate histograms for successes and failures, as the SRE book advises, lets part (a) bound each class's quantile.
+:::
+
+An audit is an alert on a count of bad records. Part (c) prices its threshold too.
+
+::: {#exm-mon-silent-audit}
+#### Part (c) for audits
+
+Alerting when at least $1$ of $2 \times 10^5$ audited uploads is missing detects a loss rate of $10^{-4}$ with probability $1 - e^{-20}$ and never fires falsely if no upload is ever lost; a
+tolerance of $k = 3$ for known flakiness lowers detection only slightly.
+
+```{.python .run}
+import math
+lam = 2e5 * 1e-4
+print(1 - math.exp(-lam), round(1 - math.exp(-lam) * (1 + lam + lam**2 / 2), 12))
+```
+
+```{.text .run-output}
+0.9999999979388464 0.999999544485
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise handles $j^* = 1$. The relative bound needs $j^* \\geq 2$.
+
+::: {#exr-mon-proof-a-first}
+#### The first bucket
+
+Show that if $j^* = 1$ the bound $b_{j^*} < \rho\,\hat t_q$ can fail, and give the correct statement.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $j^* = 1$, all that is known is $0 < \hat t_q \leq b_1$; $\hat t_q$ may be arbitrarily small, so $b_1/\hat t_q$ is unbounded. Only the absolute bound $b_1 - \hat t_q < b_1$ holds.
+
+## Python
+
+Values all near zero.
+
+```{.python .run}
+import bisect
+BOUNDS = [10, 30, 100, 300, 1000, 3000, 10000]          # ms, factors of about 3
+def histogram(values):
+    counts = [0] * (len(BOUNDS) + 1)
+    for v in values: counts[bisect.bisect_left(BOUNDS, v)] += 1     # bucket j holds (BOUNDS[j-1], BOUNDS[j]]
+    return counts
+def bucket_quantile(counts, q):                          # upper bound of the bucket holding the q-quantile
+    n, acc = sum(counts), 0
+    for j, c in enumerate(counts):
+        acc += c
+        if acc >= q * n: return BOUNDS[j] if j < len(BOUNDS) else float("inf")
+vals = [0.01] * 100
+print(bucket_quantile(histogram(vals), 0.99), "for a true value of", 0.01)
+```
+
+```{.text .run-output}
+10 for a true value of 0.01
+```
+::::
+:::
+
+The second exercise improves part (a)'s estimate. Linear interpolation assumes values spread evenly in the bucket.
+
+::: {#exr-mon-interpolate}
+#### Interpolating within a bucket
+
+Estimate the p99 of @exm-obs-histogram by interpolating within its bucket, and compare with the exact value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The estimate is $b_{j^* - 1} + (b_{j^*} - b_{j^* - 1})\,(qn - N_{j^* - 1})/n_{j^*}$, with $N_{j^* - 1}$ the count below the bucket. Here it gives $300$ against the exact $290$, no better than
+the upper bound, because the quantile sits at the top of its bucket; interpolation has no guarantee beyond part (a)'s interval.
+
+## Python
+
+The interpolation.
+
+```{.python .run}
+import bisect
+BOUNDS = [10, 30, 100, 300, 1000, 3000, 10000]          # ms, factors of about 3
+def histogram(values):
+    counts = [0] * (len(BOUNDS) + 1)
+    for v in values: counts[bisect.bisect_left(BOUNDS, v)] += 1     # bucket j holds (BOUNDS[j-1], BOUNDS[j]]
+    return counts
+def bucket_quantile(counts, q):                          # upper bound of the bucket holding the q-quantile
+    n, acc = sum(counts), 0
+    for j, c in enumerate(counts):
+        acc += c
+        if acc >= q * n: return BOUNDS[j] if j < len(BOUNDS) else float("inf")
+import numpy as np
+rng = np.random.default_rng(1224)
+lat = np.concatenate([rng.lognormal(np.log(40), 0.5, 99000), rng.lognormal(np.log(900), 0.4, 1000)])
+c, n, acc = histogram(lat), len(lat), 0
+lo = [0] + BOUNDS
+for j, cj in enumerate(c):
+    if acc + cj >= 0.99 * n: est = lo[j] + (BOUNDS[j] - lo[j]) * (0.99 * n - acc) / cj; break
+    acc += cj
+print(round(est), round(float(np.quantile(lat, 0.99, method="inverted_cdf"))))
+```
+
+```{.text .run-output}
+300 290
+```
+::::
+:::
+
+The third exercise shows part (b) cannot be improved to the average. The global quantile can sit at either end.
+
+::: {#exr-mon-proof-b-mean}
+#### The average of quantiles
+
+Construct two hosts with equal traffic whose global p99 equals one host's p99, far from their average.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Host A has all values $10$; host B has $98\%$ of values $10$ and $2\%$ equal to $1000$. Their p99s are $10$ and $1000$, average $505$; globally $1\%$ of values are $1000$, and the p99 is $10$, the
+smaller one, since exactly $99\%$ of values are at most $10$.
+
+## Python
+
+The example.
+
+```{.python .run}
+import numpy as np
+a = np.full(10000, 10); b = np.concatenate([np.full(9800, 10), np.full(200, 1000)])
+q = lambda x: float(np.quantile(x, 0.99, method="inverted_cdf"))
+print(q(a), q(b), q(np.concatenate([a, b])), (q(a) + q(b)) / 2)
+```
+
+```{.text .run-output}
+10.0 1000.0 10.0 505.0
+```
+::::
+:::
+
+The fourth exercise picks an alert's window and threshold. Part (c) gives both rates.
+
+::: {#exr-mon-design-alert}
+#### Choosing $k$ and $n$
+
+Find the smallest $k$ for $n = 2000$ such that at baseline $e = 0.1\%$ a window fires with probability below $10^{-6}$, and the detection probability at $e = 1\%$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The baseline mean is $2$ failures per window; the false rate first falls below $10^{-6}$ at $k = 13$, about $2.0 \times 10^{-7}$, and at $e = 1\%$, a mean of $20$ failures, the alert then detects
+with probability $0.96$.
+
+## Python
+
+The search.
+
+```{.python .run}
+def tail(n, k, e):                       # P(Bin(n, e) >= k), summing the probabilities from k up
+    pmf = (1 - e) ** n; total = 0.0
+    for i in range(n + 1):
+        if i >= k: total += pmf
+        pmf *= (n - i) / (i + 1) * e / (1 - e)
+    return total
+k = next(k for k in range(1, 50) if tail(2000, k, 0.001) < 1e-6)
+print(k, f"{tail(2000, k, 0.001):.1e}", round(tail(2000, k, 0.01), 4))
+```
+
+```{.text .run-output}
+13 2.0e-07 0.9617
+```
+::::
+:::
+
+The fifth exercise proves part (c)'s monotonicity without coupling. The derivative is a single term.
+
+::: {#exr-mon-proof-c-coupling}
+#### Part (c) by a formula
+
+Show that $\frac{d}{de}\mathbb P(\operatorname{Bin}(n, e) \geq k) = n\binom{n - 1}{k - 1}e^{k - 1}(1 - e)^{n - k}$ for $1 \leq k \leq n$, which is positive on $(0, 1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Differentiate $\sum_{i \geq k}\binom ni e^i(1 - e)^{n - i}$ term by term. Using $i\binom ni = n\binom{n - 1}{i - 1}$ and $(n - i)\binom ni = n\binom{n - 1}{i}$, the derivative is $n\sum_{i \geq k}
+\bigl[\binom{n - 1}{i - 1}e^{i - 1}(1 - e)^{n - i} - \binom{n - 1}{i}e^i(1 - e)^{n - 1 - i}\bigr]$, a telescoping sum whose only surviving term is the first, $n\binom{n - 1}{k - 1}e^{k - 1}(1 -
+e)^{n - k}$.
+
+## Python
+
+A numerical derivative against the formula.
+
+```{.python .run}
+from math import comb
+tail = lambda n, k, e: sum(comb(n, i) * e**i * (1 - e)**(n - i) for i in range(k, n + 1))
+n, k, e, h = 50, 4, 0.05, 1e-6
+print(round((tail(n, k, e + h) - tail(n, k, e - h)) / (2 * h), 6), round(n * comb(n - 1, k - 1) * e**(k - 1) * (1 - e)**(n - k), 6))
+```
+
+```{.text .run-output}
+10.878018 10.878018
+```
+::::
+:::
+
+The sixth exercise shows part (d)'s bound can be reached. A three-point distribution attains it.
+
+::: {#exr-mon-chebyshev-tight}
+#### Chebyshev is tight
+
+Find a distribution with mean $0$ and variance $1$ for which $\mathbb P(|Y| \geq z) = 1/z^2$, for a given $z \geq 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $Y = \pm z$ with probability $1/(2z^2)$ each and $0$ otherwise. Its mean is $0$, its variance $2 \cdot z^2/(2z^2) = 1$, and $\mathbb P(|Y| \geq z) = 1/z^2$.
+
+## Python
+
+A sample.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1227)
+z = 3; u = rng.random(10**6)
+y = np.where(u < 1 / (2 * z**2), z, np.where(u < 1 / z**2, -z, 0))
+print(round(y.mean(), 4), round(y.var(), 4), round((np.abs(y) >= z).mean(), 4), round(1 / z**2, 4))
+```
+
+```{.text .run-output}
+-0.0005 0.9971 0.1108 0.1111
+```
+::::
+:::
+
+The seventh exercise asks what can be done with stored p99s only. Part (b) gives a range, not a value.
+
+::: {#exr-mon-merge-percentiles}
+#### Merging pre-computed percentiles
+
+A dashboard stores only each host's hourly p99. What can it say about the hour's global p99 across $40$ hosts?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Only that it lies between the smallest and the largest host p99 (part (b)); storing bucket counts instead lets part (a) bound it within one bucket.
+
+## Python
+
+A range from host p99s.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1228)
+host_p99 = rng.lognormal(np.log(120), 0.3, 40)
+print(round(host_p99.min()), round(host_p99.max()))
+```
+
+```{.text .run-output}
+69 243
+```
+::::
+:::
+
+The eighth exercise adds up false alarms across alerts. Each rule's small rate becomes a team's noise.
+
+::: {#exr-mon-multiple-alerts}
+#### Many alerts at once
+
+A team has $200$ alert rules, each with a false-alarm probability of $10^{-4}$ per hour, independently. How many false pages a week?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$200 \times 168 \times 10^{-4} = 3.4$ a week. The SRE book's Bigtable story describes the cost of over-alerting [@beyer2016site, Ch. 6, "Bigtable SRE: A Tale of Over-Alerting"].
+
+## Python
+
+The expectation.
+
+```{.python .run}
+print(200 * 168 * 1e-4)
+```
+
+```{.text .run-output}
+3.3600000000000003
+```
+::::
+:::
+
+The ninth exercise sets an anomaly threshold. Part (d) gives it with and without normality.
+
+::: {#exr-mon-z-choice}
+#### Choosing $z$
+
+What $z$ guarantees at most one false flag in $1000$ normal minutes, for any distribution, and for a normal one?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Chebyshev: $1/z^2 \leq 10^{-3}$, $z \geq 31.6$, useless in practice; normal: $2(1 - \Phi(z)) \leq 10^{-3}$, $z \geq 3.29$. The distribution-free bound is safe but very conservative.
+
+## Python
+
+Both thresholds.
+
+```{.python .run}
+import math
+lo, hi = 0.0, 10.0
+for _ in range(60):
+    mid = (lo + hi) / 2
+    if math.erfc(mid / math.sqrt(2)) > 1e-3: lo = mid
+    else: hi = mid
+print(round(math.sqrt(1000), 2), round(hi, 3))
+```
+
+```{.text .run-output}
+31.62 3.291
+```
+::::
+:::
+
+The tenth exercise compares storage. Part (b)'s mergeable counts are cheap.
+
+::: {#exr-mon-histogram-memory}
+#### Histograms are small
+
+Storing every latency of $5 \times 10^8$ daily requests at $4$ bytes against $12$ bucket counts at $8$ bytes per host per minute for $40$ hosts: compare.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2\,\mathrm{GB}$ a day of raw values against $40 \times 1440 \times 12 \times 8 = 5.5\,\mathrm{MB}$ of counts, which still merge exactly (part (b)).
+
+## Python
+
+The sizes.
+
+```{.python .run}
+print(5e8 * 4 / 1e9, "GB |", 40 * 1440 * 12 * 8 / 1e6, "MB")
+```
+
+```{.text .run-output}
+2.0 GB | 5.5296 MB
+```
+::::
+:::
+
+::::

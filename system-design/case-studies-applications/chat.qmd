@@ -1,0 +1,521 @@
+---
+pagetitle: "Chat and live fan-out"
+---
+
+# Chat and live fan-out {#sec-chat}
+
+Chat delivers each message to the other members of a conversation as soon as it is sent. Xu's requirements: "50 million daily active users", "1 on 1 chat, group chat, online indicator", groups of "A maximum of 100 people"
+[@SystemDesignInterview2021, Ch. 12]. This section designs it from real-time delivery (@def-real-time-delivery), identifiers (@def-unique-id), key-value stores (@def-kv-store-design) and failure detectors (@def-failure-detector), and
+extends it to live streams with millions of viewers.
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 12], @tanAcingSystemDesign2024 [Ch. 14, pp. 308-328] and @liuSystemDesignInterview2020 [Ch. 6, "Chat Application" and "Emoji Broadcasting"].
+
+## The design
+
+@fig-cht-arch shows the stateful chat servers and the stateless services around them.
+
+![The chat service: clients hold WebSocket connections to chat servers; a sent message gets an identifier, is stored in a key-value store and is routed through per-recipient sync queues to the servers holding the recipients' connections; presence servers track heartbeats, and offline recipients get push notifications.](figures/chat.svg){#fig-cht-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-chat-service}
+#### Chat service
+
+1. Clients keep a persistent connection, a WebSocket, to a **chat server**; a **service discovery** component assigns each client a server and records which server holds which user's connections.
+2. Each message receives a **message identifier**, unique and increasing with time within its conversation, and is stored in a key-value store keyed by (conversation, message identifier).
+3. For a one-to-one or small group conversation, a sent message is copied to each recipient's **sync queue**; each device keeps the largest identifier it has received and **syncs** by fetching the messages with larger
+   identifiers.
+4. **Presence** is tracked by heartbeats from connected clients: a user is shown offline when no heartbeat has arrived for a timeout.
+5. In **live fan-out** to very large audiences, such as reactions on a stream, a message goes to the chat servers holding the stream's viewers, which forward it to their connections; messages may be sampled or aggregated.
+:::
+
+::::
+
+Item 1 is Xu's: chat servers keep the connections, and service discovery "recommend[s] the best chat server for a client" [@SystemDesignInterview2021, Ch. 12, "Service discovery"]. Item 2 is Xu's: "IDs must be unique. IDs should be
+sortable by time, meaning new rows have higher IDs than old ones", stored in key-value stores, which "allow easy horizontal scaling" [@SystemDesignInterview2021, Ch. 12, "Storage" and "Message ID"]. Item 3 is Xu's: "A is copied to
+each group member's message sync queue", and "Each device maintains a variable called cur_max_message_id, which keeps track of the latest message ID on the device" [@SystemDesignInterview2021, Ch. 12, "Small group chat flow" and
+"Message synchronization across multiple devices"]. Item 4 is Xu's heartbeat: "Periodically, an online client sends a heartbeat event to presence servers" [@SystemDesignInterview2021, Ch. 12, "Online presence"]. Item 5 is Liu's
+emoji broadcasting: "The fan-out service looks at the connection storage for a list of websocket_server_id for a given stream_id to forward the request to" [@liuSystemDesignInterview2020, Ch. 6, "Emoji Broadcasting"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+@def-load-estimate for Xu's chat. Connections and message rates.
+
+::: {#exm-cht-estimate}
+#### The estimate
+
+$5 \times 10^7$ users sending $40$ messages a day are $2.3 \times 10^4$ messages a second, $4.6 \times 10^4$ at the peak; with $10^5$ connections per chat server, $500$ servers hold $5 \times 10^7$ connections at once; messages of
+$100$ bytes are $200\,\mathrm{GB}$ a day.
+
+```{.python .run}
+m = 5e7 * 40
+print(round(m / 86400), round(2 * m / 86400), 5e7 / 1e5, m * 100 / 1e9, "GB/day")
+```
+
+```{.text .run-output}
+23148 46296 500.0 200.0 GB/day
+```
+:::
+
+The algorithmic core: a store and per-device cursors. A device that was offline catches up by identifier.
+
+::: {#exm-cht-sync}
+#### Syncing a device
+
+Two devices of one user; the tablet is offline for two messages:
+
+```{.python .run}
+import itertools
+class ChatStore:
+    """Messages keyed by (channel, message id); ids increase with time within a channel."""
+    def __init__(self): self.msgs, self.seq = {}, itertools.count(1)
+    def send(self, channel, sender, text):
+        mid = next(self.seq); self.msgs.setdefault(channel, []).append((mid, sender, text)); return mid
+    def sync(self, channel, cur_max):
+        return [m for m in self.msgs.get(channel, []) if m[0] > cur_max]
+s = ChatStore(); cur = {"phone": 0, "tablet": 0}
+for t in ("hi", "lunch?", "12:30"): s.send("c1", "ana", t)
+got = s.sync("c1", cur["phone"]); cur["phone"] = got[-1][0]
+s.send("c1", "ana", "see you")
+print([m[2] for m in s.sync("c1", cur["tablet"])], [m[2] for m in s.sync("c1", cur["phone"])])
+```
+
+```{.text .run-output}
+['hi', 'lunch?', '12:30', 'see you'] ['see you']
+```
+:::
+
+Item 2's identifiers by @def-unique-id. Snowflake identifiers sort by time.
+
+::: {#exm-cht-ids}
+#### Time-ordered identifiers
+
+A Snowflake identifier (@def-unique-id (4)) increases with its millisecond timestamp, so ordering by identifier orders by time across servers, up to clock skew; Xu also allows a "local sequence number generator", unique only within a
+conversation [@SystemDesignInterview2021, Ch. 12].
+
+```{.python .run}
+def snowflake(ms, machine, seq): return (ms << 22) | (machine << 12) | seq
+a, b = snowflake(1764320000123, 3, 0), snowflake(1764320000124, 1, 0)
+print(a < b)
+```
+
+```{.text .run-output}
+True
+```
+:::
+
+Item 1's WebSocket by @prp-rt-polling (c). Push has one half round trip of delay.
+
+::: {#exm-cht-delivery}
+#### Delay of delivery
+
+With a round trip of $80\,\mathrm{ms}$ between users and servers, push delivers in about $40\,\mathrm{ms}$ plus routing; short polling every $5\,\mathrm{s}$ would add $2.5\,\mathrm{s}$ on average and $10^7$ requests a second for $5 \times 10^7$
+clients.
+
+```{.python .run}
+print(0.08 / 2, 5 / 2 + 0.04, 5e7 / 5)
+```
+
+```{.text .run-output}
+0.04 2.54 10000000.0
+```
+:::
+
+Item 3's inbox copy per member. Small groups only.
+
+::: {#exm-cht-group}
+#### Copies per group message
+
+A message to a group of $100$ is copied $99$ times; Xu notes WeChat "limits a group to 500 members", and "for groups with a lot of users, storing a message copy for each member is not acceptable"
+[@SystemDesignInterview2021, Ch. 12].
+
+```{.python .run}
+for n in (2, 100, 500, 10**5): print(n, n - 1, "copies")
+```
+
+```{.text .run-output}
+2 1 copies
+100 99 copies
+500 499 copies
+100000 99999 copies
+```
+:::
+
+Item 4 by @prp-heartbeat-detector. A timeout of three heartbeats tolerates lost ones.
+
+::: {#exm-cht-presence}
+#### Presence by heartbeat
+
+Heartbeats every $5\,\mathrm{s}$ and a timeout of $30\,\mathrm{s}$ mark a disconnected user offline within $30\,\mathrm{s}$ plus delay, and tolerate five lost heartbeats; with $5 \times 10^7$ online users the presence servers receive $10^7$
+heartbeats a second.
+
+```{.python .run}
+print(5e7 / 5)
+```
+
+```{.text .run-output}
+10000000.0
+```
+:::
+
+Item 5 for Liu's stream. Reactions to tens of millions of viewers.
+
+::: {#exm-cht-live}
+#### Live fan-out
+
+Liu: in a popular stream, "if all the watchers press an emoji at the same time, we will need to fan-out tens of millions of emojis to tens of millions of users" [@liuSystemDesignInterview2020, Ch. 6, "Fan-out Factor"]; aggregating
+reactions per second per server and sending counts instead of events cuts the fan-out to one message per server per second.
+
+```{.python .run}
+viewers, servers = 2e7, 400
+print(f"{viewers * viewers:.0e} naive deliveries vs", servers, "aggregated messages a second")
+```
+
+```{.text .run-output}
+4e+14 naive deliveries vs 400 aggregated messages a second
+```
+:::
+
+A recipient without a connection gets a push notification. The notification service of @def-notification-service.
+
+::: {#exm-cht-offline}
+#### Offline recipients
+
+If $40\%$ of recipients are offline when a message arrives, $9259$ push notifications a second go to the notification service, which delivers at least once with deduplication by message identifier.
+
+```{.python .run}
+print(round(0.4 * 23148))
+```
+
+```{.text .run-output}
+9259
+```
+:::
+
+Tan's storage requirement. Ten megabytes per user.
+
+::: {#exm-cht-tan-storage}
+#### Tan's message log
+
+Tan lets users "view and search up to 10 MB of their past messages. With one billion users, this works out to 10 PB of storage" [@tanAcingSystemDesign2024, Sec. 14.1, p. 309].
+
+```{.python .run}
+print(1e9 * 10e6 / 1e15, "PB")
+```
+
+```{.text .run-output}
+10.0 PB
+```
+:::
+
+Items 1 to 3 from the client side. Connect, sync, then receive.
+
+::: {#exm-cht-client}
+#### The client's loop
+
+Illustrative client code:
+
+```{.python .illustrative}
+async def run(device):
+    ws = await connect(discovery.chat_server_for(device.user))
+    for m in await api.sync(device.user, since=device.cur_max_message_id):
+        device.show(m); device.cur_max_message_id = m.id
+    async for m in ws:                                  # pushed messages
+        if m.id > device.cur_max_message_id:            # ignore duplicates after reconnects
+            device.show(m); device.cur_max_message_id = m.id
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise sizes item 1's servers. Memory per connection decides.
+
+::: {#exr-cht-servers}
+#### Connections per server
+
+If a connection uses $20\,\mathrm{kB}$ of memory and a server has $16\,\mathrm{GB}$ for connections, how many servers hold $5 \times 10^7$ connections at $70\%$, and across three zones at $N + 1$ (@prp-regions (b))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$8 \times 10^5$ connections per server; $\lceil 5 \times 10^7/(0.7 \times 8 \times 10^5)\rceil = 90$ servers; with any two of three zones carrying all, $135$.
+
+## Python
+
+The counts.
+
+```{.python .run}
+import math
+per = 16e9 / 20e3; n = math.ceil(5e7 / (0.7 * per)); print(per, n, 3 * math.ceil(n / 2))
+```
+
+```{.text .run-output}
+800000.0 90 135
+```
+::::
+:::
+
+The second exercise fails item 1's server. Clients reconnect and sync.
+
+::: {#exr-cht-reconnect}
+#### A chat server fails
+
+A chat server with $8 \times 10^5$ connections crashes. What happens to its users, and what protects messages sent meanwhile?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Clients reconnect through service discovery to other servers, with jittered backoff to avoid a storm (@prp-retry-load); messages sent meanwhile are already stored with identifiers, so each device syncs from its cursor and
+loses nothing.
+
+## Python
+
+Reconnections per second spread over $30\,\mathrm{s}$ of jitter.
+
+```{.python .run}
+print(round(8e5 / 30))
+```
+
+```{.text .run-output}
+26667
+```
+::::
+:::
+
+The third exercise orders concurrent messages. Identifiers decide.
+
+::: {#exr-cht-order}
+#### Ordering in a group
+
+Two members send at the same millisecond. Why can created_at not order them, and what does?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Timestamps tie and clocks differ; Xu: "We cannot rely on created_at to decide the message sequence because two messages can be created at the same time" [@SystemDesignInterview2021, Ch. 12]. A per-conversation sequence, or
+identifiers with a machine field and sequence, give a total order all members see.
+
+## Python
+
+Ties broken by identifier.
+
+```{.python .run}
+msgs = [(1764320000123, 2, "b"), (1764320000123, 1, "a")]
+print([t for *_, t in sorted(msgs)])
+```
+
+```{.text .run-output}
+['a', 'b']
+```
+::::
+:::
+
+The fourth exercise prices status changes. Friends must be told.
+
+::: {#exr-cht-presence-load}
+#### Presence fan-out
+
+If each status change is sent to $100$ friends and users change status $10$ times a day, how many presence messages a second, and why does Xu limit this for large groups?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 \times 10^7 \times 10 \times 100/86\,400 = 5.8 \times 10^5$ a second; for large groups, fetching presence when a user opens the group, rather than pushing every change, keeps the fan-out bounded.
+
+## Python
+
+The rate.
+
+```{.python .run}
+print(round(5e7 * 10 * 100 / 86400))
+```
+
+```{.text .run-output}
+578704
+```
+::::
+:::
+
+The fifth exercise sizes item 2's store. Messages accumulate.
+
+::: {#exr-cht-storage-years}
+#### Storing messages
+
+At $200\,\mathrm{GB}$ a day with three replicas, how much after five years, and why is a key-value store suited?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1.1\,\mathrm{PB}$; reads are mostly recent and by conversation, the "long tail" pattern Xu cites for key-value stores [@SystemDesignInterview2021, Ch. 12].
+
+## Python
+
+The total.
+
+```{.python .run}
+print(200e9 * 365 * 5 * 3 / 1e15, "PB")
+```
+
+```{.text .run-output}
+1.095 PB
+```
+::::
+:::
+
+The sixth exercise applies @def-delivery-semantics. Push plus sync can duplicate.
+
+::: {#exr-cht-delivery-semantics}
+#### Receiving a message twice
+
+A message is pushed over the WebSocket and also returned by a sync after a reconnect. How does the client avoid showing it twice?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It shows only messages with identifiers above its cursor, as in @exm-cht-client; at-least-once delivery with an idempotent consumer (@prp-idempotent-consumer).
+
+## Python
+
+The cursor filter.
+
+```{.python .run}
+cur, shown = 0, []
+for mid in [1, 2, 2, 3, 1]:
+    if mid > cur: shown.append(mid); cur = mid
+print(shown)
+```
+
+```{.text .run-output}
+[1, 2, 3]
+```
+::::
+:::
+
+The seventh exercise considers Tan's privacy requirement. The server cannot read messages.
+
+::: {#exr-cht-encryption}
+#### End-to-end encryption
+
+Tan's requirements say "End-to-end encryption will be ideal" [@tanAcingSystemDesign2024, Sec. 14.1, p. 309]. What can the server still do, and what can it not?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It can route, store and deliver ciphertext, count messages and enforce limits; it cannot search message text or filter content, so server-side search moves to the client.
+
+## Python
+
+Ciphertext stand-in.
+
+```{.python .run}
+import hashlib
+print(hashlib.sha256(b"see you at 12:30").hexdigest()[:16])
+```
+
+```{.text .run-output}
+5a20273c95f9bfbe
+```
+::::
+:::
+
+The eighth exercise samples item 5's events. A viewer cannot see millions a second.
+
+::: {#exr-cht-live-sampling}
+#### Sampling reactions
+
+If each viewer's screen shows at most $20$ reactions a second, what sampling rate suits a stream receiving $10^6$ a second?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2 \times 10^{-5}$: each server forwards a random $20$ a second, plus aggregate counts; Liu's concern that a flood "would freeze up the devices" [@liuSystemDesignInterview2020, Ch. 6].
+
+## Python
+
+The rate.
+
+```{.python .run}
+print(20 / 1e6)
+```
+
+```{.text .run-output}
+2e-05
+```
+::::
+:::
+
+The ninth exercise extends item 3. A read on one device clears the others.
+
+::: {#exr-cht-multi-device}
+#### Read receipts across devices
+
+How should a read on the phone clear the unread badge on the tablet?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Store a per-user read cursor per conversation; the phone advances it, the server pushes the new cursor to the user's other devices, and each shows unread messages as those above the read cursor.
+
+## Python
+
+Unread counts from a shared cursor.
+
+```{.python .run}
+read_cursor = 7; ids = [5, 6, 7, 8, 9]
+print(sum(i > read_cursor for i in ids))
+```
+
+```{.text .run-output}
+2
+```
+::::
+:::
+
+The tenth exercise summarises chat. Connections, identifiers, sync, presence, live fan-out.
+
+::: {#exr-cht-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2.3 \times 10^4$ messages a second; $135$ chat servers holding WebSockets across three zones; Snowflake-style message identifiers; messages in a key-value store keyed by (conversation, identifier), $200\,\mathrm{GB}$ a day;
+per-recipient sync queues for groups up to $100$; device cursors; heartbeats every $5\,\mathrm{s}$; push notifications for offline users; aggregated, sampled fan-out for live streams.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"msgs/s": 23148, "servers": 135, "store": "KV (conversation, id)", "group_max": 100, "heartbeat_s": 5})
+```
+
+```{.text .run-output}
+{'msgs/s': 23148, 'servers': 135, 'store': 'KV (conversation, id)', 'group_max': 100, 'heartbeat_s': 5}
+```
+::::
+:::
+
+::::

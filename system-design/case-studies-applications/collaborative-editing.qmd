@@ -1,0 +1,1430 @@
+---
+pagetitle: "Collaborative editing"
+---
+
+# Collaborative editing {#sec-collaborative-editing}
+
+In a collaborative editor several users edit one document at once and each sees the others' changes within a fraction of a second. Sinha's collaboration service "handles OT, conflict resolution, and presence management"
+[@sinhaSystemDesignGuide2024, Ch. 13, "Designing the Collaboration Service"]. This section designs it from real-time delivery (@def-real-time-delivery), happens-before (@def-happens-before) and the CRDTs of
+@def-happens-before (5), and proves that a list CRDT converges.
+
+For more on this topic, see @sinhaSystemDesignGuide2024 [Ch. 13] and @liuSystemDesignInterview2020 [Ch. 5, "Conflict-Free Replicated Data Type (CRDT)"; App. 5, "Operational Transform"].
+
+## The design
+
+@fig-ced-arch shows a document session.
+
+![Collaborative editing: clients of one document hold WebSocket connections to the collaboration server that owns the document; each edit is applied locally, sent as an operation, ordered or merged by the server, logged, and broadcast to the other clients; snapshots and the operation log persist the document.](figures/collab.svg){#fig-ced-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-collaborative-editing}
+#### Collaborative editing
+
+1. Clients join a **session** of a document and hold a WebSocket to the collaboration server that owns it; each edit is an **operation**, such as inserting or deleting a character at a position, applied locally at once and sent to the
+   server, which broadcasts it to the other clients.
+2. Under **operational transformation** (OT), an operation $o_1$ received after a concurrent operation $o_2$ has been applied is replaced by $T(o_1, o_2)$, an operation with the effect intended on the changed document. The
+   transformation satisfies **TP1** if, for every state $s$ and concurrent $o_1, o_2$ defined on $s$, applying $o_1$ then $T(o_2, o_1)$ gives the same state as applying $o_2$ then $T(o_1, o_2)$.
+3. Under a **CRDT** (@def-happens-before (5)), each replica holds a state with a merge, applies its own operations at once and sends them or its state to the others. Replicas are **strongly eventually consistent** if any two that
+   have received the same set of operations have the same state.
+4. A **list CRDT** gives every inserted element a unique **identifier** from a totally ordered set, shows the elements not deleted in identifier order, and keeps deleted identifiers as **tombstones**.
+5. The server keeps **presence**, the participants and their cursors, and persists the document as snapshots plus the log of operations since.
+:::
+
+::::
+
+Item 1 and item 2's idea are Sinha's: the client "sends collaboration events (e.g., insert, delete, or format) through the WebSocket connection", and "The basic idea behind OT is to transform incoming operations based on the current
+document state and the history of previously applied operations" [@sinhaSystemDesignGuide2024, Ch. 13, "Collaboration flow" and "OT"]; Liu's appendix gives OT's purpose as "Automatically resolve document collaboration conflicts"
+[@liuSystemDesignInterview2020, App. 5, "Operational Transform"]. Item 3's use for documents is Liu's: "CRDT has other applications as well, like resolving Google Docs operations" [@liuSystemDesignInterview2020, Ch. 5,
+"Conflict-Free Replicated Data Type (CRDT)"]. Item 5's presence is Sinha's "presence map that associates each document with the list of collaborators and their presence status" [@sinhaSystemDesignGuide2024, Ch. 13, "Presence
+management"]. The conditions TP1 and strong eventual consistency, and item 4's structure, are standard and not stated in the sources read.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+@def-load-estimate for an editor. Keystrokes dominate, batched.
+
+::: {#exm-ced-estimate}
+#### The estimate
+
+$10^7$ daily users editing $30$ minutes a day, typing $3$ characters a second while active, with operations batched every $100\,\mathrm{ms}$: $2.1 \times 10^5$ users active on average, $6.3 \times 10^5$ characters and up to
+$2.1 \times 10^6$ batches a second; with two participants per document, each character is also delivered to the other one, $1.25 \times 10^6$ deliveries a second.
+
+```{.python .run}
+active = 1e7 * 30 * 60 / 86400
+print(round(active), round(active * 3), round(active * 10), round(active * 3 * 2))
+```
+
+```{.text .run-output}
+208333 625000 2083333 1250000
+```
+:::
+
+Item 2's problem. Applying concurrent operations unchanged diverges.
+
+::: {#exm-ced-divergence}
+#### Why transformation is needed
+
+On "abc", Ana inserts "X" at $1$ and Ben deletes position $2$; each applies its own then the other's untransformed:
+
+```{.python .run}
+def ins(s, i, c): return s[:i] + c + s[i:]
+def dele(s, i): return s[:i] + s[i + 1:]
+ana = dele(ins("abc", 1, "X"), 2); ben = ins(dele("abc", 2), 1, "X")
+print(ana, ben)
+```
+
+```{.text .run-output}
+aXc aXb
+```
+:::
+
+Item 2's transformation for inserts. A later position shifts by one; ties go by replica.
+
+::: {#exm-ced-transform}
+#### Transforming two inserts
+
+With $T(\mathrm{ins}(i_1, c_1, r_1), \mathrm{ins}(i_2, c_2, r_2)) = \mathrm{ins}(i_1, c_1, r_1)$ if $i_1 < i_2$ or $i_1 = i_2$ and $r_1 < r_2$, and $\mathrm{ins}(i_1 + 1, c_1, r_1)$ otherwise:
+
+```{.python .run}
+def ins(s, op): i, c, r = op; return s[:i] + c + s[i:]
+def T(o1, o2):
+    (i1, c1, r1), (i2, c2, r2) = o1, o2
+    return o1 if (i1, r1) < (i2, r2) else (i1 + 1, c1, r1)
+s, o1, o2 = "abc", (1, "X", "ana"), (1, "Y", "ben")
+print(ins(ins(s, o1), T(o2, o1)), ins(ins(s, o2), T(o1, o2)))
+```
+
+```{.text .run-output}
+aXYbc aXYbc
+```
+:::
+
+Sinha's server-side OT. One server per document gives a total order.
+
+::: {#exm-ced-server-order}
+#### The server's order
+
+Sinha's server "transforms the operation based on the client's operation history and the server-side document state. The transformed operation is then applied to the server-side document state and broadcast to all other
+clients" [@sinhaSystemDesignGuide2024, Ch. 13, "OT"]; with one server per document, operations get a sequence number there, and a client need only transform its unacknowledged operations against those it receives.
+:::
+
+Item 4 previewed. Two replicas edit concurrently and exchange operations.
+
+::: {#exm-ced-crdt-merge}
+#### A list CRDT in action
+
+Two replicas share "xy"; Ana types "AB" after "x", Ben types "12" after "x" and deletes "x"; after exchanging operations both show the same text:
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a, b = Replica("a"), Replica("b")
+for op in (a.insert(0, "x"), a.insert(1, "y")): b.apply(op)
+ops_a = [a.insert(1, "A"), a.insert(2, "B")]
+ops_b = [b.insert(1, "1"), b.insert(2, "2"), b.delete(0)]
+print(a.value(), b.value())
+for op in ops_b: a.apply(op)
+for op in ops_a: b.apply(op)
+print(a.value(), b.value())
+```
+
+```{.text .run-output}
+xABy 12y
+AB12y AB12y
+```
+:::
+
+Item 1's endpoints as illustrative code. Join, then stream operations.
+
+::: {#exm-ced-session}
+#### Sinha's session API
+
+Sinha's endpoints are "POST /collaborate/{documentId}", a WebSocket at the same path, and "POST /presence/{documentId}" [@sinhaSystemDesignGuide2024, Ch. 13]. In outline:
+
+```{.python .illustrative}
+@app.post("/collaborate/{doc_id}")
+def join(doc_id, user=Depends(auth)):
+    acl.check(user, doc_id, "edit")
+    return {"session": sessions.open(doc_id, user), "snapshot": docs.snapshot(doc_id), "seq": log.last(doc_id)}
+
+@app.websocket("/collaborate/{doc_id}")
+async def stream(ws, doc_id):
+    async for op in ws:
+        seq, op2 = owner(doc_id).apply(op)            # transform (OT) or merge (CRDT), then append to the log
+        await broadcast(doc_id, {"seq": seq, "op": op2}, exclude=ws)
+```
+
+:::
+
+Item 1's local application hides latency. Only remote edits wait.
+
+::: {#exm-ced-latency}
+#### Local first
+
+A user sees their own keystroke at once; a collaborator sees it after the batching delay plus half a round trip to the server and half to them, $100 + 40 + 40 = 180\,\mathrm{ms}$, under the $200\,\mathrm{ms}$ at which delay becomes noticeable
+in typing.
+
+```{.python .run}
+print(100 + 40 + 40)
+```
+
+```{.text .run-output}
+180
+```
+:::
+
+Item 1's routing by @def-partitioning. Documents are the unit of partitioning.
+
+::: {#exm-ced-owner}
+#### One owner per document
+
+Hashing the document identifier to collaboration servers puts every session of a document on one server, which orders its operations; a server holding $10^4$ active documents and $2.1 \times 10^5$ active users at $2$ per
+document need $11$ servers.
+
+```{.python .run}
+import math
+print(math.ceil(2.1e5 / 2 / 1e4))
+```
+
+```{.text .run-output}
+11
+```
+:::
+
+Item 5's persistence. Replay from the last snapshot.
+
+::: {#exm-ced-persist}
+#### Snapshots and the log
+
+With a snapshot every $1000$ operations, opening a document replays at most $999$; Sinha's service "sends the updated content to the Document Service for persistence" [@sinhaSystemDesignGuide2024, Ch. 13, "Integration with other
+services"].
+
+```{.python .run}
+log = ["op"] * 4321; snap_every = 1000
+print(len(log) // snap_every * snap_every, len(log) % snap_every)
+```
+
+```{.text .run-output}
+4000 321
+```
+:::
+
+Item 5's presence by heartbeats (@prp-heartbeat-detector). Cursors are positions, transformed like edits.
+
+::: {#exm-ced-presence}
+#### Presence and cursors
+
+A collaborator's cursor at position $5$ moves to $6$ when someone inserts before it, by the same rule as an insert; presence expires after a missed heartbeat timeout, as in @def-chat-service (4).
+
+```{.python .run}
+def shift(cursor, ins_at): return cursor + (ins_at <= cursor)
+print(shift(5, 2), shift(5, 7))
+```
+
+```{.text .run-output}
+6 5
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks item 2 for deletes. Deleting the same character twice must be a no-op.
+
+::: {#exr-ced-tp1-delete}
+#### TP1 for two deletes
+
+Define $T(\mathrm{del}(i), \mathrm{del}(j))$ as $\mathrm{del}(i)$ if $i < j$, $\mathrm{del}(i - 1)$ if $i > j$, and the identity if $i = j$. Prove TP1.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $i = j$, both sides delete the character once and then apply the identity. If $i < j$: one side deletes $i$ then $T(\mathrm{del}(j), \mathrm{del}(i)) = \mathrm{del}(j - 1)$, which is the character originally at $j$, moved down by one; the
+other deletes $j$ then $\mathrm{del}(i)$, unaffected since $i < j$. Both remove the characters originally at $i$ and $j$ and nothing else, so the states agree. The case $i > j$ is symmetric. $\square$
+
+## Python
+
+All pairs on a short string.
+
+```{.python .run}
+def dele(s, i): return s if i is None else s[:i] + s[i + 1:]
+def T(i, j): return i if i < j else (i - 1 if i > j else None)
+s = "abcdef"
+print(all(dele(dele(s, i), T(j, i)) == dele(dele(s, j), T(i, j)) for i in range(6) for j in range(6)))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The second exercise mixes operations. The insert shifts the delete or not.
+
+::: {#exr-ced-tp1-ins-del}
+#### TP1 for an insert and a delete
+
+Define $T(\mathrm{ins}(i, c), \mathrm{del}(j)) = \mathrm{ins}(i, c)$ if $i \leq j$, else $\mathrm{ins}(i - 1, c)$; and $T(\mathrm{del}(j), \mathrm{ins}(i, c)) = \mathrm{del}(j)$ if $j < i$, else $\mathrm{del}(j + 1)$. Prove TP1.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $i \leq j$: inserting first puts $c$ at $i$ and moves the character at $j$ to $j + 1$, which $T(\mathrm{del}(j), \mathrm{ins}) = \mathrm{del}(j + 1)$ removes; deleting first removes the character at $j$, which lies at or after $i$, so inserting
+at $i$ places $c$ before the same characters. If $i > j$: inserting first leaves the character at $j$ in place, and $\mathrm{del}(j)$ removes it; deleting first shifts everything after $j$ down by one, so $c$ goes at $i - 1$, before the
+same characters. In both cases the result is the original with the character at $j$ removed and $c$ placed before the original characters from $i$ on. $\square$
+
+## Python
+
+All cases on a short string.
+
+```{.python .run}
+def ins(s, i, c): return s[:i] + c + s[i:]
+def dele(s, j): return s[:j] + s[j + 1:]
+s = "abcde"; ok = True
+for i in range(6):
+    for j in range(5):
+        a = dele(ins(s, i, "X"), j if j < i else j + 1)
+        b = ins(dele(s, j), i if i <= j else i - 1, "X")
+        ok &= a == b
+print(ok)
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The third exercise prices item 1's batching. Fewer messages, more delay.
+
+::: {#exr-ced-batching}
+#### Batching operations
+
+Compare messages a second and added delay for batching every $0$, $250$, $500$ and $1000\,\mathrm{ms}$ at $3$ characters a second per active user.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Batching every $\Delta$ sends at most $1000/\Delta$ messages a second, so it helps only when $\Delta$ exceeds the $333\,\mathrm{ms}$ between keystrokes: $3$, $3$, $2$ and $1$ messages a second, at the cost of up to $\Delta$ of
+added delay. At steady typing a short batch saves little; it pays during bursts and pastes.
+
+## Python
+
+Messages per user per second, at most.
+
+```{.python .run}
+for d in (0, 250, 500, 1000): print(d, 3 if d == 0 else min(3, 1000 // d))
+```
+
+```{.text .run-output}
+0 3
+250 3
+500 2
+1000 1
+```
+::::
+:::
+
+The fourth exercise compares OT and the CRDT offline. Long divergence is the hard case.
+
+::: {#exr-ced-offline}
+#### Editing offline
+
+A user edits on a plane for three hours. Which of items 2 and 3 handles the reconnect more simply?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The CRDT: the client sends its operations, which merge by union whatever their number; OT must transform each offline operation against every server operation since the fork, quadratic in the two counts, and it needs the server
+history.
+
+## Python
+
+Transformations needed for $m$ offline and $n$ server operations.
+
+```{.python .run}
+m, n = 2000, 5000; print(m * n)
+```
+
+```{.text .run-output}
+10000000
+```
+::::
+:::
+
+The fifth exercise extends item 1. Bold over a range.
+
+::: {#exr-ced-format}
+#### Formatting operations
+
+How does a "bold from $i$ to $j$" operation behave under concurrent inserts inside the range?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Under OT it transforms like two positions, its ends shifting with inserts before them, so text inserted inside the range is bold or not according to a chosen rule; under a list CRDT the range is given by the identifiers of its
+end characters, so concurrent inserts between them fall inside it.
+
+## Python
+
+End points shifting.
+
+```{.python .run}
+def shift(p, ins_at): return p + (ins_at <= p)
+print(shift(2, 1), shift(6, 4))
+```
+
+```{.text .run-output}
+3 7
+```
+::::
+:::
+
+The sixth exercise fails item 1's owner. Clients keep their pending operations.
+
+::: {#exr-ced-server-failure}
+#### The document's server fails
+
+What happens when the collaboration server owning a document crashes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Clients keep their unacknowledged operations, reconnect to the document's new owner, which loads the latest snapshot and log, and resend; operations carry identifiers so that resent ones are applied once (@prp-idempotent-consumer).
+
+## Python
+
+Resending with identifiers.
+
+```{.python .run}
+applied, log = set(), []
+for op in ["a1", "a2", "a2", "a3"]:
+    if op not in applied: applied.add(op); log.append(op)
+print(log)
+```
+
+```{.text .run-output}
+['a1', 'a2', 'a3']
+```
+::::
+:::
+
+The seventh exercise adds permissions. Sinha checks them on join.
+
+::: {#exr-ced-access}
+#### Access control
+
+Sinha's service "verifies the user's access rights before allowing them to join a collaboration session" [@sinhaSystemDesignGuide2024, Ch. 13]. What else must happen when access is revoked mid-session?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The server must close that user's WebSocket and refuse further operations, so it checks permission on every operation or subscribes to revocation events; checking only on join leaves a revoked user editing until they disconnect.
+
+## Python
+
+A per-operation check.
+
+```{.python .run}
+allowed = {"ana"}
+print([u for u in ["ana", "ben"] if u in allowed])
+```
+
+```{.text .run-output}
+['ana']
+```
+::::
+:::
+
+The eighth exercise recalls the G-counter of @def-happens-before (5). Merge by maximum.
+
+::: {#exr-ced-g-counter}
+#### A view counter for documents
+
+Three servers count document views. Show that merging their vectors in different orders gives the same total.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The merge is the componentwise maximum, which is commutative, associative and idempotent, so any order of merges yields the componentwise maximum of all vectors, and the same sum.
+
+## Python
+
+Two orders of merging.
+
+```{.python .run}
+m = lambda u, v: tuple(map(max, u, v))
+a, b, c = (5, 0, 0), (2, 7, 0), (1, 3, 4)
+print(sum(m(m(a, b), c)), sum(m(a, m(c, b))))
+```
+
+```{.text .run-output}
+16 16
+```
+::::
+:::
+
+The ninth exercise sizes item 5's log. Snapshots bound it.
+
+::: {#exr-ced-size}
+#### Storage for operations
+
+At $6.3 \times 10^5$ characters a second and $40$ bytes per logged operation, how much log a day, and how long is it kept?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2.2\,\mathrm{TB}$ a day; the log since the last snapshot is needed for replay, and older parts only for history, which can be compacted into periodic versions.
+
+## Python
+
+The rate.
+
+```{.python .run}
+print(round(6.3e5 * 40 * 86400 / 1e12, 1), "TB/day")
+```
+
+```{.text .run-output}
+2.2 TB/day
+```
+::::
+:::
+
+The tenth exercise summarises the editor. Sessions, ordering or merging, persistence.
+
+::: {#exr-ced-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2.1 \times 10^5$ active editors and $6.3 \times 10^5$ characters a second; documents hashed to collaboration servers holding WebSocket sessions; operations applied locally, ordered and transformed by the owner under OT, or merged
+as a list CRDT; snapshots every $1000$ operations plus the log; presence by heartbeats; access checked per operation.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"active": 208333, "chars/s": 625000, "unit": "document", "merge": "OT or list CRDT", "snapshot_every": 1000})
+```
+
+```{.text .run-output}
+{'active': 208333, 'chars/s': 625000, 'unit': 'document', 'merge': 'OT or list CRDT', 'snapshot_every': 1000}
+```
+::::
+:::
+
+::::
+
+## Convergence of a list CRDT
+
+The case needs one new result: that the list CRDT of @def-collaborative-editing (4), with the identifiers below, converges and keeps the users' intentions. Identifiers are finite sequences of triples $(q, r, k)$ with $q$ a rational
+number, $r$ a replica name and $k$ a positive integer; triples are ordered lexicographically, with replica names ordered as strings, and sequences lexicographically with a proper prefix smaller than its extensions. A replica's state
+is a pair $(A, D)$ of a set $A$ of pairs (identifier, character) and a set $D$ of identifiers; its **value** lists the characters of the pairs in $A$ whose identifiers are not in $D$, in identifier order.
+
+Replica $r$ inserts character $c$ at position $i$ of its value as follows. Let $a$ be the identifier at position $i - 1$, or the empty sequence if $i = 0$, and $b$ the one at position $i$, or none if $i$ is the length. It increments its
+counter $k$ and takes $\mathrm{id} = a \cdot (q - 1, r, k)$ if $b$ extends $a$ with first extra triple $(q, \dots)$, and $\mathrm{id} = a \cdot (0, r, k)$ otherwise. It adds $(\mathrm{id}, c)$ to $A$; deleting position $i$ adds
+the identifier there to $D$. Applying a received insert adds its pair to $A$, a received delete its identifier to $D$, and merging with a state $(A', D')$ gives $(A \cup A', D \cup D')$.
+
+:::: {.statement-box}
+::: {#prp-list-crdt}
+#### Convergence of a list CRDT
+
+Let replicas run the list CRDT above, each starting from the empty state.
+
+(a) The order on identifiers is total. Every new identifier differs from all others, and lies strictly between $a$ and $b$, so the new character appears at position $i$ of the inserting replica's value.
+
+(b) (**Convergence**) Merge is commutative, associative and idempotent. A replica's state is the union of the operations it has generated, applied or merged, so two replicas that have received the same set of operations have the same
+state and value, whatever the order of receipt and whether operations are received more than once.
+
+(c) (**Order and intention**) If two characters appear in the values of two states, they appear in the same relative order in both. A character inserted between the characters with identifiers $a$ and $b$ lies between them in every
+value in which all three appear.
+
+(d) (**Deletes**) A deleted character never reappears in a state that has received its delete, whatever inserts are received later.
+:::
+
+::::
+
+*Proof.* (a) A triple is a member of a product of totally ordered sets, so the lexicographic order on triples is total. For two sequences, either one is a prefix of the other, and the shorter is smaller unless they are equal, or
+they differ first at some position, and the triples there decide: so the order on sequences is total. The new identifier ends with a triple $(\cdot, r, k)$, where $k$ is the value of $r$'s counter, which increases with every insert by
+$r$. Every other identifier generated by $r$ ends with a triple whose counter differs from $k$, and every identifier generated by another replica ends with a triple whose replica name differs from $r$. Equal sequences have equal
+last triples, so the new identifier differs from all others.
+
+It lies between $a$ and $b$. First, $a$ is a proper prefix of $\mathrm{id}$, so $a < \mathrm{id}$. If $b$ is none, there is nothing more to show. If $b$ extends $a$ with first extra triple $(q, r', k')$, then $\mathrm{id}$ and $b$
+agree on $a$ and differ next, where $(q - 1, r, k) < (q, r', k')$ by the first component; so $\mathrm{id} < b$. Otherwise $b$ does not extend $a$; as $a < b$, $b$ is not a prefix of $a$ either, so they differ first at a position
+within $a$, where $a$'s triple is smaller. $\mathrm{id}$ has the same triple there, so $\mathrm{id} < b$. The visible identifiers less than $\mathrm{id}$ are then exactly those up to $a$, the first $i$ of the value, so the new character
+is at position $i$.
+
+(b) Union of sets is commutative, associative and idempotent, componentwise for pairs of sets. Let $O$ be the set of operations a replica has generated, applied or received through merges. Each of these steps adds to $A$ or $D$ the
+pair or identifier of an operation, or the pairs and identifiers of another state, which by induction are those of the operations that state has received; so the state is $(\{(\mathrm{id}, c) : \mathrm{ins}(\mathrm{id}, c) \in O\},
+\{\mathrm{id} : \mathrm{del}(\mathrm{id}) \in O\})$, a function of $O$ alone. Two replicas with the same $O$ have the same state, and the value is a function of the state. Since identifiers are unique by (a), no identifier carries two
+characters, so the value is well defined.
+
+(c) Values list characters in identifier order, and the identifiers of characters never change, so two characters present in two values are ordered by the same comparison of their identifiers in both. By (a) the inserted identifier
+satisfies $a < \mathrm{id} < b$, so in any value containing all three the character lies between them.
+
+(d) If a state has received the delete of $\mathrm{id}$, then $\mathrm{id} \in D$. Applying and merging only add to $D$, so $\mathrm{id}$ stays in $D$ in every later state, and the value omits it. $\square$
+
+Part (b) is strong eventual consistency in the sense of @def-collaborative-editing (3); it needs no ordering of delivery, not even that an insert arrive before its delete, since a tombstone for an identifier not yet in $A$ simply hides
+it when it arrives.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The algorithmic core: three replicas make $300$ random edits with occasional merges, then receive every operation in a different random order. Part (b) predicts one value.
+
+::: {#exm-crd-converge}
+#### Convergence under random delivery
+
+The number of distinct final values, the longest identifier, and the final length:
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+import random
+rng = random.Random(1506); reps = [Replica(n) for n in "pqr"]; log = []
+for step in range(300):
+    r = rng.choice(reps)
+    if r.ids() and rng.random() < 0.3: op = r.delete(rng.randrange(len(r.ids())))
+    else: op = r.insert(rng.randrange(len(r.ids()) + 1), rng.choice("abcdefgh"))
+    log.append(op)
+    if rng.random() < 0.2:
+        s, t = rng.sample(reps, 2); t.merge(s)
+for r in reps:
+    for op in rng.sample(log, len(log)): r.apply(op)
+print(len({r.value() for r in reps}), max(len(i) for i, c in reps[0].A), len(reps[0].value()))
+```
+
+```{.text .run-output}
+1 11 117
+```
+:::
+
+Part (a)'s construction. Appends extend, inserts before take a smaller first component.
+
+::: {#exm-crd-ids}
+#### What identifiers look like
+
+Typing "abc" and then inserting "Z" at the front:
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a = Replica("a")
+for i, c in enumerate("abc"): a.insert(i, c)
+a.insert(0, "Z")
+print(a.value(), [tuple((str(q), r, k) for q, r, k in i) for i in a.ids()])
+```
+
+```{.text .run-output}
+Zabc [(('-1', 'a', 4),), (('0', 'a', 1),), (('0', 'a', 1), ('0', 'a', 2)), (('0', 'a', 1), ('0', 'a', 2), ('0', 'a', 3))]
+```
+:::
+
+Part (c) for two concurrent runs at one place. Each run stays together.
+
+::: {#exm-crd-no-interleave}
+#### Concurrent words do not interleave
+
+Ana types "AB" and Ben "12" after the same character; the merged text keeps each word whole, because each next character's identifier extends the previous one's:
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a, b = Replica("a"), Replica("b")
+b.apply(a.insert(0, "x"))
+oa = [a.insert(1, "A"), a.insert(2, "B")]; ob = [b.insert(1, "1"), b.insert(2, "2")]
+for op in ob: a.apply(op)
+print(a.value())
+```
+
+```{.text .run-output}
+xAB12
+```
+:::
+
+Part (b)'s remark. Order of delivery does not matter.
+
+::: {#exm-crd-delete-first}
+#### A delete before its insert
+
+A replica receives the delete of a character before its insert; the character never shows:
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a, c = Replica("a"), Replica("c")
+ins = a.insert(0, "x"); dl = a.delete(0)
+c.apply(dl); print(repr(c.value())); c.apply(ins); print(repr(c.value()), repr(a.value()))
+```
+
+```{.text .run-output}
+''
+'' ''
+```
+:::
+
+Part (b)'s idempotence. At-least-once delivery is enough (@def-delivery-semantics).
+
+::: {#exm-crd-idempotent}
+#### Duplicates
+
+Applying every operation twice leaves the value unchanged:
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a, b = Replica("a"), Replica("b")
+ops = [a.insert(0, "h"), a.insert(1, "i"), a.delete(0)]
+for op in ops + ops: b.apply(op)
+print(b.value(), a.value())
+```
+
+```{.text .run-output}
+i i
+```
+:::
+
+Part (b) by state. A merge is a union.
+
+::: {#exm-crd-merge-state}
+#### Merging whole states
+
+Two replicas merge each other's states in opposite orders:
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a, b = Replica("a"), Replica("b")
+a.insert(0, "p"); b.insert(0, "q"); b.insert(1, "r")
+x, y = Replica("x"), Replica("y")
+x.merge(a); x.merge(b); y.merge(b); y.merge(a)
+print(x.value(), y.value())
+```
+
+```{.text .run-output}
+pqr pqr
+```
+:::
+
+Part (d)'s cost. Deleted identifiers stay in $A$ and $D$.
+
+::: {#exm-crd-tombstones}
+#### Tombstones accumulate
+
+Typing $200$ characters and deleting $150$ leaves $50$ visible and $200$ stored pairs; removing tombstones safely needs every replica to have received the delete, which is the standard condition the sources read do not
+discuss.
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a = Replica("a")
+for i in range(200): a.insert(i, "x")
+for i in range(150): a.delete(0)
+print(len(a.value()), len(a.A), len(a.D))
+```
+
+```{.text .run-output}
+50 200 150
+```
+:::
+
+Part (a)'s identifiers grow when typing appends at the end. Lengths depend on the editing pattern.
+
+::: {#exm-crd-growth}
+#### Identifier length
+
+Appending keeps identifiers growing by one triple per character in this simple scheme; inserting always at the front keeps them at length one:
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a, b = Replica("a"), Replica("b")
+for i in range(50): a.insert(i, "x")
+for i in range(50): b.insert(0, "x")
+print(max(len(i) for i in a.ids()), max(len(i) for i in b.ids()))
+```
+
+```{.text .run-output}
+50 1
+```
+:::
+
+Part (b) against @exm-ced-transform. Both reach one state, by different means.
+
+::: {#exm-crd-vs-ot}
+#### The same edits under OT
+
+Two concurrent inserts at position $1$ of "abc", by the CRDT:
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a, b = Replica("ana"), Replica("ben")
+for i, ch in enumerate("abc"): b.apply(a.insert(i, ch))
+oa, ob = a.insert(1, "X"), b.insert(1, "Y")
+a.apply(ob); b.apply(oa)
+print(a.value(), b.value())
+```
+
+```{.text .run-output}
+aXYbc aXYbc
+```
+:::
+
+The proposition in a client. Apply locally, send, apply what arrives.
+
+::: {#exm-crd-client}
+#### The client side
+
+Illustrative client code:
+
+```{.python .illustrative}
+replica = Replica(device_id)
+def on_keystroke(pos, ch):
+    op = replica.insert(pos, ch); render(replica.value()); outbox.send(op)
+def on_delete(pos):
+    op = replica.delete(pos); render(replica.value()); outbox.send(op)
+async def on_message(op):
+    replica.apply(op); render(replica.value())          # order and duplicates do not matter, part (b)
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a)'s prefix case. The first component decreases.
+
+::: {#exr-crd-prefix}
+#### Inserting before an extension
+
+With $a = ((0, \mathrm{p}, 1))$ and $b = ((0, \mathrm{p}, 1), (0, \mathrm{p}, 2))$, what identifier does replica $\mathrm{q}$ with counter $0$ give an insert between them, and why is it less than $b$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$b$ extends $a$ with first extra triple $(0, \mathrm{p}, 2)$, so $\mathrm{id} = ((0, \mathrm{p}, 1), (-1, \mathrm{q}, 1))$; it agrees with $b$ on the first triple and $(-1, \mathrm{q}, 1) < (0, \mathrm{p}, 2)$.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+a = ((0, "p", 1),); b = ((0, "p", 1), (0, "p", 2)); new = a + ((-1, "q", 1),)
+print(a < new < b)
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The second exercise relates part (a)'s order to Python's. They coincide.
+
+::: {#exr-crd-total}
+#### Python's tuple order
+
+Show that Python's comparison of tuples is the order of part (a).
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Python compares tuples element by element and decides at the first difference; if one is a prefix of the other, the shorter is smaller. Elements are triples, compared the same way by their components, rationals and strings by their usual
+orders. This is the definition of part (a). $\square$
+
+## Python
+
+A prefix and a difference.
+
+```{.python .run}
+print(((0, "a", 1),) < ((0, "a", 1), (-5, "a", 2)), ((0, "b", 1), (9, "z", 9)) < ((1, "a", 1),))
+```
+
+```{.text .run-output}
+True True
+```
+::::
+:::
+
+The third exercise applies part (b). Two delivery orders.
+
+::: {#exr-crd-same-state}
+#### Same operations, same state
+
+Generate $50$ operations at one replica and deliver them to two others in opposite orders. Check that the states, not only the values, are equal.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (b) the state is a function of the set of operations received, so $(A, D)$ agree.
+
+## Python
+
+Opposite orders.
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+import random
+rng = random.Random(7); a = Replica("a"); ops = []
+for k in range(50):
+    ops.append(a.delete(rng.randrange(len(a.ids()))) if a.ids() and rng.random() < 0.3 else a.insert(rng.randrange(len(a.ids()) + 1), "x"))
+b, c = Replica("b"), Replica("c")
+for op in ops: b.apply(op)
+for op in reversed(ops): c.apply(op)
+print((b.A, b.D) == (c.A, c.D), b.value() == a.value())
+```
+
+```{.text .run-output}
+True True
+```
+::::
+:::
+
+The fourth exercise drops part (a)'s counter. Convergence breaks.
+
+::: {#exr-crd-unique-needed}
+#### Why uniqueness matters
+
+If identifiers had no counter and two inserts by one replica could get the same identifier, what could go wrong in part (b)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two pairs $(\mathrm{id}, c)$ and $(\mathrm{id}, c')$ with $c \neq c'$ could both be in $A$, and the value would not be defined; a delete of $\mathrm{id}$ would also hide both characters, though the user deleted one.
+
+## Python
+
+Two characters under one identifier.
+
+```{.python .run}
+A = {((0, "a"), "x"), ((0, "a"), "y")}
+print(sorted(c for i, c in A if i == (0, "a")))
+```
+
+```{.text .run-output}
+['x', 'y']
+```
+::::
+:::
+
+The fifth exercise applies part (d). A concurrent insert does not revive its neighbour.
+
+::: {#exr-crd-insert-delete-concurrent}
+#### Inserting next to a deleted character
+
+Ana deletes "b" from "abc" while Ben inserts "X" right after "b". What do both see after exchanging operations?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+"aXc": Ben's identifier lies between those of "b" and "c" by part (a); "b" is in $D$ at both by part (d); so both show "a", "X", "c".
+
+## Python
+
+The exchange.
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a, b = Replica("ana"), Replica("ben")
+for i, ch in enumerate("abc"): b.apply(a.insert(i, ch))
+oa, ob = a.delete(1), b.insert(2, "X")
+a.apply(ob); b.apply(oa)
+print(a.value(), b.value())
+```
+
+```{.text .run-output}
+aXc aXc
+```
+::::
+:::
+
+The sixth exercise restates part (b) for operations. Applying is a union, so it commutes.
+
+::: {#exr-crd-commutes}
+#### Operations commute
+
+Prove that applying two operations to a state in either order gives the same state.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Applying an insert adds its pair to $A$, applying a delete adds its identifier to $D$. Two additions to sets commute, whether to the same set or to different ones, so the two orders give the same $(A, D)$. $\square$
+
+## Python
+
+Both orders.
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+a = Replica("a"); o1 = a.insert(0, "x"); o2 = a.delete(0)
+b, c = Replica("b"), Replica("c")
+b.apply(o1); b.apply(o2); c.apply(o2); c.apply(o1)
+print((b.A, b.D) == (c.A, c.D))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The seventh exercise proves TP1 for @exm-ced-transform. Ties go by replica.
+
+::: {#exr-crd-tp1-proof}
+#### TP1 for the insert transformation
+
+Prove that the transformation of two inserts in @exm-ced-transform satisfies TP1 when $r_1 \neq r_2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $(i_1, r_1) < (i_2, r_2)$ lexicographically. Then $T(o_1, o_2) = o_1$ and $T(o_2, o_1) = \mathrm{ins}(i_2 + 1, c_2)$. Inserting $c_1$ at $i_1 \leq i_2$ moves the characters from $i_1$ on up by one, so $c_2$ at $i_2 + 1$ goes before
+the original character at $i_2$, after $c_1$. The other order inserts $c_2$ at $i_2$, then $c_1$ at $i_1 \leq i_2$, before $c_2$, since an insert at $i_1 \le i_2$ goes before the character then at $i_2$, which is $c_2$. Both give the
+original string with $c_1$ before the original characters from $i_1$ on and $c_2$ before those from $i_2$ on, with $c_1$ first when $i_1 = i_2$. The other case is symmetric. $\square$
+
+## Python
+
+All positions on a short string.
+
+```{.python .run}
+def ins(s, op): i, c, r = op; return s[:i] + c + s[i:]
+def T(o1, o2): return o1 if (o1[0], o1[2]) < (o2[0], o2[2]) else (o1[0] + 1, o1[1], o1[2])
+s = "abcd"
+print(all(ins(ins(s, (i, "X", "a")), T((j, "Y", "b"), (i, "X", "a"))) == ins(ins(s, (j, "Y", "b")), T((i, "X", "a"), (j, "Y", "b")))
+          for i in range(5) for j in range(5)))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The eighth exercise checks part (b)'s laws on random states. Union obeys them.
+
+::: {#exr-crd-merge-laws}
+#### The laws of merge
+
+Check commutativity, associativity and idempotence of merge on three random states.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Merge is componentwise union, which satisfies all three laws; the run confirms them on states built by random edits.
+
+## Python
+
+The three laws.
+
+```{.python .run}
+from fractions import Fraction
+class Replica:
+    """A list CRDT: state (A, D) of inserted (id, char) pairs and deleted ids; ids are tuples of (q, replica, counter)."""
+    def __init__(self, name): self.name, self.k, self.A, self.D = name, 0, set(), set()
+    def ids(self): return sorted(i for i, c in self.A if i not in self.D)
+    def value(self):
+        ch = dict(self.A); return "".join(ch[i] for i in self.ids())
+    def fresh(self, a, b):
+        self.k += 1
+        if b is not None and b[:len(a)] == a:                       # a is a proper prefix of b
+            q = b[len(a)][0] - 1
+        else:
+            q = Fraction(0)
+        return a + ((q, self.name, self.k),)
+    def insert(self, i, c):
+        v = self.ids(); a = v[i - 1] if i > 0 else (); b = v[i] if i < len(v) else None
+        op = ("ins", self.fresh(a, b), c); self.apply(op); return op
+    def delete(self, i):
+        op = ("del", self.ids()[i]); self.apply(op); return op
+    def apply(self, op):
+        if op[0] == "ins": self.A.add((op[1], op[2]))
+        else: self.D.add(op[1])
+    def merge(self, other): self.A |= other.A; self.D |= other.D
+import random
+rng = random.Random(3)
+def rand_state(name):
+    r = Replica(name)
+    for k in range(20): r.insert(rng.randrange(len(r.ids()) + 1), "x")
+    for k in range(5): r.delete(rng.randrange(len(r.ids())))
+    return (frozenset(r.A), frozenset(r.D))
+m = lambda s, t: (s[0] | t[0], s[1] | t[1])
+x, y, z = rand_state("x"), rand_state("y"), rand_state("z")
+print(m(x, y) == m(y, x), m(m(x, y), z) == m(x, m(y, z)), m(x, x) == x)
+```
+
+```{.text .run-output}
+True True True
+```
+::::
+:::
+
+The ninth exercise compares item 3's two ways of sending. Operations are small, states grow.
+
+::: {#exr-crd-bandwidth}
+#### Sending operations or states
+
+A $10^5$-character document receives a $10$-character edit. Compare sending the operations with sending the whole state, at $30$ bytes per pair.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Operations: $300$ bytes; the state: at least $3\,\mathrm{MB}$. States suit occasional anti-entropy between servers; operations suit live editing.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+print(10 * 30, 1e5 * 30 / 1e6, "MB")
+```
+
+```{.text .run-output}
+300 3.0 MB
+```
+::::
+:::
+
+The tenth exercise places the proposition in the design. The server becomes a relay and a store.
+
+::: {#exr-crd-server-role}
+#### What the server does under a CRDT
+
+Under item 3, which of the server's jobs in item 1 remain?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Relaying operations to the other clients, logging and snapshotting them, presence and access control; ordering and transforming are no longer needed, since part (b) makes any order of receipt converge.
+
+## Python
+
+The jobs.
+
+```{.python .run}
+print(sorted({"relay", "log", "snapshot", "presence", "access"}))
+```
+
+```{.text .run-output}
+['access', 'log', 'presence', 'relay', 'snapshot']
+```
+::::
+:::
+
+::::

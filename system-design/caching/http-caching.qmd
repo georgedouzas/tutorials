@@ -1,0 +1,430 @@
+---
+pagetitle: "HTTP caching and cache warming"
+---
+
+# HTTP caching and cache warming {#sec-http-caching}
+
+Responses to HTTP requests can be cached by browsers, by CDN edges (@def-cdn) and by proxies inside the service, under rules the server states in its response. The web-stack chapter defined freshness with
+`max-age`; this section adds validation, which lets a cache reuse a stale copy after a cheap check, the directives that forbid reuse, and cache warming, the practice of filling a cache before requests arrive.
+
+For more on this topic, see @rfc9111 [Secs. 4.2.4, 4.3 and 5.2.2], @tanAcingSystemDesign2024 [Secs. 4.10-4.12] and @SystemDesignInterview2021 [Ch. 1].
+
+## Validation, directives and warming
+
+A stale response need not be fetched again if the origin can say that it has not changed. Validators make that possible.
+
+:::: {.statement-box}
+::: {#def-http-caching}
+#### HTTP validation and cache warming
+
+1. A **validator** is a value in a stored response that identifies its version: an **entity tag** (`ETag`) or a `Last-Modified` time. **Validation** sends a **conditional request** carrying the validator (`If-None-Match` or
+   `If-Modified-Since`); the origin answers **304 Not Modified** if the stored response is still current, which the cache reuses, or a full response.
+2. The directive `no-cache` requires validation before every reuse; `must-revalidate` forbids reusing a stale response without successful validation; `no-store` forbids storing the response at all.
+3. **Cache warming** loads entries into a cache before the requests that would load them, for example the most popular keys before a new cache server receives traffic.
+:::
+
+::::
+
+Items 1 and 2 follow the standard: "a 304 (Not Modified) response status code indicates that the stored response can be updated and reused" [@rfc9111, Sec. 4.3.3]; `no-cache` means the response "MUST NOT be used to
+satisfy any other request without forwarding it for validation and receiving a successful response", `must-revalidate` that "once the response has become stale, a cache MUST NOT reuse that response to satisfy another request
+until it has been successfully validated", and `no-store` that "a cache MUST NOT store any part of either the immediate request or the response" [@rfc9111, Secs. 5.2.2.4, 5.2.2.2 and 5.2.2.5]. Item 3 is Tan's: "cache warming
+means to fill a cache with entries ahead of the first requests for these entries" [@tanAcingSystemDesign2024, Sec. 4.12, p. 106].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A stale photo thumbnail is checked, not refetched. The origin answers 304.
+
+::: {#exm-hc-304}
+#### A revalidation
+
+A thumbnail of $30\,\mathrm{kB}$ with `ETag: "v7"` becomes stale; the edge sends `If-None-Match: "v7"`, the origin answers `304` with no body, and the edge serves its copy with a new freshness lifetime. Tan: "the server response will
+be just a response code 304 confirmation that the cached response is fresh, so this response will be much smaller" [@tanAcingSystemDesign2024, Sec. 4.10, p. 104].
+:::
+
+An origin compares entity tags. The run answers two conditional requests.
+
+::: {#exm-hc-validate-code}
+#### Validation in code
+
+The origin returns `304` when the client's tag matches the current version and the full body otherwise.
+
+```{.python .run}
+current = {"thumb:42": ("v8", b"...30 kB...")}
+def get(key, if_none_match=None):
+    tag, body = current[key]
+    return (304, None) if if_none_match == tag else (200, body)
+print(get("thumb:42", '"v7"'.strip('"')), get("thumb:42", "v8"))
+```
+
+```{.text .run-output}
+(200, b'...30 kB...') (304, None)
+```
+:::
+
+Tan lists data that must not be cached. `private` and `no-store` express it.
+
+::: {#exm-hc-private}
+#### What not to cache
+
+"Private information must never be stored in a cache. An example is bank account details", and real-time data such as "stock prices" should not be cached [@tanAcingSystemDesign2024, Sec. 4.10, pp. 103-104]: the first needs
+`no-store`, the second at most a very short freshness lifetime.
+:::
+
+Tan sets `must-revalidate` for answers that may change early. The standard says what it forbids.
+
+::: {#exm-hc-must-revalidate}
+#### Must revalidate
+
+Tan returns `must-revalidate` "so clients will revalidate cached responses with our backend before using them" [@tanAcingSystemDesign2024, Sec. 4.10, p. 104]; the standard adds that a disconnected cache "MUST generate an error response rather
+than reuse the stale response" [@rfc9111, Sec. 5.2.2.2].
+:::
+
+Caches may serve stale responses only when allowed. Disconnection is one case.
+
+::: {#exm-hc-stale}
+#### Serving stale
+
+"A cache MUST NOT generate a stale response unless it is disconnected or doing so is explicitly permitted by the client or origin server" [@rfc9111, Sec. 4.2.4]: serving stale on origin failure is an availability choice the origin
+must permit.
+:::
+
+Warming has costs. Tan lists them.
+
+::: {#exm-hc-tan-warming}
+#### Tan's case against warming
+
+Warming adds "complexity and cost", "additional traffic from querying our service to fill the cache", and helps only the first requester of each entry; "instead of cache warming, we can ensure that requests served without caching have a
+reasonable P99" [@tanAcingSystemDesign2024, Sec. 4.12, pp. 106-107].
+:::
+
+A new server starts cold. Loading its hottest keys first restores the hit ratio.
+
+::: {#exm-hc-warm-new-server}
+#### Warming a new cache server
+
+A new cache server that takes over $1/20$ of the ring starts with $h = 0$ for its keys; preloading its share of the top $10^5$ keys gives it most of its steady hit ratio before traffic arrives (@prp-irm-bound).
+:::
+
+Browser, edge and service caches stack. Validation works at each.
+
+::: {#exm-hc-layers}
+#### Layers of HTTP caches
+
+A browser revalidates with the edge, the edge with the origin; each `304` saves the body on that hop. The origin sees only validations that every layer forwards.
+:::
+
+Versioned URLs never need validation. Tan's fingerprinting.
+
+::: {#exm-hc-fingerprint}
+#### Immutable versioned files
+
+With fingerprinted names (@exm-inv-fingerprint) a file at a URL never changes, so it can be cached for a long time with "the immutable cache-control option" and never revalidated [@tanAcingSystemDesign2024, Sec. 4.11.1, p. 105].
+:::
+
+The names mislead. One allows storing.
+
+::: {#exm-hc-no-cache}
+#### `no-cache` is not `no-store`
+
+`no-cache` allows a cache to store the response and reuse it after validation; `no-store` forbids storing it. A page that must always be current but is large is served best with `no-cache` and an `ETag`.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise prices a 304.
+
+::: {#exr-hc-bytes}
+#### Bytes saved by validation
+
+A thumbnail of $30\,\mathrm{kB}$ is requested $10^4$ times a day by one edge with freshness lifetime $60\,\mathrm{s}$ and changes once a week. Compare the bytes from the origin per day with and without validation (a 304 is $300$ bytes).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The copy goes stale $1440$ times a day; without validation each costs $30\,\mathrm{kB}$, $43\,\mathrm{MB}$; with validation almost all are 304s, $0.4\,\mathrm{MB}$ plus one full fetch a week.
+
+## Python
+
+The totals.
+
+```{.python .run}
+stale = 86_400 / 60
+print(f"without {stale * 30e3 / 1e6:.1f} MB, with {stale * 300 / 1e6:.2f} MB per day")
+```
+
+```{.text .run-output}
+without 43.2 MB, with 0.43 MB per day
+```
+::::
+:::
+
+The second exercise assigns directives to the photo service's responses.
+
+::: {#exr-hc-classify}
+#### Choosing directives
+
+Choose `Cache-Control` for: a photo file at a versioned URL, a user's private settings page, a public profile page, and the feed.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Photo: long `max-age` and immutable. Settings: `no-store`. Profile: short `max-age` with an `ETag`. Feed: `private` with a short `max-age`, or `no-cache` with an `ETag`, since it is personal.
+
+## Python
+
+The table.
+
+```{.python .run}
+for r, cc in (("photo file", "max-age=31536000, immutable"), ("settings", "no-store"), ("profile", "max-age=60 + ETag"), ("feed", "private, max-age=5")):
+    print(f"{r:10s} {cc}")
+```
+
+```{.text .run-output}
+photo file max-age=31536000, immutable
+settings   no-store
+profile    max-age=60 + ETag
+feed       private, max-age=5
+```
+::::
+:::
+
+The third exercise follows the standard's rule.
+
+::: {#exr-hc-must-revalidate-error}
+#### Disconnected with `must-revalidate`
+
+An edge holds a stale response marked `must-revalidate` and cannot reach the origin. What may it return, and what if the response were not so marked?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With `must-revalidate` it must return an error, by default 504 [@rfc9111, Sec. 5.2.2.2]; without it, it may serve the stale copy while disconnected (@exm-hc-stale).
+
+## Python
+
+The decision.
+
+```{.python .run}
+def respond(must_revalidate, origin_up):
+    if origin_up: return "validate"
+    return "504" if must_revalidate else "serve stale"
+print(respond(True, False), respond(False, False))
+```
+
+```{.text .run-output}
+504 serve stale
+```
+::::
+:::
+
+The fourth exercise compares warming with Tan's alternative.
+
+::: {#exr-hc-warm-value}
+#### When warming pays
+
+A new edge serves $10^6$ keys whose first requests would miss with p99 $400\,\mathrm{ms}$; warming the top $10^4$ costs $10^4$ origin requests. What fraction of first-request misses does warming remove under a Zipf law with $s = 1$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each key's first request misses once either way, so warming the top $10^4$ removes $10^4$ of $10^6$ first misses, $1\%$, though those keys carry most of the early traffic. Tan's alternative, keeping cold misses within an acceptable p99, avoids the machinery.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+print(f"first misses removed {1e4 / 1e6:.0%}")
+```
+
+```{.text .run-output}
+first misses removed 1%
+```
+::::
+:::
+
+The fifth exercise derives an entity tag from content.
+
+::: {#exr-hc-etag}
+#### Strong entity tags
+
+Compute an entity tag as a hash of the content, and show that two versions get different tags and a re-upload of the same bytes the same tag.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A hash of the bytes changes whenever the bytes do and only then (barring collisions, @prp-id-collision), so it is a valid version identifier.
+
+## Python
+
+The tags.
+
+```{.python .run}
+import hashlib
+tag = lambda b: hashlib.sha256(b).hexdigest()[:12]
+print(tag(b"photo v1"), tag(b"photo v2"), tag(b"photo v1"))
+```
+
+```{.text .run-output}
+6f008283113e 82a1d2f5f94b 6f008283113e
+```
+::::
+:::
+
+The sixth exercise combines with @prp-cdn-ttl-hit-ratio.
+
+::: {#exr-hc-origin-load}
+#### Origin load with validation
+
+With $E = 50$ edges and freshness lifetime $\Delta = 60\,\mathrm{s}$, bound the requests per hour reaching the origin for one object, and say what fraction are 304s if the object changes daily.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At most $E(T/\Delta + 1) = 50 \times 61 = 3050$ per hour by @prp-cdn-ttl-hit-ratio (a); all but about two per day per edge are 304s.
+
+## Python
+
+The bound.
+
+```{.python .run}
+E, T, D = 50, 3600, 60
+print(f"at most {E * (T / D + 1):.0f} origin requests per hour")
+```
+
+```{.text .run-output}
+at most 3050 origin requests per hour
+```
+::::
+:::
+
+The seventh exercise prices forbidding caches.
+
+::: {#exr-hc-no-store-cost}
+#### The cost of `no-store`
+
+A $50\,\mathrm{kB}$ settings page with `no-store` is requested $10^5$ times an hour. Compare origin traffic with `no-cache` and an `ETag` when the page changes rarely.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+`no-store`: every request transfers $50\,\mathrm{kB}$, $5\,\mathrm{GB}$ an hour. With `no-cache`, the browser stores it and validates: mostly 304s, under $0.05\,\mathrm{GB}$, but the page is then stored on the device, which `no-store` exists to prevent for private data.
+
+## Python
+
+The traffic.
+
+```{.python .run}
+print(f"no-store {1e5 * 50e3 / 1e9:.1f} GB/h, no-cache with 304s {1e5 * 300 / 1e9:.2f} GB/h")
+```
+
+```{.text .run-output}
+no-store 5.0 GB/h, no-cache with 304s 0.03 GB/h
+```
+::::
+:::
+
+The eighth exercise orders warming by popularity.
+
+::: {#exr-hc-warm-order}
+#### Which keys to warm
+
+A new cache server can load $10^4$ keys per second before traffic arrives in $10\,\mathrm{s}$. Under the IRM with Zipf popularities over its $10^6$ keys ($s = 1$), which keys should it load, and what hit ratio does it start with?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $10^5$ most popular, by @prp-irm-bound (b): it starts at $P_{10^5} = 0.84$ (about $\ln 10^5/\ln 10^6$) instead of $0$.
+
+## Python
+
+The starting hit ratio.
+
+```{.python .run}
+import numpy as np
+p = 1 / np.arange(1, 10**6 + 1)
+print(f"{p[:10**5].sum() / p.sum():.3f}")
+```
+
+```{.text .run-output}
+0.840
+```
+::::
+:::
+
+The ninth exercise reproduces Tan's mixed deployment.
+
+::: {#exr-hc-dependent}
+#### Dependent files
+
+HTML and CSS are cached with the same `max-age` but fetched seconds apart; a deployment happens between the two fetches. Show how a browser can combine new HTML with old CSS, and how fingerprinting prevents it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The browser's cached CSS is still fresh when the new HTML arrives, or the HTML is fresh when new CSS arrives: Tan notes that "the browser may still get a mix of old and new files" [@tanAcingSystemDesign2024, Sec. 4.11.1, p. 105]. With fingerprinted names the new HTML refers to a new CSS URL, which is fetched.
+
+## Python
+
+The two cases.
+
+```{.python .run}
+cache = {"style.css": "old css"}
+html_new = {"css": "style.css"}; print("plain names:", cache[html_new["css"]])
+html_fp = {"css": "style.b3d716.css"}; print("fingerprinted:", cache.get(html_fp["css"], "fetch new css"))
+```
+
+```{.text .run-output}
+plain names: old css
+fingerprinted: fetch new css
+```
+::::
+:::
+
+The tenth exercise sets the layers.
+
+::: {#exr-hc-photo}
+#### HTTP caching for the photo service
+
+For thumbnails requested $10^5$ times per second worldwide through $50$ edges, with versioned URLs, estimate the origin's request rate and the role of validation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Versioned, immutable URLs need no validation: each edge fetches each thumbnail once and keeps it while it is popular, so the origin sees roughly the rate of new thumbnails times $50$, about $50 \times 230$ per second for new uploads, plus misses for evicted cold thumbnails.
+
+## Python
+
+The estimate.
+
+```{.python .run}
+print(f"about {50 * 2e7 / 86_400:.0f} origin requests per second for new thumbnails")
+```
+
+```{.text .run-output}
+about 11574 origin requests per second for new thumbnails
+```
+::::
+:::
+
+::::

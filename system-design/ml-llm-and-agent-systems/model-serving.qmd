@@ -1,0 +1,1105 @@
+---
+pagetitle: "Model serving"
+---
+
+# Model serving {#sec-model-serving}
+
+A trained model becomes useful when it answers requests. Kamath and co-authors: "the only way to take advantage of batching is to combine inputs from multiple users into a single batch. This
+approach is called dynamic batching. This improves throughput but can hurt latency" [@kamathLargeLanguageModels2024, Sec. 8.7.2.1, p. 352]. This section defines batch and online inference,
+dynamic batching, cascades, shadow and canary rollout and drift, building on the queues of @thm-mm1 and the rollouts of @def-safe-change, and proves the batching trade-off and the economics
+of a cascade.
+
+For more on this topic, see @kamathLargeLanguageModels2024 [Secs. 8.7-8.8, pp. 351-358], @yuOrcaDistributedServing2022 [Sec. 2] and @sculleyHiddenTechnicalDebt2015 [Sec. 7].
+
+## Inference modes, batching, cascades and rollout
+
+A served model is a server with an unusual service time: it grows slowly with the batch.
+
+:::: {.statement-box}
+::: {#def-model-serving}
+#### Batch and online inference, dynamic batching, cascades, shadow and canary rollout, and drift
+
+1. **Batch inference** computes predictions for a whole data set on a schedule and stores them; **online inference** computes a prediction when a request arrives.
+2. In **dynamic batching** a server groups requests that arrive within a short window into one batch, up to a **maximum batch size** $B_{\max}$ and a **maximum wait** $\tau$ after the first
+   request of the batch, and runs the model once on the batch.
+3. A **model cascade** sends each request first to a cheap model and passes it to a more expensive model only when the cheap model's output is not trusted, for example when its confidence is
+   below a threshold.
+4. In a **shadow deployment** a new model receives a copy of production requests and its outputs are logged and compared but not returned; a **canary** returns the new model's outputs to a small
+   fraction of requests (@def-safe-change (2), (6)).
+5. **Data drift** is a change in the distribution of a model's inputs, **concept drift** a change in the relation between inputs and correct outputs; both are detected by monitoring inputs, outputs
+   and, when labels arrive, accuracy.
+:::
+
+::::
+
+Item 2 is Kamath and co-authors' dynamic batching, with its latency cost, "a user may have to wait for other requests to be accumulated before processing their request"
+[@kamathLargeLanguageModels2024, Sec. 8.7.2.1, p. 352]; Orca's maximum batch size is the same knob: "batch size trades off increased throughput for increased latency, but as the batch size
+becomes larger, the amount of return (i.e., increase in throughput) diminishes" [@yuOrcaDistributedServing2022, Sec. 4.2], and the serving systems it builds on, such as Triton, are "mainly
+responsible for grouping multiple client requests into a batch" [@yuOrcaDistributedServing2022, Sec. 2]. Item 4's shadow deployment is the compare-and-discard of @def-safe-change (6). Item 5's
+monitoring follows Kamath's: "if the generated outputs are trending shorter or longer than previously, it could indicate (among other things) that user behavior has shifted"
+[@kamathLargeLanguageModels2024, Sec. 8.8.1.4, p. 357], and Sculley's "changes in the external world" [@sculleyHiddenTechnicalDebt2015, Sec. 7]. Batch and online inference, cascades, and the
+names data and concept drift are standard and not defined in the sources read.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 1's choice for two uses of the captioning model. The user's wait decides.
+
+::: {#exm-srv-modes}
+#### Batch or online for captions
+
+Captions for the $2 \times 10^9$ photos uploaded before the model existed: batch inference over a weekend. Captions for new uploads: online, so they appear with the photo. A nightly
+re-caption after a model upgrade: batch again.
+:::
+
+A model's time per batch grows slowly with the batch. The fixed part is amortised.
+
+::: {#exm-srv-batch-time}
+#### A batched service time
+
+If a batch of $B$ images takes $s(B) = 10 + 2B$ milliseconds, one image takes $12\,\mathrm{ms}$ and a batch of $32$ takes $74\,\mathrm{ms}$: $2.3\,\mathrm{ms}$ each, five times the throughput.
+
+```{.python .run}
+for B in (1, 8, 32): s = 10 + 2 * B; print(B, s, "ms", round(1000 * B / s), "per second")
+```
+
+```{.text .run-output}
+1 12 ms 83 per second
+8 26 ms 308 per second
+32 74 ms 432 per second
+```
+:::
+
+Item 2 in SimPy. At this load the queue already fills batches, so waiting only adds latency.
+
+::: {#exm-srv-dynamic-sim}
+#### Dynamic batching simulated
+
+Poisson requests at $300$ a second, $s(B) = 10 + 2B$ ms, $B_{\max} = 32$, and waits of $0$, $5$ and $20\,\mathrm{ms}$:
+
+```{.python .run}
+import random, simpy
+def dynamic_batching(lam, B_max, wait, s0=0.010, s1=0.002, T=200, seed=1301):
+    """Requests at rate lam; a server forms batches of up to B_max, waiting at most `wait` after the first."""
+    rnd, env = random.Random(seed), simpy.Environment()
+    queue, lat = [], []
+    arrived = simpy.Store(env)
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(lam)); arrived.put(env.now)
+    def server(env):
+        while True:
+            first = yield arrived.get(); batch, deadline = [first], env.now + wait
+            while arrived.items and len(batch) < B_max: batch.append(arrived.items.pop(0))   # take what is queued
+            while len(batch) < B_max:
+                left = deadline - env.now
+                if left <= 0: break
+                got = arrived.get(); res = yield got | env.timeout(left)
+                if got in res: batch.append(res[got])
+                else: got.cancel() if hasattr(got, "cancel") else None; break
+            yield env.timeout(s0 + s1 * len(batch))
+            lat.extend(env.now - a for a in batch)
+    env.process(source(env)); env.process(server(env)); env.run(until=T)
+    lat.sort(); return len(lat) / T, lat[len(lat) // 2], lat[int(0.99 * len(lat))]
+for wait in (0.0, 0.005, 0.020):
+    x, p50, p99 = dynamic_batching(300, 32, wait); print(wait, round(x), round(1000 * p50, 1), round(1000 * p99, 1))
+```
+
+```{.text .run-output}
+0.0 299 39.8 76.5
+0.005 299 53.2 98.7
+0.02 299 92.5 151.1
+```
+:::
+
+Item 3 with two models. The small model handles the easy photos.
+
+::: {#exm-srv-cascade}
+#### A cascade for captions
+
+A small model ($\$0.0001$ per image) is trusted when its confidence exceeds $0.9$, which happens for $75\%$ of uploads; the rest go to a large model ($\$0.001$). The cost per image is
+$0.0001 + 0.25 \times 0.001 = \$0.00035$, a third of the large model alone.
+
+```{.python .run}
+print(0.0001 + 0.25 * 0.001)
+```
+
+```{.text .run-output}
+0.00035
+```
+:::
+
+Item 4's shadow for caption-v42. Users see only v41.
+
+::: {#exm-srv-shadow}
+#### A shadow deployment
+
+Every upload is sent to v41, whose caption is stored, and to v42, whose caption is logged; a daily job compares them and measures how often users would have kept v42's. The cost is doubled
+inference during the shadow.
+
+```{.python .run}
+import random
+random.seed(1306)
+pairs = [(random.random() < 0.80, random.random() < 0.82) for _ in range(10000)]
+print(sum(a for a, _ in pairs), sum(b for _, b in pairs))
+```
+
+```{.text .run-output}
+7962 8238
+```
+:::
+
+Item 5's data drift. The share of night photos changes the inputs.
+
+::: {#exm-srv-drift}
+#### Data drift in uploads
+
+After a camera update, $30\%$ of uploads are night shots, against $10\%$ in the training data; the inputs have drifted even if the labels' meaning has not.
+
+```{.python .run}
+import math
+p, q = [0.9, 0.1], [0.7, 0.3]
+psi = sum((a - b) * math.log(a / b) for a, b in zip(q, p))
+print(round(psi, 3))
+```
+
+```{.text .run-output}
+0.27
+```
+:::
+
+Item 5's concept drift. The same input needs a different output.
+
+::: {#exm-srv-concept}
+#### Concept drift
+
+A new product name makes old captions wrong: photos of the new phone are captioned with last year's name. The inputs look the same; the correct outputs changed, and only labels reveal it.
+:::
+
+The maximum batch size as an operator's choice. Larger batches, diminishing returns.
+
+::: {#exm-srv-throughput-knob}
+#### Orca's knob
+
+With $s(B) = 10 + 2B$, throughput is $B/s(B)$: $83$ per second at $B = 1$, $400$ at $B = 32$, $481$ at $B = 128$, approaching $500$; latency per batch grows linearly. Orca's operator "can tune
+this knob to maximize throughput while satisfying one's latency budget" [@yuOrcaDistributedServing2022, Sec. 4.2].
+
+```{.python .run}
+for B in (1, 32, 128, 10**6): print(B, round(1000 * B / (10 + 2 * B)))
+```
+
+```{.text .run-output}
+1 83
+32 432
+128 481
+1000000 500
+```
+:::
+
+Item 1's batch mode runs full batches. Its cost per prediction is the lowest.
+
+::: {#exm-srv-batch-cost}
+#### Batch inference is cheaper
+
+Backfilling $2 \times 10^9$ captions at full batches of $128$ ($266\,\mathrm{ms}$ each) on $40$ GPUs takes $2 \times 10^9 \times 0.266/128/40 = 1.0 \times 10^5\,\mathrm{s}$, about $29$ hours.
+
+```{.python .run}
+print(round(2e9 * 0.266 / 128 / 40 / 3600, 1), "hours")
+```
+
+```{.text .run-output}
+28.9 hours
+```
+:::
+
+Item 4's canary uses @prp-rollout (b). A model's defect is a drop in quality, not an error code.
+
+::: {#exm-srv-canary}
+#### A canary for a model
+
+If v42 keeps $2\%$ fewer captions, a canary must compare kept-caption rates between versions; with $10^4$ canary uploads the difference's standard deviation is about $0.006$, so a $2$-point
+drop is three standard deviations.
+
+```{.python .run}
+import math
+print(round(math.sqrt(2 * 0.8 * 0.2 / 1e4), 4))
+```
+
+```{.text .run-output}
+0.0057
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise sets item 2's $\tau$. The latency SLO bounds it.
+
+::: {#exr-srv-wait-choice}
+#### Choosing the maximum wait
+
+Captions must be ready within $150\,\mathrm{ms}$ at p99. With $s(B) = 10 + 2B$ and $B_{\max} = 32$, what is the largest $\tau$ that cannot break the SLO through batching alone?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A request waits at most $\tau$ for its batch to close and then $s(32) = 74\,\mathrm{ms}$ if no queue builds: $\tau \leq 76\,\mathrm{ms}$; with queueing, @exm-srv-dynamic-sim shows a p99 of $99\,\mathrm{ms}$ for $\tau = 5\,\mathrm{ms}$ at $300$ a second, while $\tau = 20\,\mathrm{ms}$ just misses
+the SLO.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(150 - (10 + 2 * 32))
+```
+
+```{.text .run-output}
+76
+```
+::::
+:::
+
+The second exercise trades accuracy for cost in item 3. The threshold moves both.
+
+::: {#exr-srv-cascade-threshold}
+#### Tuning the cascade
+
+Raising the small model's threshold from $0.9$ to $0.95$ cuts its share from $75\%$ to $60\%$ and its errors on trusted answers from $4\%$ to $2\%$; the large model errs on $3\%$. Compare cost and error.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $0.9$: cost $\$0.00035$, error $0.75 \times 0.04 + 0.25 \times 0.03 = 3.75\%$. At $0.95$: cost $\$0.0005$, error $0.6 \times 0.02 + 0.4 \times 0.03 = 2.4\%$.
+
+## Python
+
+Both settings.
+
+```{.python .run}
+for h, es in ((0.75, 0.04), (0.60, 0.02)):
+    print(round(0.0001 + (1 - h) * 0.001, 5), round(h * es + (1 - h) * 0.03, 4))
+```
+
+```{.text .run-output}
+0.00035 0.0375
+0.0005 0.024
+```
+::::
+:::
+
+The third exercise chooses item 1's mode for recommendations. Most precomputed results are never read.
+
+::: {#exr-srv-batch-or-online}
+#### Precompute or compute on demand
+
+Precomputing "suggested albums" for $10^7$ users nightly costs $10^7$ inferences; on demand, only the $8\%$ who open the page each day are computed, but each waits $300\,\mathrm{ms}$. Compare.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Batch: $10^7$ inferences, instant pages, results up to a day stale. Online: $8 \times 10^5$ inferences, fresh results, a $300\,\mathrm{ms}$ wait. A hybrid precomputes for the most active users, a cache
+in the sense of @def-cache-patterns.
+
+## Python
+
+The counts.
+
+```{.python .run}
+print(1e7, 0.08 * 1e7)
+```
+
+```{.text .run-output}
+10000000.0 800000.0
+```
+::::
+:::
+
+The fourth exercise sizes a shadow deployment. It doubles the load on the inference pool.
+
+::: {#exr-srv-shadow-capacity}
+#### Capacity for a shadow
+
+The captioning pool runs at $60\%$ utilisation. Can it host a full shadow of v42 on the same GPUs, and what is the alternative?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+No: a full shadow would raise utilisation to $120\%$. Shadow a sample, such as $25\%$ of uploads ($75\%$ utilisation), or run the shadow on separate capacity.
+
+## Python
+
+Utilisations.
+
+```{.python .run}
+print(0.6 * 2, 0.6 * 1.25)
+```
+
+```{.text .run-output}
+1.2 0.75
+```
+::::
+:::
+
+The fifth exercise thresholds item 5's monitor. A statistic over a day of inputs.
+
+::: {#exr-srv-drift-alert}
+#### An alert on input drift
+
+Using the population stability index of @exm-srv-drift with a common threshold of $0.1$ for "investigate", should the camera update raise an alert, and what does the threshold not tell you?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Yes, $0.27 > 0.1$. The index measures how far inputs moved, not whether accuracy fell; the threshold is a convention, and only labels or a canary measure the effect.
+
+## Python
+
+The index again.
+
+```{.python .run}
+import math
+print(round((0.7 - 0.9) * math.log(0.7 / 0.9) + (0.3 - 0.1) * math.log(0.3 / 0.1), 3))
+```
+
+```{.text .run-output}
+0.27
+```
+::::
+:::
+
+The sixth exercise splits the caption's latency. Features, batching and the model share it.
+
+::: {#exr-srv-feature-latency}
+#### The serving latency budget
+
+Split a $150\,\mathrm{ms}$ p99 budget between feature lookup, batching wait and model time (@prp-latency-budget).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For example $15\,\mathrm{ms}$ for features (@exr-mls-online-store-latency), $20\,\mathrm{ms}$ for the batching wait, $80\,\mathrm{ms}$ for the model at $B_{\max} = 32$, and $35\,\mathrm{ms}$ for queueing and the network.
+
+## Python
+
+The sum.
+
+```{.python .run}
+print(15 + 20 + 80 + 35)
+```
+
+```{.text .run-output}
+150
+```
+::::
+:::
+
+The seventh exercise prices item 3 in time. Escalated requests pay twice.
+
+::: {#exr-srv-cascade-latency}
+#### Latency of a cascade
+
+The small model takes $8\,\mathrm{ms}$, the large $60\,\mathrm{ms}$. With $75\%$ handled by the small one, compare mean latency with the large model alone, and say what happens at the tail.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Mean $8 + 0.25 \times 60 = 23\,\mathrm{ms}$ against $60$; but the escalated quarter takes $68\,\mathrm{ms}$, slower than the large model alone, so the p99 rises.
+
+## Python
+
+Mean and the escalated path.
+
+```{.python .run}
+print(8 + 0.25 * 60, 8 + 60)
+```
+
+```{.text .run-output}
+23.0 68
+```
+::::
+:::
+
+The eighth exercise runs @exm-srv-dynamic-sim at higher rates. The batch grows with the load.
+
+::: {#exr-srv-sim-load}
+#### Batching under rising load
+
+Run the simulation with $\tau = 5\,\mathrm{ms}$ at $100$, $300$ and $450$ requests a second and explain the latencies.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At low load batches are small and latency is near $s(1)$ plus the wait; as load rises batches fill and throughput follows the load; at $450$ a second, above the capacity of $432$ (with $B_{\max} = 32$), the queue grows without bound and the p99 is in seconds.
+
+## Python
+
+The runs.
+
+```{.python .run}
+import random, simpy
+def dynamic_batching(lam, B_max, wait, s0=0.010, s1=0.002, T=200, seed=1301):
+    """Requests at rate lam; a server forms batches of up to B_max, waiting at most `wait` after the first."""
+    rnd, env = random.Random(seed), simpy.Environment()
+    queue, lat = [], []
+    arrived = simpy.Store(env)
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(lam)); arrived.put(env.now)
+    def server(env):
+        while True:
+            first = yield arrived.get(); batch, deadline = [first], env.now + wait
+            while arrived.items and len(batch) < B_max: batch.append(arrived.items.pop(0))   # take what is queued
+            while len(batch) < B_max:
+                left = deadline - env.now
+                if left <= 0: break
+                got = arrived.get(); res = yield got | env.timeout(left)
+                if got in res: batch.append(res[got])
+                else: got.cancel() if hasattr(got, "cancel") else None; break
+            yield env.timeout(s0 + s1 * len(batch))
+            lat.extend(env.now - a for a in batch)
+    env.process(source(env)); env.process(server(env)); env.run(until=T)
+    lat.sort(); return len(lat) / T, lat[len(lat) // 2], lat[int(0.99 * len(lat))]
+for lam in (100, 300, 450):
+    x, p50, p99 = dynamic_batching(lam, 32, 0.005, T=100); print(lam, round(x), round(1000 * p50, 1), round(1000 * p99, 1))
+```
+
+```{.text .run-output}
+100 99 24.3 41.7
+300 298 53.2 98.5
+450 432 1731.0 3639.9
+```
+::::
+:::
+
+The ninth exercise prices staleness of item 1's stored predictions. They age like models.
+
+::: {#exr-srv-online-learning-risk}
+#### Batch inference and stale predictions
+
+Suggested albums computed nightly use yesterday's photos. If a user uploads $20$ photos in the morning, how long until suggestions reflect them, and how can that be fixed without online inference for everyone?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Up to a day. Recompute on an upload event for that user only, through a queue (@def-message-queue): event-triggered batch inference, cheap because few users upload on a given hour.
+
+## Python
+
+Recomputations per day if $5\%$ of users upload.
+
+```{.python .run}
+print(0.05 * 1e7)
+```
+
+```{.text .run-output}
+500000.0
+```
+::::
+:::
+
+The tenth exercise combines the items. Mode, batching, cascade, rollout and monitoring.
+
+::: {#exr-srv-design}
+#### Serving design for captions
+
+Design the captioning service.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Online inference with dynamic batching ($B_{\max} = 32$, $\tau = 5\,\mathrm{ms}$); a cascade with a small model at threshold $0.9$; new versions shadowed on $25\%$ of uploads, then canaried with the kept-caption
+rate as the metric; daily input-drift and prediction-bias monitors (@def-ml-system (5)); backfills by batch inference.
+
+## Python
+
+The configuration.
+
+```{.python .run}
+print({"mode": "online", "B_max": 32, "wait_ms": 5, "cascade_threshold": 0.9, "shadow": 0.25, "monitors": ["psi", "prediction bias"]})
+```
+
+```{.text .run-output}
+{'mode': 'online', 'B_max': 32, 'wait_ms': 5, 'cascade_threshold': 0.9, 'shadow': 0.25, 'monitors': ['psi', 'prediction bias']}
+```
+::::
+:::
+
+::::
+
+## Batching and cascades
+
+A batch amortises the model's fixed cost over its requests. The proposition shows that throughput rises with the batch to a limit, bounds the latency that batching adds, gives the stability
+condition, and computes a cascade's cost.
+
+:::: {.statement-box}
+::: {#prp-dynamic-batching}
+#### The batching trade-off and the economics of cascades
+
+Let a batch of $B$ requests take $s(B) = s_0 + s_1B$ to process, with $s_0, s_1 > 0$.
+
+(a) The throughput of back-to-back full batches, $B/s(B)$, is increasing in $B$ and tends to $1/s_1$; the time per batch grows linearly.
+
+(b) Under dynamic batching with maximum batch size $B_{\max}$ and maximum wait $\tau$, a request that arrives at an idle server with an empty queue completes within $\tau + s(B_{\max})$.
+
+(c) If requests arrive at a long-run rate $\lambda$, the server can keep up only if $\lambda \leq B_{\max}/s(B_{\max})$; with $\lambda > B_{\max}/s(B_{\max})$ its backlog grows without bound.
+
+(d) In a cascade whose cheap model costs $c_1$ and handles a fraction $h$ of requests, the rest going on to a model costing $c_2$, the expected cost per request is $c_1 + (1 - h)c_2$, which is below $c_2$ if
+and only if $c_1 < hc_2$.
+:::
+
+::::
+
+*Proof.* (a) $B/(s_0 + s_1B)$ has derivative $s_0/(s_0 + s_1B)^2 > 0$ and tends to $1/s_1$ as $B \to \infty$.
+
+(b) The request opens a batch; the batch closes at the latest $\tau$ later, or earlier when full, and then runs for $s(B) \leq s(B_{\max})$, since $s$ is increasing.
+
+(c) The server completes at most $B_{\max}$ requests per $s(B_{\max})$, its largest throughput by (a) over the allowed batch sizes. If arrivals exceed it, the backlog after time $t$ is at least $\lambda t -
+tB_{\max}/s(B_{\max})$ up to rounding, which grows without bound, as in @prp-backlog (b).
+
+(d) Every request pays $c_1$, and a fraction $1 - h$ pays $c_2$ as well; $c_1 + (1 - h)c_2 < c_2$ is $c_1 < hc_2$. $\square$
+
+Part (a) is the "diminishing returns" Orca reports; parts (b) and (c) are the two sides of the knob, latency and capacity. Part (d) says a cascade pays when the cheap model is cheap compared with
+the share of work it removes.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Throughput against batch size for the captioning model. Half of the limit is reached at $B = s_0/s_1$.
+
+::: {#exm-dbt-limit}
+#### Part (a)'s limit
+
+With $s_0 = 10$, $s_1 = 2$ ms, the limit is $500$ a second; half of it at $B = 5$; $90\%$ at $B = 45$.
+
+```{.python .run}
+s0, s1 = 10, 2
+for B in (5, 45): print(B, round(1000 * B / (s0 + s1 * B)))
+```
+
+```{.text .run-output}
+5 250
+45 450
+```
+:::
+
+The worst batching delay for the chosen settings. It fits the budget.
+
+::: {#exm-dbt-latency}
+#### Part (b) for the SLO
+
+$\tau = 20\,\mathrm{ms}$, $B_{\max} = 32$: at most $20 + 74 = 94\,\mathrm{ms}$ from arrival at an idle server.
+
+```{.python .run}
+print(20 + 10 + 2 * 32)
+```
+
+```{.text .run-output}
+94
+```
+:::
+
+The upload peak against one GPU's capacity. Part (c) sets the pool size.
+
+::: {#exm-dbt-capacity}
+#### Part (c) for the upload peak
+
+At $694$ uploads a second and $B_{\max}/s(B_{\max}) = 432$ a second per GPU, at least $2$ GPUs are needed, $3$ with headroom.
+
+```{.python .run}
+import math
+cap = 32 / 0.074
+print(round(cap), math.ceil(694 / cap), math.ceil(694 / (0.7 * cap)))
+```
+
+```{.text .run-output}
+432 2 3
+```
+:::
+
+The cascade of @exm-srv-cascade, checked. It pays because the cheap model handles most images.
+
+::: {#exm-dbt-cascade}
+#### Part (d) for captions
+
+$c_1 = 0.0001 < hc_2 = 0.75 \times 0.001$: it pays, saving $\$0.00065$ per image, $\$13\,000$ a day at $2 \times 10^7$ uploads.
+
+```{.python .run}
+print(0.0001 < 0.75 * 0.001, round(2e7 * (0.001 - 0.00035)))
+```
+
+```{.text .run-output}
+True 13000
+```
+:::
+
+Above capacity the backlog grows. The simulated latency explodes.
+
+::: {#exm-dbt-sim-check}
+#### Part (c) by simulation
+
+At $\lambda = 600$ a second, above the $432$ of part (c), the simulated p99 grows with the run length.
+
+```{.python .run}
+import random, simpy
+def dynamic_batching(lam, B_max, wait, s0=0.010, s1=0.002, T=200, seed=1301):
+    """Requests at rate lam; a server forms batches of up to B_max, waiting at most `wait` after the first."""
+    rnd, env = random.Random(seed), simpy.Environment()
+    queue, lat = [], []
+    arrived = simpy.Store(env)
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(lam)); arrived.put(env.now)
+    def server(env):
+        while True:
+            first = yield arrived.get(); batch, deadline = [first], env.now + wait
+            while arrived.items and len(batch) < B_max: batch.append(arrived.items.pop(0))   # take what is queued
+            while len(batch) < B_max:
+                left = deadline - env.now
+                if left <= 0: break
+                got = arrived.get(); res = yield got | env.timeout(left)
+                if got in res: batch.append(res[got])
+                else: got.cancel() if hasattr(got, "cancel") else None; break
+            yield env.timeout(s0 + s1 * len(batch))
+            lat.extend(env.now - a for a in batch)
+    env.process(source(env)); env.process(server(env)); env.run(until=T)
+    lat.sort(); return len(lat) / T, lat[len(lat) // 2], lat[int(0.99 * len(lat))]
+for T in (20, 40):
+    x, p50, p99 = dynamic_batching(600, 32, 0.005, T=T); print(T, round(x), round(p99, 2), "s")
+```
+
+```{.text .run-output}
+20 432 5.5 s
+40 432 10.95 s
+```
+:::
+
+Full batches turn the server into one with a higher rate. The M/M/1 results apply approximately.
+
+::: {#exm-dbt-mm1}
+#### Batching as a faster server
+
+Treating a full batch of $32$ as one job of $74\,\mathrm{ms}$, at $300$ requests a second the batch rate is $9.4$ a second against a service rate of $13.5$; an M/M/1 queue of batches would wait
+$1/(13.5 - 9.4) = 0.24\,\mathrm{s}$ on average (@thm-mm1), a pessimistic bound since batch times are not exponential.
+
+```{.python .run}
+mu, lam = 1 / 0.074, 300 / 32
+print(round(mu, 1), round(lam, 1), round(1 / (mu - lam), 3))
+```
+
+```{.text .run-output}
+13.5 9.4 0.242
+```
+:::
+
+Part (a)'s throughput sets the cost per prediction. Larger batches are cheaper.
+
+::: {#exm-dbt-gpu-cost}
+#### Cost per prediction
+
+At $\$2.50$ an hour, a GPU at $B = 1$ ($83$ a second) costs $\$8.3$ per million captions; at $B = 32$ ($432$ a second), $\$1.6$.
+
+```{.python .run}
+for B in (1, 32):
+    x = 1000 * B / (10 + 2 * B); print(B, round(2.5 / 3600 / x * 1e6, 2))
+```
+
+```{.text .run-output}
+1 8.33
+32 1.61
+```
+:::
+
+Part (d)'s condition as a share. A cheap model must handle more than $c_1/c_2$ of requests.
+
+::: {#exm-dbt-cascade-break-even}
+#### Break-even for a cascade
+
+With $c_1/c_2 = 0.1$, the cheap model must handle more than $10\%$ of requests; with $c_1/c_2 = 0.5$, more than half.
+
+```{.python .run}
+for r in (0.1, 0.5): print(r, "h must exceed", r)
+```
+
+```{.text .run-output}
+0.1 h must exceed 0.1
+0.5 h must exceed 0.5
+```
+:::
+
+Part (a) assumes every request in a batch is useful work. Padding breaks that.
+
+::: {#exm-dbt-padding}
+#### When batches waste work
+
+If requests of different sizes are padded to the largest in the batch, a batch of images of $1$ to $4$ megapixels processes $4$ for each; with these four sizes, $37.5\%$ of the work is padding, a waste that
+grouping requests of similar size into batches reduces.
+
+```{.python .run}
+sizes = [1, 2, 3, 4]
+print(1 - sum(sizes) / (len(sizes) * max(sizes)))
+```
+
+```{.text .run-output}
+0.375
+```
+:::
+
+The two parameters of item 2. $B_{\max}$ bounds the batch, $\tau$ the wait.
+
+::: {#exm-dbt-two-knobs}
+#### Both knobs at once
+
+At low load the wait $\tau$ closes most batches; at high load $B_{\max}$ does. With $\lambda = 300$ and $\tau = 20\,\mathrm{ms}$, about $6$ requests arrive per wait, so batches close by time; at $\lambda = 2000$ they
+close full.
+
+```{.python .run}
+for lam in (300, 2000): print(lam, lam * 0.020)
+```
+
+```{.text .run-output}
+300 6.0
+2000 40.0
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise makes part (a)'s diminishing returns exact. The throughput is concave in $B$.
+
+::: {#exr-dbt-proof-a-concave}
+#### Diminishing returns
+
+Show that $x(B) = B/(s_0 + s_1B)$ is concave on $B > 0$, so each additional request in a batch adds less throughput than the one before.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$x'(B) = s_0/(s_0 + s_1B)^2$ and $x''(B) = -2s_0s_1/(s_0 + s_1B)^3 < 0$.
+
+## Python
+
+Increments of throughput.
+
+```{.python .run}
+x = lambda B: 1000 * B / (10 + 2 * B)
+print([round(x(B + 1) - x(B), 1) for B in (1, 2, 4, 8, 16, 32)])
+```
+
+```{.text .run-output}
+[59.5, 44.6, 27.8, 13.7, 5.4, 1.8]
+```
+::::
+:::
+
+The second exercise inverts part (b). The SLO bounds the batch.
+
+::: {#exr-dbt-choose-bmax}
+#### Choosing $B_{\max}$ from an SLO
+
+With $\tau = 20\,\mathrm{ms}$ and a $120\,\mathrm{ms}$ bound on part (b)'s delay, what is the largest $B_{\max}$, and what capacity does it give (part (c))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$20 + 10 + 2B_{\max} \leq 120$ gives $B_{\max} \leq 45$, capacity $45/0.1 = 450$ a second per GPU.
+
+## Python
+
+The values.
+
+```{.python .run}
+B = (120 - 20 - 10) // 2
+print(B, round(B / ((10 + 2 * B) / 1000)))
+```
+
+```{.text .run-output}
+45 450
+```
+::::
+:::
+
+The third exercise drops part (b)'s idle assumption. A busy server adds a batch time.
+
+::: {#exr-dbt-proof-b-busy}
+#### Part (b) when the server is busy
+
+Show that a request arriving while a batch is running, with no requests waiting, completes within $\tau' + 2s(B_{\max})$ where $\tau' = \max(\tau, s(B_{\max}))$, if batches form while the server works.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+It waits for the running batch, at most $s(B_{\max})$; its own batch closes by $\tau$ after its arrival or when the server frees, whichever is later, so within $\max(\tau, s(B_{\max}))$; then it runs for at most
+$s(B_{\max})$. The total is at most $\tau' + s(B_{\max})$, and the stated bound with a second $s(B_{\max})$ is a safe overestimate.
+
+## Python
+
+The bounds for the captioning settings.
+
+```{.python .run}
+s, tau = 74, 20
+print(max(tau, s) + s, max(tau, s) + 2 * s)
+```
+
+```{.text .run-output}
+148 222
+```
+::::
+:::
+
+The fourth exercise extends part (d). Each tier pays for what reaches it.
+
+::: {#exr-dbt-three-tier}
+#### A three-tier cascade
+
+Tiers cost $c_1 = 0.0001$, $c_2 = 0.0005$, $c_3 = 0.003$ and handle $70\%$, then $80\%$ of the remainder, then the rest. What is the expected cost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$c_1 + 0.3c_2 + 0.3 \times 0.2\,c_3 = 0.0001 + 0.00015 + 0.00018 = \$0.00043$, against $\$0.003$ for the top tier alone.
+
+## Python
+
+The sum.
+
+```{.python .run}
+print(round(0.0001 + 0.3 * 0.0005 + 0.3 * 0.2 * 0.003, 6))
+```
+
+```{.text .run-output}
+0.00043
+```
+::::
+:::
+
+The fifth exercise checks part (c) when batches are not full. Partial batches only lower capacity.
+
+::: {#exr-dbt-proof-c-rounding}
+#### Part (c) with partial batches
+
+Show that a server whose batches have sizes $B_1, B_2, \dots \leq B_{\max}$ completes at most $B_{\max}/s(B_{\max})$ requests per unit time in the long run.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each batch of size $B_i$ takes $s(B_i)$ and completes $B_i$, a rate $B_i/s(B_i) \leq B_{\max}/s(B_{\max})$ by part (a)'s monotonicity. Over many batches the completions divided by the time are a weighted average of these
+rates, with weights $s(B_i)$, so at most the largest.
+
+## Python
+
+Rates of a mix of batch sizes.
+
+```{.python .run}
+import random
+random.seed(1307)
+Bs = [random.randint(1, 32) for _ in range(1000)]
+print(round(1000 * sum(Bs) / sum(10 + 2 * b for b in Bs)), round(1000 * 32 / 74))
+```
+
+```{.text .run-output}
+387 432
+```
+::::
+:::
+
+The sixth exercise compares two servers by part (a). The fixed cost decides at low load.
+
+::: {#exr-dbt-gpu-or-cpu}
+#### GPU or CPU
+
+A CPU server has $s(B) = 40B$ ms at $\$0.20$ an hour; a GPU server $s(B) = 10 + 2B$ ms at $\$2.50$. At $20$ requests a second, which is cheaper, and at $2000$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $20$ a second one CPU server ($25$ a second) suffices at $\$0.20$ an hour, against a mostly idle GPU at $\$2.50$. At $2000$ a second the CPU needs $80$ servers ($\$16$ an hour), the GPU $5$ ($\$12.50$).
+
+## Python
+
+The counts and costs.
+
+```{.python .run}
+import math
+for lam in (20, 2000):
+    cpu = math.ceil(lam / 25); gpu = math.ceil(lam / 432)
+    print(lam, cpu, round(cpu * 0.2, 2), gpu, round(gpu * 2.5, 2))
+```
+
+```{.text .run-output}
+20 1 0.2 1 2.5
+2000 80 16.0 5 12.5
+```
+::::
+:::
+
+The seventh exercise shows the cost of part (d)'s saving. The trusted cheap answers carry their own error.
+
+::: {#exr-dbt-cascade-quality}
+#### A cascade that loses quality
+
+Under what condition on the cheap model's error $e_1$ on trusted requests and the expensive model's error $e_2$ on the same requests is the cascade at least as accurate as the expensive model alone?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When $e_1 \leq e_2$ on the trusted requests: the rest are answered by the expensive model either way. Measuring both errors on the trusted slice, in a shadow, tells which holds.
+
+## Python
+
+Errors of the two configurations on a stub slice.
+
+```{.python .run}
+h, e1, e2_trusted, e2_rest = 0.75, 0.04, 0.02, 0.06
+print(round(h * e1 + (1 - h) * e2_rest, 4), round(h * e2_trusted + (1 - h) * e2_rest, 4))
+```
+
+```{.text .run-output}
+0.045 0.03
+```
+::::
+:::
+
+The eighth exercise checks part (b)'s bound in @exm-srv-dynamic-sim. At light load no request exceeds it.
+
+::: {#exr-dbt-batch-window-sim}
+#### Measuring part (b) in the simulation
+
+At $20$ requests a second with $\tau = 20\,\mathrm{ms}$, compare the simulated maximum latency with $\tau + s(B_{\max})$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At light load batches are tiny and nothing queues, so latencies stay below $94\,\mathrm{ms}$; the simulated p99 is about $\tau + s(1)$.
+
+## Python
+
+The run.
+
+```{.python .run}
+import random, simpy
+def dynamic_batching(lam, B_max, wait, s0=0.010, s1=0.002, T=200, seed=1301):
+    """Requests at rate lam; a server forms batches of up to B_max, waiting at most `wait` after the first."""
+    rnd, env = random.Random(seed), simpy.Environment()
+    queue, lat = [], []
+    arrived = simpy.Store(env)
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(lam)); arrived.put(env.now)
+    def server(env):
+        while True:
+            first = yield arrived.get(); batch, deadline = [first], env.now + wait
+            while arrived.items and len(batch) < B_max: batch.append(arrived.items.pop(0))   # take what is queued
+            while len(batch) < B_max:
+                left = deadline - env.now
+                if left <= 0: break
+                got = arrived.get(); res = yield got | env.timeout(left)
+                if got in res: batch.append(res[got])
+                else: got.cancel() if hasattr(got, "cancel") else None; break
+            yield env.timeout(s0 + s1 * len(batch))
+            lat.extend(env.now - a for a in batch)
+    env.process(source(env)); env.process(server(env)); env.run(until=T)
+    lat.sort(); return len(lat) / T, lat[len(lat) // 2], lat[int(0.99 * len(lat))]
+x, p50, p99 = dynamic_batching(20, 32, 0.020, T=200)
+print(round(1000 * p50, 1), round(1000 * p99, 1), "<=", 20 + 74)
+```
+
+```{.text .run-output}
+32.0 46.1 <= 94
+```
+::::
+:::
+
+The ninth exercise sizes a pool by part (c) over a day. The peak decides the worst hour.
+
+::: {#exr-dbt-autoscale}
+#### Autoscaling a model pool
+
+Uploads range from $80$ a second at night to $694$ at the peak. With $432$ a second per GPU at $70\%$ target utilisation, how many GPUs at each, and what is saved by scaling?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Night: $1$; peak: $3$. A fixed pool of $3$ against an average of about $1.6$ saves nearly half the GPU hours, if GPUs start before the peak (cold starts are the serverless issue of @def-serverless).
+
+## Python
+
+The counts.
+
+```{.python .run}
+import math
+for lam in (80, 231, 694): print(lam, math.ceil(lam / (0.7 * 432)))
+```
+
+```{.text .run-output}
+80 1
+231 1
+694 3
+```
+::::
+:::
+
+The tenth exercise finds when part (a)'s gain is not worth part (b)'s cost. The SLO and the load together decide.
+
+::: {#exr-dbt-design-limits}
+#### Where batching stops helping
+
+For a latency SLO of $60\,\mathrm{ms}$ at p99 and $150$ requests a second, should the captioning service batch at all?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$s(1) = 12\,\mathrm{ms}$ and capacity at $B = 1$ is $83$ a second, below the load: some batching is required for capacity; $B_{\max} = 8$ ($26\,\mathrm{ms}$, $308$ a second) with $\tau = 10\,\mathrm{ms}$ meets both.
+
+## Python
+
+Capacity and delay at $B_{\max} = 8$.
+
+```{.python .run}
+print(round(1000 * 8 / 26), 10 + 26)
+```
+
+```{.text .run-output}
+308 36
+```
+::::
+:::
+
+::::

@@ -1,0 +1,1589 @@
+---
+pagetitle: "Raft"
+---
+
+# Raft {#sec-raft}
+
+Raft solves the same problem as Multi-Paxos, a replicated log, with a structure chosen to be understood. Its authors "separated leader election, log replication, and safety" and reduced "the degree of
+nondeterminism" so that engineers could implement it correctly [@ongaro2014search, Sec. 4]. Every server is a follower, a candidate or the leader; time is divided into numbered terms; a leader is elected
+by a majority and then replicates its log with one kind of message. This section defines Raft and proves its four safety properties: one leader per term, logs that agree on a shared entry agree before it,
+leaders that hold every committed entry, and state machines that never apply different commands at one position.
+
+For more on this topic, see @ongaro2014search [Secs. 5 and 8] and @sinhaSystemDesignGuide2024 [Ch. 3, "Raft"].
+
+## Terms, elections and log replication
+
+@fig-raft-sequence follows one election and one replicated command. Two remote procedure calls do all the work: RequestVote and AppendEntries.
+
+![A Raft election and one replicated command: a follower whose election timeout expires becomes a candidate for term $2$, wins votes from a majority, and then replicates a client's command with
+AppendEntries; the entry is committed once a majority stores it.](figures/raft_sequence.svg){#fig-raft-sequence width=85%}
+
+:::: {.statement-box}
+::: {#def-raft}
+#### Raft
+
+1. A Raft cluster has $n$ servers, each a **follower**, **candidate** or **leader**. Time is divided into **terms** numbered $1, 2, \dots$; each server stores its **current term** and the candidate it **voted
+   for** in that term, on stable storage, and adopts any larger term it sees, becoming a follower.
+2. **Election.** A follower that hears from no leader for its **election timeout**, chosen at random from an interval such as $150$-$300\,\mathrm{ms}$, increments its term, becomes a candidate, votes for
+   itself and sends RequestVote to the others. A server grants its vote to the first candidate of the term whose log is **at least as up-to-date** as its own: a log is more up-to-date if its last entry has a
+   later term, or the same last term and more entries. A candidate with votes from a majority becomes leader and sends heartbeats.
+3. **Log replication.** Each log entry holds a command and the term in which the leader received it. The leader appends client commands to its log and sends AppendEntries carrying new entries and the index and
+   term of the entry preceding them; a follower accepts only if its log has an entry at that index with that term (the **consistency check**), and then deletes any conflicting entries and appends the new ones.
+4. **Commitment.** The leader **commits** an entry of its current term once a majority stores it, which commits all preceding entries; entries of earlier terms are committed only in this indirect way. Servers learn
+   the commit index from AppendEntries and apply committed entries to their state machines in log order.
+5. **Clients** send requests to the leader; a leader answers a read-only request only after committing a no-op entry of its term and exchanging heartbeats with a majority.
+:::
+
+::::
+
+These are the rules of Raft's Sections 5 and 8; item 2's comparison is the definition "if the logs have last entries with different terms, then the log with the later term is more up-to-date. If the logs end with
+the same term, then whichever log is longer is more up-to-date", and item 4's restriction is "Raft never commits log entries from previous terms by counting replicas" [@ongaro2014search, Secs. 5.4.1 and 5.4.2]. The
+seeded simulation below implements items 1 to 4 with message loss and crashes, and checks the properties of the next theorem as it runs:
+
+```{.python .run}
+import random
+def raft_run(seed, n=5, T=4000, loss=0.1, crash=0.0005, restrict=True, commit_rule=True, persist_vote=True):
+    rng = random.Random(seed)
+    S = [{"term": 0, "vote": None, "log": [], "commit": 0, "role": "F", "up": True,
+          "deadline": rng.randint(150, 300), "votes": set(), "next": {}, "match": {}} for _ in range(n)]
+    net, leaders, committed, bad, cmd = [], {}, {}, [], 0
+    def send(t, m):
+        if rng.random() > loss: net.append((t + rng.randint(1, 20), m))
+    def last(s): return (len(s["log"]), s["log"][-1][0] if s["log"] else 0)
+    def step_down(s, term, t):
+        s["term"], s["vote"], s["role"] = term, None, "F"; s["deadline"] = t + rng.randint(150, 300)
+    for t in range(T):
+        for i, s in enumerate(S):
+            if s["up"] and rng.random() < crash: s["up"] = False                      # crash, keeps term/vote/log
+            elif not s["up"] and rng.random() < 20 * crash:
+                s["up"] = True; s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                if not persist_vote: s["vote"] = None
+        due = [m for m in net if m[0] == t]; net[:] = [m for m in net if m[0] != t]
+        for _, (kind, to, frm, a) in due:
+            s = S[to]
+            if not s["up"]: continue
+            if a["term"] > s["term"]: step_down(s, a["term"], t)
+            if kind == "RV":
+                ok = a["term"] == s["term"] and s["vote"] in (None, frm) and (not restrict or (a["lt"], a["li"]) >= last(s)[::-1])
+                if ok: s["vote"] = frm; s["deadline"] = t + rng.randint(150, 300)
+                send(t, ("RVR", frm, to, {"term": s["term"], "ok": ok}))
+            elif kind == "RVR" and s["role"] == "C" and a["term"] == s["term"] and a["ok"]:
+                s["votes"].add(frm)
+                if len(s["votes"]) > n // 2:
+                    s["role"] = "L"; leaders.setdefault(s["term"], set()).add(to)
+                    if len(leaders[s["term"]]) > 1: bad.append("election safety")
+                    for k, e in committed.items():
+                        if len(s["log"]) < k or s["log"][k - 1] != e: bad.append("leader completeness")
+                    s["next"] = {j: len(s["log"]) + 1 for j in range(n)}; s["match"] = {j: 0 for j in range(n)}
+            elif kind == "AE" and a["term"] == s["term"]:
+                s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                p = a["prev"]
+                ok = p == 0 or (len(s["log"]) >= p and s["log"][p - 1][0] == a["pt"])
+                if ok:
+                    for k, e in enumerate(a["ents"], start=p + 1):
+                        if len(s["log"]) >= k and s["log"][k - 1][0] != e[0]: del s["log"][k - 1:]
+                        if len(s["log"]) < k: s["log"].append(e)
+                    s["commit"] = max(s["commit"], min(a["lc"], p + len(a["ents"])))
+                send(t, ("AER", frm, to, {"term": s["term"], "ok": ok, "m": p + len(a["ents"]) if ok else 0}))
+            elif kind == "AER" and s["role"] == "L" and a["term"] == s["term"]:
+                if a["ok"]:
+                    s["match"][frm] = max(s["match"][frm], a["m"]); s["next"][frm] = s["match"][frm] + 1
+                else:
+                    s["next"][frm] = max(1, s["next"][frm] - 1)
+        for i, s in enumerate(S):
+            if not s["up"]: continue
+            if s["role"] != "L" and t >= s["deadline"]:
+                s["term"] += 1; s["role"] = "C"; s["vote"] = i; s["votes"] = {i}; s["deadline"] = t + rng.randint(150, 300)
+                li, lt = last(s)
+                for j in range(n):
+                    if j != i: send(t, ("RV", j, i, {"term": s["term"], "li": li, "lt": lt}))
+            if s["role"] == "L":
+                if rng.random() < 0.02: cmd += 1; s["log"].append((s["term"], f"c{cmd}"))
+                s["match"][i] = len(s["log"])
+                for k in range(len(s["log"]), s["commit"], -1):
+                    if sum(m >= k for m in s["match"].values()) > n // 2 and (not commit_rule or s["log"][k - 1][0] == s["term"]):
+                        s["commit"] = k; break
+                if t % 50 == 0:
+                    for j in range(n):
+                        if j == i: continue
+                        p = s["next"][j] - 1
+                        send(t, ("AE", j, i, {"term": s["term"], "prev": p, "pt": s["log"][p - 1][0] if p else 0,
+                                              "ents": s["log"][p:], "lc": s["commit"]}))
+        for s in S:
+            for k in range(1, s["commit"] + 1):
+                if k > len(s["log"]): bad.append("state machine safety"); break
+                e = s["log"][k - 1]
+                if committed.setdefault(k, e) != e: bad.append("state machine safety")
+    for a in S:
+        for b in S:
+            for k in range(1, min(len(a["log"]), len(b["log"])) + 1):
+                if a["log"][k - 1][0] == b["log"][k - 1][0] and a["log"][:k] != b["log"][:k]: bad.append("log matching")
+    return {"terms": max(s["term"] for s in S), "leaders": sum(len(v) for v in leaders.values()), "committed": len(committed), "violations": sorted(set(bad))}
+print(raft_run(1))
+```
+
+```{.text .run-output}
+{'terms': 5, 'leaders': 4, 'committed': 54, 'violations': []}
+```
+
+Randomised timeouts make split votes rare; @fig-raft-split shows how the risk depends on the width of the timeout interval.
+
+![Probability that the second-earliest of five random election timeouts falls within $10\,\mathrm{ms}$ of the earliest, against the width of the timeout interval: the formula (line) and
+simulation (points).](figures/raft_split.svg){#fig-raft-split width=65%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Five servers are typical. Ongaro and Ousterhout give the roles.
+
+::: {#exm-raft-roles}
+#### Three states
+
+"A Raft cluster contains several servers; five is a typical number, which allows the system to tolerate two failures. At any given time each server is in one of three states: leader, follower, or candidate. In normal
+operation there is exactly one leader and all of the other servers are followers" [@ongaro2014search, Sec. 5.1].
+:::
+
+Terms are logical clocks. They identify stale leaders.
+
+::: {#exm-raft-terms}
+#### Terms
+
+"Terms are numbered with consecutive integers. Each term begins with an election ... If a candidate wins the election, then it serves as leader for the rest of the term" [@ongaro2014search, Sec. 5.1]. A leader that
+receives a message with a larger term learns that it has been superseded and steps down.
+:::
+
+An election ends in one of three ways. Split votes start a new term.
+
+::: {#exm-raft-outcomes}
+#### Election outcomes
+
+A candidate continues "until one of three things happens: (a) it wins the election, (b) another server establishes itself as leader, or (c) a period of time goes by with no winner" [@ongaro2014search, Sec. 5.2].
+:::
+
+Randomised timeouts make split votes rare. The run measures elections in the simulation.
+
+::: {#exm-raft-randomised}
+#### Randomised timeouts
+
+"Election timeouts are chosen randomly from a fixed interval (e.g., 150-300ms). This spreads out the servers so that in most cases only a single server will time out" [@ongaro2014search, Sec. 5.2]. In $50$
+simulated runs the number of terms per run stays small.
+
+```{.python .run}
+import random
+def raft_run(seed, n=5, T=4000, loss=0.1, crash=0.0005, restrict=True, commit_rule=True, persist_vote=True):
+    rng = random.Random(seed)
+    S = [{"term": 0, "vote": None, "log": [], "commit": 0, "role": "F", "up": True,
+          "deadline": rng.randint(150, 300), "votes": set(), "next": {}, "match": {}} for _ in range(n)]
+    net, leaders, committed, bad, cmd = [], {}, {}, [], 0
+    def send(t, m):
+        if rng.random() > loss: net.append((t + rng.randint(1, 20), m))
+    def last(s): return (len(s["log"]), s["log"][-1][0] if s["log"] else 0)
+    def step_down(s, term, t):
+        s["term"], s["vote"], s["role"] = term, None, "F"; s["deadline"] = t + rng.randint(150, 300)
+    for t in range(T):
+        for i, s in enumerate(S):
+            if s["up"] and rng.random() < crash: s["up"] = False                      # crash, keeps term/vote/log
+            elif not s["up"] and rng.random() < 20 * crash:
+                s["up"] = True; s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                if not persist_vote: s["vote"] = None
+        due = [m for m in net if m[0] == t]; net[:] = [m for m in net if m[0] != t]
+        for _, (kind, to, frm, a) in due:
+            s = S[to]
+            if not s["up"]: continue
+            if a["term"] > s["term"]: step_down(s, a["term"], t)
+            if kind == "RV":
+                ok = a["term"] == s["term"] and s["vote"] in (None, frm) and (not restrict or (a["lt"], a["li"]) >= last(s)[::-1])
+                if ok: s["vote"] = frm; s["deadline"] = t + rng.randint(150, 300)
+                send(t, ("RVR", frm, to, {"term": s["term"], "ok": ok}))
+            elif kind == "RVR" and s["role"] == "C" and a["term"] == s["term"] and a["ok"]:
+                s["votes"].add(frm)
+                if len(s["votes"]) > n // 2:
+                    s["role"] = "L"; leaders.setdefault(s["term"], set()).add(to)
+                    if len(leaders[s["term"]]) > 1: bad.append("election safety")
+                    for k, e in committed.items():
+                        if len(s["log"]) < k or s["log"][k - 1] != e: bad.append("leader completeness")
+                    s["next"] = {j: len(s["log"]) + 1 for j in range(n)}; s["match"] = {j: 0 for j in range(n)}
+            elif kind == "AE" and a["term"] == s["term"]:
+                s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                p = a["prev"]
+                ok = p == 0 or (len(s["log"]) >= p and s["log"][p - 1][0] == a["pt"])
+                if ok:
+                    for k, e in enumerate(a["ents"], start=p + 1):
+                        if len(s["log"]) >= k and s["log"][k - 1][0] != e[0]: del s["log"][k - 1:]
+                        if len(s["log"]) < k: s["log"].append(e)
+                    s["commit"] = max(s["commit"], min(a["lc"], p + len(a["ents"])))
+                send(t, ("AER", frm, to, {"term": s["term"], "ok": ok, "m": p + len(a["ents"]) if ok else 0}))
+            elif kind == "AER" and s["role"] == "L" and a["term"] == s["term"]:
+                if a["ok"]:
+                    s["match"][frm] = max(s["match"][frm], a["m"]); s["next"][frm] = s["match"][frm] + 1
+                else:
+                    s["next"][frm] = max(1, s["next"][frm] - 1)
+        for i, s in enumerate(S):
+            if not s["up"]: continue
+            if s["role"] != "L" and t >= s["deadline"]:
+                s["term"] += 1; s["role"] = "C"; s["vote"] = i; s["votes"] = {i}; s["deadline"] = t + rng.randint(150, 300)
+                li, lt = last(s)
+                for j in range(n):
+                    if j != i: send(t, ("RV", j, i, {"term": s["term"], "li": li, "lt": lt}))
+            if s["role"] == "L":
+                if rng.random() < 0.02: cmd += 1; s["log"].append((s["term"], f"c{cmd}"))
+                s["match"][i] = len(s["log"])
+                for k in range(len(s["log"]), s["commit"], -1):
+                    if sum(m >= k for m in s["match"].values()) > n // 2 and (not commit_rule or s["log"][k - 1][0] == s["term"]):
+                        s["commit"] = k; break
+                if t % 50 == 0:
+                    for j in range(n):
+                        if j == i: continue
+                        p = s["next"][j] - 1
+                        send(t, ("AE", j, i, {"term": s["term"], "prev": p, "pt": s["log"][p - 1][0] if p else 0,
+                                              "ents": s["log"][p:], "lc": s["commit"]}))
+        for s in S:
+            for k in range(1, s["commit"] + 1):
+                if k > len(s["log"]): bad.append("state machine safety"); break
+                e = s["log"][k - 1]
+                if committed.setdefault(k, e) != e: bad.append("state machine safety")
+    for a in S:
+        for b in S:
+            for k in range(1, min(len(a["log"]), len(b["log"])) + 1):
+                if a["log"][k - 1][0] == b["log"][k - 1][0] and a["log"][:k] != b["log"][:k]: bad.append("log matching")
+    return {"terms": max(s["term"] for s in S), "leaders": sum(len(v) for v in leaders.values()), "committed": len(committed), "violations": sorted(set(bad))}
+r = [raft_run(s, T=2000) for s in range(50)]
+print("terms per run: max", max(x["terms"] for x in r), "| mean", sum(x["terms"] for x in r) / 50)
+```
+
+```{.text .run-output}
+terms per run: max 5 | mean 2.16
+```
+:::
+
+The consistency check makes logs agree by induction. One comparison per message.
+
+::: {#exm-raft-check}
+#### The consistency check
+
+"When sending an AppendEntries RPC, the leader includes the index and term of the entry in its log that immediately precedes the new entries. If the follower does not find an entry in its log with the same index and term,
+then it refuses the new entries. The consistency check acts as an induction step" [@ongaro2014search, Sec. 5.3].
+:::
+
+A follower behind the leader is repaired by backing off. The leader decrements its guess.
+
+::: {#exm-raft-repair}
+#### Repairing a follower
+
+A leader whose AppendEntries is refused decreases its index for that follower and retries, until the logs agree at the preceding entry; the follower then deletes its conflicting suffix and copies the leader's. A follower
+with log terms `1 1 2 2 2` and a leader with `1 1 3 3` agree at index $2$, after two refusals.
+
+```{.python .run}
+leader, follower = [1, 1, 3, 3], [1, 1, 2, 2, 2]
+nxt, refusals = len(leader) + 1, 0
+while True:
+    p = nxt - 1
+    if p == 0 or (len(follower) >= p and follower[p - 1] == leader[p - 1]): break
+    nxt -= 1; refusals += 1
+follower = follower[:p] + leader[p:]
+print("refusals", refusals, "| repaired follower", follower)
+```
+
+```{.text .run-output}
+refusals 2 | repaired follower [1, 1, 3, 3]
+```
+:::
+
+Up-to-date is a lexicographic comparison. Term first, then length.
+
+::: {#exm-raft-up-to-date}
+#### Comparing logs
+
+A log ending with term $3$ at index $5$ is more up-to-date than one ending with term $2$ at index $9$; two logs ending with term $3$ are compared by length.
+
+```{.python .run}
+logs = {"A": (3, 5), "B": (2, 9), "C": (3, 7)}
+print("ordered by up-to-dateness:", sorted(logs, key=lambda k: logs[k]))
+```
+
+```{.text .run-output}
+ordered by up-to-dateness: ['B', 'A', 'C']
+```
+:::
+
+Timing affects availability only. Raft states the requirement.
+
+::: {#exm-raft-timing}
+#### The timing requirement
+
+"broadcastTime ≪ electionTimeout ≪ MTBF": the broadcast time "should be an order of magnitude less than the election timeout", and the election timeout "a few orders of magnitude less than MTBF"; "when the leader
+crashes, the system will be unavailable for roughly the election timeout" [@ongaro2014search, Sec. 5.6]. With broadcast times of $0.5$-$20\,\mathrm{ms}$ and timeouts of $150$-$300\,\mathrm{ms}$ the first inequality
+holds.
+:::
+
+A new leader commits a no-op. It learns what is committed.
+
+::: {#exm-raft-noop}
+#### The no-op entry
+
+At the start of its term a leader "may not know which" entries are committed; "Raft handles this by having each leader commit a blank no-op entry into the log at the start of its term" [@ongaro2014search, Sec. 8]. Item
+4's rule then commits all earlier entries it holds.
+:::
+
+Sinha's summary names the parts. Item 2's restriction is the subtle one.
+
+::: {#exm-raft-sinha}
+#### Sinha's three subproblems
+
+Raft divides consensus "into three subproblems: leader election, log replication, and safety", and safety is ensured "by enforcing specific rules ... These rules prevent inconsistencies and guarantee that only the most
+up-to-date log entries are committed" [@sinhaSystemDesignGuide2024, Ch. 3, "Raft"]. The rules are item 2's vote restriction and item 4's commitment rule; it is entries, not "up-to-date" ones, that are committed.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the probability of a split vote. Two timeouts close together cause it.
+
+::: {#exr-raft-split}
+#### How often votes split
+
+Five followers draw timeouts uniformly from $[150, 300]\,\mathrm{ms}$ after a leader crash. If a candidate needs $\delta = 10\,\mathrm{ms}$ to collect votes, a second candidate that times out within $\delta$ of the first can
+split the vote. Estimate the probability that the second-earliest timeout comes within $\delta$ of the earliest, and its dependence on the interval's width, as in @fig-raft-split.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The spacings of $k$ independent uniform points on an interval of width $w$ are exchangeable (as the arcs in the proof of @thm-consistent-hashing), and each exceeds $\delta$ with probability
+$(1 - \delta/w)^k$. So the gap between the two earliest timeouts is below $\delta$ with probability $1 - (1 - \delta/w)^5$ for five servers: $0.29$ for $w = 150$, $\delta = 10$. Widening the interval lowers
+the risk, at the cost of a longer wait for the first timeout.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(9)
+for w in (50, 150, 300):
+    t = np.sort(rng.uniform(150, 150 + w, (200_000, 5)), axis=1)
+    print(f"width {w:3d} ms: P(second within 10 ms) = {np.mean(t[:, 1] - t[:, 0] < 10):.3f}, formula {1 - (1 - 10 / w)**5:.3f}")
+```
+
+```{.text .run-output}
+width  50 ms: P(second within 10 ms) = 0.673, formula 0.672
+width 150 ms: P(second within 10 ms) = 0.291, formula 0.292
+width 300 ms: P(second within 10 ms) = 0.155, formula 0.156
+```
+::::
+:::
+
+The second exercise orders logs by up-to-dateness. Ties need care.
+
+::: {#exr-raft-compare}
+#### Who may win
+
+Servers have logs ending (term, index) $(2, 6)$, $(3, 4)$, $(3, 4)$, $(1, 9)$, $(3, 5)$. Which can win an election with votes from a majority, under item 2?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A candidate needs votes from three servers whose logs are no more up-to-date than its own (counting itself). $(3, 5)$ is the most up-to-date and can win; $(3, 4)$ can win with the votes of the other $(3, 4)$, $(2, 6)$ and $(1, 9)$;
+$(2, 6)$ can collect only $(1, 9)$ and itself: two, not enough; $(1, 9)$ only itself.
+
+## Python
+
+The count of possible voters for each candidate.
+
+```{.python .run}
+logs = [(2, 6), (3, 4), (3, 4), (1, 9), (3, 5)]
+for i, c in enumerate(logs):
+    voters = sum(1 for j, o in enumerate(logs) if o <= c)
+    print(c, "can win" if voters >= 3 else "cannot win", f"({voters} possible votes)")
+```
+
+```{.text .run-output}
+(2, 6) cannot win (2 possible votes)
+(3, 4) can win (4 possible votes)
+(3, 4) can win (4 possible votes)
+(1, 9) cannot win (1 possible votes)
+(3, 5) can win (5 possible votes)
+```
+::::
+:::
+
+The third exercise measures how long the cluster is without a leader. The simulation records elections.
+
+::: {#exr-raft-downtime}
+#### Time without a leader
+
+Using the timing requirement of @exm-raft-timing, estimate the unavailability per leader crash and per year if a leader crashes once a month and the cluster is unavailable for about one election timeout each time.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+About $225\,\mathrm{ms}$ (the mean of $150$-$300$) plus the new election's round trip per crash; twelve crashes a year give under $3\,\mathrm{s}$ of write unavailability, $10^{-7}$ of the year.
+
+## Python
+
+The estimate.
+
+```{.python .run}
+per = 0.225 + 0.01
+print(f"per crash {per:.3f} s, per year {12 * per:.2f} s, fraction {12 * per / (365 * 86_400):.1e}")
+```
+
+```{.text .run-output}
+per crash 0.235 s, per year 2.82 s, fraction 8.9e-08
+```
+::::
+:::
+
+The fourth exercise corrects Sinha's list of Raft deployments. Dates rule some out.
+
+::: {#exr-raft-sinha-uses}
+#### Who uses Raft
+
+Sinha writes that GFS "utilizes consensus algorithms such as Raft" and that ZooKeeper "leverages Raft" [@sinhaSystemDesignGuide2024, Ch. 3, "Practical applications"]. Using the dates of the sources and @exm-cons-gfs, assess
+the two claims.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+GFS was described in 2003 [@ghemawat2003google] and Raft in 2014 [@ongaro2014search], so GFS cannot have used Raft; its master replicates a log synchronously and leaves master election to outside monitoring. For
+ZooKeeper, Tan names its protocol, Zab, as a separate algorithm beside Paxos and Raft [@tanAcingSystemDesign2024, Sec. 3.5.2]. Both claims confuse "uses consensus" with "uses Raft".
+
+## Python
+
+The dates.
+
+```{.python .run}
+print({"GFS paper": 2003, "Raft paper": 2014})
+```
+
+```{.text .run-output}
+{'GFS paper': 2003, 'Raft paper': 2014}
+```
+::::
+:::
+
+The fifth exercise counts the messages per command. One round of AppendEntries.
+
+::: {#exr-raft-messages}
+#### Messages per command
+
+With five servers and a stable leader, count the messages to commit one command and the round trips before the leader can reply to the client, and compare with @exr-pax-messages.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Four AppendEntries and four replies: $8$ messages and one round trip, the same as Multi-Paxos phase 2 with a leader that is also an acceptor. Raft "can complete as soon as a majority of the cluster has responded to a
+single round of remote procedure calls" [@ongaro2014search, Sec. 3].
+
+## Python
+
+The counts.
+
+```{.python .run}
+n = 5
+print("messages", 2 * (n - 1), "| round trips 1")
+```
+
+```{.text .run-output}
+messages 8 | round trips 1
+```
+::::
+:::
+
+The sixth exercise repairs a far-behind follower faster. Backing off by one is slow.
+
+::: {#exr-raft-fast-repair}
+#### Faster repair
+
+A follower that missed $10^4$ entries is repaired by decrementing the index one at a time. How many AppendEntries rounds are needed at one per heartbeat of $50\,\mathrm{ms}$, and how does sending the follower's last index in the
+refusal shorten it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Up to $10^4$ refusals, $500\,\mathrm{s}$: far too slow. If the refusal carries the follower's log length, the leader jumps there and needs one or two rounds, with conflicting terms handled by skipping a whole term per round.
+
+## Python
+
+The two counts.
+
+```{.python .run}
+missed, hb = 10_000, 0.05
+print(f"one at a time: {missed * hb:.0f} s; with the follower's length: about {2 * hb:.2f} s")
+```
+
+```{.text .run-output}
+one at a time: 500 s; with the follower's length: about 0.10 s
+```
+::::
+:::
+
+The seventh exercise shows why reads need the majority check. A partitioned leader is stale.
+
+::: {#exr-raft-stale-reads}
+#### A stale leader's reads
+
+Construct a partition in which an old leader, without the check of item 5, answers a read with a value overwritten by a newer leader, and show that the check prevents it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Five servers split $2/3$ with the old leader in the pair; the triple elects a new leader in a later term and commits $x = 2$; a client of the old leader reads $x = 1$, after the write completed: not linearisable
+(@prp-linearisability (c)). With the check, the old leader cannot hear from a majority and does not answer.
+
+## Python
+
+The two answers.
+
+```{.python .run}
+old_side, new_side = {1, 2}, {3, 4, 5}
+x_old, x_new = 1, 2
+print("without check: old leader answers", x_old, "| with check: majority reachable?", len(old_side) >= 3)
+```
+
+```{.text .run-output}
+without check: old leader answers 1 | with check: majority reachable? False
+```
+::::
+:::
+
+The eighth exercise runs the simulation under heavier faults. More terms, same safety.
+
+::: {#exr-raft-faults}
+#### Heavier faults
+
+Run the simulation with loss $0.3$ and a crash rate four times the default for $40$ seeds and report the terms, leaders, committed entries and violations.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Faults cause more terms and fewer committed entries; the safety checks report no violation, as the theorem below proves for every execution.
+
+## Python
+
+The statistics.
+
+```{.python .run}
+import random
+def raft_run(seed, n=5, T=4000, loss=0.1, crash=0.0005, restrict=True, commit_rule=True, persist_vote=True):
+    rng = random.Random(seed)
+    S = [{"term": 0, "vote": None, "log": [], "commit": 0, "role": "F", "up": True,
+          "deadline": rng.randint(150, 300), "votes": set(), "next": {}, "match": {}} for _ in range(n)]
+    net, leaders, committed, bad, cmd = [], {}, {}, [], 0
+    def send(t, m):
+        if rng.random() > loss: net.append((t + rng.randint(1, 20), m))
+    def last(s): return (len(s["log"]), s["log"][-1][0] if s["log"] else 0)
+    def step_down(s, term, t):
+        s["term"], s["vote"], s["role"] = term, None, "F"; s["deadline"] = t + rng.randint(150, 300)
+    for t in range(T):
+        for i, s in enumerate(S):
+            if s["up"] and rng.random() < crash: s["up"] = False                      # crash, keeps term/vote/log
+            elif not s["up"] and rng.random() < 20 * crash:
+                s["up"] = True; s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                if not persist_vote: s["vote"] = None
+        due = [m for m in net if m[0] == t]; net[:] = [m for m in net if m[0] != t]
+        for _, (kind, to, frm, a) in due:
+            s = S[to]
+            if not s["up"]: continue
+            if a["term"] > s["term"]: step_down(s, a["term"], t)
+            if kind == "RV":
+                ok = a["term"] == s["term"] and s["vote"] in (None, frm) and (not restrict or (a["lt"], a["li"]) >= last(s)[::-1])
+                if ok: s["vote"] = frm; s["deadline"] = t + rng.randint(150, 300)
+                send(t, ("RVR", frm, to, {"term": s["term"], "ok": ok}))
+            elif kind == "RVR" and s["role"] == "C" and a["term"] == s["term"] and a["ok"]:
+                s["votes"].add(frm)
+                if len(s["votes"]) > n // 2:
+                    s["role"] = "L"; leaders.setdefault(s["term"], set()).add(to)
+                    if len(leaders[s["term"]]) > 1: bad.append("election safety")
+                    for k, e in committed.items():
+                        if len(s["log"]) < k or s["log"][k - 1] != e: bad.append("leader completeness")
+                    s["next"] = {j: len(s["log"]) + 1 for j in range(n)}; s["match"] = {j: 0 for j in range(n)}
+            elif kind == "AE" and a["term"] == s["term"]:
+                s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                p = a["prev"]
+                ok = p == 0 or (len(s["log"]) >= p and s["log"][p - 1][0] == a["pt"])
+                if ok:
+                    for k, e in enumerate(a["ents"], start=p + 1):
+                        if len(s["log"]) >= k and s["log"][k - 1][0] != e[0]: del s["log"][k - 1:]
+                        if len(s["log"]) < k: s["log"].append(e)
+                    s["commit"] = max(s["commit"], min(a["lc"], p + len(a["ents"])))
+                send(t, ("AER", frm, to, {"term": s["term"], "ok": ok, "m": p + len(a["ents"]) if ok else 0}))
+            elif kind == "AER" and s["role"] == "L" and a["term"] == s["term"]:
+                if a["ok"]:
+                    s["match"][frm] = max(s["match"][frm], a["m"]); s["next"][frm] = s["match"][frm] + 1
+                else:
+                    s["next"][frm] = max(1, s["next"][frm] - 1)
+        for i, s in enumerate(S):
+            if not s["up"]: continue
+            if s["role"] != "L" and t >= s["deadline"]:
+                s["term"] += 1; s["role"] = "C"; s["vote"] = i; s["votes"] = {i}; s["deadline"] = t + rng.randint(150, 300)
+                li, lt = last(s)
+                for j in range(n):
+                    if j != i: send(t, ("RV", j, i, {"term": s["term"], "li": li, "lt": lt}))
+            if s["role"] == "L":
+                if rng.random() < 0.02: cmd += 1; s["log"].append((s["term"], f"c{cmd}"))
+                s["match"][i] = len(s["log"])
+                for k in range(len(s["log"]), s["commit"], -1):
+                    if sum(m >= k for m in s["match"].values()) > n // 2 and (not commit_rule or s["log"][k - 1][0] == s["term"]):
+                        s["commit"] = k; break
+                if t % 50 == 0:
+                    for j in range(n):
+                        if j == i: continue
+                        p = s["next"][j] - 1
+                        send(t, ("AE", j, i, {"term": s["term"], "prev": p, "pt": s["log"][p - 1][0] if p else 0,
+                                              "ents": s["log"][p:], "lc": s["commit"]}))
+        for s in S:
+            for k in range(1, s["commit"] + 1):
+                if k > len(s["log"]): bad.append("state machine safety"); break
+                e = s["log"][k - 1]
+                if committed.setdefault(k, e) != e: bad.append("state machine safety")
+    for a in S:
+        for b in S:
+            for k in range(1, min(len(a["log"]), len(b["log"])) + 1):
+                if a["log"][k - 1][0] == b["log"][k - 1][0] and a["log"][:k] != b["log"][:k]: bad.append("log matching")
+    return {"terms": max(s["term"] for s in S), "leaders": sum(len(v) for v in leaders.values()), "committed": len(committed), "violations": sorted(set(bad))}
+r = [raft_run(s, loss=0.3, crash=0.002) for s in range(40)]
+print("mean terms", sum(x["terms"] for x in r) / 40, "| mean committed", sum(x["committed"] for x in r) / 40,
+      "| runs with violations", sum(bool(x["violations"]) for x in r))
+```
+
+```{.text .run-output}
+mean terms 12.325 | mean committed 28.35 | runs with violations 0
+```
+::::
+:::
+
+The ninth exercise sizes the timeout from measured broadcast times. The requirement turns into numbers.
+
+::: {#exr-raft-choose-timeout}
+#### Choosing the timeout
+
+Between data centres the broadcast time is $40\,\mathrm{ms}$ and server MTBF three months. Choose an election timeout interval satisfying @exm-raft-timing's inequalities with factors of ten and $10^4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At least $400\,\mathrm{ms}$, for example $[400, 800]\,\mathrm{ms}$; MTBF of $7.8 \times 10^6\,\mathrm{s}$ is far more than $10^4$ times that. Each leader crash then costs about $0.6\,\mathrm{s}$ of unavailability.
+
+## Python
+
+The bounds.
+
+```{.python .run}
+b, mtbf = 0.04, 90 * 86_400
+print(f"timeout >= {10 * b:.1f} s; MTBF / timeout = {mtbf / 0.8:.1e}")
+```
+
+```{.text .run-output}
+timeout >= 0.4 s; MTBF / timeout = 9.7e+06
+```
+::::
+:::
+
+The tenth exercise configures Raft for the photo service's metadata. Five servers, three zones.
+
+::: {#exr-raft-photo}
+#### Raft for the metadata log
+
+Combine @exr-cons-zones and @exr-cons-latency: give the cluster size, placement, timeout interval and commit latency for the metadata leader.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Five servers placed $(2, 2, 1)$ in three zones, tolerating one zone; within a region broadcast times of a few milliseconds allow timeouts of $150$-$300\,\mathrm{ms}$; with the leader's peers at $0.5$, $0.6$, $20$ and
+$25\,\mathrm{ms}$, commits take about $0.6\,\mathrm{ms}$ while the near peers are up.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"servers": 5, "placement": (2, 2, 1), "timeout ms": (150, 300), "commit ms": sorted([0.5, 0.6, 20, 25])[1]})
+```
+
+```{.text .run-output}
+{'servers': 5, 'placement': (2, 2, 1), 'timeout ms': (150, 300), 'commit ms': 0.6}
+```
+::::
+:::
+::::
+
+## Safety of Raft
+
+Raft's paper lists five properties (Figure 3) and argues the central one, Leader Completeness, by contradiction. The theorem proves the four safety properties from the rules of the definition.
+
+:::: {.statement-box}
+::: {#thm-raft-safety}
+#### Safety of Raft
+
+In every execution of @def-raft, with messages lost, delayed or duplicated and servers crashing and restarting from stable storage:
+
+(a) (**Election Safety**) At most one leader is elected in a given term.
+
+(b) (**Log Matching**) If two logs contain an entry with the same index and term, they store the same command there and are identical in all preceding entries.
+
+(c) (**Leader Completeness**) If an entry is committed in term $T$, it is present in the logs of the leaders of all terms greater than $T$.
+
+(d) (**State Machine Safety**) If a server has applied an entry at some index, no server ever applies a different entry at that index.
+:::
+
+::::
+
+*Proof.* (a) A leader of term $T$ has votes from a majority of servers for term $T$, and each server votes at most once per term, the vote being on stable storage. Two leaders of term $T$ would need two
+majorities, which share a server (@prp-consensus-quorums (a)) that voted twice.
+
+(b) A leader creates at most one entry per index in its term, by (a) there is one leader per term, and entries never change index; so an index and a term determine the command. For the prefix, induct on the
+appends: initially logs are empty; a follower appends entries only after the consistency check found, at the preceding index, an entry with the leader's term, which by the induction hypothesis means the
+follower's prefix up to there equals the leader's, and the appended entries are the leader's. Leaders only append to their own logs, which preserves the property.
+
+(c) Suppose not, and let $U > T$ be the smallest term whose leader, $L_U$, lacks an entry $e$ committed by the leader $L_T$ of term $T$ in term $T$ (the indirect case follows by (b)). Leaders never delete entries, so $e$
+was absent from $L_U$'s log at its election. $L_T$ stored $e$ on a majority and $L_U$ received votes from a majority, so some server, the voter, did both. The voter accepted $e$ before voting for $L_U$, since
+after voting it had term $U > T$ and would refuse $L_T$'s AppendEntries. It still held $e$ when it voted: every leader between $T$ and $U$ held $e$ by minimality, leaders never delete, and followers delete only
+entries that conflict with a leader's. Since the voter granted its vote, $L_U$'s log was at least as up-to-date. If the two last terms were equal, $L_U$'s log was at least as long, and by (b), sharing that last
+entry's index and term, it contained the voter's log, including $e$: a contradiction. Otherwise $L_U$'s last term was larger than the voter's, which is at least $T$; the leader of that later term created that
+entry and held $e$ by minimality, so by (b) $L_U$'s log, which shares that entry, contains $e$: a contradiction.
+
+(d) A server applies an entry only when it is committed and its log agrees with the leader's up to it. Take the lowest term in which any server applies index $i$; by (c), the leaders of all later terms hold the same
+entry at $i$, and servers that apply index $i$ in later terms copy their logs from those leaders, by (b) identically up to $i$. $\square$
+
+Part (c)'s proof is the step-by-step argument of the paper [@ongaro2014search, Sec. 5.4.3]; it relies on item 4's restriction to entries of the current term, without which an entry stored on a majority can still be
+overwritten (Figure 8 of the paper).
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The simulation checks all four parts on every run. None fails.
+
+::: {#exm-rafts-check}
+#### Checking the theorem
+
+Over $60$ seeds with losses and crashes, the checks for election safety, log matching, leader completeness and state machine safety never fire.
+
+```{.python .run}
+import random
+def raft_run(seed, n=5, T=4000, loss=0.1, crash=0.0005, restrict=True, commit_rule=True, persist_vote=True):
+    rng = random.Random(seed)
+    S = [{"term": 0, "vote": None, "log": [], "commit": 0, "role": "F", "up": True,
+          "deadline": rng.randint(150, 300), "votes": set(), "next": {}, "match": {}} for _ in range(n)]
+    net, leaders, committed, bad, cmd = [], {}, {}, [], 0
+    def send(t, m):
+        if rng.random() > loss: net.append((t + rng.randint(1, 20), m))
+    def last(s): return (len(s["log"]), s["log"][-1][0] if s["log"] else 0)
+    def step_down(s, term, t):
+        s["term"], s["vote"], s["role"] = term, None, "F"; s["deadline"] = t + rng.randint(150, 300)
+    for t in range(T):
+        for i, s in enumerate(S):
+            if s["up"] and rng.random() < crash: s["up"] = False                      # crash, keeps term/vote/log
+            elif not s["up"] and rng.random() < 20 * crash:
+                s["up"] = True; s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                if not persist_vote: s["vote"] = None
+        due = [m for m in net if m[0] == t]; net[:] = [m for m in net if m[0] != t]
+        for _, (kind, to, frm, a) in due:
+            s = S[to]
+            if not s["up"]: continue
+            if a["term"] > s["term"]: step_down(s, a["term"], t)
+            if kind == "RV":
+                ok = a["term"] == s["term"] and s["vote"] in (None, frm) and (not restrict or (a["lt"], a["li"]) >= last(s)[::-1])
+                if ok: s["vote"] = frm; s["deadline"] = t + rng.randint(150, 300)
+                send(t, ("RVR", frm, to, {"term": s["term"], "ok": ok}))
+            elif kind == "RVR" and s["role"] == "C" and a["term"] == s["term"] and a["ok"]:
+                s["votes"].add(frm)
+                if len(s["votes"]) > n // 2:
+                    s["role"] = "L"; leaders.setdefault(s["term"], set()).add(to)
+                    if len(leaders[s["term"]]) > 1: bad.append("election safety")
+                    for k, e in committed.items():
+                        if len(s["log"]) < k or s["log"][k - 1] != e: bad.append("leader completeness")
+                    s["next"] = {j: len(s["log"]) + 1 for j in range(n)}; s["match"] = {j: 0 for j in range(n)}
+            elif kind == "AE" and a["term"] == s["term"]:
+                s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                p = a["prev"]
+                ok = p == 0 or (len(s["log"]) >= p and s["log"][p - 1][0] == a["pt"])
+                if ok:
+                    for k, e in enumerate(a["ents"], start=p + 1):
+                        if len(s["log"]) >= k and s["log"][k - 1][0] != e[0]: del s["log"][k - 1:]
+                        if len(s["log"]) < k: s["log"].append(e)
+                    s["commit"] = max(s["commit"], min(a["lc"], p + len(a["ents"])))
+                send(t, ("AER", frm, to, {"term": s["term"], "ok": ok, "m": p + len(a["ents"]) if ok else 0}))
+            elif kind == "AER" and s["role"] == "L" and a["term"] == s["term"]:
+                if a["ok"]:
+                    s["match"][frm] = max(s["match"][frm], a["m"]); s["next"][frm] = s["match"][frm] + 1
+                else:
+                    s["next"][frm] = max(1, s["next"][frm] - 1)
+        for i, s in enumerate(S):
+            if not s["up"]: continue
+            if s["role"] != "L" and t >= s["deadline"]:
+                s["term"] += 1; s["role"] = "C"; s["vote"] = i; s["votes"] = {i}; s["deadline"] = t + rng.randint(150, 300)
+                li, lt = last(s)
+                for j in range(n):
+                    if j != i: send(t, ("RV", j, i, {"term": s["term"], "li": li, "lt": lt}))
+            if s["role"] == "L":
+                if rng.random() < 0.02: cmd += 1; s["log"].append((s["term"], f"c{cmd}"))
+                s["match"][i] = len(s["log"])
+                for k in range(len(s["log"]), s["commit"], -1):
+                    if sum(m >= k for m in s["match"].values()) > n // 2 and (not commit_rule or s["log"][k - 1][0] == s["term"]):
+                        s["commit"] = k; break
+                if t % 50 == 0:
+                    for j in range(n):
+                        if j == i: continue
+                        p = s["next"][j] - 1
+                        send(t, ("AE", j, i, {"term": s["term"], "prev": p, "pt": s["log"][p - 1][0] if p else 0,
+                                              "ents": s["log"][p:], "lc": s["commit"]}))
+        for s in S:
+            for k in range(1, s["commit"] + 1):
+                if k > len(s["log"]): bad.append("state machine safety"); break
+                e = s["log"][k - 1]
+                if committed.setdefault(k, e) != e: bad.append("state machine safety")
+    for a in S:
+        for b in S:
+            for k in range(1, min(len(a["log"]), len(b["log"])) + 1):
+                if a["log"][k - 1][0] == b["log"][k - 1][0] and a["log"][:k] != b["log"][:k]: bad.append("log matching")
+    return {"terms": max(s["term"] for s in S), "leaders": sum(len(v) for v in leaders.values()), "committed": len(committed), "violations": sorted(set(bad))}
+r = [raft_run(s, crash=0.002) for s in range(60)]
+print("runs with violations:", sum(bool(x["violations"]) for x in r), "| total committed entries:", sum(x["committed"] for x in r))
+```
+
+```{.text .run-output}
+runs with violations: 0 | total committed entries: 2885
+```
+:::
+
+Without the vote restriction, part (c) fails. The simulation shows it.
+
+::: {#exm-rafts-no-restriction}
+#### Dropping the election restriction
+
+If servers vote for any candidate of the term regardless of logs, a server that missed committed entries can become leader and overwrite them: the simulation reports leader completeness and state machine
+safety violations.
+
+```{.python .run}
+import random
+def raft_run(seed, n=5, T=4000, loss=0.1, crash=0.0005, restrict=True, commit_rule=True, persist_vote=True):
+    rng = random.Random(seed)
+    S = [{"term": 0, "vote": None, "log": [], "commit": 0, "role": "F", "up": True,
+          "deadline": rng.randint(150, 300), "votes": set(), "next": {}, "match": {}} for _ in range(n)]
+    net, leaders, committed, bad, cmd = [], {}, {}, [], 0
+    def send(t, m):
+        if rng.random() > loss: net.append((t + rng.randint(1, 20), m))
+    def last(s): return (len(s["log"]), s["log"][-1][0] if s["log"] else 0)
+    def step_down(s, term, t):
+        s["term"], s["vote"], s["role"] = term, None, "F"; s["deadline"] = t + rng.randint(150, 300)
+    for t in range(T):
+        for i, s in enumerate(S):
+            if s["up"] and rng.random() < crash: s["up"] = False                      # crash, keeps term/vote/log
+            elif not s["up"] and rng.random() < 20 * crash:
+                s["up"] = True; s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                if not persist_vote: s["vote"] = None
+        due = [m for m in net if m[0] == t]; net[:] = [m for m in net if m[0] != t]
+        for _, (kind, to, frm, a) in due:
+            s = S[to]
+            if not s["up"]: continue
+            if a["term"] > s["term"]: step_down(s, a["term"], t)
+            if kind == "RV":
+                ok = a["term"] == s["term"] and s["vote"] in (None, frm) and (not restrict or (a["lt"], a["li"]) >= last(s)[::-1])
+                if ok: s["vote"] = frm; s["deadline"] = t + rng.randint(150, 300)
+                send(t, ("RVR", frm, to, {"term": s["term"], "ok": ok}))
+            elif kind == "RVR" and s["role"] == "C" and a["term"] == s["term"] and a["ok"]:
+                s["votes"].add(frm)
+                if len(s["votes"]) > n // 2:
+                    s["role"] = "L"; leaders.setdefault(s["term"], set()).add(to)
+                    if len(leaders[s["term"]]) > 1: bad.append("election safety")
+                    for k, e in committed.items():
+                        if len(s["log"]) < k or s["log"][k - 1] != e: bad.append("leader completeness")
+                    s["next"] = {j: len(s["log"]) + 1 for j in range(n)}; s["match"] = {j: 0 for j in range(n)}
+            elif kind == "AE" and a["term"] == s["term"]:
+                s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                p = a["prev"]
+                ok = p == 0 or (len(s["log"]) >= p and s["log"][p - 1][0] == a["pt"])
+                if ok:
+                    for k, e in enumerate(a["ents"], start=p + 1):
+                        if len(s["log"]) >= k and s["log"][k - 1][0] != e[0]: del s["log"][k - 1:]
+                        if len(s["log"]) < k: s["log"].append(e)
+                    s["commit"] = max(s["commit"], min(a["lc"], p + len(a["ents"])))
+                send(t, ("AER", frm, to, {"term": s["term"], "ok": ok, "m": p + len(a["ents"]) if ok else 0}))
+            elif kind == "AER" and s["role"] == "L" and a["term"] == s["term"]:
+                if a["ok"]:
+                    s["match"][frm] = max(s["match"][frm], a["m"]); s["next"][frm] = s["match"][frm] + 1
+                else:
+                    s["next"][frm] = max(1, s["next"][frm] - 1)
+        for i, s in enumerate(S):
+            if not s["up"]: continue
+            if s["role"] != "L" and t >= s["deadline"]:
+                s["term"] += 1; s["role"] = "C"; s["vote"] = i; s["votes"] = {i}; s["deadline"] = t + rng.randint(150, 300)
+                li, lt = last(s)
+                for j in range(n):
+                    if j != i: send(t, ("RV", j, i, {"term": s["term"], "li": li, "lt": lt}))
+            if s["role"] == "L":
+                if rng.random() < 0.02: cmd += 1; s["log"].append((s["term"], f"c{cmd}"))
+                s["match"][i] = len(s["log"])
+                for k in range(len(s["log"]), s["commit"], -1):
+                    if sum(m >= k for m in s["match"].values()) > n // 2 and (not commit_rule or s["log"][k - 1][0] == s["term"]):
+                        s["commit"] = k; break
+                if t % 50 == 0:
+                    for j in range(n):
+                        if j == i: continue
+                        p = s["next"][j] - 1
+                        send(t, ("AE", j, i, {"term": s["term"], "prev": p, "pt": s["log"][p - 1][0] if p else 0,
+                                              "ents": s["log"][p:], "lc": s["commit"]}))
+        for s in S:
+            for k in range(1, s["commit"] + 1):
+                if k > len(s["log"]): bad.append("state machine safety"); break
+                e = s["log"][k - 1]
+                if committed.setdefault(k, e) != e: bad.append("state machine safety")
+    for a in S:
+        for b in S:
+            for k in range(1, min(len(a["log"]), len(b["log"])) + 1):
+                if a["log"][k - 1][0] == b["log"][k - 1][0] and a["log"][:k] != b["log"][:k]: bad.append("log matching")
+    return {"terms": max(s["term"] for s in S), "leaders": sum(len(v) for v in leaders.values()), "committed": len(committed), "violations": sorted(set(bad))}
+import collections
+c = collections.Counter()
+for s in range(40):
+    c.update(raft_run(s, crash=0.003, restrict=False)["violations"])
+print(dict(c))
+```
+
+```{.text .run-output}
+{'leader completeness': 12, 'state machine safety': 11}
+```
+:::
+
+Part (a) uses the stored vote. Forgetting it after a restart can elect two leaders.
+
+::: {#exm-rafts-forget-vote}
+#### Forgetting a vote
+
+If a server forgets its vote when it restarts, it can vote twice in one term; in a run with heavy losses and crashes the simulation finds a term with two leaders.
+
+```{.python .run}
+import random
+def raft_run(seed, n=5, T=4000, loss=0.1, crash=0.0005, restrict=True, commit_rule=True, persist_vote=True):
+    rng = random.Random(seed)
+    S = [{"term": 0, "vote": None, "log": [], "commit": 0, "role": "F", "up": True,
+          "deadline": rng.randint(150, 300), "votes": set(), "next": {}, "match": {}} for _ in range(n)]
+    net, leaders, committed, bad, cmd = [], {}, {}, [], 0
+    def send(t, m):
+        if rng.random() > loss: net.append((t + rng.randint(1, 20), m))
+    def last(s): return (len(s["log"]), s["log"][-1][0] if s["log"] else 0)
+    def step_down(s, term, t):
+        s["term"], s["vote"], s["role"] = term, None, "F"; s["deadline"] = t + rng.randint(150, 300)
+    for t in range(T):
+        for i, s in enumerate(S):
+            if s["up"] and rng.random() < crash: s["up"] = False                      # crash, keeps term/vote/log
+            elif not s["up"] and rng.random() < 20 * crash:
+                s["up"] = True; s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                if not persist_vote: s["vote"] = None
+        due = [m for m in net if m[0] == t]; net[:] = [m for m in net if m[0] != t]
+        for _, (kind, to, frm, a) in due:
+            s = S[to]
+            if not s["up"]: continue
+            if a["term"] > s["term"]: step_down(s, a["term"], t)
+            if kind == "RV":
+                ok = a["term"] == s["term"] and s["vote"] in (None, frm) and (not restrict or (a["lt"], a["li"]) >= last(s)[::-1])
+                if ok: s["vote"] = frm; s["deadline"] = t + rng.randint(150, 300)
+                send(t, ("RVR", frm, to, {"term": s["term"], "ok": ok}))
+            elif kind == "RVR" and s["role"] == "C" and a["term"] == s["term"] and a["ok"]:
+                s["votes"].add(frm)
+                if len(s["votes"]) > n // 2:
+                    s["role"] = "L"; leaders.setdefault(s["term"], set()).add(to)
+                    if len(leaders[s["term"]]) > 1: bad.append("election safety")
+                    for k, e in committed.items():
+                        if len(s["log"]) < k or s["log"][k - 1] != e: bad.append("leader completeness")
+                    s["next"] = {j: len(s["log"]) + 1 for j in range(n)}; s["match"] = {j: 0 for j in range(n)}
+            elif kind == "AE" and a["term"] == s["term"]:
+                s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                p = a["prev"]
+                ok = p == 0 or (len(s["log"]) >= p and s["log"][p - 1][0] == a["pt"])
+                if ok:
+                    for k, e in enumerate(a["ents"], start=p + 1):
+                        if len(s["log"]) >= k and s["log"][k - 1][0] != e[0]: del s["log"][k - 1:]
+                        if len(s["log"]) < k: s["log"].append(e)
+                    s["commit"] = max(s["commit"], min(a["lc"], p + len(a["ents"])))
+                send(t, ("AER", frm, to, {"term": s["term"], "ok": ok, "m": p + len(a["ents"]) if ok else 0}))
+            elif kind == "AER" and s["role"] == "L" and a["term"] == s["term"]:
+                if a["ok"]:
+                    s["match"][frm] = max(s["match"][frm], a["m"]); s["next"][frm] = s["match"][frm] + 1
+                else:
+                    s["next"][frm] = max(1, s["next"][frm] - 1)
+        for i, s in enumerate(S):
+            if not s["up"]: continue
+            if s["role"] != "L" and t >= s["deadline"]:
+                s["term"] += 1; s["role"] = "C"; s["vote"] = i; s["votes"] = {i}; s["deadline"] = t + rng.randint(150, 300)
+                li, lt = last(s)
+                for j in range(n):
+                    if j != i: send(t, ("RV", j, i, {"term": s["term"], "li": li, "lt": lt}))
+            if s["role"] == "L":
+                if rng.random() < 0.02: cmd += 1; s["log"].append((s["term"], f"c{cmd}"))
+                s["match"][i] = len(s["log"])
+                for k in range(len(s["log"]), s["commit"], -1):
+                    if sum(m >= k for m in s["match"].values()) > n // 2 and (not commit_rule or s["log"][k - 1][0] == s["term"]):
+                        s["commit"] = k; break
+                if t % 50 == 0:
+                    for j in range(n):
+                        if j == i: continue
+                        p = s["next"][j] - 1
+                        send(t, ("AE", j, i, {"term": s["term"], "prev": p, "pt": s["log"][p - 1][0] if p else 0,
+                                              "ents": s["log"][p:], "lc": s["commit"]}))
+        for s in S:
+            for k in range(1, s["commit"] + 1):
+                if k > len(s["log"]): bad.append("state machine safety"); break
+                e = s["log"][k - 1]
+                if committed.setdefault(k, e) != e: bad.append("state machine safety")
+    for a in S:
+        for b in S:
+            for k in range(1, min(len(a["log"]), len(b["log"])) + 1):
+                if a["log"][k - 1][0] == b["log"][k - 1][0] and a["log"][:k] != b["log"][:k]: bad.append("log matching")
+    return {"terms": max(s["term"] for s in S), "leaders": sum(len(v) for v in leaders.values()), "committed": len(committed), "violations": sorted(set(bad))}
+import collections
+c = collections.Counter()
+for s in range(80):
+    c.update(raft_run(s, crash=0.004, persist_vote=False, loss=0.3)["violations"])
+print(dict(c))
+```
+
+```{.text .run-output}
+{'election safety': 1}
+```
+:::
+
+Part (b) makes one comparison enough. Matching last entries mean matching prefixes.
+
+::: {#exm-rafts-one-comparison}
+#### One comparison
+
+Because of part (b), a successful consistency check at index $p$ certifies the entire prefix $1, \dots, p$: "whenever AppendEntries returns successfully, the leader knows that the follower's log is identical to its own
+log up through the new entries" [@ongaro2014search, Sec. 5.3].
+:::
+
+Committing an old-term entry indirectly is safe. The new entry carries it.
+
+::: {#exm-rafts-indirect}
+#### Indirect commitment
+
+A new leader of term $4$ holds an entry of term $2$ at index $3$ stored on a minority. It appends its no-op at index $4$ and replicates both; once index $4$ is on a majority, index $3$ is committed too, and part (c)
+holds for it because every later leader that holds index $4$ holds index $3$ by part (b).
+:::
+
+The voter of part (c)'s proof always exists. Majorities intersect.
+
+::: {#exm-rafts-voter}
+#### The voter
+
+With five servers, $e$ stored on $\{1, 2, 3\}$ and votes for $L_U$ from $\{3, 4, 5\}$, server $3$ is the voter. "There must be at least one server (S3) that accepted the log entry and also voted for S5"
+[@ongaro2014search, Sec. 5.4.3, Figure 9].
+:::
+
+Leaders only append. Followers delete only conflicting entries.
+
+::: {#exm-rafts-append-only}
+#### Who deletes
+
+"A leader never overwrites or deletes entries in its log; it only appends new entries" (Leader Append-Only) [@ongaro2014search, Figure 3]; followers delete a suffix only when the consistency check reveals a conflict
+with the leader. Both facts are used in step 4 of the proof of (c).
+:::
+
+Part (d) plus in-order application gives identical state machines. It is the replicated state machine of @def-consensus.
+
+::: {#exm-rafts-rsm}
+#### Identical state machines
+
+"Raft requires servers to apply entries in log index order. Combined with the State Machine Safety Property, this means that all servers will apply exactly the same set of log entries to their state machines, in
+the same order" [@ongaro2014search, Sec. 5.4.3]; with deterministic commands they reach the same states (@exr-cons-rsm).
+:::
+
+Safety never waits for timing. Timeouts only decide when to try.
+
+::: {#exm-rafts-timing-free}
+#### No timing in the proof
+
+The proof uses votes, majorities and log comparisons, never clocks: "safety must not depend on timing" [@ongaro2014search, Sec. 5.6]. Clock skew or long pauses can cause extra elections, not two leaders in a
+term.
+:::
+
+Duplicated messages are harmless. Raft's calls are idempotent.
+
+::: {#exm-rafts-idempotent}
+#### Duplicates
+
+"Raft RPCs are idempotent, so this causes no harm. For example, if a follower receives an AppendEntries request that includes log entries already present in its log, it ignores those entries" [@ongaro2014search,
+Sec. 5.5]. The proof allows duplicates for this reason.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise reconstructs the paper's Figure 8. An entry on a majority is not yet committed.
+
+::: {#exr-rafts-figure8}
+#### An old entry on a majority
+
+Five servers. In term $2$, S1 leads and replicates index $2$ (term $2$) to S2 only, then crashes. S5 is elected in term $3$ with votes of S3, S4, S5, appends index $2$ (term $3$), and crashes. S1 is elected in term $4$
+and copies its index-$2$ entry of term $2$ to S3, so it is on S1, S2, S3, a majority. Show that if S1 counted that as committed and then crashed, S5 could be elected in term $5$ and overwrite it, and that item 4's rule
+prevents the commitment.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+S5's log ends with term $3$, more up-to-date than the logs of S2, S3, S4 (ending in term $2$ or $1$), so it can win votes from S2, S3, S4 in term $5$ and replicate its index-$2$ entry of term $3$, overwriting the
+entry of term $2$ that a majority stored. Under item 4, S1 in term $4$ may commit index $2$ only by committing an entry of term $4$ above it on a majority; then S5's log is less up-to-date than that majority's and it
+cannot win.
+
+## Python
+
+The logs as lists of terms and the vote check.
+
+```{.python .run}
+logs = {1: [1, 2, 4], 2: [1, 2], 3: [1, 2], 4: [1], 5: [1, 3]}       # after S1 (term 4) copied index 2 to S3 and appended its own entry
+key = lambda l: (l[-1], len(l))
+for scenario, l1 in (("without a term-4 entry on a majority", {2: [1, 2], 3: [1, 2], 4: [1]}),
+                     ("with the term-4 entry on S1, S2, S3", {2: [1, 2, 4], 3: [1, 2, 4], 4: [1]})):
+    votes = 1 + sum(key(logs[5]) >= key(l) for l in l1.values())
+    print(f"{scenario}: S5 can collect {votes} votes -> {'wins' if votes >= 3 else 'loses'}")
+```
+
+```{.text .run-output}
+without a term-4 entry on a majority: S5 can collect 4 votes -> wins
+with the term-4 entry on S1, S2, S3: S5 can collect 2 votes -> loses
+```
+::::
+:::
+
+The second exercise proves part (b)'s first half on its own. One leader per term per index.
+
+::: {#exr-rafts-same-command}
+#### Same index, same term, same command
+
+Prove from (a) and item 3 that two entries with the same index and term hold the same command.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+An entry's term is the term of the leader that created it, by item 3. By (a) there is one such leader, which creates at most one entry per index, and entries keep their index when copied. So both entries are copies of the
+same created entry.
+
+## Python
+
+A check on simulated logs at the end of runs.
+
+```{.python .run}
+import random
+def raft_run(seed, n=5, T=4000, loss=0.1, crash=0.0005, restrict=True, commit_rule=True, persist_vote=True):
+    rng = random.Random(seed)
+    S = [{"term": 0, "vote": None, "log": [], "commit": 0, "role": "F", "up": True,
+          "deadline": rng.randint(150, 300), "votes": set(), "next": {}, "match": {}} for _ in range(n)]
+    net, leaders, committed, bad, cmd = [], {}, {}, [], 0
+    def send(t, m):
+        if rng.random() > loss: net.append((t + rng.randint(1, 20), m))
+    def last(s): return (len(s["log"]), s["log"][-1][0] if s["log"] else 0)
+    def step_down(s, term, t):
+        s["term"], s["vote"], s["role"] = term, None, "F"; s["deadline"] = t + rng.randint(150, 300)
+    for t in range(T):
+        for i, s in enumerate(S):
+            if s["up"] and rng.random() < crash: s["up"] = False                      # crash, keeps term/vote/log
+            elif not s["up"] and rng.random() < 20 * crash:
+                s["up"] = True; s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                if not persist_vote: s["vote"] = None
+        due = [m for m in net if m[0] == t]; net[:] = [m for m in net if m[0] != t]
+        for _, (kind, to, frm, a) in due:
+            s = S[to]
+            if not s["up"]: continue
+            if a["term"] > s["term"]: step_down(s, a["term"], t)
+            if kind == "RV":
+                ok = a["term"] == s["term"] and s["vote"] in (None, frm) and (not restrict or (a["lt"], a["li"]) >= last(s)[::-1])
+                if ok: s["vote"] = frm; s["deadline"] = t + rng.randint(150, 300)
+                send(t, ("RVR", frm, to, {"term": s["term"], "ok": ok}))
+            elif kind == "RVR" and s["role"] == "C" and a["term"] == s["term"] and a["ok"]:
+                s["votes"].add(frm)
+                if len(s["votes"]) > n // 2:
+                    s["role"] = "L"; leaders.setdefault(s["term"], set()).add(to)
+                    if len(leaders[s["term"]]) > 1: bad.append("election safety")
+                    for k, e in committed.items():
+                        if len(s["log"]) < k or s["log"][k - 1] != e: bad.append("leader completeness")
+                    s["next"] = {j: len(s["log"]) + 1 for j in range(n)}; s["match"] = {j: 0 for j in range(n)}
+            elif kind == "AE" and a["term"] == s["term"]:
+                s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                p = a["prev"]
+                ok = p == 0 or (len(s["log"]) >= p and s["log"][p - 1][0] == a["pt"])
+                if ok:
+                    for k, e in enumerate(a["ents"], start=p + 1):
+                        if len(s["log"]) >= k and s["log"][k - 1][0] != e[0]: del s["log"][k - 1:]
+                        if len(s["log"]) < k: s["log"].append(e)
+                    s["commit"] = max(s["commit"], min(a["lc"], p + len(a["ents"])))
+                send(t, ("AER", frm, to, {"term": s["term"], "ok": ok, "m": p + len(a["ents"]) if ok else 0}))
+            elif kind == "AER" and s["role"] == "L" and a["term"] == s["term"]:
+                if a["ok"]:
+                    s["match"][frm] = max(s["match"][frm], a["m"]); s["next"][frm] = s["match"][frm] + 1
+                else:
+                    s["next"][frm] = max(1, s["next"][frm] - 1)
+        for i, s in enumerate(S):
+            if not s["up"]: continue
+            if s["role"] != "L" and t >= s["deadline"]:
+                s["term"] += 1; s["role"] = "C"; s["vote"] = i; s["votes"] = {i}; s["deadline"] = t + rng.randint(150, 300)
+                li, lt = last(s)
+                for j in range(n):
+                    if j != i: send(t, ("RV", j, i, {"term": s["term"], "li": li, "lt": lt}))
+            if s["role"] == "L":
+                if rng.random() < 0.02: cmd += 1; s["log"].append((s["term"], f"c{cmd}"))
+                s["match"][i] = len(s["log"])
+                for k in range(len(s["log"]), s["commit"], -1):
+                    if sum(m >= k for m in s["match"].values()) > n // 2 and (not commit_rule or s["log"][k - 1][0] == s["term"]):
+                        s["commit"] = k; break
+                if t % 50 == 0:
+                    for j in range(n):
+                        if j == i: continue
+                        p = s["next"][j] - 1
+                        send(t, ("AE", j, i, {"term": s["term"], "prev": p, "pt": s["log"][p - 1][0] if p else 0,
+                                              "ents": s["log"][p:], "lc": s["commit"]}))
+        for s in S:
+            for k in range(1, s["commit"] + 1):
+                if k > len(s["log"]): bad.append("state machine safety"); break
+                e = s["log"][k - 1]
+                if committed.setdefault(k, e) != e: bad.append("state machine safety")
+    for a in S:
+        for b in S:
+            for k in range(1, min(len(a["log"]), len(b["log"])) + 1):
+                if a["log"][k - 1][0] == b["log"][k - 1][0] and a["log"][:k] != b["log"][:k]: bad.append("log matching")
+    return {"terms": max(s["term"] for s in S), "leaders": sum(len(v) for v in leaders.values()), "committed": len(committed), "violations": sorted(set(bad))}
+print("runs with log-matching violations:", sum("log matching" in raft_run(s)["violations"] for s in range(40)))
+```
+
+```{.text .run-output}
+runs with log-matching violations: 0
+```
+::::
+:::
+
+The third exercise proves that the up-to-date comparison is a total preorder. It is lexicographic.
+
+::: {#exr-rafts-preorder}
+#### Comparing logs is well defined
+
+Prove that comparing logs by (last term, length) is reflexive, transitive and total, so that "at least as up-to-date" is a total preorder, and give two different logs that compare as equal.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+It is the lexicographic order on pairs of integers, pulled back along the map from logs to pairs; the lexicographic order is total and transitive, so the pull-back is a total preorder. Logs `1 2 2` and `1 1 2` both map to
+$(2, 3)$ and compare equal, although they differ.
+
+## Python
+
+The two logs.
+
+```{.python .run}
+key = lambda l: (l[-1], len(l))
+print(key([1, 2, 2]), key([1, 1, 2]))
+```
+
+```{.text .run-output}
+(2, 3) (2, 3)
+```
+::::
+:::
+
+The fourth exercise shows that two different logs comparing equal are harmless. Part (c) still holds.
+
+::: {#exr-rafts-equal-logs}
+#### Equal but different logs
+
+In the proof of (c), the case of equal last terms used that $L_U$'s log was at least as long. Explain why two different logs with the same last term and length cannot occur when one of them holds a committed entry
+that the other lacks.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two logs whose last entries share index and term are, by part (b), identical up to that index; they have the same length, so they are identical. The logs `1 2 2` and `1 1 2` of @exr-rafts-preorder cannot both exist in one
+execution: their last entries share index $3$ and term $2$ but their prefixes differ.
+
+## Python
+
+Part (b) rules them out.
+
+```{.python .run}
+a, b = [1, 2, 2], [1, 1, 2]
+print("same last index and term:", (len(a), a[-1]) == (len(b), b[-1]), "| identical prefixes:", a == b, "-> violates log matching")
+```
+
+```{.text .run-output}
+same last index and term: True | identical prefixes: False -> violates log matching
+```
+::::
+:::
+
+The fifth exercise checks part (d) by the committed entries the simulation records. They never conflict.
+
+::: {#exr-rafts-committed}
+#### Committed entries agree
+
+Run $40$ seeds and report, for each, the number of committed indices and whether any index was recorded with two different entries.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The simulation records the first entry seen committed at each index and flags any later different one; part (d) says none appears.
+
+## Python
+
+The runs.
+
+```{.python .run}
+import random
+def raft_run(seed, n=5, T=4000, loss=0.1, crash=0.0005, restrict=True, commit_rule=True, persist_vote=True):
+    rng = random.Random(seed)
+    S = [{"term": 0, "vote": None, "log": [], "commit": 0, "role": "F", "up": True,
+          "deadline": rng.randint(150, 300), "votes": set(), "next": {}, "match": {}} for _ in range(n)]
+    net, leaders, committed, bad, cmd = [], {}, {}, [], 0
+    def send(t, m):
+        if rng.random() > loss: net.append((t + rng.randint(1, 20), m))
+    def last(s): return (len(s["log"]), s["log"][-1][0] if s["log"] else 0)
+    def step_down(s, term, t):
+        s["term"], s["vote"], s["role"] = term, None, "F"; s["deadline"] = t + rng.randint(150, 300)
+    for t in range(T):
+        for i, s in enumerate(S):
+            if s["up"] and rng.random() < crash: s["up"] = False                      # crash, keeps term/vote/log
+            elif not s["up"] and rng.random() < 20 * crash:
+                s["up"] = True; s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                if not persist_vote: s["vote"] = None
+        due = [m for m in net if m[0] == t]; net[:] = [m for m in net if m[0] != t]
+        for _, (kind, to, frm, a) in due:
+            s = S[to]
+            if not s["up"]: continue
+            if a["term"] > s["term"]: step_down(s, a["term"], t)
+            if kind == "RV":
+                ok = a["term"] == s["term"] and s["vote"] in (None, frm) and (not restrict or (a["lt"], a["li"]) >= last(s)[::-1])
+                if ok: s["vote"] = frm; s["deadline"] = t + rng.randint(150, 300)
+                send(t, ("RVR", frm, to, {"term": s["term"], "ok": ok}))
+            elif kind == "RVR" and s["role"] == "C" and a["term"] == s["term"] and a["ok"]:
+                s["votes"].add(frm)
+                if len(s["votes"]) > n // 2:
+                    s["role"] = "L"; leaders.setdefault(s["term"], set()).add(to)
+                    if len(leaders[s["term"]]) > 1: bad.append("election safety")
+                    for k, e in committed.items():
+                        if len(s["log"]) < k or s["log"][k - 1] != e: bad.append("leader completeness")
+                    s["next"] = {j: len(s["log"]) + 1 for j in range(n)}; s["match"] = {j: 0 for j in range(n)}
+            elif kind == "AE" and a["term"] == s["term"]:
+                s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                p = a["prev"]
+                ok = p == 0 or (len(s["log"]) >= p and s["log"][p - 1][0] == a["pt"])
+                if ok:
+                    for k, e in enumerate(a["ents"], start=p + 1):
+                        if len(s["log"]) >= k and s["log"][k - 1][0] != e[0]: del s["log"][k - 1:]
+                        if len(s["log"]) < k: s["log"].append(e)
+                    s["commit"] = max(s["commit"], min(a["lc"], p + len(a["ents"])))
+                send(t, ("AER", frm, to, {"term": s["term"], "ok": ok, "m": p + len(a["ents"]) if ok else 0}))
+            elif kind == "AER" and s["role"] == "L" and a["term"] == s["term"]:
+                if a["ok"]:
+                    s["match"][frm] = max(s["match"][frm], a["m"]); s["next"][frm] = s["match"][frm] + 1
+                else:
+                    s["next"][frm] = max(1, s["next"][frm] - 1)
+        for i, s in enumerate(S):
+            if not s["up"]: continue
+            if s["role"] != "L" and t >= s["deadline"]:
+                s["term"] += 1; s["role"] = "C"; s["vote"] = i; s["votes"] = {i}; s["deadline"] = t + rng.randint(150, 300)
+                li, lt = last(s)
+                for j in range(n):
+                    if j != i: send(t, ("RV", j, i, {"term": s["term"], "li": li, "lt": lt}))
+            if s["role"] == "L":
+                if rng.random() < 0.02: cmd += 1; s["log"].append((s["term"], f"c{cmd}"))
+                s["match"][i] = len(s["log"])
+                for k in range(len(s["log"]), s["commit"], -1):
+                    if sum(m >= k for m in s["match"].values()) > n // 2 and (not commit_rule or s["log"][k - 1][0] == s["term"]):
+                        s["commit"] = k; break
+                if t % 50 == 0:
+                    for j in range(n):
+                        if j == i: continue
+                        p = s["next"][j] - 1
+                        send(t, ("AE", j, i, {"term": s["term"], "prev": p, "pt": s["log"][p - 1][0] if p else 0,
+                                              "ents": s["log"][p:], "lc": s["commit"]}))
+        for s in S:
+            for k in range(1, s["commit"] + 1):
+                if k > len(s["log"]): bad.append("state machine safety"); break
+                e = s["log"][k - 1]
+                if committed.setdefault(k, e) != e: bad.append("state machine safety")
+    for a in S:
+        for b in S:
+            for k in range(1, min(len(a["log"]), len(b["log"])) + 1):
+                if a["log"][k - 1][0] == b["log"][k - 1][0] and a["log"][:k] != b["log"][:k]: bad.append("log matching")
+    return {"terms": max(s["term"] for s in S), "leaders": sum(len(v) for v in leaders.values()), "committed": len(committed), "violations": sorted(set(bad))}
+r = [raft_run(s, crash=0.001) for s in range(40)]
+print("committed per run (first 8):", [x["committed"] for x in r[:8]], "| conflicts:", sum("state machine safety" in x["violations"] for x in r))
+```
+
+```{.text .run-output}
+committed per run (first 8): [40, 76, 56, 81, 56, 64, 52, 71] | conflicts: 0
+```
+::::
+:::
+
+The sixth exercise explains why followers must not apply uncommitted entries. They may be overwritten.
+
+::: {#exr-rafts-apply-committed}
+#### Applying too early
+
+Show with the scenario of @exr-rafts-figure8 that a follower applying entries as soon as it stores them would violate part (d).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+S2 stored index $2$ of term $2$ and would apply it; later S5's leadership overwrites index $2$ with term $3$ on S2 and others, which then apply the term-$3$ entry: two different entries applied at index $2$. Waiting for
+commitment, which by (c) is permanent, prevents it.
+
+## Python
+
+The two applied entries.
+
+```{.python .run}
+applied_early = {2: ("term 2", "c1")}; later = {2: ("term 3", "c2")}
+print("different entries applied at index 2:", applied_early[2] != later[2])
+```
+
+```{.text .run-output}
+different entries applied at index 2: True
+```
+::::
+:::
+
+The seventh exercise counts the majorities in membership changes. Raft's joint consensus addresses it.
+
+::: {#exr-rafts-membership}
+#### Changing from three to five
+
+Raft warns that during a direct change "there is a point in time where two different leaders can be elected for the same term, one with a majority of the old configuration ($C_{old}$) and another with a majority of the new
+configuration ($C_{new}$)" [@ongaro2014search, Sec. 6]. Exhibit such majorities for $C_{old} = \{1, 2, 3\}$ and $C_{new} = \{1, \dots, 5\}$, and explain how part (a)'s proof fails.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\{1, 2\}$ is a majority of $C_{old}$ and $\{3, 4, 5\}$ of $C_{new}$, and they are disjoint; part (a)'s proof needs two majorities of the same set. Joint consensus requires, during the change, majorities of both
+configurations for every decision, which restores the intersection.
+
+## Python
+
+The disjoint majorities.
+
+```{.python .run}
+old, new = {1, 2, 3}, {1, 2, 3, 4, 5}
+a, b = {1, 2}, {3, 4, 5}
+print("majority of old:", len(a) > len(old) / 2, "| majority of new:", len(b) > len(new) / 2, "| disjoint:", a.isdisjoint(b))
+```
+
+```{.text .run-output}
+majority of old: True | majority of new: True | disjoint: True
+```
+::::
+:::
+
+The eighth exercise relies on leases for reads, as Raft mentions. Clocks enter safety.
+
+::: {#exr-rafts-lease-reads}
+#### Reads by lease
+
+Raft notes that "the leader could rely on the heartbeat mechanism to provide a form of lease, but this would rely on timing for safety (it assumes bounded clock skew)" [@ongaro2014search, Sec. 8]. Explain which part of the
+theorem's guarantee for reads such a lease could break, and when.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The theorem's parts concern the log; linearisable reads need in addition that the answering leader is still the leader (item 5). A lease assumes no new leader is elected before it expires; if a follower's clock runs fast,
+it may time out, be elected and commit a write while the old leader, by its slow clock, still thinks its lease valid and answers stale reads, violating @prp-linearisability (c).
+
+## Python
+
+Two clocks with skew.
+
+```{.python .run}
+lease, skew = 0.150, 0.06
+print(f"old leader's lease ends at {lease:.3f} s on its clock; a fast follower times out at {lease - skew:.3f} s of real time")
+```
+
+```{.text .run-output}
+old leader's lease ends at 0.150 s on its clock; a fast follower times out at 0.090 s of real time
+```
+::::
+:::
+
+The ninth exercise shows that part (c) needs part (b). The indirect case.
+
+::: {#exr-rafts-indirect-proof}
+#### Committed indirectly
+
+The proof of (c) treats entries committed in their own term. Prove that an entry committed indirectly, as a predecessor of an entry $e'$ committed in term $T$, is also in every later leader's log.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$e'$ is committed in its own term, so by the direct case every later leader holds $e'$; by part (b), a log holding $e'$ is identical to $L_T$'s log up to $e'$'s index, so it holds the predecessor too.
+
+## Python
+
+A log holding $e'$ at index $4$ with term $4$ holds the leader's entries $1$-$3$.
+
+```{.python .run}
+leader = [1, 2, 2, 4]; later = [1, 2, 2, 4, 5]
+print("prefix equal up to index 4:", later[:4] == leader[:4])
+```
+
+```{.text .run-output}
+prefix equal up to index 4: True
+```
+::::
+:::
+
+The tenth exercise compares Raft and Paxos messages per leader change. Raft's election is one round.
+
+::: {#exr-rafts-vs-paxos}
+#### A leader change
+
+Count the message rounds a new Raft leader needs before committing a new command (election, then the no-op), and compare with a new Multi-Paxos leader (phase 1 for all open slots, then phase 2).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Raft: one RequestVote round, one AppendEntries round for the no-op, then commands one round each. Multi-Paxos: one phase-1 round for all open positions, one phase-2 round for forced values and gap-filling no-ops,
+then commands one round each. Both take two rounds; Raft's election restriction means the new leader already holds every committed entry, so it never fetches entries from others.
+
+## Python
+
+The counts.
+
+```{.python .run}
+print({"Raft": ["RequestVote", "AppendEntries (no-op)"], "Multi-Paxos": ["phase 1 (all open slots)", "phase 2 (forced values, no-ops)"]})
+```
+
+```{.text .run-output}
+{'Raft': ['RequestVote', 'AppendEntries (no-op)'], 'Multi-Paxos': ['phase 1 (all open slots)', 'phase 2 (forced values, no-ops)']}
+```
+::::
+:::
+::::

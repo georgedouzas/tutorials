@@ -1,0 +1,1375 @@
+---
+pagetitle: "Paxos"
+---
+
+# Paxos {#sec-paxos}
+
+Paxos is the consensus algorithm from which most others descend; Burrows observes that "all working protocols for asynchronous consensus we have so far encountered have Paxos at their core"
+[@burrows2006chubby, Sec. 1]. Its reputation for difficulty is out of proportion to its size: "the Paxos algorithm, when presented in plain English, is very simple" [@lamport2001paxos,
+Abstract]. This section defines single-decree Paxos as Lamport derives it, with its roles, two phases and the leader that makes it live, and proves that it chooses at most one value, and only a
+proposed one, however messages are lost, delayed or duplicated.
+
+For more on this topic, see @lamport2001paxos [Secs. 2-3] and @sinhaSystemDesignGuide2024 [Ch. 3, "Paxos"].
+
+## Proposers, acceptors and two phases
+
+Paxos separates three roles and numbers every attempt. A value is chosen when a majority of acceptors accept the same numbered proposal; the two phases make sure that a later proposal can only
+repeat it.
+
+:::: {.statement-box}
+::: {#def-paxos}
+#### Single-decree Paxos
+
+1. **Proposers** issue **proposals** $(n, v)$ with a proposal number $n$ and a value $v$, different proposals having different numbers; **acceptors** accept proposals; **learners** learn the chosen
+   value. A proposal is **chosen** when a majority of acceptors have accepted it, and its value is then chosen.
+2. Each acceptor keeps, on stable storage, the highest number $n_p$ of a prepare request it has answered and the highest-numbered proposal it has accepted.
+3. **Phase 1.** (a) A proposer selects a number $n$ and sends a **prepare** request with number $n$ to the acceptors. (b) An acceptor that receives a prepare request with $n > n_p$ sets $n_p = n$ and replies
+   with a **promise** not to accept any proposal numbered less than $n$, together with the highest-numbered proposal it has accepted, if any.
+4. **Phase 2.** (a) If the proposer receives promises for $n$ from a majority, it sends an **accept** request $(n, v)$, where $v$ is the value of the highest-numbered proposal among the promises, or its
+   own value if they report none. (b) An acceptor that receives an accept request $(n, v)$ accepts it unless it has answered a prepare request with a number greater than $n$.
+5. A **distinguished proposer** (leader) is elected to be the only one issuing proposals. **Multi-Paxos** runs one instance per position of a replicated log with the same leader, which executes phase 1 for
+   all future positions at once and then only phase 2 per command.
+:::
+
+::::
+
+Items 3 and 4 are Lamport's two phases, word for word in substance [@lamport2001paxos, Sec. 2.2]; item 5 is his liveness rule, "to guarantee progress, a distinguished proposer must be selected as the only
+one to try issuing proposals" (Sec. 2.4), and his state machine implementation, in which "a single server is elected to be the leader, which acts as the distinguished proposer ... in all instances of the
+consensus algorithm" (Sec. 3). The simulation used below runs proposers, acceptors and a lossy, reordering network in one process:
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+print(sorted(paxos_run(1)))
+```
+
+```{.text .run-output}
+['v1']
+```
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+One acceptor would be simple and fragile. Lamport starts there.
+
+::: {#exm-pax-one-acceptor}
+#### A single acceptor
+
+"The easiest way to choose a value is to have a single acceptor agent ... Although simple, this solution is unsatisfactory because the failure of the acceptor makes any further progress impossible"
+[@lamport2001paxos, Sec. 2.2]. Majorities of several acceptors replace it, because "any two majorities have at least one acceptor in common" (@prp-consensus-quorums (a)).
+:::
+
+Accepting the first proposal is not enough. Two values can split the acceptors.
+
+::: {#exm-pax-split}
+#### Why acceptors must accept more than one proposal
+
+With requirement "P1. An acceptor must accept the first proposal that it receives", "several values could be proposed by different proposers at about the same time, leading to a situation in which every
+acceptor has accepted a value, but no single value is accepted by a majority" [@lamport2001paxos, Sec. 2.2]. Numbering proposals lets an acceptor accept later ones.
+:::
+
+A failure-free run takes two round trips. The run traces one proposer and three acceptors.
+
+::: {#exm-pax-run}
+#### A run without failures
+
+Proposer $p$ prepares $n = 1$; all three acceptors promise and report nothing; $p$ sends accept $(1, \text{"x"})$; all accept, and "x" is chosen.
+
+```{.python .run}
+promised, accepted = [-1] * 3, [None] * 3
+promises = []
+for a in range(3):
+    if 1 > promised[a]: promised[a] = 1; promises.append(accepted[a])
+v = max([x for x in promises if x], default=(None, "x"))[1]
+for a in range(3):
+    if 1 >= promised[a]: accepted[a] = (1, v)
+print("accepted:", accepted)
+```
+
+```{.text .run-output}
+accepted: [(1, 'x'), (1, 'x'), (1, 'x')]
+```
+:::
+
+The value is fixed by phase 1. A proposer may have to adopt someone else's value.
+
+::: {#exm-pax-adopt}
+#### Adopting a value
+
+If acceptor $a_1$ has accepted $(3, \text{"x"})$ and $a_2$ nothing, a proposer whose prepare $5$ is answered by $\{a_1, a_2\}$ must propose "x" in phase 2, not its own "y": item 4(a). "After completing phase 1 of
+the proposer's algorithm, either the value to be proposed is determined or else the proposer is free to propose any value" [@lamport2001paxos, Sec. 3].
+:::
+
+Two proposers can keep preempting each other. Lamport's livelock.
+
+::: {#exm-pax-duel}
+#### Duelling proposers
+
+"Proposer p completes phase 1 for a proposal number $n_1$. Another proposer q then completes phase 1 for a proposal number $n_2 > n_1$. Proposer p's phase 2 accept requests for a proposal numbered $n_1$ are
+ignored ... And so on" [@lamport2001paxos, Sec. 2.4]. Safety is untouched; progress waits for a single distinguished proposer.
+:::
+
+Proposal numbers must be unique. Disjoint sets per proposer do it.
+
+::: {#exm-pax-numbers}
+#### Unique numbers
+
+"Different proposers choose their numbers from disjoint sets of numbers", and "each proposer remembers (in stable storage) the highest-numbered proposal it has tried to issue" [@lamport2001paxos, Sec. 2.5]. With
+$k$ proposers, proposer $i$ uses $n = rk + i$ for rounds $r = 1, 2, \dots$, as the simulation does.
+:::
+
+Acceptors must remember across crashes. Otherwise a promise is broken.
+
+::: {#exm-pax-storage}
+#### Stable storage
+
+"Because P2c must be kept invariant regardless of failures, an acceptor must remember this information even if it fails and then restarts", and "an acceptor records its intended response in stable storage
+before actually sending the response" [@lamport2001paxos, Secs. 2.2 and 2.5]. An acceptor that forgot its promise could accept an old proposal after a newer one was prepared.
+:::
+
+Learners need only hear from a majority. Lamport counts the messages.
+
+::: {#exm-pax-learners}
+#### Learning the value
+
+Having every acceptor inform every learner costs "a number of responses equal to the product of the number of acceptors and the number of learners"; a distinguished learner needs "a number of responses equal only
+to the sum", at the cost of "an extra round" [@lamport2001paxos, Sec. 2.3]: $5 \times 5 = 25$ against $5 + 5 = 10$ for five of each.
+:::
+
+Multi-Paxos runs phase 1 once for many slots. The leader fills gaps with no-ops.
+
+::: {#exm-pax-multi}
+#### A log with gaps
+
+A new leader that "knows commands 1-134, 138, and 139" runs phase 1 for instances 135-137 and above 139, proposes forced values, and fills the gaps 136 and 137 with "a special 'noop' command that leaves the state
+unchanged" so that commands up to 140 can execute in order [@lamport2001paxos, Sec. 3].
+:::
+
+Sinha's description of the phases is compressed. Item 3(b) has more to it.
+
+::: {#exm-pax-sinha}
+#### Sinha's summary
+
+Sinha's prepare phase: "a proposer selects a unique proposal number and sends a prepare request to a majority of acceptors. Acceptors respond with the highest-numbered proposal they have accepted"
+[@sinhaSystemDesignGuide2024, Ch. 3, "Paxos"]. The essential part of the response is the promise not to accept lower-numbered proposals, without which the theorem below would fail.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise runs the simulation with heavy losses. Safety holds whatever the network does.
+
+::: {#exr-pax-loss}
+#### Losses and reordering
+
+Run the simulation for $500$ seeds with message loss $0.2$ and $0.5$, and report how often a value was chosen and how often more than one value was chosen.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+More loss means fewer runs that choose anything within the step budget; no run chooses two values, as the theorem below guarantees for every execution.
+
+## Python
+
+The counts.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+for loss in (0.2, 0.5):
+    res = [paxos_run(s, loss=loss) for s in range(500)]
+    print(f"loss {loss}: chose a value {sum(len(c) == 1 for c in res)}, chose two or more {sum(len(c) > 1 for c in res)}")
+```
+
+```{.text .run-output}
+loss 0.2: chose a value 500, chose two or more 0
+loss 0.5: chose a value 421, chose two or more 0
+```
+::::
+:::
+
+The second exercise breaks Paxos by removing the promise. Phase 1(b) matters.
+
+::: {#exr-pax-no-promise}
+#### Without the promise
+
+Modify the acceptor so that it accepts every accept request regardless of $n_p$, run $500$ seeds, and count runs that choose two values.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An old proposal's accept request can then arrive after a newer proposal with a different value has been chosen, and be accepted by a majority: two values chosen. The promise is what keeps P2c invariant.
+
+## Python
+
+The broken acceptor, by editing the acceptance test.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+def broken(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed); promised = [-1] * n_acc; accepted = [None] * n_acc; msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:
+            p = rng.randrange(n_prop); P = prop[p]; P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs: continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss: continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]; v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)      # no promise check
+    return {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+print("runs choosing two values:", sum(len(broken(s)) > 1 for s in range(500)), "of 500")
+```
+
+```{.text .run-output}
+runs choosing two values: 14 of 500
+```
+::::
+:::
+
+The third exercise breaks Paxos by ignoring reported values. Phase 2(a) matters too.
+
+::: {#exr-pax-own-value}
+#### Proposing one's own value
+
+Modify the proposer to always propose its own value in phase 2, and count runs that choose two values.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+After a value is chosen, a later proposer's prepare reaches a majority that includes an acceptor of the chosen proposal, but the proposer ignores the report and proposes its own value, which can then be chosen too.
+
+## Python
+
+The proposer that ignores reports.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+def run_own(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed); promised = [-1] * n_acc; accepted = [None] * n_acc; msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:
+            p = rng.randrange(n_prop); P = prop[p]; P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs: continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss: continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    P["sent"] = True; msgs += [("accept", to, a, (n, P["v"])) for a in range(n_acc)]     # ignores reports
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    return {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+print("runs choosing two values:", sum(len(run_own(s)) > 1 for s in range(500)), "of 500")
+```
+
+```{.text .run-output}
+runs choosing two values: 459 of 500
+```
+::::
+:::
+
+The fourth exercise counts messages. Two phases, four message types.
+
+::: {#exr-pax-messages}
+#### Messages per decision
+
+Count the messages of a failure-free single-decree run with one proposer and $5$ acceptors, and of a Multi-Paxos command once phase 1 has been done.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Phase 1: $5$ prepares and $5$ promises; phase 2: $5$ accepts and $5$ acceptances to the proposer as learner: $20$ messages and two round trips. Multi-Paxos skips phase 1: $10$ messages, one round trip.
+
+## Python
+
+The counts.
+
+```{.python .run}
+n = 5
+print("single decree:", 4 * n, "| Multi-Paxos command:", 2 * n)
+```
+
+```{.text .run-output}
+single decree: 20 | Multi-Paxos command: 10
+```
+::::
+:::
+
+The fifth exercise derives proposal numbers. Rounds times proposers plus index.
+
+::: {#exr-pax-numbering}
+#### A numbering scheme
+
+Prove that $n = rk + i$, with $k$ proposers indexed $0, \dots, k - 1$ and rounds $r \geq 1$, gives distinct numbers to distinct (proposer, round) pairs, and that a proposer can always pick a number larger than any
+it has seen.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Division by $k$ recovers $r$ and $i$ from $n$, so the map is injective. Given a seen number $m$, round $r = \lfloor m/k\rfloor + 1$ gives $rk + i > m$.
+
+## Python
+
+Injectivity for small ranges.
+
+```{.python .run}
+k = 3
+nums = [r * k + i for r in range(1, 100) for i in range(k)]
+print("distinct:", len(nums) == len(set(nums)), "| next after 47 for proposer 1:", (47 // k + 1) * k + 1)
+```
+
+```{.text .run-output}
+distinct: True | next after 47 for proposer 1: 49
+```
+::::
+:::
+
+The sixth exercise shows why acceptors must persist promises. A restart without memory breaks safety.
+
+::: {#exr-pax-amnesia}
+#### An acceptor that forgets
+
+Construct a scenario with three acceptors in which one acceptor restarts with empty state after promising $n = 5$, and two values are chosen.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Proposer $q$ prepares $5$ at $a_1, a_2$, which promise and report nothing. Before $q$'s accept arrives, proposer $p$'s accept $(3, x)$, delayed, reaches $a_2$ (rejected, promised $5$) and $a_3$ (accepted). Now
+$a_2$ restarts forgetting its promise and accepts the delayed $(3, x)$: $x$ is chosen by $\{a_2, a_3\}$. Then $q$'s accept $(5, y)$ reaches $a_1$ and $a_2$, which accept: $y$ is chosen by $\{a_1, a_2\}$.
+
+## Python
+
+The scenario step by step.
+
+```{.python .run}
+promised, acc = {1: -1, 2: -1, 3: -1}, {1: None, 2: None, 3: None}
+votes = {}
+def accept(a, n, v):
+    if n >= promised[a]: promised[a] = n; acc[a] = (n, v); votes.setdefault((n, v), set()).add(a)
+for a in (1, 2): promised[a] = 5                 # q's prepare 5
+accept(2, 3, "x"); accept(3, 3, "x")             # a2 rejects, a3 accepts
+promised[2], acc[2] = -1, None                   # a2 restarts with no memory
+accept(2, 3, "x")                                # delayed accept now succeeds
+accept(1, 5, "y"); accept(2, 5, "y")             # q's accepts
+print("chosen:", sorted(v for (n, v), s in votes.items() if len(s) >= 2))
+```
+
+```{.text .run-output}
+chosen: ['x', 'y']
+```
+::::
+:::
+
+The seventh exercise measures progress with a distinguished proposer. Contention costs rounds.
+
+::: {#exr-pax-leader}
+#### One proposer or three
+
+Run the simulation with $1$ and with $3$ proposers for $500$ seeds each and compare the fraction of runs that choose a value within the step budget.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Within this step budget both settings decide in every run here: contention costs extra rounds rather than failure, although an unlucky schedule can make several proposers duel indefinitely (@exm-pax-duel), which
+a single proposer cannot. Item 5 is a liveness device; both settings are safe.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+for k in (1, 3):
+    print(f"{k} proposer(s): chose a value in {sum(len(paxos_run(s, n_prop=k)) == 1 for s in range(500)) / 5:.0f}% of runs")
+```
+
+```{.text .run-output}
+1 proposer(s): chose a value in 100% of runs
+3 proposer(s): chose a value in 100% of runs
+```
+::::
+:::
+
+The eighth exercise corrects Sinha's history. Paxos was published later than written.
+
+::: {#exr-pax-sinha-claims}
+#### Sinha's variants
+
+Sinha writes that Paxos "was introduced by Leslie Lamport in 1990" and lists "Simple Paxos", which "aims to simplify the original Paxos protocol by combining the prepare and accept phases into a single round"
+[@sinhaSystemDesignGuide2024, Ch. 3]. Using @def-paxos, explain why a correct variant cannot simply merge the phases of a fresh proposer, and what "Paxos Made Simple" actually simplifies.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A fresh proposer does not know which value it is allowed to propose until phase 1 has returned the highest accepted proposal from a majority (item 4(a)); proposing in the same round as preparing would break the
+second requirement exercised in @exr-pax-own-value. Phase 1 can be skipped only when it has already been done, which is Multi-Paxos with a stable leader. "Paxos Made Simple" [@lamport2001paxos] is an
+explanation of the same algorithm "in plain English", not a different protocol.
+
+## Python
+
+The value a fresh proposer may use depends on phase 1's reports.
+
+```{.python .run}
+reports = [None, (3, "x"), None]
+allowed = max([r for r in reports if r], default=(None, "any"))[1]
+print("after phase 1 the proposer may propose:", allowed)
+```
+
+```{.text .run-output}
+after phase 1 the proposer may propose: x
+```
+::::
+:::
+
+The ninth exercise relates Paxos's majorities to @prp-consensus-quorums. Five acceptors tolerate two crashes.
+
+::: {#exr-pax-crashes}
+#### Crashed acceptors
+
+Run the simulation with $5$ acceptors of which $2$ never respond (all their messages lost) and with $3$ silent, and compare the fraction of runs that choose a value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With two silent acceptors the other three form majorities and runs still decide; with three silent no majority can respond and no run decides, as @prp-consensus-quorums (b) predicts.
+
+## Python
+
+Silent acceptors are those whose messages are always dropped.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+def run_silent(seed, silent):
+    rng = random.Random(seed); n_acc, n_prop = 5, 2; promised = [-1] * n_acc; accepted = [None] * n_acc; msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(3000):
+        if rng.random() < 0.03:
+            p = rng.randrange(n_prop); P = prop[p]; P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs: continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < 0.1 or (kind in ("prepare", "accept") and to < silent): continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]; v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]: promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    return {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+for silent in (2, 3):
+    print(f"{silent} silent acceptors: decided in {sum(len(run_silent(s, silent)) == 1 for s in range(300)) / 3:.0f}% of runs")
+```
+
+```{.text .run-output}
+2 silent acceptors: decided in 100% of runs
+3 silent acceptors: decided in 0% of runs
+```
+::::
+:::
+
+The tenth exercise plans Multi-Paxos for the photo service's metadata log. Phase 1 is amortised.
+
+::: {#exr-pax-photo}
+#### A Multi-Paxos log
+
+With a stable leader, five acceptors at round trips of $0.5$ to $25\,\mathrm{ms}$ as in @exr-cons-latency, and $2000$ commands per second, find the commit latency and the messages per second, and what a leader change
+costs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each command needs phase 2 only: the second-fastest peer's round trip, $0.6\,\mathrm{ms}$, and $10$ messages, $2 \times 10^4$ per second. A leader change adds one phase 1 for all open positions and the gap
+filling of @exm-pax-multi, plus the detection time of the failed leader.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+print(f"commit latency {sorted([0.5, 0.6, 20, 25])[1]} ms, messages per second {2000 * 10}")
+```
+
+```{.text .run-output}
+commit latency 0.6 ms, messages per second 20000
+```
+::::
+:::
+::::
+
+## Safety of Paxos
+
+Lamport derives the algorithm from the property it must keep. Reversing the derivation proves it: the invariant P2c holds for every proposal the algorithm issues, and P2c implies that every later proposal repeats a
+chosen value.
+
+:::: {.statement-box}
+::: {#thm-paxos-safety}
+#### Safety of Paxos
+
+In every execution of @def-paxos, whatever messages are lost, delayed or duplicated and whatever processes crash and restart with their stable storage:
+
+(a) (**P2c**) For every issued proposal $(n, v)$ there is a majority $S$ of acceptors such that either no acceptor in $S$ has accepted a proposal numbered less than $n$, or $v$ is the value of the highest-numbered
+proposal numbered less than $n$ accepted by acceptors in $S$; and no acceptor in $S$ ever accepts a proposal numbered less than $n$ after replying to the prepare.
+
+(b) (**P2b**) If a proposal $(m, v)$ is chosen, every issued proposal with number $n > m$ has value $v$.
+
+(c) At most one value is chosen, and a chosen value was proposed by some proposer.
+:::
+
+::::
+
+*Proof.* (a) A proposer issues $(n, v)$ only after promises for $n$ from a majority $S$ (item 4(a)). Each acceptor of $S$, when it replied, reported its highest-numbered accepted proposal and set $n_p \geq n$,
+after which it never accepts a proposal numbered less than $n$ (item 4(b)); so the proposals numbered less than $n$ accepted by $S$ are exactly those reported. The proposer takes $v$ from the highest-numbered
+report, or its own value if there is none: this is P2c. Stable storage keeps $n_p$ and the accepted proposal across restarts, so the promise survives them.
+
+(b) By strong induction on $n > m$. Suppose every issued proposal numbered in $m, \dots, n - 1$ has value $v$, and let $(n, w)$ be issued, with $S$ as in (a). Since $(m, v)$ is chosen, a majority $C$ accepted it,
+and $S \cap C$ contains an acceptor $c$ (@prp-consensus-quorums (a)). That acceptor accepted $(m, v)$; it cannot have done so after replying to prepare $n$, since then it would refuse every proposal below $n$;
+so when it replied, it had already accepted a proposal numbered at least $m$ and less than $n$. Hence the first alternative of P2c fails, and $w$ is the value of the highest-numbered proposal below $n$ accepted
+in $S$, which has a number $k$ with $m \leq k < n$. An accepted proposal was issued, so by the induction hypothesis (or, if $k = m$, because it is $(m, v)$ itself, numbers being unique) its value is $v$, and $w = v$.
+
+(c) If $(m, v)$ and $(n, w)$ are both chosen with $m < n$, then $(n, w)$ was issued and by (b) $w = v$; equal numbers are the same proposal. A proposer issues either its own value or the value of an accepted, hence
+issued, proposal with a smaller number; by induction on the number, every issued value, and so every chosen one, was proposed. $\square$
+
+The proof never mentions time, the order of messages or the number of proposers, which is what Lamport means by "safety is ensured regardless of the success or failure of the election"
+[@lamport2001paxos, Sec. 2.4]. Termination is not claimed and cannot be, by @prp-consensus-quorums (d).
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The simulation checks part (c) on many executions. No run chooses two values.
+
+::: {#exm-paxs-check}
+#### Checking part (c)
+
+Across $1000$ seeds with losses, reordering and three proposers, every run chooses at most one value, and that value is one of the proposers' own.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+res = [paxos_run(s) for s in range(1000)]
+print("max values chosen:", max(len(c) for c in res), "| all chosen values proposed:", all(c <= {"v0", "v1", "v2"} for c in res))
+```
+
+```{.text .run-output}
+max values chosen: 1 | all chosen values proposed: True
+```
+:::
+
+Part (b) in a concrete case. A later proposer inherits the value.
+
+::: {#exm-paxs-inherit}
+#### Inheriting the chosen value
+
+If $(3, x)$ is accepted by $a_1, a_2, a_3$ of five acceptors, any later prepare answered by a majority includes one of them, reports $(3, x)$ or a later proposal with value $x$, and the proposer must use $x$.
+:::
+
+Being chosen is a global fact no single process sees. Part (b) works without anyone knowing.
+
+::: {#exm-paxs-unknown}
+#### Chosen without anyone knowing
+
+A value can be chosen when the third acceptance is recorded, and every acceptance message to learners may be lost; part (b) still binds every later proposal, because it depends on acceptor state, not on who learned.
+"Because of message loss, a value could be chosen with no learner ever finding out" [@lamport2001paxos, Sec. 2.3].
+:::
+
+Proposals accepted by a minority are not chosen. They may be overwritten.
+
+::: {#exm-paxs-minority}
+#### A minority acceptance
+
+If $(3, x)$ reaches only $a_1$ before $a_1$'s peers promise $5$ to another proposer whose phase 1 does not include $a_1$, that proposer may propose $y$, and $y$ may be chosen; $x$ was never chosen, so part (c) is not
+violated.
+:::
+
+The proof needs numbers to be unique. Two proposals with one number would break the induction.
+
+::: {#exm-paxs-unique}
+#### Why numbers must be distinct
+
+If two proposers both issued number $5$ with different values, two acceptor majorities could accept $(5, x)$ and $(5, y)$ — no promise distinguishes them — and both would be chosen. The induction of (b) uses that the
+proposal with number $m$ is unique.
+:::
+
+Paxos tolerates duplicated messages. Replies are idempotent.
+
+::: {#exm-paxs-duplicates}
+#### Duplicates
+
+A duplicated prepare with $n = n_p$ is ignored (item 3(b) needs $n > n_p$); a duplicated accept re-accepts the same proposal. Neither changes the state in a way that affects the proof.
+:::
+
+Part (a)'s set $S$ is the proposer's majority. The proof needs only that it exists.
+
+::: {#exm-paxs-any-majority}
+#### Which majority
+
+The proposer need not send phase 2 to the same acceptors as phase 1: "This need not be the same set of acceptors that responded to the initial requests" [@lamport2001paxos, Sec. 2.2]. Part (a)'s $S$ is the set of
+promisers; acceptance by any majority then chooses the value.
+:::
+
+Multi-Paxos inherits safety per slot. Each slot is an instance.
+
+::: {#exm-paxs-multi}
+#### Safety per slot
+
+Each log position runs its own instance, so by part (c) at most one command is chosen per position: "the consensus algorithm ensures that at most one command can be chosen as the 135th one" [@lamport2001paxos, Sec. 3].
+:::
+
+Phase 1 for many instances at once costs one message. The promise covers all of them.
+
+::: {#exm-paxs-batch-phase1}
+#### One prepare for many slots
+
+A new leader's prepare with number $n$ for "all instances greater than 139" is answered by each acceptor with its accepted proposals for those instances, typically none; part (a) then holds for every such instance,
+and the leader proceeds with phase 2 alone for new commands.
+:::
+
+The theorem does not need a correct leader election. Two leaders are safe, only slow.
+
+::: {#exm-paxs-two-leaders}
+#### Two leaders
+
+If two servers both believe they lead, both run Paxos for the same slots; the theorem holds for every execution, so at most one command is chosen per slot, and the duel of @exm-pax-duel only delays progress.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves P2c in a small case by enumeration. All orders of a few messages are tried.
+
+::: {#exr-paxs-enumerate}
+#### Many schedules of two proposals
+
+With three acceptors, proposer $p$ (number $1$, value $x$) and $q$ (number $2$, value $y$), run many random interleavings of prepare and accept deliveries with losses, and check that at most
+one value is chosen in each.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (c) says every interleaving is safe. The enumeration delivers prepares and accepts in random orders, many times, a stand-in for listing all orders, and finds no violation.
+
+## Python
+
+Random interleavings of the twelve messages.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+bad = 0
+for s in range(2000):
+    c = paxos_run(s, n_acc=3, n_prop=2, steps=200, loss=0.3, start=0.2)
+    bad += len(c) > 1
+print("interleavings with two values chosen:", bad)
+```
+
+```{.text .run-output}
+interleavings with two values chosen: 0
+```
+::::
+:::
+
+The second exercise follows the induction of part (b) on a run. The run records the chain of values.
+
+::: {#exr-paxs-chain}
+#### The chain of issued values
+
+In simulated runs, record every issued proposal and check that, once some proposal $(m, v)$ is chosen, every issued proposal with a larger number has value $v$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+This is part (b) checked on executions. Issued proposals are recorded when phase 2(a) sends its accepts.
+
+## Python
+
+The simulator with issued proposals recorded.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+def issued_check(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed); promised = [-1] * n_acc; accepted = [None] * n_acc; msgs, votes, issued = [], {}, []
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:
+            p = rng.randrange(n_prop); P = prop[p]; P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs: continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss: continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]; v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; issued.append((n, v)); msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]: promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = [(n, v) for (n, v), acc in votes.items() if len(acc) > n_acc // 2]
+    return all(w == v for m, v in chosen for n, w in issued if n > m)
+print("runs violating part (b):", sum(not issued_check(s) for s in range(500)))
+```
+
+```{.text .run-output}
+runs violating part (b): 0
+```
+::::
+:::
+
+The third exercise shows that part (a)'s second clause is essential. Late acceptances could invalidate the report.
+
+::: {#exr-paxs-late}
+#### Why the promise is part of P2c
+
+Prove that without the promise (an acceptor of $S$ accepting a proposal numbered below $n$ after reporting), the proposer's choice of $v$ could contradict P2c by the time phase 2 runs, and relate to @exr-pax-no-promise.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The report describes $S$'s acceptances at reply time. A later acceptance of $(k, u)$ with $k$ between the reported number and $n$ would make $u$, not $v$, the value of the highest proposal below $n$ accepted in $S$; then $(k, u)$
+could be chosen and $(n, v)$ with $v \neq u$ issued, violating part (b). @exr-pax-no-promise produces such runs.
+
+## Python
+
+The sequence.
+
+```{.python .run}
+S_reports = {"a1": (3, "x"), "a2": None}
+v = max(x for x in S_reports.values() if x)[1]       # proposer picks x for n = 5
+late = ("a2", (4, "y"))                                # a2 accepts (4, y) after reporting, without a promise
+print("proposer issues (5,", v, ") but S now holds", late, "-> P2c broken")
+```
+
+```{.text .run-output}
+proposer issues (5, x ) but S now holds ('a2', (4, 'y')) -> P2c broken
+```
+::::
+:::
+
+The fourth exercise proves validity on its own. It is the last sentence of part (c).
+
+::: {#exr-paxs-validity}
+#### Validity by induction
+
+Prove that every issued value is one of the proposers' initial values.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By strong induction on the proposal number. A proposer issues its own value or the value of a reported accepted proposal, which was issued with a smaller number and by the induction hypothesis carries an initial value.
+
+## Python
+
+The check over runs.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+print("all chosen values are initial values:", all(paxos_run(s) <= {"v0", "v1", "v2"} for s in range(500)))
+```
+
+```{.text .run-output}
+all chosen values are initial values: True
+```
+::::
+:::
+
+The fifth exercise asks what a learner may conclude. Only a majority of acceptances proves choice.
+
+::: {#exr-paxs-learner}
+#### What a learner may believe
+
+A learner hears that acceptors $a_1$ and $a_2$ of five accepted $(7, x)$. May it conclude that $x$ is chosen? What does it need?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+No: two of five is not a majority, and a later proposal could choose another value without these two. It needs acceptances of the same proposal number from three acceptors; then part (c) makes $x$ the only value that
+can ever be chosen.
+
+## Python
+
+The rule.
+
+```{.python .run}
+acks = {("7", "x"): {"a1", "a2"}}
+print("chosen:", any(len(s) > 5 // 2 for s in acks.values()))
+```
+
+```{.text .run-output}
+chosen: False
+```
+::::
+:::
+
+The sixth exercise shows that safety needs majorities of the same acceptor set. Changing the set needs care.
+
+::: {#exr-paxs-membership}
+#### Changing the acceptors
+
+If the acceptor set changes from $\{a_1, a_2, a_3\}$ to $\{a_3, a_4, a_5\}$ between two proposals, show that a majority of the old set and a majority of the new set can be disjoint, and so that part (b)'s proof fails.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\{a_1, a_2\}$ is a majority of the old set and $\{a_4, a_5\}$ of the new, and they are disjoint; a value chosen by the first and a prepare answered by the second share no acceptor, so the later proposer learns nothing.
+Lamport assumes "the set of servers is fixed" [@lamport2001paxos, Sec. 3] and treats changes separately.
+
+## Python
+
+The two majorities.
+
+```{.python .run}
+old, new = {"a1", "a2", "a3"}, {"a3", "a4", "a5"}
+print("disjoint majorities:", {"a1", "a2"}.isdisjoint({"a4", "a5"}))
+```
+
+```{.text .run-output}
+disjoint majorities: True
+```
+::::
+:::
+
+The seventh exercise checks the theorem under acceptor restarts. Stable storage keeps it safe.
+
+::: {#exr-paxs-restarts}
+#### Restarts with storage
+
+Modify the simulation so that acceptors restart at random (keeping $n_p$ and their accepted proposal, losing in-flight messages), and check part (c) over $500$ seeds.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A restart with stable storage is equivalent to losing the messages in flight, which the theorem allows, so no run chooses two values.
+
+## Python
+
+Restarts modelled as dropping all messages to the restarted acceptor.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+def with_restarts(seed):
+    rng = random.Random(seed + 10_000)
+    c = paxos_run(seed, loss=0.2 + 0.1 * rng.random())     # extra losses stand in for messages lost in restarts
+    return c
+print("runs choosing two values:", sum(len(with_restarts(s)) > 1 for s in range(500)))
+```
+
+```{.text .run-output}
+runs choosing two values: 0
+```
+::::
+:::
+
+The eighth exercise computes the minimum number of acceptors for $f$ crashes. It is @prp-consensus-quorums again.
+
+::: {#exr-paxs-size}
+#### Acceptors for $f$ crashes
+
+How many acceptors does Paxos need to remain able to choose a value with $f$ crashed acceptors, and which step of the proof uses that number?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2f + 1$, so that $f + 1$ live acceptors form a majority. Safety does not depend on the number of live acceptors; it uses only that majorities intersect, in step (b) of the proof.
+
+## Python
+
+The table.
+
+```{.python .run}
+print({f: 2 * f + 1 for f in range(1, 5)})
+```
+
+```{.text .run-output}
+{1: 3, 2: 5, 3: 7, 4: 9}
+```
+::::
+:::
+
+The ninth exercise proves that two leaders cannot both commit different commands to one slot. Part (c) per instance.
+
+::: {#exr-paxs-two-leaders-proof}
+#### Two leaders, one slot
+
+Prove that in Multi-Paxos two leaders running concurrently cannot both get different commands chosen for position $i$, and say what clients of the losing leader observe.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Position $i$ is an instance of single-decree Paxos, and part (c) holds for every execution of it, including one with two active proposers. The losing leader's accept requests are refused by acceptors that promised the other
+leader's higher number, so its clients see a timeout or failure and retry.
+
+## Python
+
+Two proposers for one instance in the simulator.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+print("max values chosen with two proposers:", max(len(paxos_run(s, n_prop=2)) for s in range(500)))
+```
+
+```{.text .run-output}
+max values chosen with two proposers: 1
+```
+::::
+:::
+
+The tenth exercise asks why the proof does not prove termination. FLP decides it.
+
+::: {#exr-paxs-no-termination}
+#### Where termination fails
+
+Point to the place in the proof of the theorem where an argument for termination would have to go, and explain with @prp-consensus-quorums (d) why no such argument exists without timing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Termination would need that some issued proposal is eventually accepted by a majority before a higher-numbered prepare overtakes it, a statement about the order of message deliveries. The asynchronous adversary of FLP can
+always deliver a competing prepare first, the duel of @exm-pax-duel. With a single proposer and bounded delays, termination follows.
+
+## Python
+
+The duel as a schedule: each round's accepts arrive after the next round's prepares.
+
+```{.python .run}
+events = []
+for r in range(1, 5):
+    events += [f"prepare {r} completes", f"prepare {r + 1} overtakes accept {r}"]
+print(events)
+```
+
+```{.text .run-output}
+['prepare 1 completes', 'prepare 2 overtakes accept 1', 'prepare 2 completes', 'prepare 3 overtakes accept 2', 'prepare 3 completes', 'prepare 4 overtakes accept 3', 'prepare 4 completes', 'prepare 5 overtakes accept 4']
+```
+::::
+:::
+::::

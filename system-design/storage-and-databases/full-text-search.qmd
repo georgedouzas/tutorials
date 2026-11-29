@@ -1,0 +1,650 @@
+---
+pagetitle: "Full-text search and inverted indexes"
+---
+
+# Full-text search and inverted indexes {#sec-full-text-search}
+
+The indexes of @sec-storage-engines find rows by the value of a column, or by a prefix of it. A search for the photos whose caption contains
+"harbour" asks for something else, rows by a word anywhere in a text, and a B-tree on the caption cannot help: Tan's first technique,
+`WHERE Lower(<column>) LIKE "%Lower(<search_term>)%"`, reads every row and "should only be used as a quick temporary implementation"
+[@tanAcingSystemDesign2024, Sec. 2.6.1, p. 41]. Search engines invert the table instead: for each word they store the documents that contain it.
+Liu calls full-text search "a pretty popular feature that is relevant to a lot of system design questions", such as "searching for images with
+labels, tweets with text, and chat history with messages" [@liuSystemDesignInterview2020, Ch. 5, "Full-Text Search"]. This section defines the
+inverted index, its queries and its ranking, and runs them in SQLite's full-text extension FTS5.
+
+For more on this topic, see @liuSystemDesignInterview2020 [Ch. 5, "Full-Text Search", and App. 5, "TF / IDF"], @sinhaSystemDesignGuide2024
+[Ch. 11, "Data flow and indexing" and "Relevance scoring and ranking"], @tanAcingSystemDesign2024 [Sec. 2.6] and @sqliteFTS5.
+
+## Inverted indexes, queries and ranking
+
+An inverted index is built from terms, not from raw text: the text is first reduced to a sequence of terms by the steps Liu lists, and the index
+maps each term to the documents in which it occurs. We write $\mathcal D$ for the collection of documents, $|\mathcal D|$ for their number and
+$|d|$ for the number of terms of a document $d$.
+
+:::: {.statement-box}
+::: {#def-inverted-index}
+#### Inverted index, posting lists and tf-idf
+
+1. An **analyser** maps a text to a sequence of **terms** by **normalising** it (lower case, punctuation removed), **tokenising** it into words,
+   removing **stop words** that occur in almost every text, and **stemming** each word to a common stem.
+2. The **inverted index** of $\mathcal D$ maps each term $t$ to its **posting list**: the identifiers of the documents containing $t$, in increasing
+   order, each optionally with the **positions** at which $t$ occurs. The **document frequency** $\mathrm{df}_t$ is the length of the posting list,
+   and the **term frequency** $\mathrm{tf}_{t,d}$ is the number of occurrences of $t$ in $d$.
+3. A **Boolean query** combines terms with AND, OR and NOT and is answered by intersecting, uniting and subtracting posting lists. A **phrase query**
+   for $t_1 t_2 \cdots t_j$ matches the documents in which the terms occur at consecutive positions.
+4. A **ranking function** assigns a score to each matching document. The **tf-idf** score of $d$ for a query $q$ is
+   $$
+   \operatorname{tfidf}(d, q) = \sum_{t \in q}\mathrm{tf}_{t,d}\,\ln\frac{|\mathcal D|}{\mathrm{df}_t},
+   $$
+   the sum over the query's terms that occur in the collection.
+:::
+
+::::
+
+The tf-idf formula is the chapter's convention: Liu describes the idea, that "the more frequent the word exists and the rarer it exists across the
+documents, the higher the score is" [@liuSystemDesignInterview2020, App. 5, "TF / IDF"], and Sinha names it as one factor of Elasticsearch's
+scoring [@sinhaSystemDesignGuide2024, Ch. 11, "Relevance scoring and ranking"], but neither gives a formula, and several variants are in use.
+SQLite ranks with BM25, a refinement given below.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu's four steps turn a caption into terms. A few lines of Python implement them.
+
+::: {#exm-ii-analyser}
+#### An analyser
+
+Liu's steps are: "Change uppercase to lowercase and remove special characters", "Split the full text into tokens", remove stop words since "words like
+'the' and 'for' exist in all documents", and stem, "like 'studying' to 'study'" [@liuSystemDesignInterview2020, Ch. 5, "Full-Text Search"]. The run
+uses a crude suffix-stripping stemmer.
+
+```{.python .run}
+import re
+STOP = {"the", "a", "at", "for", "of", "over", "and", "on", "in"}
+def stem(w):
+    for suffix in ("ing", "ies", "es", "s", "ed"):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            return w[: -len(suffix)] + ("y" if suffix == "ies" else "")
+    return w
+def analyse(text):
+    words = re.sub(r"[^a-z0-9 ]", " ", text.lower()).split()
+    return [stem(w) for w in words if w not in STOP]
+print(analyse("Studying the Boats at the Harbour -- sunsets!"))
+```
+
+```{.text .run-output}
+['study', 'boat', 'harbour', 'sunset']
+```
+:::
+
+Building the index is one pass over the documents. Posting lists come out sorted when documents are added in order.
+
+::: {#exm-ii-build}
+#### Building an inverted index
+
+Three captions of the photo service give the index below; "for each token, the database will store a list of documents called a posting", and "the
+posting list is sorted by specific attributes such an ID or ranking score" [@liuSystemDesignInterview2020, Ch. 5, "Full-Text Search"].
+
+```{.python .run}
+from collections import defaultdict
+captions = {1: "sunset over the harbour", 2: "boats in the harbour at night", 3: "night market"}
+index = defaultdict(list)
+for doc_id in sorted(captions):
+    for pos, term in enumerate(captions[doc_id].split()):
+        if term not in {"the", "over", "in", "at"}:
+            if not index[term] or index[term][-1][0] != doc_id:
+                index[term].append((doc_id, []))
+            index[term][-1][1].append(pos)
+for term in sorted(index):
+    print(f"{term:8s} -> {index[term]}")
+```
+
+```{.text .run-output}
+boats    -> [(2, [0])]
+harbour  -> [(1, [3]), (2, [3])]
+market   -> [(3, [1])]
+night    -> [(2, [5]), (3, [0])]
+sunset   -> [(1, [0])]
+```
+:::
+
+A two-word phrase can be indexed as a term. Liu calls it an n-gram.
+
+::: {#exm-ii-bigram}
+#### Bigrams
+
+Since "system design" and "San Francisco" have meaning together, an index of 2-grams lets a search for "system design" find the documents directly;
+"the trade-off is extra storage since there are more keys to store" [@liuSystemDesignInterview2020, Ch. 5, "N-Gram"]. A document of $|d|$ terms has
+$|d| - 1$ bigrams, so the index roughly doubles in size.
+:::
+
+Boolean queries are set operations on posting lists. AND is an intersection.
+
+::: {#exm-ii-boolean}
+#### Boolean queries
+
+With the index of @exm-ii-build, "harbour AND night" intersects $[1, 2]$ and $[2, 3]$, "harbour OR night" unites them, and "night AND NOT harbour"
+subtracts. Liu notes that "system design" might mean "system AND design", "system OR design" or the phrase, so the interface must say which
+[@liuSystemDesignInterview2020, Ch. 5, "Search Query"].
+
+```{.python .run}
+post = {"harbour": [1, 2], "night": [2, 3]}
+print("AND", sorted(set(post["harbour"]) & set(post["night"])), "| OR", sorted(set(post["harbour"]) | set(post["night"])),
+      "| AND NOT", sorted(set(post["night"]) - set(post["harbour"])))
+```
+
+```{.text .run-output}
+AND [2] | OR [1, 2, 3] | AND NOT [3]
+```
+:::
+
+SQLite's FTS5 provides an inverted index as a virtual table. Its query operator is `MATCH`.
+
+::: {#exm-ii-fts5}
+#### FTS5
+
+An FTS5 table answers queries for documents that contain terms, "phrases - sequences of terms or prefix terms that must feature in a document", and
+terms within a given distance ("NEAR queries") [@sqliteFTS5, Sec. 1]. With the porter tokenizer, "search terms like 'correction'" match "similar words
+such as 'corrected' or 'correcting'" [@sqliteFTS5, Sec. 4.3.3].
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE VIRTUAL TABLE captions USING fts5(caption, tokenize = porter)")
+db.executemany("INSERT INTO captions(rowid, caption) VALUES (?, ?)",
+               [(1, "Sunset over the harbour"), (2, "Boats in the harbour at night"), (3, "Night market"), (4, "Sailing boats")])
+for q in ("harbour AND night", "harbour OR market", '"harbour at night"', "boat", "sail*"):
+    print(f"{q:20s}", [r[0] for r in db.execute("SELECT rowid FROM captions WHERE captions MATCH ? ORDER BY rowid", (q,))])
+```
+
+```{.text .run-output}
+harbour AND night    [2]
+harbour OR market    [1, 2, 3]
+"harbour at night"   [2]
+boat                 [2, 4]
+sail*                [4]
+```
+:::
+
+A `LIKE` pattern with a leading wildcard reads every row. The query plan shows it.
+
+::: {#exm-ii-like-scan}
+#### Why not `LIKE`?
+
+Tan's first technique lacks "sophisticated features like boosting, weight, fuzzy search, or text preprocessing such as stemming or tokenization"
+[@tanAcingSystemDesign2024, Sec. 2.6.1, p. 41], and it is slow: a B-tree index orders captions by their beginning, so `LIKE '%harbour%'` is a SCAN
+of the table.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, caption TEXT)"); db.execute("CREATE INDEX by_caption ON photos(caption)")
+print([r[-1] for r in db.execute("EXPLAIN QUERY PLAN SELECT photo_id FROM photos WHERE caption LIKE '%harbour%'")])
+```
+
+```{.text .run-output}
+['SCAN photos']
+```
+:::
+
+Liu's example compares two documents. Only one term distinguishes them.
+
+::: {#exm-ii-liu-tfidf}
+#### Liu's tf-idf example
+
+For "Document A: 'please study system design'" and "Document B: 'please study system design interview'", "when someone searches for 'interview,'
+document B has a higher number for 'interview,' hence should score higher" [@liuSystemDesignInterview2020, App. 5, "TF / IDF"]. With item 4,
+"interview" has $\mathrm{df} = 1$ and idf $\ln 2$; the four shared terms have idf $\ln 1 = 0$ and contribute nothing.
+
+```{.python .run}
+import math
+docs = {"A": "please study system design".split(), "B": "please study system design interview".split()}
+df = {t: sum(t in d for d in docs.values()) for d in docs.values() for t in d}
+for q in ("interview", "system design"):
+    print(q, {k: round(sum(d.count(t) * math.log(len(docs) / df[t]) for t in q.split()), 3) for k, d in docs.items()})
+```
+
+```{.text .run-output}
+interview {'A': 0.0, 'B': 0.693}
+system design {'A': 0.0, 'B': 0.0}
+```
+:::
+
+SQLite's ranking function is BM25. Its documentation gives the formula.
+
+::: {#exm-ii-bm25}
+#### BM25 in SQLite
+
+FTS5's `bm25()` returns, for a document $d$ and a query with phrases $q_i$,
+$$
+-\sum_i \mathrm{IDF}(q_i)\,\frac{f(q_i, d)\,(k_1 + 1)}{f(q_i, d) + k_1\big(1 - b + b\,|d|/\overline{|d|}\big)}, \qquad \mathrm{IDF}(q_i) = \log\frac{|\mathcal
+D| - n(q_i) + 0.5}{n(q_i) + 0.5},
+$$
+where $f(q_i, d)$ is the phrase frequency, $n(q_i)$ the number of rows containing the phrase, $\overline{|d|}$ the average number of tokens, and
+"k1 and b are both constants, hard-coded at 1.2 and 0.75 respectively"; the sign is reversed so that "better matches are assigned numerically lower
+scores" and `ORDER BY bm25(ft)` lists the best first [@sqliteFTS5, Sec. 5.1.1]. Compared with tf-idf, the term frequency saturates (the fraction is
+below $k_1 + 1$) and long documents are penalised.
+:::
+
+FTS5 stores its index as several b-trees that are merged. That is an LSM tree.
+
+::: {#exm-ii-fts5-merge}
+#### An LSM tree of b-trees
+
+"Each time a new transaction is committed, a new b-tree containing the contents of the committed transaction is written into the database file. When
+the full-text index is queried, each b-tree must be queried individually and the results merged", and "smaller b-trees are periodically merged into
+single larger b-trees" [@sqliteFTS5, Sec. 6.1]; in its contentless-delete tables a deleted row gets a "tombstone" marker, and "when the b-tree is merged with other b-trees, both the deleted
+rows and their tombstone markers are discarded" [@sqliteFTS5, Sec. 6.5]. This is item
+3 of @def-storage-engine with b-trees in place of SSTables.
+:::
+
+Sinha's Twitter design indexes tweets as they are created. The index is kept fresh by events.
+
+::: {#exm-ii-sinha-flow}
+#### Indexing as data arrives
+
+"When a new tweet is created, Tweet Service sends the tweet data to Search Service", which extracts "the text content, hashtags, mentions, and user
+details", and "the extracted data is then indexed in Elasticsearch, creating an inverted index that maps terms to tweet IDs"
+[@sinhaSystemDesignGuide2024, Ch. 11, "Data flow and indexing"]. The photo service can index captions the same way at upload; Liu adds that
+"based on freshness, you may decide to index every day or every minute" [@liuSystemDesignInterview2020, Ch. 5, "Full-Text Search"].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves the merge that answers AND queries. Sortedness makes it linear.
+
+::: {#exr-ii-intersection}
+#### Intersecting posting lists
+
+Two sorted lists $A$ and $B$ without repeats are intersected by advancing a pointer in each: if the two current values are equal, output it and advance
+both, otherwise advance the pointer at the smaller value. Prove that the result is $A \cap B$ in increasing order after at most $|A| + |B| - 1$
+comparisons.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Invariant: every common element not yet output lies at or after both pointers. It holds at the start. If the current values are equal, the value is
+common and is output, and advancing both keeps the invariant. If $a_i < b_j$, then $a_i$ is not in $B$: every element of $B$ before $b_j$ was passed
+because it was smaller than some $a_{i'} \leq a_i$ and $B$ is increasing, so $a_i \notin B$, and skipping it loses nothing. Output values increase
+because both pointers only move forward. Each comparison advances at least one pointer, and the loop stops when one list is exhausted, so it makes at
+most $|A| + |B| - 1$ comparisons.
+
+## Python
+
+The merge, checked against set intersection, with a comparison count.
+
+```{.python .run}
+import random
+def intersect(a, b):
+    i = j = comps = 0; out = []
+    while i < len(a) and j < len(b):
+        comps += 1
+        if a[i] == b[j]:
+            out.append(a[i]); i += 1; j += 1
+        elif a[i] < b[j]:
+            i += 1
+        else:
+            j += 1
+    return out, comps
+random.seed(18)
+for _ in range(1000):
+    a, b = sorted(random.sample(range(200), random.randrange(1, 60))), sorted(random.sample(range(200), random.randrange(1, 60)))
+    out, comps = intersect(a, b)
+    assert out == sorted(set(a) & set(b)) and comps <= len(a) + len(b) - 1
+print("1000 random pairs: correct, within |A| + |B| - 1 comparisons")
+```
+
+```{.text .run-output}
+1000 random pairs: correct, within |A| + |B| - 1 comparisons
+```
+::::
+:::
+
+The second exercise merges many lists for an OR query. Liu names the algorithm.
+
+::: {#exr-ii-merge-k}
+#### Merging $k$ lists
+
+Liu suggests merging posting lists "using the merge k list algorithm since the posting lists are sorted already" [@liuSystemDesignInterview2020,
+Ch. 5, "Search Query"]. Prove that a heap of the $k$ current heads unites $k$ sorted lists of total length $L$ in $O(L\log k)$ time, and run it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The heap holds at most one element per list, the current head. Popping the minimum gives the smallest remaining element of all lists, since each
+list's remaining elements are at least its head; pushing that list's next element restores the property. Each of the $L$ elements is pushed and popped
+once, at $O(\log k)$ per heap operation. Skipping an output equal to the previous one removes duplicates for OR.
+
+## Python
+
+`heapq.merge` implements the heap merge.
+
+```{.python .run}
+import heapq
+lists = [[1, 4, 9], [2, 4, 10, 12], [3, 9]]
+out = []
+for x in heapq.merge(*lists):
+    if not out or out[-1] != x:
+        out.append(x)
+print(out)
+```
+
+```{.text .run-output}
+[1, 2, 3, 4, 9, 10, 12]
+```
+::::
+:::
+
+The third exercise orders the lists of a long AND query. The smallest list bounds the work.
+
+::: {#exr-ii-smallest-first}
+#### Smallest list first
+
+For an AND of $k$ terms, prove that the result has at most $\min_i\mathrm{df}_{t_i}$ documents, and that intersecting in increasing order of
+document frequency keeps every intermediate result no larger than the smallest list. Count the binary searches of both orders on lists of very different lengths.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+An intersection is contained in each of its operands, so its size is at most the smallest. Starting with the smallest list, each intermediate result
+is an intersection that includes it, so its size is at most that list's. With the merge of @exr-ii-intersection each step costs the size of the
+intermediate result plus the next list; with a search into the next list instead of a merge, a small intermediate makes each step cheaper still.
+
+## Python
+
+Three lists of very different lengths, intersected in both orders by searching each element of the intermediate result in the next list.
+
+```{.python .run}
+import random, bisect
+random.seed(19)
+lists = [sorted(random.sample(range(10**6), n)) for n in (300_000, 30_000, 300)]
+def member(x, a):
+    i = bisect.bisect_left(a, x); return i < len(a) and a[i] == x
+def run(order):
+    acc = lists[order[0]]; searches = 0
+    for i in order[1:]:
+        searches += len(acc); acc = [x for x in acc if member(x, lists[i])]
+    return len(acc), searches
+for order in ((0, 1, 2), (2, 1, 0)):
+    n, searches = run(order)
+    print(f"order by size {[len(lists[i]) for i in order]}: result {n}, binary searches {searches}")
+```
+
+```{.text .run-output}
+order by size [300000, 30000, 300]: result 1, binary searches 308981
+order by size [300, 30000, 300000]: result 1, binary searches 308
+```
+::::
+:::
+
+The fourth exercise answers phrase queries with positions. Item 3's definition is the test.
+
+::: {#exr-ii-phrase}
+#### Phrase queries
+
+Using a positional index, answer the phrase "harbour at night" on the captions of @exm-ii-fts5 without stop-word removal, and check against FTS5.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Intersect the posting lists of the three terms, then keep a document if some position $p$ of "harbour" has "at" at $p + 1$ and "night" at $p + 2$. Only
+document 2 qualifies. Removing "at" as a stop word would break the phrase, which is why phrase search keeps positions of all words or indexes stop
+words anyway.
+
+## Python
+
+The positional test.
+
+```{.python .run}
+from collections import defaultdict
+docs = {1: "sunset over the harbour", 2: "boats in the harbour at night", 3: "night market", 4: "sailing boats"}
+pos = defaultdict(dict)
+for d, text in docs.items():
+    for p, t in enumerate(text.split()):
+        pos[t].setdefault(d, set()).add(p)
+phrase = "harbour at night".split()
+cands = set.intersection(*(set(pos[t]) for t in phrase))
+hits = [d for d in sorted(cands) if any(all(p + i in pos[t][d] for i, t in enumerate(phrase)) for p in pos[phrase[0]][d])]
+print("phrase matches", hits)
+```
+
+```{.text .run-output}
+phrase matches [2]
+```
+::::
+:::
+
+The fifth exercise sizes the caption index of the photo service. Postings are as many as tokens.
+
+::: {#exr-ii-index-size}
+#### The size of the caption index
+
+Captions average $8$ terms after analysis, and $2 \times 10^7$ photos are uploaded a day. Estimate the postings after five years and the index size at
+$4$ bytes per posting without positions, and compare with the captions' text at $50$ bytes each.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$3.65 \times 10^{10}$ photos give about $2.9 \times 10^{11}$ postings (repeated terms within a caption are rare), $1.2\,\mathrm{TB}$ at $4$ bytes,
+against $1.8\,\mathrm{TB}$ of text: the index is the same order of size as the data, which is why it is compressed and sharded.
+
+## Python
+
+The estimate.
+
+```{.python .run}
+photos = 2e7 * 365 * 5
+postings = photos * 8
+print(f"photos {photos:.2e}, postings {postings:.2e}, index {postings * 4 / 1e12:.1f} TB, text {photos * 50 / 1e12:.1f} TB")
+```
+
+```{.text .run-output}
+photos 3.65e+10, postings 2.92e+11, index 1.2 TB, text 1.8 TB
+```
+::::
+:::
+
+The sixth exercise compresses posting lists. Sorted identifiers have small gaps.
+
+::: {#exr-ii-gaps}
+#### Gap encoding
+
+Store a posting list as the differences between consecutive identifiers, each in a variable-length code with $7$ bits per byte. Prove that the gaps of
+a list of $\mathrm{df}$ identifiers below $M$ sum to less than $M$, and measure the bytes per posting for a common and a rare term.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The gaps telescope: their sum is the last identifier, which is below $M$. A common term has many small gaps, about $M/\mathrm{df}$ on average, and most
+fit in one byte; a rare term has large gaps and needs three or four bytes each, but it has few postings. Sorting by identifier, item 2's convention, is
+what makes the gaps small.
+
+## Python
+
+The variable-length code on two lists.
+
+```{.python .run}
+import random
+random.seed(20)
+def varint_len(x):
+    n = 1
+    while x >= 128:
+        x >>= 7; n += 1
+    return n
+M = 10**7
+for df in (10**6, 10**3):
+    ids = sorted(random.sample(range(M), df))
+    gaps = [ids[0]] + [b - a for a, b in zip(ids, ids[1:])]
+    assert sum(gaps) == ids[-1] < M
+    print(f"df = {df:7d}: {sum(map(varint_len, gaps)) / df:.2f} bytes per posting")
+```
+
+```{.text .run-output}
+df = 1000000: 1.00 bytes per posting
+df =    1000: 2.19 bytes per posting
+```
+::::
+:::
+
+The seventh exercise shows that tf-idf ignores words that occur everywhere. Stop words are removed automatically.
+
+::: {#exr-ii-idf-zero}
+#### Terms in every document
+
+Prove that a term occurring in every document contributes $0$ to every tf-idf score, and that the idf is largest, $\ln|\mathcal D|$, for a term in one
+document.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $\mathrm{df}_t = |\mathcal D|$, then $\ln(|\mathcal D|/\mathrm{df}_t) = 0$ and the term's summand vanishes. Since $1 \leq \mathrm{df}_t \leq |\mathcal
+D|$ for a term in the collection, the idf lies in $[0, \ln|\mathcal D|]$ and is largest at $\mathrm{df}_t = 1$. This is why "please", "study",
+"system" and "design" did not count in @exm-ii-liu-tfidf.
+
+## Python
+
+The idf over all document frequencies for $|\mathcal D| = 1000$.
+
+```{.python .run}
+import math
+N = 1000
+print({df: round(math.log(N / df), 3) for df in (1, 10, 100, 500, 1000)})
+```
+
+```{.text .run-output}
+{1: 6.908, 10: 4.605, 100: 2.303, 500: 0.693, 1000: 0.0}
+```
+::::
+:::
+
+The eighth exercise reproduces SQLite's BM25 values. It checks the formula of @exm-ii-bm25.
+
+::: {#exr-ii-bm25}
+#### Reproducing `bm25()`
+
+Index six captions in FTS5, compute the BM25 score of each match for "night" with the formula of @exm-ii-bm25, natural logarithms and whitespace
+tokens, and compare with `bm25()`. What does FTS5 return for a term that occurs in more than half the rows, where the formula's IDF is negative?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For "night", in $2$ of $6$ rows, the values agree to rounding. For "sunset", in $3$ of $6$, $\mathrm{IDF} = \ln(3.5/3.5) = 0$, and for a more common term
+it would be negative, which would rank documents lower for containing the term. FTS5 returns tiny negative scores instead, so its IDF must be replaced
+by a small positive constant; the documentation does not say so, and the run shows it.
+
+## Python
+
+Both computations.
+
+```{.python .run}
+import sqlite3, math
+docs = ["sunset over the harbour", "harbour boats at night", "night market food", "sunset sunset beach",
+        "the old harbour wall at sunset", "quiet morning"]
+db = sqlite3.connect(":memory:")
+db.execute("CREATE VIRTUAL TABLE ft USING fts5(caption)")
+db.executemany("INSERT INTO ft(rowid, caption) VALUES (?, ?)", enumerate(docs, 1))
+toks = [d.split() for d in docs]; N = len(docs); avg = sum(map(len, toks)) / N
+for term in ("night", "sunset"):
+    n = sum(term in t for t in toks); idf = math.log((N - n + 0.5) / (n + 0.5))
+    ours = {i: -idf * t.count(term) * 2.2 / (t.count(term) + 1.2 * (1 - 0.75 + 0.75 * len(t) / avg)) for i, t in enumerate(toks, 1) if term in t}
+    fts = dict(db.execute("SELECT rowid, bm25(ft) FROM ft WHERE ft MATCH ?", (term,)).fetchall())
+    print(term, "| formula", {k: f"{v:.4g}" for k, v in ours.items()}, "| bm25()", {k: f"{v:.4g}" for k, v in fts.items()})
+```
+
+```{.text .run-output}
+night | formula {2: '-0.5667', 3: '-0.635'} | bm25() {2: '-0.5667', 3: '-0.635'}
+sunset | formula {1: '-0', 4: '-0', 5: '-0'} | bm25() {1: '-9.641e-07', 4: '-1.449e-06', 5: '-7.934e-07'}
+```
+::::
+:::
+
+The ninth exercise checks Tan's analogy between Elasticsearch contexts and SQL. It is reversed.
+
+::: {#exr-ii-tan-contexts}
+#### Query and filter contexts
+
+Tan quotes the Elasticsearch documentation: in a filter context a clause answers "Does this document match this query clause?" with "a simple yes or
+no; no scores are calculated", while in a query context it answers "How well does this document match this query clause?", and concludes that
+"query context is analogous to SQL queries, while filter context is analogous to search" [@tanAcingSystemDesign2024, Sec. 2.6.4, p. 43]. Using item 3
+and item 4, which context corresponds to a SQL `WHERE` clause?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A `WHERE` clause decides membership, yes or no, like a Boolean query of item 3: that is the filter context. Scoring how well a document matches is
+ranking, item 4, which is what search adds. The analogy should read "filter context is analogous to SQL queries, while query context is analogous to
+search".
+
+## Python
+
+The same predicate as a filter (a set) and as a query (a ranked list) in FTS5.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE VIRTUAL TABLE ft USING fts5(caption)")
+db.executemany("INSERT INTO ft(rowid, caption) VALUES (?, ?)", enumerate(["night market", "harbour at night night", "quiet morning", "noon", "sunset beach", "old wall"], 1))
+print("filter:", sorted(r[0] for r in db.execute("SELECT rowid FROM ft WHERE ft MATCH 'night'")))
+print("query: ", [(r[0], round(r[1], 3)) for r in db.execute("SELECT rowid, bm25(ft) FROM ft WHERE ft MATCH 'night' ORDER BY bm25(ft)")])
+```
+
+```{.text .run-output}
+filter: [1, 2]
+query:  [(2, -0.653), (1, -0.607)]
+```
+::::
+:::
+
+The tenth exercise builds an index in the MapReduce style. Liu names it as the classic batch method.
+
+::: {#exr-ii-mapreduce}
+#### A MapReduce index
+
+Liu writes that "for batch processing, the MapReduce programming model is a classic way to build reverse indices" [@liuSystemDesignInterview2020,
+Ch. 5, "Full-Text Search"]. Write a map that emits $(t, d)$ for each term of each document, a sort by key, and a reduce that collects each term's
+documents, and prove that the result is the inverted index of item 2.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The map emits $(t, d)$ exactly when $t$ occurs in $d$. Sorting the pairs by $(t, d)$ groups each term's pairs together, in increasing order of $d$, and
+the reduce outputs, for each $t$, the distinct $d$ of its group: the documents containing $t$, increasing, which is the posting list. Because the map
+runs on each document independently and the sort can be done by partitioning on $t$, the work spreads over many machines.
+
+## Python
+
+The three phases.
+
+```{.python .run}
+from itertools import groupby
+docs = {1: "sunset over harbour", 2: "boats harbour night", 3: "night market"}
+pairs = [(t, d) for d, text in docs.items() for t in text.split()]                 # map
+pairs.sort()                                                                          # shuffle and sort
+index = {t: sorted({d for _, d in grp}) for t, grp in groupby(pairs, key=lambda p: p[0])}   # reduce
+print(index)
+```
+
+```{.text .run-output}
+{'boats': [2], 'harbour': [1, 2], 'market': [3], 'night': [2, 3], 'over': [1], 'sunset': [1]}
+```
+::::
+:::
+::::

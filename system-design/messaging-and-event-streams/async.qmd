@@ -1,0 +1,1168 @@
+---
+pagetitle: "Asynchronous work and queues"
+---
+
+# Asynchronous work and queues {#sec-async}
+
+A request that starts a long task need not wait for the task to finish. Liu draws the line by what the caller waits for: "in a synchronous call, the
+user waits for the task result, whereas in an asynchronous call, the user does not wait for the task result" [@liuSystemDesignInterview2020, Ch. 5,
+"Synchronous and Asynchronous"]. This section defines messages, queues, workers and backlog, and proves how a backlog grows when work arrives
+faster than the workers can do it, and how fast it drains afterwards.
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 1, "Message queue"], @liuSystemDesignInterview2020 [Ch. 5, "Asynchronous Processing"
+and "Custom Queue"], @sinhaSystemDesignGuide2024 [Ch. 7, "Designing a distributed queue"] and @reisFundamentalsDataEngineering2022 [Ch. 5,
+pp. 178-179].
+
+## Calls, messages and queues
+
+Asynchronous work needs a place to wait. A queue holds it until a worker takes it.
+
+:::: {.statement-box}
+::: {#def-message-queue}
+#### Messages, queues and workers
+
+1. A call is **synchronous** if the caller waits for the result of the task it starts, and **asynchronous** if it continues once the task has been
+   handed over, learning the result later or not at all.
+2. A **message** is a unit of data that one component sends for another to process. A **producer** creates messages, a **consumer** processes
+   them, and a **broker** stores them between the two. A **message queue** is a broker that keeps each message until a consumer has processed it.
+3. Consumers that take messages from one queue are **workers**, and together they form a **worker pool**: each message is given to one worker.
+4. A consumer **acknowledges** a message to tell the broker that it has processed it. The broker then removes the message; a message that is not
+   acknowledged may be given out again.
+5. The **backlog** $B(t)$ of a queue at time $t$ is the number of messages that have arrived and not yet been processed, whether waiting or in
+   processing.
+:::
+
+::::
+
+Items 2 and 3 follow the benchmark books. Xu describes the parts: "Input services, called producers/publishers, create messages, and publish them
+to a message queue. Other services or servers, called consumers/subscribers, connect to the queue, and perform actions defined by the messages"
+[@SystemDesignInterview2021, Ch. 1, "Message queue"]. Tan gives the one-worker rule: "Each message is processed only once by a single consumer"
+[@tanAcingSystemDesign2024, Sec. 4.6.2, p. 95]. Item 4 is Reis's: "The subscriber acknowledges receipt of the message, removing it from the
+queue" [@reisFundamentalsDataEngineering2022, Ch. 5, p. 178].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's own example is a photo service. It is the running example's thumbnail step.
+
+::: {#exm-wq-xu-photo}
+#### Photo processing workers
+
+Web servers "publish photo processing jobs to the message queue. Photo processing workers pick up jobs from the message queue and
+asynchronously perform photo customization tasks. The producer and the consumer can be scaled independently. When the size of the queue
+becomes large, more workers are added" [@SystemDesignInterview2021, Ch. 1, "Message queue"]. In the photo service the upload handler is the
+producer, the message is "make the thumbnail of photo $x$", and the thumbnail service is the worker pool.
+:::
+
+Whether a call is synchronous depends on where its task is taken to end. Liu's checkout shows two choices.
+
+::: {#exm-wq-liu-checkout}
+#### Where the synchronous part ends
+
+Checkout has three steps: click, charge, ship. If the call ends at the click, "the user and the browser client will not wait for steps 2
+to 3", which gives "a better perceived latency" but "a poorer user experience if the payment processor fails"; if it ends at the charge, a
+declined card is reported at once [@liuSystemDesignInterview2020, Ch. 5, "Synchronous and Asynchronous"]. In item 1's terms the same
+request is asynchronous with respect to shipping in both designs, and synchronous with respect to payment only in the second.
+:::
+
+A common split makes only the enqueue synchronous. The caller then learns whether the work was accepted.
+
+::: {#exm-wq-liu-tweet}
+#### Synchronous up to the queue
+
+For a trending-topics design, "the request to insert into the queue is synchronous, and everything post queue insertion is asynchronous.
+This architecture means that if the request fails to insert into the queue, the user will get a message saying, 'Sorry you're unable to tweet
+now, please try again'" [@liuSystemDesignInterview2020, Ch. 5, "Reasons for Asynchronous Processing"]. The photo service does the same: an
+upload returns once the photo is stored and the thumbnail message is in the queue.
+:::
+
+A queue lets producer and consumer run at different times. Neither needs the other to be up.
+
+::: {#exm-wq-xu-decoupling}
+#### Decoupling in time
+
+"With the message queue, the producer can post a message to the queue when the consumer is unavailable to process it. The consumer can
+read messages from the queue even when the producer is unavailable" [@SystemDesignInterview2021, Ch. 1, "Message queue"]. A synchronous
+call needs both ends up at once; with a queue each end needs only itself and the broker.
+:::
+
+A pool can be simulated without threads. Two workers take turns at the head of one queue.
+
+::: {#exm-wq-pool-code}
+#### A worker pool in code
+
+The run gives six messages to two workers. Each message goes to exactly one of them (item 3).
+
+```{.python .run}
+from collections import deque
+queue = deque(f"thumb:{i}" for i in range(6))
+done = {"w0": [], "w1": []}
+turn = 0
+while queue:
+    worker = f"w{turn % 2}"
+    done[worker].append(queue.popleft())   # taking a message removes it for everyone
+    turn += 1
+for w, msgs in done.items():
+    print(w, msgs)
+```
+
+```{.text .run-output}
+w0 ['thumb:0', 'thumb:2', 'thumb:4']
+w1 ['thumb:1', 'thumb:3', 'thumb:5']
+```
+:::
+
+Liu lists when to make work asynchronous. Each reason is about what the user should not wait for.
+
+::: {#exm-wq-liu-reasons}
+#### Reasons for asynchronous work
+
+The nature of the job is asynchronous (a crawler with no waiting user), the processing time is "indeterministic" (matching a rider with a
+driver), the processing is "long-running" (an order that takes two days, a movie that takes an hour to transcode), or asynchrony improves
+"perceived latency" [@liuSystemDesignInterview2020, Ch. 5, "Reasons for Asynchronous Processing"]. Thumbnails are long-running relative to
+an upload request, and no user waits for them.
+:::
+
+Sinha lists three advantages of queues. They are buffering, decoupling and redelivery.
+
+::: {#exm-wq-sinha-advantages}
+#### What a queue gives
+
+Queues help with "load management ... This buffering allows for handling bursts of messages without overwhelming the system", with
+"decoupling system components", and with reliability: "If a consumer fails to process a message, the queue can redeliver it, ensuring data
+consistency" [@sinhaSystemDesignGuide2024, Ch. 7, "The advantages of using queues"]. Redelivery is item 4: an unacknowledged message is
+given out again.
+:::
+
+A queue that keeps messages in one machine's memory loses them when it crashes. Reis puts the durability in replication.
+
+::: {#exm-wq-reis-durable}
+#### Durable by replication
+
+"The message queue buffers messages to handle transient load spikes and makes messages durable through a distributed architecture with
+replication" [@reisFundamentalsDataEngineering2022, Ch. 5, p. 178]. Xu's phrase "durable component, stored in memory" needs the same
+reading: memory on several machines, as in the replication of @def-leader-follower.
+:::
+
+A queue need not be a separate product. Liu describes one made of a table with a status column.
+
+::: {#exm-wq-sqlite-queue}
+#### A queue in a table
+
+One may "have a table of event_id and status, and you grab all the events in the pending stage" [@liuSystemDesignInterview2020, Ch. 5,
+"Custom Queue"]. The run claims the oldest pending row and marks it done.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, photo TEXT, status TEXT)")
+db.executemany("INSERT INTO jobs (photo, status) VALUES (?, 'pending')", [("p1",), ("p2",), ("p3",)])
+def claim():
+    row = db.execute("SELECT id, photo FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1").fetchone()
+    db.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (row[0],))
+    return row[1]
+print(claim(), claim())
+print(db.execute("SELECT photo, status FROM jobs ORDER BY id").fetchall())
+```
+
+```{.text .run-output}
+p1 p2
+[('p1', 'done'), ('p2', 'done'), ('p3', 'pending')]
+```
+:::
+
+The running example's rates set the size of the pool. A thumbnail takes a fifth of a second.
+
+::: {#exm-wq-photo-rates}
+#### The photo service's thumbnail queue
+
+Uploads arrive at $2 \times 10^7/86400 = 231$ per second on average and $694$ in the busiest hour. A worker making one thumbnail in
+$0.2\,\mathrm{s}$ completes $\mu = 5$ per second, so the pool needs at least $139$ workers at the peak and $47$ on average; the user's upload
+waits only for the enqueue.
+
+```{.python .run}
+mean = 2e7 / 86400
+peak = 3 * mean
+mu = 1 / 0.2
+print(f"mean {mean:.0f}/s, peak {peak:.0f}/s, workers needed: mean {mean / mu:.1f}, peak {peak / mu:.1f}")
+```
+
+```{.text .run-output}
+mean 231/s, peak 694/s, workers needed: mean 46.3, peak 138.9
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise follows a declined card through Liu's two designs. The scope decides who learns of the failure, and when.
+
+::: {#exr-wq-scope}
+#### Two checkout scopes
+
+In Liu's checkout (@exm-wq-liu-checkout), the card is declined. Describe what the user sees in each design, and how many requests the user
+makes in all to complete the order with a second card.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If the call ends at the click, the user is told the order is being processed; later a notification reports the failure, and the user returns
+and places the order again: two checkout requests and a delay. If the call ends at the charge, the response itself says the card was declined and
+the user retries at once: also two requests, but no delay and no notification. Both designs leave shipping asynchronous.
+
+## Python
+
+Both flows, step by step.
+
+```{.python .run}
+def checkout(scope, card_ok):
+    msgs = []
+    if scope == "click":
+        msgs.append("response: processing your order")
+        if not card_ok: msgs.append("later notification: payment failed, please order again")
+    else:
+        msgs.append("response: charged" if card_ok else "response: card declined, try another")
+    return msgs
+for scope in ("click", "charge"):
+    print(scope, checkout(scope, False) + checkout(scope, True))
+```
+
+```{.text .run-output}
+click ['response: processing your order', 'later notification: payment failed, please order again', 'response: processing your order']
+charge ['response: card declined, try another', 'response: charged']
+```
+::::
+:::
+
+The second exercise prices the synchronous design. The user waits for every step it includes.
+
+::: {#exr-wq-latency}
+#### Upload latency
+
+An upload stores the photo in $300\,\mathrm{ms}$. Making the thumbnails in three sizes takes $200\,\mathrm{ms}$ each, and an enqueue takes
+$5\,\mathrm{ms}$. Find the upload's latency when the thumbnails are made inside the request and when only their message is enqueued.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Synchronously the user waits $300 + 3 \cdot 200 = 900\,\mathrm{ms}$; asynchronously $300 + 5 = 305\,\mathrm{ms}$. The thumbnail work is the
+same in both; it moves out of the request.
+
+## Python
+
+The two sums.
+
+```{.python .run}
+store, thumb, enqueue = 300, 200, 5
+print("synchronous", store + 3 * thumb, "ms; asynchronous", store + enqueue, "ms")
+```
+
+```{.text .run-output}
+synchronous 900 ms; asynchronous 305 ms
+```
+::::
+:::
+
+The third exercise puts decoupling in numbers. A synchronous chain fails when any link fails.
+
+::: {#exr-wq-availability}
+#### Availability with and without a queue
+
+A producer, a broker and a consumer each have availability $0.999$, failing independently. Using @prp-series-parallel-availability,
+compare the availability of a request that calls the consumer synchronously with one that only enqueues.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The synchronous request needs producer and consumer, $0.999^2 = 0.998$; the asynchronous one needs producer and broker, also $0.998$. The gain
+is not in this number but in what fails: with the queue, a consumer outage delays work instead of failing requests, and the consumer's
+availability drops out of the request path entirely.
+
+## Python
+
+The products, and the requests that fail during a consumer outage.
+
+```{.python .run}
+a = 0.999
+print(f"sync {a * a:.6f}, async {a * a:.6f}")
+print("requests failed during a 10-minute consumer outage at 694/s: sync", 694 * 600, ", async 0 (delayed)")
+```
+
+```{.text .run-output}
+sync 0.998001, async 0.998001
+requests failed during a 10-minute consumer outage at 694/s: sync 416400 , async 0 (delayed)
+```
+::::
+:::
+
+The fourth exercise breaks item 3. Two workers that read before they remove can both take one message.
+
+::: {#exr-wq-one-worker}
+#### Taking a message atomically
+
+Two workers take messages in two steps, "read the head" and "remove the head". Give an interleaving in which one message is processed twice and
+another skipped, and say what makes item 3 hold.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both read the head $m_1$, then both remove the head: $m_1$ is processed twice and $m_2$ is removed unprocessed. Item 3 holds when reading and
+removing are one atomic step of the broker, as `popleft` is in @exm-wq-pool-code, or as a conditional update is in a table.
+
+## Python
+
+The bad interleaving.
+
+```{.python .run}
+queue = ["m1", "m2", "m3"]
+w0 = queue[0]; w1 = queue[0]        # both read the head
+queue.pop(0); queue.pop(0)          # both remove the head
+print("processed:", w0, w1, "| left:", queue)
+```
+
+```{.text .run-output}
+processed: m1 m1 | left: ['m3']
+```
+::::
+:::
+
+The fifth exercise makes the table queue safe for two workers. A conditional update succeeds for only one of them.
+
+::: {#exr-wq-sqlite-claim}
+#### Claiming a row once
+
+In @exm-wq-sqlite-queue, two workers may select the same pending row. Change the claim so that it succeeds for only one, and show it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Claim with `UPDATE jobs SET status = 'taken' WHERE id = ? AND status = 'pending'` and check the number of changed rows: the first worker
+changes one row, the second changes none and selects again. The check and the change are one statement, so they are atomic.
+
+## Python
+
+Two workers race for row 1.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, status TEXT)")
+db.executemany("INSERT INTO jobs (status) VALUES (?)", [("pending",)] * 2)
+def try_claim(row_id):
+    return db.execute("UPDATE jobs SET status = 'taken' WHERE id = ? AND status = 'pending'", (row_id,)).rowcount
+print("worker A:", try_claim(1), "row; worker B:", try_claim(1), "rows")
+```
+
+```{.text .run-output}
+worker A: 1 row; worker B: 0 rows
+```
+::::
+:::
+
+The sixth exercise sizes the thumbnail pool. Utilisation below one is not enough for short waits.
+
+::: {#exr-wq-workers-80}
+#### Workers for a target utilisation
+
+Find the number of workers that keeps the thumbnail pool of @exm-wq-photo-rates at a utilisation of at most $0.8$ in the busiest hour.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $c$ workers the utilisation is $\rho = \lambda/(c\mu)$ (@thm-erlang-c), so $c \geq 694/(0.8 \cdot 5) = 173.6$: $174$ workers.
+
+## Python
+
+The bound.
+
+```{.python .run}
+import math
+lam, mu = 3 * 2e7 / 86400, 5
+c = math.ceil(lam / (0.8 * mu))
+print(c, "workers, utilisation", round(lam / (c * mu), 3))
+```
+
+```{.text .run-output}
+174 workers, utilisation 0.798
+```
+::::
+:::
+
+The seventh exercise compares two signals for adding workers. The same length means different waits for different pools.
+
+::: {#exr-wq-age}
+#### Length or age
+
+Xu adds workers "when the size of the queue becomes large". A queue holds $1000$ messages. Find the wait of a newly arrived message, in a
+first-in first-out queue, for a pool of $10$ workers and of $200$ workers at $5$ messages per second each. What signal measures the wait
+directly?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The messages ahead are done at the pool's rate $c\mu$, so the new message waits $1000/50 = 20\,\mathrm{s}$ with ten workers and
+$1000/1000 = 1\,\mathrm{s}$ with two hundred. The age of the oldest message measures the wait directly, whatever the pool's size.
+
+## Python
+
+Both pools.
+
+```{.python .run}
+for c in (10, 200):
+    print(c, "workers: wait", 1000 / (5 * c), "s")
+```
+
+```{.text .run-output}
+10 workers: wait 20.0 s
+200 workers: wait 1.0 s
+```
+::::
+:::
+
+The eighth exercise counts what a crash destroys. Little's law gives the number in the queue.
+
+::: {#exr-wq-memory-loss}
+#### What a memory-only queue loses
+
+A broker keeps the thumbnail messages only in one machine's memory. In the busiest hour messages spend $2\,\mathrm{s}$ on average in it. How
+many messages does a crash lose on average?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By Little's law (@thm-littles-law) the mean number present is $L = \lambda W = 694 \times 2 \approx 1389$; a crash at a random time loses
+that many on average. Replication (@exm-wq-reis-durable) is what makes the queue durable.
+
+## Python
+
+The product.
+
+```{.python .run}
+lam, W = 3 * 2e7 / 86400, 2.0
+print(f"lost on average: {lam * W:.0f} messages")
+```
+
+```{.text .run-output}
+lost on average: 1389 messages
+```
+::::
+:::
+
+The ninth exercise follows item 4 through a crash. The broker cannot tell a slow worker from a dead one.
+
+::: {#exr-wq-crash-before-ack}
+#### A crash before the acknowledgement
+
+A worker makes a thumbnail, writes it, and crashes before acknowledging the message. What happens to the message, and how many thumbnails are
+written?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The message is not acknowledged, so the broker gives it out again; a second worker makes and writes the thumbnail again. Two writes of the same
+thumbnail: harmless here, because the second overwrites the first with the same bytes.
+
+## Python
+
+The two deliveries.
+
+```{.python .run}
+writes = {}
+def work(msg, crash):
+    writes[msg] = writes.get(msg, 0) + 1   # the thumbnail is written
+    return not crash                       # acknowledged only if no crash
+queue = ["photo:7"]
+acked = work(queue[0], crash=True)
+if not acked: acked = work(queue[0], crash=False)
+print("writes of photo:7:", writes["photo:7"], "| acknowledged:", acked)
+```
+
+```{.text .run-output}
+writes of photo:7: 2 | acknowledged: True
+```
+::::
+:::
+
+The tenth exercise orders work by priority instead of arrival. Liu describes an in-memory heap.
+
+::: {#exr-wq-priority}
+#### A priority queue
+
+Liu's in-memory priority queue keeps "the event with the highest priority" at the root of a max heap [@liuSystemDesignInterview2020, Ch. 5,
+"Custom Queue"]. Thumbnails of paying users have priority $2$, others $1$. In what order are five messages processed, and what risk does a
+steady stream of priority-$2$ messages create?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By priority, and by arrival within a priority. A steady stream of priority-$2$ messages starves priority $1$: Tan notes of RabbitMQ's
+priority queues that there is "no concept of fairness or consideration of starvation" [@tanAcingSystemDesign2024, Sec. 4.6.3, p. 97].
+
+## Python
+
+A heap keyed by minus the priority and the arrival number.
+
+```{.python .run}
+import heapq
+arrivals = [("a", 1), ("b", 2), ("c", 1), ("d", 2), ("e", 1)]
+heap = []
+for n, (msg, prio) in enumerate(arrivals):
+    heapq.heappush(heap, (-prio, n, msg))
+print([heapq.heappop(heap)[2] for _ in range(len(heap))])
+```
+
+```{.text .run-output}
+['b', 'd', 'a', 'c', 'e']
+```
+::::
+:::
+
+::::
+
+## How a backlog grows and drains
+
+A queue absorbs a burst by growing. How fast it grows and how fast it drains are differences of rates, and @fig-bl-burst shows both.
+
+![Backlog of a queue during and after a burst: the fluid model's line and one simulation with random arrivals and processing times. The backlog
+grows at the excess of arrivals over capacity and drains at the spare capacity.](figures/backlog.svg){#fig-bl-burst width=80%}
+
+:::: {.statement-box}
+::: {#prp-backlog}
+#### Backlog of a queue under a burst
+
+Let messages arrive at an empty queue at rate $\lambda_1$ during $[0, \Delta]$ and at rate $\lambda_0$ afterwards, and let $c$ workers, each
+completing $\mu$ messages per unit time while busy, process them in order of arrival. In the **fluid model** arrivals and departures are continuous:
+the arrivals by time $t$ are $A(t) = \int_0^t\lambda(u)\,du$, the departures $D(t)$ have rate $c\mu$ while the backlog $B(t) = A(t) - D(t)$ is
+positive and rate $\min(\lambda(t), c\mu)$ while it is zero.
+
+(a) If $\lambda_1 \leq c\mu$ the backlog stays zero. If $\lambda_1 > c\mu$, then $B(t) = (\lambda_1 - c\mu)t$ for $0 \leq t \leq \Delta$, so
+the backlog peaks at $(\lambda_1 - c\mu)\Delta$.
+
+(b) After a burst with $\lambda_1 > c\mu$: if $\lambda_0 < c\mu$, the backlog falls at rate $c\mu - \lambda_0$ and is zero from time
+$\Delta + (\lambda_1 - c\mu)\Delta/(c\mu - \lambda_0)$ on; if $\lambda_0 \geq c\mu$, it never falls, and if $\lambda_0 > c\mu$ then
+$B(t)/t \to \lambda_0 - c\mu$.
+
+(c) A message arriving at time $t$ waits $B(t)/(c\mu)$ before its processing begins.
+
+(d) For random arrivals, recalled from chapter 3: if arrivals form a Poisson process of rate $\lambda < c\mu$ and processing times are independent
+and $\operatorname{Exp}(\mu)$, the stationary mean backlog is $L = C(c, a)\rho/(1 - \rho) + a$ and the mean time in the system is
+$W = C(c, a)/(c\mu - \lambda) + 1/\mu$, with $a = \lambda/\mu$ and $\rho = a/c$ (@thm-erlang-c); for $c = 1$ these are $L = \rho/(1 - \rho)$
+and $W = 1/(\mu - \lambda)$ (@thm-mm1). Both grow without bound as $\rho \to 1$.
+:::
+
+::::
+
+*Proof.* (a) While $B = 0$ and $\lambda(t) \leq c\mu$, the departure rate is $\min(\lambda, c\mu) = \lambda$, equal to the arrival rate, so $B$
+stays zero. If $\lambda_1 > c\mu$, the departure rate is $c\mu$ whether $B$ is zero or positive, so $B'(t) = \lambda_1 - c\mu > 0$ on
+$[0, \Delta]$ and $B(t) = (\lambda_1 - c\mu)t$ from $B(0) = 0$.
+
+(b) After $\Delta$, while $B > 0$, $B'(t) = \lambda_0 - c\mu$. If $\lambda_0 < c\mu$, $B$ falls linearly from $(\lambda_1 - c\mu)\Delta$ and
+reaches zero after $(\lambda_1 - c\mu)\Delta/(c\mu - \lambda_0)$; from then on it stays zero by the argument of (a). If $\lambda_0 \geq c\mu$,
+$B' = \lambda_0 - c\mu \geq 0$ while $B > 0$, so $B$ never falls and stays positive; then $B(t) = B(\Delta) + (\lambda_0 - c\mu)(t - \Delta)$ and
+$B(t)/t \to \lambda_0 - c\mu$.
+
+(c) In order of arrival, the message arriving at $t$ starts once the $B(t)$ messages ahead of it are done. Until then the backlog is positive, so
+they are done at rate $c\mu$, in time $B(t)/(c\mu)$.
+
+(d) These are parts (b) and (c) of @thm-erlang-c, with $L = L_q + a$ since the mean number in processing is $a$, and parts (b) and (c) of
+@thm-mm1; they are proved there. $\square$
+
+Parts (a) to (c) say that capacity between the mean and the peak rate is enough if the delay of (c) is acceptable; part (d) says that even below
+capacity, random arrivals keep a backlog, which is why utilisation is kept well below one.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The thumbnail pool meets the busiest hour with less than peak capacity. Parts (a) and (b) give the cost.
+
+::: {#exm-bl-peak-hour}
+#### The busiest hour
+
+With $c = 120$ workers of $\mu = 5$ per second, capacity is $600$ per second against $\lambda_1 = 694$ for $\Delta = 3600\,\mathrm{s}$. The
+backlog peaks at $(694 - 600) \cdot 3600 = 3.4 \times 10^5$ messages, and after the hour, at the mean rate $\lambda_0 = 231$, it drains in
+$3.4 \times 10^5/368.5 = 923\,\mathrm{s}$.
+
+```{.python .run}
+lam1, lam0, c, mu, Delta = 3 * 2e7 / 86400, 2e7 / 86400, 120, 5, 3600
+peak = (lam1 - c * mu) * Delta
+print(f"peak backlog {peak:.3g}, drained {peak / (c * mu - lam0):.0f} s after the hour")
+```
+
+```{.text .run-output}
+peak backlog 3.4e+05, drained 923 s after the hour
+```
+:::
+
+Part (c) turns a backlog into a delay. The last upload of the hour waits longest.
+
+::: {#exm-bl-wait}
+#### How late the last thumbnail is
+
+At the end of the hour of @exm-bl-peak-hour the backlog is $3.4 \times 10^5$, so an upload then waits $3.4 \times 10^5/600 = 567\,\mathrm{s}$,
+nine and a half minutes, for its thumbnail.
+
+```{.python .run}
+B, cap = (3 * 2e7 / 86400 - 600) * 3600, 600
+print(f"wait {B / cap:.0f} s = {B / cap / 60:.1f} min")
+```
+
+```{.text .run-output}
+wait 567 s = 9.4 min
+```
+:::
+
+With $150$ workers the fluid model sees no backlog at the peak. Part (d) sees one.
+
+::: {#exm-bl-random}
+#### A backlog below capacity
+
+At $\lambda = 694$, $\mu = 5$ and $c = 150$, the fluid backlog is zero, but with Poisson arrivals and exponential times the utilisation is
+$\rho = 0.926$ and @thm-erlang-c gives the mean backlog and time in the system computed below.
+
+```{.python .run}
+import math
+def erlang_c(c, a):
+    B = 1.0
+    for k in range(1, c + 1): B = a * B / (k + a * B)   # Erlang B by recursion
+    return c * B / (c - a * (1 - B))
+lam, mu, c = 3 * 2e7 / 86400, 5.0, 150
+a = lam / mu; rho = a / c; C = erlang_c(c, a)
+print(f"rho {rho:.3f}, P(wait) {C:.3f}, L {C * rho / (1 - rho) + a:.1f}, W {C / (c * mu - lam) + 1 / mu:.3f} s")
+```
+
+```{.text .run-output}
+rho 0.926, P(wait) 0.259, L 142.1, W 0.205 s
+```
+:::
+
+A simulation with random arrivals and times follows the fluid line. The run uses SimPy at a small scale.
+
+::: {#exm-bl-simpy}
+#### A simulated burst
+
+Four workers of rate $1$ face $\lambda_1 = 6$ for $100$ time units, then $\lambda_0 = 2$. The fluid model predicts a peak of $200$ at $t = 100$
+and an empty queue at $t = 200$; the seeded simulation is close.
+
+```{.python .run}
+import random, simpy
+random.seed(4)
+env = simpy.Environment()
+pool = simpy.Resource(env, capacity=4)
+state = {"B": 0, "trace": []}
+def job(env):
+    with pool.request() as req:
+        yield req
+        yield env.timeout(random.expovariate(1.0))
+    state["B"] -= 1
+def source(env):
+    while True:
+        rate = 6 if env.now < 100 else 2
+        yield env.timeout(random.expovariate(rate))
+        state["B"] += 1
+        env.process(job(env))
+def watch(env):
+    while True:
+        state["trace"].append((env.now, state["B"])); yield env.timeout(1)
+env.process(source(env)); env.process(watch(env)); env.run(until=300)
+B100 = dict(state["trace"])[100]
+empty = next(t for t, b in state["trace"] if t > 100 and b <= 4)
+print("backlog at t=100:", B100, "| first t>100 with at most 4 present:", empty)
+```
+
+```{.text .run-output}
+backlog at t=100: 189 | first t>100 with at most 4 present: 194
+```
+:::
+
+Xu adds workers when the queue grows. Part (b) says how much that shortens the drain.
+
+::: {#exm-bl-xu-workers}
+#### Adding workers
+
+Doubling the pool of @exm-bl-peak-hour to $240$ workers at the end of the hour raises the spare capacity from $368.5$ to $968.5$ per second and cuts the
+drain from $923$ to $351\,\mathrm{s}$; doubling it at the start of the hour avoids the backlog, since $1200 > 694$.
+
+```{.python .run}
+B, lam0 = (3 * 2e7 / 86400 - 600) * 3600, 2e7 / 86400
+for c in (120, 240):
+    print(c, "workers: drain", round(B / (5 * c - lam0)), "s")
+```
+
+```{.text .run-output}
+120 workers: drain 923 s
+240 workers: drain 351 s
+```
+:::
+
+Tan names the benefit that parts (a) and (b) measure. The queue lets capacity sit below the peak.
+
+::: {#exm-bl-tan-smooth}
+#### Smoothing uneven traffic
+
+Queues "can be used to smooth out uneven traffic, preventing our service from being overloaded by traffic spikes, and keeping our service
+cost-efficient, because we do not need to provision a large number of hosts just to handle periods of high traffic" [@tanAcingSystemDesign2024,
+Sec. 4.6.3, p. 96]. The price is the delay of part (c), and the condition is part (b)'s $\lambda_0 < c\mu$: the traffic after the spike must leave
+spare capacity.
+:::
+
+Liu warns about consumers that are too slow. It is the second case of part (b).
+
+::: {#exm-bl-liu-backlog}
+#### A backlog that never drains
+
+"If the calculation is compute-intensive, it could cause the streaming to backlog the data since the consumption isn't fast enough for the data
+production rate" [@liuSystemDesignInterview2020, Ch. 5, "Batch vs Stream Processing"]. With $\lambda_0 > c\mu$ the backlog grows at
+$\lambda_0 - c\mu$ for ever, whatever buffer holds it.
+:::
+
+Part (d) with one worker shows how fast waits grow. The mean time in the system is $1/(\mu - \lambda)$.
+
+::: {#exm-bl-mm1-curve}
+#### Waits near saturation
+
+One worker of $\mu = 5$ per second gives the mean times below. Going from $\rho = 0.9$ to $0.99$ multiplies the mean time by ten.
+
+```{.python .run}
+mu = 5.0
+for rho in (0.5, 0.8, 0.9, 0.95, 0.99):
+    print(f"rho {rho}: L {rho / (1 - rho):6.1f}, W {1 / (mu - rho * mu):6.2f} s")
+```
+
+```{.text .run-output}
+rho 0.5: L    1.0, W   0.40 s
+rho 0.8: L    4.0, W   1.00 s
+rho 0.9: L    9.0, W   2.00 s
+rho 0.95: L   19.0, W   4.00 s
+rho 0.99: L   99.0, W  20.00 s
+```
+:::
+
+A queue can bound waits by dropping old messages. Reis describes the trade-off.
+
+::: {#exm-bl-reis-ttl}
+#### A backlog that expires
+
+A message's time to live is "how long you want events to live before they are acknowledged and ingested"; "an extremely short TTL ... might cause
+most messages to disappear before processing. A very long TTL (several weeks or months) will create a backlog of many unprocessed messages,
+resulting in long wait times" [@reisFundamentalsDataEngineering2022, Ch. 7, p. 248]. By part (c), a TTL $\theta$ drops the messages that arrive when
+$B(t) > c\mu\theta$.
+:::
+
+Little's law holds for any queue, random or not. The run checks it on a simulated pool.
+
+::: {#exm-bl-little-check}
+#### Little's law in the simulation
+
+For the pool of @exm-bl-simpy at the constant rate $\lambda = 3$, the time-average backlog and $\lambda$ times the mean time in the system agree,
+as @thm-littles-law says.
+
+```{.python .run}
+import random, simpy
+random.seed(5)
+env = simpy.Environment(); pool = simpy.Resource(env, capacity=4)
+times, area = [], {"a": 0.0, "B": 0, "t": 0.0}
+def tick(env):
+    area["a"] += area["B"] * (env.now - area["t"]); area["t"] = env.now
+def job(env):
+    t0 = env.now
+    with pool.request() as req:
+        yield req; yield env.timeout(random.expovariate(1.0))
+    tick(env); area["B"] -= 1; times.append(env.now - t0)
+def source(env):
+    while True:
+        yield env.timeout(random.expovariate(3.0)); tick(env); area["B"] += 1; env.process(job(env))
+env.process(source(env)); env.run(until=20000)
+tick(env)
+print(f"time-average backlog {area['a'] / env.now:.3f}, lambda x mean time {3.0 * sum(times) / len(times):.3f}")
+```
+
+```{.text .run-output}
+time-average backlog 4.575, lambda x mean time 4.565
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise changes the pool in the middle of a burst. The proof of part (b) applies piece by piece.
+
+::: {#exr-bl-more-workers}
+#### Workers added during the burst
+
+In @exm-bl-peak-hour, $60$ more workers join $30$ minutes into the hour. Find the peak backlog and when the queue is empty.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $1800\,\mathrm{s}$ the backlog grows at $94$ per second, to $1.7 \times 10^5$. With $180$ workers capacity is $900 > 694$, so it falls at $205.6$
+per second, and is empty after $1.7 \times 10^5/205.6 = 827\,\mathrm{s}$ more, at $2627\,\mathrm{s}$, before the hour ends; the peak is at $30$ minutes.
+
+## Python
+
+The pieces, and an Euler integration of the fluid model.
+
+```{.python .run}
+lam1 = 3 * 2e7 / 86400
+B1 = (lam1 - 600) * 1800
+print(f"peak {B1:.3g} at 1800 s, empty at {1800 + B1 / (900 - lam1):.0f} s")
+B, t, dt = 0.0, 0.0, 0.1
+while t < 3600:
+    cap = 600 if t < 1800 else 900
+    B = max(0.0, B + (lam1 - cap) * dt); t += dt
+    if t > 1800 and B == 0: break
+print(f"integration: empty at {t:.0f} s")
+```
+
+```{.text .run-output}
+peak 1.7e+05 at 1800 s, empty at 2627 s
+integration: empty at 2627 s
+```
+::::
+:::
+
+The second exercise inverts part (c). A wait bound sets the capacity.
+
+::: {#exr-bl-capacity-for-wait}
+#### Capacity for a bounded wait
+
+Show that the wait of every message in the burst of part (a) is at most $w$ if and only if $c\mu \geq \lambda_1\Delta/(\Delta + w)$. How many
+workers keep thumbnails at most a minute late in the busiest hour?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The longest wait is at $t = \Delta$, $(\lambda_1 - c\mu)\Delta/(c\mu)$ by (a) and (c) (or zero if $\lambda_1 \leq c\mu$). It is at most $w$ if and
+only if $\lambda_1\Delta \leq c\mu(\Delta + w)$. With $\lambda_1 = 694$, $\Delta = 3600$ and $w = 60$, $c\mu \geq 683$: $137$ workers.
+
+## Python
+
+The bound and a check.
+
+```{.python .run}
+import math
+lam1, Delta, w, mu = 3 * 2e7 / 86400, 3600, 60, 5
+cap = lam1 * Delta / (Delta + w); c = math.ceil(cap / mu)
+print(f"capacity {cap:.1f}/s -> {c} workers; longest wait {(lam1 - c * mu) * Delta / (c * mu):.1f} s")
+```
+
+```{.text .run-output}
+capacity 683.1/s -> 137 workers; longest wait 49.6 s
+```
+::::
+:::
+
+The third exercise asks for the first claim of part (a) for any arrival rate. The fluid model never builds a queue it can serve.
+
+::: {#exr-bl-zero-proof}
+#### No backlog below capacity
+
+Prove that if $\lambda(t) \leq c\mu$ for all $t$, the fluid backlog stays zero, for any integrable arrival rate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Suppose $B(t_1) > 0$ for some $t_1$, and let $t_0 = \sup\{t < t_1 : B(t) = 0\}$, so $B(t_0) = 0$ by continuity and $B > 0$ on $(t_0, t_1]$. On that
+interval the departure rate is $c\mu$, so $B(t_1) = \int_{t_0}^{t_1}(\lambda(u) - c\mu)\,du \leq 0$, a contradiction.
+
+## Python
+
+An Euler integration with a rate that touches capacity.
+
+```{.python .run}
+import math
+cmu, B, dt = 10.0, 0.0, 0.001
+worst = 0.0
+for k in range(100000):
+    lam = cmu * (0.5 + 0.5 * math.sin(k * dt))     # between 0 and c mu
+    B = max(0.0, B + (lam - cmu) * dt); worst = max(worst, B)
+print("largest backlog:", worst)
+```
+
+```{.text .run-output}
+largest backlog: 0.0
+```
+::::
+:::
+
+The fourth exercise follows a whole day. Capacity below the peak but above the mean leaves a backlog only around the peak.
+
+::: {#exr-bl-daily}
+#### A day of uploads
+
+Let uploads arrive at $\lambda(t) = 231\,(1 + 0.9\sin(2\pi t/86400))$ per second, and let the pool have capacity $300$. Integrate the fluid
+model over two days and find the largest backlog and the longest wait.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The backlog grows while $\lambda(t) > 300$, a few hours around the peak, and drains afterwards; the run finds the peak backlog and, by part (c),
+the longest wait. Over the second day the pattern repeats, since the queue empties each day.
+
+## Python
+
+Euler integration with a step of one second.
+
+```{.python .run}
+import math
+cap, B, worst = 300.0, 0.0, 0.0
+for t in range(2 * 86400):
+    lam = 231 * (1 + 0.9 * math.sin(2 * math.pi * t / 86400))
+    B = max(0.0, B + lam - cap); worst = max(worst, B)
+print(f"peak backlog {worst:.3g}, longest wait {worst / cap / 60:.0f} min, backlog at the end {B:.0f}")
+```
+
+```{.text .run-output}
+peak backlog 3.05e+06, longest wait 170 min, backlog at the end 0
+```
+::::
+:::
+
+The fifth exercise uses the last case of part (b). A queue whose rate exceeds capacity fills any buffer.
+
+::: {#exr-bl-unbounded}
+#### When the memory runs out
+
+After a deployment the thumbnail workers slow to $\mu = 2$ per second while uploads stay at $231$ per second and $c = 100$. A broker can hold
+$10^6$ messages. When is it full, and what happens then?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Capacity is $200 < 231$, so the backlog grows at $31.5$ per second and reaches $10^6$ after $3.2 \times 10^4\,\mathrm{s}$, $8.8$ hours. Then the
+broker must refuse or drop messages: the queue only delayed the failure.
+
+## Python
+
+The time to fill.
+
+```{.python .run}
+lam0, cap, limit = 2e7 / 86400, 100 * 2, 1e6
+print(f"growth {lam0 - cap:.1f}/s, full after {limit / (lam0 - cap):.0f} s = {limit / (lam0 - cap) / 3600:.1f} h")
+```
+
+```{.text .run-output}
+growth 31.5/s, full after 31765 s = 8.8 h
+```
+::::
+:::
+
+The sixth exercise checks part (c) by simulation. The message arriving at the end of the burst should wait about $B/(c\mu)$.
+
+::: {#exr-bl-simpy-wait}
+#### The wait at the end of the burst
+
+In the setting of @exm-bl-simpy, measure the wait of messages arriving just before $t = 100$ and compare with $B(100)/(c\mu) = 50$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The fluid model predicts $200/4 = 50$. The simulated waits of messages arriving in $[99, 100]$ are close to it; the difference is the randomness
+that part (d) describes.
+
+## Python
+
+SimPy with waiting times recorded.
+
+```{.python .run}
+import random, simpy
+random.seed(4)
+env = simpy.Environment(); pool = simpy.Resource(env, capacity=4)
+waits = []
+def job(env):
+    t0 = env.now
+    with pool.request() as req:
+        yield req
+        if 99 <= t0 <= 100: waits.append(env.now - t0)
+        yield env.timeout(random.expovariate(1.0))
+def source(env):
+    while True:
+        yield env.timeout(random.expovariate(6 if env.now < 100 else 2)); env.process(job(env))
+env.process(source(env)); env.run(until=400)
+print(f"{len(waits)} messages, mean wait {sum(waits) / len(waits):.1f} (fluid model 50)")
+```
+
+```{.text .run-output}
+7 messages, mean wait 43.5 (fluid model 50)
+```
+::::
+:::
+
+The seventh exercise sizes the pool by part (d). The mean wait must be under a second.
+
+::: {#exr-bl-erlang-pool}
+#### Workers for a one-second wait
+
+With Poisson uploads at $694$ per second and exponential thumbnail times of mean $0.2\,\mathrm{s}$, find the smallest pool with a mean wait
+$W_q \leq 1\,\mathrm{s}$, and with $W_q \leq 0.01\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$W_q = C(c, a)/(c\mu - \lambda)$ (@thm-erlang-c) falls quickly once $c$ passes $a = 138.8$; the search below finds the two pools. The second needs
+only a few more workers than the first: large pools are efficient.
+
+## Python
+
+A search over $c$.
+
+```{.python .run}
+import math
+def erlang_c(c, a):
+    B = 1.0
+    for k in range(1, c + 1): B = a * B / (k + a * B)   # Erlang B by recursion
+    return c * B / (c - a * (1 - B))
+lam, mu = 3 * 2e7 / 86400, 5.0
+a = lam / mu
+for target in (1.0, 0.01):
+    c = math.floor(a) + 1
+    while erlang_c(c, a) / (c * mu - lam) > target: c += 1
+    print(f"W_q <= {target}: c = {c}, rho = {a / c:.3f}")
+```
+
+```{.text .run-output}
+W_q <= 1.0: c = 140, rho = 0.992
+W_q <= 0.01: c = 147, rho = 0.945
+```
+::::
+:::
+
+The eighth exercise looks at $\lambda = c\mu$. The fluid model sees no backlog; randomness makes one that grows like a square root.
+
+::: {#exr-bl-critical}
+#### Exactly at capacity
+
+Simulate a single queue with arrivals and service both Bernoulli with probability $1/2$ per step, for $T$ steps. How does the mean backlog at
+time $T$ grow with $T$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The backlog is a random walk with zero drift, held at zero from below. The run shows its mean growing in proportion to $\sqrt T$, about
+$0.54\sqrt T$, far from the fluid model's zero: at capacity the fluid model is wrong by an amount that grows without bound.
+
+## Python
+
+Many walks with NumPy.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(8)
+for T in (100, 400, 1600):
+    B = np.zeros(2000)
+    for _ in range(T):
+        B = np.maximum(0, B + rng.integers(0, 2, 2000) - rng.integers(0, 2, 2000))
+    print(f"T {T}: mean backlog {B.mean():.1f}, divided by sqrt(T) {B.mean() / np.sqrt(T):.2f}")
+```
+
+```{.text .run-output}
+T 100: mean backlog 5.2, divided by sqrt(T) 0.52
+T 400: mean backlog 10.9, divided by sqrt(T) 0.54
+T 1600: mean backlog 21.5, divided by sqrt(T) 0.54
+```
+::::
+:::
+
+The ninth exercise prices Liu's buffering. A per-request overhead is shared by a batch.
+
+::: {#exr-bl-batching}
+#### Batching raises capacity
+
+Each request to the broker costs $5\,\mathrm{ms}$ plus $0.1\,\mathrm{ms}$ per message. Find a producer's capacity with batches of $1$ and of $50$,
+and the extra delay of waiting to fill a batch of $50$ at $694$ messages per second. Kafka reports that "a batch size of 50 messages improved the
+throughput by almost an order of magnitude" [@kreps2011kafka, Sec. 5].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A batch of $b$ takes $5 + 0.1b\,\mathrm{ms}$, so capacity is $b/(5 + 0.1b)$ per ms: $196$ per second for $b = 1$ and $5000$ for $b = 50$, a factor of
+$25$ in this model. Filling a batch of $50$ takes $50/694 = 72\,\mathrm{ms}$: Liu's trade-off, "the longer you wait, the less overhead you incur per
+request", against freshness [@liuSystemDesignInterview2020, Ch. 5, "Buffering"].
+
+## Python
+
+The two capacities and the fill time.
+
+```{.python .run}
+for b in (1, 50):
+    print(f"batch {b}: {1000 * b / (5 + 0.1 * b):.0f} messages/s")
+print(f"fill time for 50 at 694/s: {1000 * 50 / 694:.0f} ms")
+```
+
+```{.text .run-output}
+batch 1: 196 messages/s
+batch 50: 5000 messages/s
+fill time for 50 at 694/s: 72 ms
+```
+::::
+:::
+
+The tenth exercise puts two bursts close together. The second starts on top of what the first left.
+
+::: {#exr-bl-two-bursts}
+#### Two bursts
+
+Two bursts of $\lambda_1 = 694$ for $1800\,\mathrm{s}$ are separated by $600\,\mathrm{s}$ at $\lambda_0 = 231$, with capacity $600$. Find the
+backlog at the end of the second burst and compare with one burst of $3600\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first burst leaves $94.4 \times 1800 = 1.70 \times 10^5$; the gap removes $368.5 \times 600 = 2.2 \times 10^5$, more than that, so the queue is empty
+when the second burst starts and ends it at $1.70 \times 10^5$ again: half the single burst's $3.4 \times 10^5$. Had the gap been shorter than
+$1.70 \times 10^5/368.5 = 461\,\mathrm{s}$, the bursts would have added.
+
+## Python
+
+The three phases.
+
+```{.python .run}
+lam1, lam0, cap = 3 * 2e7 / 86400, 2e7 / 86400, 600
+B = (lam1 - cap) * 1800
+B = max(0.0, B - (cap - lam0) * 600)
+B += (lam1 - cap) * 1800
+print(f"two bursts: {B:.3g}; one burst: {(lam1 - cap) * 3600:.3g}; shortest gap that empties: {(lam1 - cap) * 1800 / (cap - lam0):.0f} s")
+```
+
+```{.text .run-output}
+two bursts: 1.7e+05; one burst: 3.4e+05; shortest gap that empties: 461 s
+```
+::::
+:::
+
+::::

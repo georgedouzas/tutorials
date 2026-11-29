@@ -1,0 +1,1262 @@
+---
+pagetitle: "Networks from many series"
+---
+
+# Networks from many series {#sec-series-networks}
+
+With many series, one per node, the links of a network can be read from their dependences. Correlations give undirected links (@def-correlation-network); transfer entropy gives directed ones, and conditioning on the other series
+separates direct influence from influence passed on through a third [@jensenComplexityScienceStudy2023, Sec. 9.3, pp. 241-244].
+
+:::: {.statement-box}
+::: {#def-series-network}
+#### Networks of transfer entropy and the direct transfer entropy
+
+Let $X_1(t), \dots, X_N(t)$ be jointly stationary series, $X_j^+ = X_j(t + 1)$, $\mathbf X^-$ the pasts of all of them up to a given depth and $\mathbf X^-_{(-i)}$ the pasts of all but $X_i$.
+
+1. The **transfer-entropy network** has a directed link $i \to j$ when $T_{X_i \to X_j}$ (@def-mutual-transfer) is significant against surrogates in which the source is shuffled.
+2. The **direct transfer entropy**, or partial transfer entropy, from $X_i$ to $X_j$ is
+   $$
+   \mathrm{DTE}_{i \to j} = H(X_j^+ \mid \mathbf X^-_{(-i)}) - H(X_j^+ \mid \mathbf X^-) = I(X_j^+; X_i^- \mid \mathbf X^-_{(-i)}),
+   $$
+   and the **direct network** links $i \to j$ when it is significant.
+3. The **multivariate transfer entropy** from a set of series to $X_j$ is the same difference with the pasts of that set removed, so that $\mathrm{DTE}_{i \to j} = T_{\mathbf X \to X_j} - T_{\mathbf X_{(-i)} \to X_j}$.
+:::
+
+::::
+
+Jensen writes the direct transfer entropy as the mean log-ratio of the two conditional laws, eq. 9.26, and as a difference of transfer entropies, eq. 9.27, and discusses the mixed embeddings of Kugiumtzis and the conditioning of
+Runge's Tigramite that make the estimates feasible [@jensenComplexityScienceStudy2023, pp. 243-244]. His eq. 9.25 writes $z(t) = \xi^X(t - 2) + \xi^Y(t - 1) + \xi^X(t - 2)$, which should end in $\xi^Z(t)$, a misprint. The package's
+`information(..., kind='transfer')` gives the matrix of pairwise transfer entropies, with a source's past of one value at a chosen `lag`, and `surrogate_test` tests them; it has no conditional or direct transfer entropy, so the code
+below computes it from the package's entropies of joint symbols (scikit-complexity #126).
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is a binary version of Jensen's chain. Pairwise transfer entropy finds the two direct links.
+
+::: {#exm-sn-chain}
+#### A chain of three
+
+With fair bits $x_t$, $y_t = x_{t-1}$ and $z_t = y_{t-1}$ each flipped with probability $0.1$, a binary form of Jensen's eq. 9.23, the transfer entropies with lag $1$ are about $1 - H(0.1) \approx 0.53$ for $X \to Y$ and $Y \to Z$ and
+about $0$ otherwise.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(2301)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(50000) < 0.1)
+print(np.round(information(np.column_stack([x, y, z]), kind="transfer").information, 3))
+```
+
+```{.text .run-output}
+[[  nan 0.539 0.   ]
+ [0.      nan 0.534]
+ [0.    0.      nan]]
+```
+:::
+
+A longer lag reveals the indirect influence. $X$ reaches $Z$ two steps later.
+
+::: {#exm-sn-lag2}
+#### The indirect link
+
+With lag $2$ the transfer entropy $X \to Z$ is about $1 - H(0.18) \approx 0.32$, the information that passes through $Y$ [@jensenComplexityScienceStudy2023, eq. 9.25].
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(2301)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(50000) < 0.1)
+print(round(float(information(np.column_stack([x, z]), kind="transfer", lag=2).information[0, 1]), 3))
+```
+
+```{.text .run-output}
+0.324
+```
+:::
+
+Delayed correlations also have a direction. Jensen's eq. 9.9 compares them.
+
+::: {#exm-sn-delayed}
+#### Delayed correlations
+
+For the Gaussian chain $x_t = \xi_t$, $y_t = x_{t-1} + \xi'_t$, $z_t = y_{t-1} + \xi''_t$ of Jensen's eq. 9.23, the correlation of $x_{t-1}$ with $y_t$ is $1/\sqrt2 \approx 0.71$ while that of $y_{t-1}$ with $x_t$ is $0$
+[@jensenComplexityScienceStudy2023, eqs. 9.9-9.13].
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2302)
+x = rng.normal(size=50000)
+y = np.roll(x, 1) + rng.normal(size=50000)
+z = np.roll(y, 1) + rng.normal(size=50000)
+c = lambda a, b: round(float(np.corrcoef(a[:-1], b[1:])[0, 1]), 3)
+print(c(x, y), c(y, x), c(y, z), c(x, z))
+```
+
+```{.text .run-output}
+0.705 0.005 0.815 0.009
+```
+:::
+
+Each link is tested against surrogates. The package shuffles the series independently.
+
+::: {#exm-sn-test}
+#### Testing a link
+
+The package's shuffle test of $T_{X \to Y}$ in the chain gives $p = 0.01$ with $99$ surrogates, while $T_{Z \to X}$ is not significant.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import bind_analysis, information, surrogate_test
+rng = np.random.default_rng(2303)
+x = rng.integers(2, size=5000)
+y = np.roll(x, 1) ^ (rng.random(5000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(5000) < 0.1)
+te = bind_analysis(information, kind="transfer")
+for pair in (np.column_stack([x, y]), np.column_stack([z, x])):
+    t = surrogate_test(pair, analysis=lambda a: type("R", (), {"v": float(te(a).information[0, 1])})(), attribute="v", n=99, alternative="greater", random_state=2304)
+    print(round(float(t.value), 4), t.p_value)
+```
+
+```{.text .run-output}
+0.5051 0.01
+0.0004 0.21
+```
+:::
+
+A network of five nodes can be recovered. A hub drives four followers.
+
+::: {#exm-sn-star}
+#### A star
+
+If node $0$ is a fair bit series and each of nodes $1$ to $4$ copies it with a delay of one step, flipped with probability $0.2$, the transfer-entropy matrix has a large first row and nothing else: node $0$ has out-degree $4$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(2305)
+h = rng.integers(2, size=30000)
+X = np.column_stack([h] + [np.roll(h, 1) ^ (rng.random(30000) < 0.2) for _ in range(4)])
+T = np.nan_to_num(information(X, kind="transfer").information)
+A = (T > 0.05).astype(int)
+print(A, A.sum(axis=1))
+```
+
+```{.text .run-output}
+[[0 1 1 1 1]
+ [0 0 0 0 0]
+ [0 0 0 0 0]
+ [0 0 0 0 0]
+ [0 0 0 0 0]] [4 0 0 0 0]
+```
+:::
+
+Followers of the same hub look linked to each other. Their transfer entropy is zero, but their correlation is not.
+
+::: {#exm-sn-siblings}
+#### Siblings
+
+In the star of @exm-sn-star, nodes $1$ and $2$ have a lag-zero correlation of $(1 - 2 \cdot 0.2)^2 = 0.36$, both being copies of node $0$, but neither transfers entropy to the other: the correlation network would link them, the transfer-entropy network does
+not.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(2305)
+h = rng.integers(2, size=30000)
+X = np.column_stack([h] + [np.roll(h, 1) ^ (rng.random(30000) < 0.2) for _ in range(4)])
+print(round(float(np.corrcoef(X[:, 1], X[:, 2])[0, 1]), 3), round(float(information(X[:, [1, 2]], kind="transfer").information[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.356 0.0
+```
+:::
+
+The direct transfer entropy removes the indirect link. Given $Y$'s past, $X$'s past tells nothing more about $Z$.
+
+::: {#exm-sn-dte}
+#### Conditioning on the middle
+
+For the chain of @exm-sn-chain with pasts of depth $2$, $\mathrm{DTE}_{X \to Z}$ is about $0$ while $\mathrm{DTE}_{Y \to Z}$ is about $H(0.18) - H(0.1) \approx 0.21$, less than the pairwise $0.53$ because $x_{t-1}$, in the
+conditioning set, already carries part of what $y_t$ knows about $z_{t+1}$; the conditional entropies come from the package's `entropy` of joint symbols, the direct
+transfer entropy being computed by hand (scikit-complexity #126).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2301)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(50000) < 0.1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+past = {k: (s[1:-1], s[:-2]) for k, s in (("x", x), ("y", y), ("z", z))}
+fut = z[2:]
+dte = lambda src: cmi(fut, np.column_stack(past[src]), [c for k in past if k != src for c in past[k]])
+print(round(dte("x"), 4), round(dte("y"), 4))
+```
+
+```{.text .run-output}
+0.0006 0.2099
+```
+:::
+
+A common driver creates spurious transfer. Conditioning on the driver removes it.
+
+::: {#exm-sn-driver}
+#### A hidden common cause
+
+If $w$ drives $x$ with delay $1$ and $y$ with delay $2$, then $T_{X \to Y} > 0$ (@exm-pm-common), but $\mathrm{DTE}_{X \to Y}$ given the past of $w$ is about $0$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy, information
+rng = np.random.default_rng(2306)
+w = rng.integers(2, size=50000)
+x = np.roll(w, 1) ^ (rng.random(50000) < 0.1)
+y = np.roll(w, 2) ^ (rng.random(50000) < 0.1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+print(round(float(information(np.column_stack([x, y]), kind="transfer").information[0, 1]), 4), round(cmi(y[2:], x[1:-1], [y[1:-1], w[1:-1], w[:-2]]), 4))
+```
+
+```{.text .run-output}
+0.3204 0.0001
+```
+:::
+
+Real-valued series need another estimator. Nearest neighbours recover a linear network.
+
+::: {#exm-sn-var}
+#### A linear network
+
+For three autoregressions with $x$ driving $y$ and $y$ driving $z$, the package's nearest-neighbour transfer entropies are clearly positive for $X \to Y$ and $Y \to Z$, smaller but positive for the indirect $X \to Z$, and close to $0$ elsewhere.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(2307)
+n = 3000
+x, y, z = np.zeros(n), np.zeros(n), np.zeros(n)
+for t in range(1, n):
+    x[t] = 0.5 * x[t - 1] + rng.normal()
+    y[t] = 0.5 * y[t - 1] + 0.6 * x[t - 1] + rng.normal()
+    z[t] = 0.5 * z[t - 1] + 0.6 * y[t - 1] + rng.normal()
+print(np.round(information(np.column_stack([x, y, z]), kind="transfer", estimator="knn", k=4).information, 3))
+```
+
+```{.text .run-output}
+[[   nan  0.276  0.059]
+ [-0.014    nan  0.401]
+ [ 0.016  0.004    nan]]
+```
+:::
+
+A drive and its response have unequal transfer entropies. The Rössler system drives a Lorenz system.
+
+::: {#exm-sn-rossler}
+#### Drive and response
+
+For the package's Rössler-driven Lorenz system at a weak coupling $k = 2$, sampled every $0.05$ and binned into $8$ quantiles, the transfer entropy from the drive's $x_2$ to the response's $y$ exceeds the reverse one.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+run = simulate(RosslerDrivenLorenzSystem(2.0, auxiliary=False), until=500, dt=0.05)
+d, r = np.ravel(run.get_values("drive.x2"))[400:], np.ravel(run.get_values("response.y"))[400:]
+print(np.round(information(np.column_stack([d, r]), kind="transfer", symbols="quantiles", bins=8).information, 3))
+```
+
+```{.text .run-output}
+[[  nan 0.05 ]
+ [0.033   nan]]
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves Jensen's eq. 9.27. The direct transfer entropy is a difference of two transfer entropies.
+
+::: {#exr-sn-difference}
+#### A difference of transfer entropies
+
+Show that $\mathrm{DTE}_{i \to j} = T_{\mathbf X \to X_j} - T_{\mathbf X_{(-i)} \to X_j}$, where $T_{\mathbf S \to X_j} = H(X_j^+ \mid X_j^-) - H(X_j^+ \mid X_j^-, \mathbf S^-)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The terms $H(X_j^+ \mid X_j^-)$ cancel, leaving $H(X_j^+ \mid \mathbf X^-_{(-i)}) - H(X_j^+ \mid \mathbf X^-)$, the definition, since $X_j^-$ is among the pasts in both [@jensenComplexityScienceStudy2023, eq. 9.27].
+
+## Python
+
+Both sides for $Y \to Z$ in the chain, with pasts of depth $1$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2301)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(50000) < 0.1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+f, xp, yp, zp = z[1:], x[:-1], y[:-1], z[:-1]
+T = lambda *S: H(f, zp) - H(zp) - H(f, zp, *S) + H(zp, *S)
+dte = H(f, xp, zp) - H(xp, zp) - H(f, xp, yp, zp) + H(xp, yp, zp)
+print(round(T(xp, yp) - T(xp), 6), round(dte, 6))
+```
+
+```{.text .run-output}
+0.533588 0.533588
+```
+::::
+:::
+
+The second exercise counts the cells of a direct transfer entropy. They grow exponentially.
+
+::: {#exr-sn-cells}
+#### The curse of dimensionality
+
+For $N$ binary series and pasts of depth $\ell$, how many cells has the joint law in $\mathrm{DTE}_{i \to j}$, and how many samples does a plug-in estimate need?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The future and $N\ell$ past values give $2^{N\ell + 1}$ cells, and a plug-in estimate needs many more samples than cells (@exr-en-bias); for $N = 10$, $\ell = 2$ that is $2^{21} \approx 2 \cdot 10^6$ cells, the problem the mixed
+embeddings of Jensen's Sec. 9.3 address [@jensenComplexityScienceStudy2023, p. 242].
+
+## Python
+
+The counts for a few $N$.
+
+```{.python .run}
+print([2 ** (N * 2 + 1) for N in (3, 5, 10)])
+```
+
+```{.text .run-output}
+[128, 2048, 2097152]
+```
+::::
+:::
+
+The third exercise asks how many tests a network needs. Every ordered pair is one.
+
+::: {#exr-sn-tests}
+#### Multiple testing
+
+A network of $N$ series has $N(N - 1)$ possible directed links. With a level $0.05$ per link and no true links, how many false links are expected for $N = 20$, and what does the Bonferroni filter of @def-correlation-network
+change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$380 \cdot 0.05 = 19$ false links on average; Bonferroni tests each at $0.05/380$, which needs at least $380/0.05 - 1 = 7599$ surrogates per link for the rank test of @def-surrogate-test.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+N = 20
+m = N * (N - 1)
+print(m, m * 0.05, int(m / 0.05) - 1)
+```
+
+```{.text .run-output}
+380 19.0 7599
+```
+::::
+:::
+
+The fourth exercise shows that the direct transfer entropy is non-negative. It is a conditional mutual information.
+
+::: {#exr-sn-nonneg}
+#### Non-negativity
+
+Show that $\mathrm{DTE}_{i \to j} \geq 0$, with equality iff $X_j^+$ and $X_i^-$ are independent given $\mathbf X^-_{(-i)}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It is $I(X_j^+; X_i^- \mid \mathbf X^-_{(-i)})$, and @prp-mutual-transfer gives both claims.
+
+## Python
+
+The direct transfer entropies of the chain from every source to $Z$, all non-negative.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2308)
+x = rng.integers(2, size=20000)
+y = np.roll(x, 1) ^ (rng.random(20000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(20000) < 0.1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+P = {"x": x[:-1], "y": y[:-1], "z": z[:-1]}
+print([round(cmi(z[1:], P[s], [P[k] for k in P if k != s]), 4) >= 0 for s in P])
+```
+
+```{.text .run-output}
+[True, True, True]
+```
+::::
+:::
+
+The fifth exercise shows that too short a past misses delayed links. Depth matters.
+
+::: {#exr-sn-depth}
+#### The depth of the past
+
+For the chain, compute $\mathrm{DTE}_{X \to Z}$ with pasts of depth $1$ only, and explain why it is $0$ even without the conditioning on $Y$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$z_{t+1}$ depends on $x_{t-1}$, not on $x_t$, so with depth $1$ the source's past carries nothing about it; Jensen notes that the detected structure "will depend on the precise set of instances included in the past"
+[@jensenComplexityScienceStudy2023, p. 243].
+
+## Python
+
+The pairwise transfer entropy $X \to Z$ with lag $1$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(2301)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(50000) < 0.1)
+print(round(float(information(np.column_stack([x, z]), kind="transfer", lag=1).information[0, 1]), 4))
+```
+
+```{.text .run-output}
+0.0
+```
+::::
+:::
+
+The sixth exercise relates transfer entropy networks to Granger networks. For Gaussian series they coincide.
+
+::: {#exr-sn-granger}
+#### Granger networks
+
+Explain why, for jointly Gaussian series, the transfer-entropy network and the network of Granger causality, links where the past of $X_i$ lowers the variance of the prediction error of $X_j$, are the same.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For Gaussian series $T_{X_i \to X_j} = \frac12\log_2(\sigma_r^2/\sigma_f^2)$ (@prp-mutual-transfer), positive iff the past of $X_i$ lowers the residual variance; the same holds conditionally for the direct versions.
+
+## Python
+
+The log-variance ratio for $X \to Y$ of @exm-sn-var.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2307)
+n = 3000
+x, y, z = np.zeros(n), np.zeros(n), np.zeros(n)
+for t in range(1, n):
+    x[t] = 0.5 * x[t - 1] + rng.normal()
+    y[t] = 0.5 * y[t - 1] + 0.6 * x[t - 1] + rng.normal()
+    z[t] = 0.5 * z[t - 1] + 0.6 * y[t - 1] + rng.normal()
+res = lambda A: float(np.var(y[1:] - A @ np.linalg.lstsq(A, y[1:], rcond=None)[0]))
+print(round(0.5 * float(np.log2(res(np.column_stack([y[:-1], np.ones(n - 1)])) / res(np.column_stack([y[:-1], x[:-1], np.ones(n - 1)])))), 3))
+```
+
+```{.text .run-output}
+0.269
+```
+::::
+:::
+
+The seventh exercise compares the network of correlations with the network of transfer entropy for the chain. They differ.
+
+::: {#exr-sn-compare}
+#### Two networks
+
+For the Gaussian chain of @exm-sn-delayed, which pairs does a lag-zero correlation network link, and which does the transfer-entropy network link?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At lag zero, $x_t$, $y_t$ and $z_t$ are independent, each a function of different noises at time $t$ and earlier values of the others, so the correlation network has no links; the transfer-entropy network has $X \to Y$ and
+$Y \to Z$. The dependence lives in time.
+
+## Python
+
+The lag-zero correlations.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2302)
+x = rng.normal(size=50000)
+y = np.roll(x, 1) + rng.normal(size=50000)
+z = np.roll(y, 1) + rng.normal(size=50000)
+print(np.round(np.corrcoef([x, y, z]), 3))
+```
+
+```{.text .run-output}
+[[1.    0.011 0.008]
+ [0.011 1.    0.004]
+ [0.008 0.004 1.   ]]
+```
+::::
+:::
+
+The eighth exercise shows that conditioning can create a dependence. Conditioning on a common effect links its causes.
+
+::: {#exr-sn-collider}
+#### A common effect
+
+If $x_t$ and $y_t$ are independent fair bits and $z_{t+1} = x_t \oplus y_t$, show that $T_{X \to Z} = 0$ pairwise but $\mathrm{DTE}_{X \to Z} = 1$ bit given $Y$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$x_t$ alone tells nothing about $z_{t+1}$, the synergy of @exm-ie-xor; with $y_t$ known it determines $z_{t+1}$. Pairwise methods miss synergistic links, and conditioning finds them.
+
+## Python
+
+Both values.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy, information
+rng = np.random.default_rng(2309)
+x, y = rng.integers(2, size=(2, 30000))
+z = np.roll(x ^ y, 1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+print(round(float(information(np.column_stack([x, z]), kind="transfer").information[0, 1]), 4), round(cmi(z[1:], x[:-1], [y[:-1], z[:-1]]), 4))
+```
+
+```{.text .run-output}
+0.0 0.9999
+```
+::::
+:::
+
+The ninth exercise asks why shuffling the source tests the link. It keeps the target's own memory.
+
+::: {#exr-sn-shuffle-source}
+#### Which series to shuffle
+
+Explain why the surrogates for $T_{X \to Y}$ should shuffle the source $X$ but keep $Y$ intact, and what goes wrong if $Y$ is shuffled too when $Y$ has memory.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Shuffling $X$ breaks any dependence of $Y$'s future on $X$'s past and keeps the conditional law of $Y$ given its own past, so the surrogates obey "no link"; shuffling $Y$ destroys its memory as well, which changes the bias of the
+estimate and the reference distribution. For memoryless targets, as in @exm-sn-test, the two agree.
+
+## Python
+
+The bias of the plug-in transfer entropy with an independent source, for a target with memory: about $10^{-5}$.
+
+```{.python .run}
+import numpy as np
+from scipy.signal import lfilter
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(2310)
+y = (lfilter([1.0], [1.0, -0.8], rng.normal(size=20000)) > 0).astype(int)
+x = rng.integers(2, size=20000)
+print(round(float(information(np.column_stack([x, y]), kind="transfer").information[0, 1]), 5))
+```
+
+```{.text .run-output}
+1e-05
+```
+::::
+:::
+
+The last exercise builds the network of the star by direct transfer entropy. Conditioning keeps the hub's links.
+
+::: {#exr-sn-star-direct}
+#### The star directly
+
+For the star of @exm-sn-star, compute $\mathrm{DTE}_{0 \to 1}$ and $\mathrm{DTE}_{2 \to 1}$ with pasts of depth $1$ of all five series.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Node $1$'s future depends on node $0$'s past only, so the first is about $1 - H(0.2) \approx 0.28$ and the second about $0$; conditioning on all other pasts costs $2^6 = 64$ cells, fine with $30000$ samples.
+
+## Python
+
+The two values.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2305)
+h = rng.integers(2, size=30000)
+X = np.column_stack([h] + [np.roll(h, 1) ^ (rng.random(30000) < 0.2) for _ in range(4)])
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+past = X[:-1]
+fut = X[1:, 1]
+print([round(cmi(fut, past[:, s], [past[:, k] for k in range(5) if k != s]), 4) for s in (0, 2)])
+```
+
+```{.text .run-output}
+[0.2752, 0.0002]
+```
+::::
+:::
+::::
+
+## Conditioning removes indirect links
+
+The direct transfer entropy vanishes for links that pass through observed nodes and for links created by an observed common driver, while it keeps every direct link.
+
+:::: {.statement-box}
+::: {#prp-direct-transfer}
+#### Direct and indirect transfer
+
+Let the series be generated by $X_j(t + 1) = g_j(\mathbf X_{P(j)}(t), \dots, \mathbf X_{P(j)}(t - \ell + 1), \varepsilon_j(t + 1))$, where $P(j)$ is the set of parents of $j$, including $j$ itself, and the noises $\varepsilon_j$ are independent of
+each other and of the past. Take pasts of depth $\ell$.
+
+1. If $i \notin P(j)$, then $\mathrm{DTE}_{i \to j} = 0$.
+2. If $i \in P(j)$ and $X_j^+$ depends on $X_i^-$ given the other pasts, then $\mathrm{DTE}_{i \to j} > 0$.
+3. Pairwise transfer entropy can be positive for $i \notin P(j)$: through a chain $i \to k \to j$ with a lag long enough, or through a common parent of $i$ and $j$.
+4. The direct network of statements (1) and (2) is the graph of parents, while the correlation network at lag zero can link nodes that share a parent and miss every lagged link.
+:::
+
+::::
+
+::: {.proof}
+(1) Given $\mathbf X^-$, $X_j^+$ is a function of the parents' pasts and of $\varepsilon_j(t + 1)$, which is independent of all pasts; if $i \notin P(j)$, the pasts in $\mathbf X^-_{(-i)}$ already contain all of $X_j^+$'s inputs, so
+$X_j^+$ is independent of $X_i^-$ given them and the conditional mutual information is $0$ (@prp-mutual-transfer).
+
+(2) $\mathrm{DTE}_{i \to j} = I(X_j^+; X_i^- \mid \mathbf X^-_{(-i)})$, which is positive exactly when the conditional independence fails.
+
+(3) @exm-sn-lag2 and @exm-sn-driver are instances: pairwise transfer entropy conditions only on the target's own past, which does not contain the intermediate node or the driver.
+
+(4) Statements (1) and (2). @exr-sn-compare has no lag-zero correlations, and @exm-sn-siblings has a lag-zero correlation between siblings.
+:::
+
+The model of the proposition is a structural causal model in the sense of Pearl, whom Jensen cites [@jensenComplexityScienceStudy2023, p. 237]; it assumes that every relevant series is observed. An unobserved common driver
+cannot be conditioned on and leaves a spurious direct link, which is why Jensen's methods and the literature they cite combine conditioning with careful choices of pasts.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks statement (1) for the chain. The indirect link vanishes.
+
+::: {#exm-dt-chain}
+#### The chain
+
+For the chain of @exm-sn-chain with depth $2$, the direct transfer entropies into $Z$ are about $0.21$ from $Y$, as in @exm-sn-dte, and about $0$ from $X$, statements (1) and (2).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2311)
+x = rng.integers(2, size=40000)
+y = np.roll(x, 1) ^ (rng.random(40000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(40000) < 0.1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+P = {k: (s[1:-1], s[:-2]) for k, s in (("x", x), ("y", y), ("z", z))}
+print({s: round(cmi(z[2:], np.column_stack(P[s]), [c for k in P if k != s for c in P[k]]), 4) for s in ("x", "y")})
+```
+
+```{.text .run-output}
+{'x': 0.0008, 'y': 0.2144}
+```
+:::
+
+The direct network of a larger system is its graph of parents. Five nodes in a ring of drives show it.
+
+::: {#exm-dt-ring}
+#### A ring of five
+
+If node $j$ copies node $j - 1$ (modulo $5$) with a delay of one step and a flip probability of $0.15$, starting from random bits, the direct transfer entropies are large only from $j - 1$ to $j$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2312)
+n = 30000
+X = rng.integers(2, size=(n, 5))
+for t in range(1, n):
+    for j in range(5):
+        X[t, j] = X[t - 1, (j - 1) % 5] ^ (rng.random() < 0.15)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+past = X[:-1]
+D = np.array([[cmi(X[1:, j], past[:, i], [past[:, k] for k in range(5) if k != i]) if i != j else 0.0 for j in range(5)] for i in range(5)])
+print((D > 0.1).astype(int))
+```
+
+```{.text .run-output}
+[[0 1 0 0 0]
+ [0 0 1 0 0]
+ [0 0 0 1 0]
+ [0 0 0 0 1]
+ [1 0 0 0 0]]
+```
+:::
+
+Pairwise transfer entropy sees the chain's indirect links at longer lags. The direct version does not.
+
+::: {#exm-dt-ring-pairwise}
+#### Pairwise at lag two
+
+In the ring of @exm-dt-ring, the pairwise transfer entropy from node $0$ to node $2$ at lag $2$ is about $1 - H(0.255) \approx 0.18$, an indirect link through node $1$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+rng = np.random.default_rng(2312)
+n = 30000
+X = rng.integers(2, size=(n, 5))
+for t in range(1, n):
+    for j in range(5):
+        X[t, j] = X[t - 1, (j - 1) % 5] ^ (rng.random() < 0.15)
+print(round(float(information(X[:, [0, 2]], kind="transfer", lag=2).information[0, 1]), 3))
+```
+
+```{.text .run-output}
+0.184
+```
+:::
+
+A common parent shows as a lag-zero correlation. The direct network does not link the siblings.
+
+::: {#exm-dt-siblings}
+#### Siblings again
+
+For the star of @exm-sn-star, the direct transfer entropy from node $2$ to node $1$, given the hub, is about $0$, statement (4).
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2313)
+h = rng.integers(2, size=30000)
+X = np.column_stack([h] + [np.roll(h, 1) ^ (rng.random(30000) < 0.2) for _ in range(4)])
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+print(round(cmi(X[1:, 1], X[:-1, 2], [X[:-1, 0], X[:-1, 1]]), 4))
+```
+
+```{.text .run-output}
+0.0001
+```
+:::
+
+An unobserved driver cannot be removed. Its trace remains in the direct transfer entropy.
+
+::: {#exm-dt-hidden}
+#### A hidden driver
+
+In @exm-sn-driver, if $w$ is not observed, the direct transfer entropy from $x$ to $y$ given only $y$'s past stays positive: the direct network then contains a spurious link.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2306)
+w = rng.integers(2, size=50000)
+x = np.roll(w, 1) ^ (rng.random(50000) < 0.1)
+y = np.roll(w, 2) ^ (rng.random(50000) < 0.1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+print(round(cmi(y[2:], x[1:-1], [y[1:-1], x[:-2], y[:-2]]), 4))
+```
+
+```{.text .run-output}
+0.3205
+```
+:::
+
+For linear Gaussian series the direct transfer entropy is a partial correlation. Regression residuals give it.
+
+::: {#exm-dt-gaussian}
+#### Gaussian direct transfer
+
+For the linear network of @exm-sn-var, the conditional Gaussian transfer entropy from $x$ to $z$ given $y$'s past, from regression residuals, is about $0$, and that from $y$ to $z$ given $x$'s past is clearly positive.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2307)
+n = 3000
+x, y, z = np.zeros(n), np.zeros(n), np.zeros(n)
+for t in range(1, n):
+    x[t] = 0.5 * x[t - 1] + rng.normal()
+    y[t] = 0.5 * y[t - 1] + 0.6 * x[t - 1] + rng.normal()
+    z[t] = 0.5 * z[t - 1] + 0.6 * y[t - 1] + rng.normal()
+res = lambda cols: float(np.var(z[1:] - np.column_stack(cols + [np.ones(n - 1)]) @ np.linalg.lstsq(np.column_stack(cols + [np.ones(n - 1)]), z[1:], rcond=None)[0]))
+full = res([x[:-1], y[:-1], z[:-1]])
+print(round(0.5 * float(np.log2(res([y[:-1], z[:-1]]) / full)), 4), round(0.5 * float(np.log2(res([x[:-1], z[:-1]]) / full)), 4))
+```
+
+```{.text .run-output}
+0.0002 0.3666
+```
+:::
+
+Synergistic parents are found only by conditioning. Pairwise transfer misses them.
+
+::: {#exm-dt-synergy}
+#### Two parents with synergy
+
+For $z_{t+1} = x_t \oplus y_t$ with independent fair bits, both parents have direct transfer entropy $1$ bit and pairwise transfer entropy $0$, statement (2) and @exr-sn-collider.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy, information
+rng = np.random.default_rng(2314)
+x, y = rng.integers(2, size=(2, 30000))
+z = np.roll(x ^ y, 1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+T = information(np.column_stack([x, y, z]), kind="transfer").information
+print(round(float(T[0, 2]), 4), round(float(T[1, 2]), 4), round(cmi(z[1:], x[:-1], [y[:-1], z[:-1]]), 4), round(cmi(z[1:], y[:-1], [x[:-1], z[:-1]]), 4))
+```
+
+```{.text .run-output}
+0.0 0.0 1.0 1.0
+```
+:::
+
+A node's own past is always conditioned on. Self-memory does not count as an incoming link.
+
+::: {#exm-dt-memory}
+#### Memory is not a link
+
+For a target with strong memory and an independent source, both the pairwise and the direct transfer entropy are about $0$: the target's own past is in every conditioning set.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy, information
+rng = np.random.default_rng(2315)
+n = 30000
+y = np.zeros(n, int)
+for t in range(1, n):
+    y[t] = y[t - 1] if rng.random() < 0.9 else 1 - y[t - 1]
+x = rng.integers(2, size=n)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+print(round(float(information(np.column_stack([x, y]), kind="transfer").information[0, 1]), 5), round(cmi(y[1:], x[:-1], [y[:-1]]), 5))
+```
+
+```{.text .run-output}
+3e-05 3e-05
+```
+:::
+
+The direct transfer entropy of a parent is not larger than its pairwise one in general. Other parents can carry part of the same information.
+
+::: {#exm-dt-redundant}
+#### Redundant parents
+
+If $z_{t+1}$ copies $x_t$ and $y_t$ is itself a copy of $x_t$, the pairwise transfer entropies from both are about $1$ bit, but the direct ones are about $0$: each parent's information is redundant given the other.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy, information
+rng = np.random.default_rng(2316)
+x = rng.integers(2, size=30000)
+y = x.copy()
+z = np.roll(x, 1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+T = information(np.column_stack([x, y, z]), kind="transfer").information
+print(round(float(T[0, 2]), 3), round(float(T[1, 2]), 3), round(cmi(z[1:], x[:-1], [y[:-1], z[:-1]]), 4), round(cmi(z[1:], y[:-1], [x[:-1], z[:-1]]), 4))
+```
+
+```{.text .run-output}
+1.0 1.0 0.0 0.0
+```
+:::
+
+Coupled maps give a network in continuous values. The direct links follow the coupling.
+
+::: {#exm-dt-maps}
+#### Coupled logistic maps
+
+For two logistic maps at $r = 4$ with $x$ driving $y$ through $y_{t+1} = 0.7f(y_t) + 0.3f(x_t)$, the transfer entropy in $4$ quantile bins is larger from $x$ to $y$ than from $y$ to $x$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.dynamical_systems import LogisticMapSystem
+f = lambda u: 4 * u * (1 - u)
+x = np.ravel(simulate(LogisticMapSystem(0.3, r=4.0), until=20000).get_values("map.x"))
+y = np.empty_like(x)
+y[0] = 0.6
+for t in range(len(x) - 1):
+    y[t + 1] = 0.7 * f(y[t]) + 0.3 * f(x[t])
+print(np.round(information(np.column_stack([x, y]), kind="transfer", symbols="quantiles", bins=4).information, 3))
+```
+
+```{.text .run-output}
+[[  nan 0.586]
+ [0.025   nan]]
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves statement (1) in the chain. The middle node screens off the first.
+
+::: {#exr-dt-screen}
+#### Screening off
+
+For the chain of @exm-sn-chain, show that $z_{t+1}$ is independent of $(x_t, x_{t-1})$ given $(y_t, y_{t-1}, z_t, z_{t-1})$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$z_{t+1} = y_t \oplus \varepsilon$ with $\varepsilon$ a fresh flip; given $y_t$ it depends only on $\varepsilon$, which is independent of the past.
+
+## Python
+
+The conditional law of $z_{t+1}$ given $y_t = 1$ split by $x_{t-1}$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2301)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(50000) < 0.1)
+m = y[1:-1] == 1
+print([round(float(z[2:][m & (x[:-2] == v)].mean()), 3) for v in (0, 1)])
+```
+
+```{.text .run-output}
+[0.911, 0.903]
+```
+::::
+:::
+
+The second exercise computes the indirect transfer entropy in closed form. Two flips compose.
+
+::: {#exr-dt-composed}
+#### Composed flips
+
+Show that $T_{X \to Z}$ at lag $2$ for the chain is $1 - H(0.18)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$z_{t+1} = x_{t-1}$ flipped with probability $0.1 \cdot 0.9 + 0.9 \cdot 0.1 = 0.18$ (@exr-pm-cascade), and $z_{t+1}$ is independent of $z_t$, so the transfer entropy is $1 - H(0.18)$.
+
+## Python
+
+The number.
+
+```{.python .run}
+import numpy as np
+H = lambda p: float(-p * np.log2(p) - (1 - p) * np.log2(1 - p))
+print(round(1 - H(0.18), 4))
+```
+
+```{.text .run-output}
+0.3199
+```
+::::
+:::
+
+The third exercise shows that statement (1) needs every parent observed. Hiding one breaks it.
+
+::: {#exr-dt-unobserved}
+#### An unobserved parent
+
+Explain the positive value of @exm-dt-hidden with the proof of statement (1).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The proof needs the conditioning set to contain all of $X_j^+$'s inputs; $w$ is an input of $y$ and is missing, and $x$'s past carries information about it.
+
+## Python
+
+Adding $w$'s past removes the link (@exm-sn-driver); the value with it.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2306)
+w = rng.integers(2, size=50000)
+x = np.roll(w, 1) ^ (rng.random(50000) < 0.1)
+y = np.roll(w, 2) ^ (rng.random(50000) < 0.1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+print(round(cmi(y[2:], x[1:-1], [y[1:-1], w[1:-1], w[:-2]]), 4))
+```
+
+```{.text .run-output}
+0.0001
+```
+::::
+:::
+
+The fourth exercise counts the direct links of the ring. It has five.
+
+::: {#exr-dt-count}
+#### Counting links
+
+Show that the graph of parents of @exm-dt-ring, without self-links, has $5$ directed links, and that pairwise transfer entropy at lags $1$ to $4$ could add up to $15$ more.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each node has one parent besides itself; every other ordered pair, $20 - 5 = 15$, is joined by a chain of length $2$ to $4$ along the ring, and pairwise transfer entropy at the matching lag can detect it.
+
+## Python
+
+The counts.
+
+```{.python .run}
+print(5 * 4 - 5, 5)
+```
+
+```{.text .run-output}
+15 5
+```
+::::
+:::
+
+The fifth exercise derives the Gaussian direct transfer entropy. It is a ratio of residual variances.
+
+::: {#exr-dt-gaussian}
+#### Gaussian conditioning
+
+Show that for jointly Gaussian series $\mathrm{DTE}_{i \to j} = \frac12\log_2(\sigma^2_{(-i)}/\sigma^2)$, the residual variances of the regressions of $X_j^+$ on $\mathbf X^-_{(-i)}$ and on $\mathbf X^-$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Gaussian conditional entropies are $\frac12\log_2(2\pi e\sigma^2)$ with the residual variance of the best linear predictor (@prp-mutual-transfer), and the difference of the two gives the formula, used in @exm-dt-gaussian.
+
+## Python
+
+The residual variances for $y \to z$ in the network of @exm-sn-var, and the value they give.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2307)
+n = 3000
+x, y, z = np.zeros(n), np.zeros(n), np.zeros(n)
+for t in range(1, n):
+    x[t] = 0.5 * x[t - 1] + rng.normal()
+    y[t] = 0.5 * y[t - 1] + 0.6 * x[t - 1] + rng.normal()
+    z[t] = 0.5 * z[t - 1] + 0.6 * y[t - 1] + rng.normal()
+res = lambda cols: float(np.var(z[1:] - np.column_stack(cols) @ np.linalg.lstsq(np.column_stack(cols), z[1:], rcond=None)[0]))
+a, b = res([x[:-1], z[:-1]]), res([x[:-1], y[:-1], z[:-1]])
+print(round(a, 3), round(b, 3), round(0.5 * float(np.log2(a / b)), 4))
+```
+
+```{.text .run-output}
+1.667 1.003 0.3666
+```
+::::
+:::
+
+The sixth exercise shows that conditioning on a descendant of the target's future would be wrong. Only pasts may condition.
+
+::: {#exr-dt-future}
+#### Only pasts
+
+Why does the direct transfer entropy condition on pasts only, and what would conditioning on $Z(t + 1)$'s own future copies do in the chain?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Influence runs forward in time, and the pasts are what an influence can act through; conditioning on a later copy of $Z$ would give it the target's value and make every transfer entropy $0$, a meaningless network.
+
+## Python
+
+With the target $z_{t+1}$ itself added to the conditioning set, $\mathrm{DTE}_{Y \to Z}$ drops to $0$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+rng = np.random.default_rng(2301)
+x = rng.integers(2, size=50000)
+y = np.roll(x, 1) ^ (rng.random(50000) < 0.1)
+z = np.roll(y, 1) ^ (rng.random(50000) < 0.1)
+H = lambda *c: float(entropy(np.ravel(np.unique(np.column_stack(c), axis=0, return_inverse=True)[1])).entropy[0])
+cmi = lambda a, b, C: H(a, *C) + H(b, *C) - H(a, b, *C) - H(*C)
+print(round(cmi(z[1:-1], y[:-2], [z[:-2]]), 4), round(cmi(z[1:-1], y[:-2], [z[:-2], z[1:-1]]), 4))
+```
+
+```{.text .run-output}
+0.5336 -0.0
+```
+::::
+:::
+
+The seventh exercise checks the direction in the Rössler-Lorenz pair. The drive's past should matter for the response, not the reverse.
+
+::: {#exr-dt-rossler}
+#### Direction in continuous data
+
+For @exm-sn-rossler, compute both transfer entropies at the coupling $k = 0$ and explain the result.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $k = 0$ the systems are independent and both values are at the bias of the estimate; the asymmetry at $k = 2$ is then due to the coupling.
+
+## Python
+
+Both values at $k = 0$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import information
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.synchronization import RosslerDrivenLorenzSystem
+run = simulate(RosslerDrivenLorenzSystem(0.0, auxiliary=False), until=500, dt=0.05)
+d, r = np.ravel(run.get_values("drive.x2"))[400:], np.ravel(run.get_values("response.y"))[400:]
+print(np.round(information(np.column_stack([d, r]), kind="transfer", symbols="quantiles", bins=8).information, 3))
+```
+
+```{.text .run-output}
+[[  nan 0.019]
+ [0.011   nan]]
+```
+::::
+:::
+
+The eighth exercise shows that a deterministic copy makes conditioning degenerate. Two identical series cannot be separated.
+
+::: {#exr-dt-identical}
+#### Identical parents
+
+In @exm-dt-redundant, explain why neither direct transfer entropy detects the link $X \to Z$, and what this says about identifiability.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Given $y_t = x_t$, $x_t$ adds nothing, and vice versa: the data cannot tell which of two identical series acts on $Z$. Statement (2) needs the dependence on $X_i^-$ to survive the conditioning, which identical parents prevent.
+
+## Python
+
+The joint entropy of $x$ and $y$ equals that of $x$ alone.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import entropy
+x = np.random.default_rng(2316).integers(2, size=30000)
+print(round(float(entropy(2 * x + x).entropy[0]), 4), round(float(entropy(x).entropy[0]), 4))
+```
+
+```{.text .run-output}
+0.9999 0.9999
+```
+::::
+:::
+
+The ninth exercise proves statement (1) for linear Gaussian models. A zero coefficient gives a zero direct transfer.
+
+::: {#exr-dt-linear}
+#### Zero coefficients
+
+For a vector autoregression $\mathbf X(t + 1) = \mathbf A\mathbf X(t) + \boldsymbol\varepsilon(t + 1)$ with independent Gaussian noises, show that $\mathrm{DTE}_{i \to j} = 0$ iff $A_{ji} = 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The regression of $X_j(t + 1)$ on $\mathbf X(t)$ has coefficients $A_{j\cdot}$ and residual variance $\sigma_j^2$; dropping $X_i$ leaves the residual variance unchanged iff $A_{ji} = 0$, and @exr-dt-gaussian gives the claim.
+
+## Python
+
+The coefficients recovered by least squares for $z$ in @exm-sn-var, with the zero one for $x$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2307)
+n = 3000
+x, y, z = np.zeros(n), np.zeros(n), np.zeros(n)
+for t in range(1, n):
+    x[t] = 0.5 * x[t - 1] + rng.normal()
+    y[t] = 0.5 * y[t - 1] + 0.6 * x[t - 1] + rng.normal()
+    z[t] = 0.5 * z[t - 1] + 0.6 * y[t - 1] + rng.normal()
+print(np.round(np.linalg.lstsq(np.column_stack([x[:-1], y[:-1], z[:-1]]), z[1:], rcond=None)[0], 3))
+```
+
+```{.text .run-output}
+[0.014 0.608 0.474]
+```
+::::
+:::
+
+The last exercise asks what an undirected correlation network says about a chain. It cannot orient the links.
+
+::: {#exr-dt-orient}
+#### Orientation
+
+For the Gaussian chain, explain why a symmetric network of correlations cannot orient the link between $X$ and $Y$, while the two lagged correlations of @exm-sn-delayed, or transfer entropy, can.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The lag-one correlation of $x_{t-1}$ with $y_t$ is $0.71$ and that of $y_{t-1}$ with $x_t$ is $0$; a symmetric correlation network would need both to be the same, and only the asymmetry between the two orders, Jensen's eq. 9.9,
+gives a direction.
+
+## Python
+
+The two lagged correlations again.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2302)
+x = rng.normal(size=50000)
+y = np.roll(x, 1) + rng.normal(size=50000)
+print(round(float(np.corrcoef(x[:-1], y[1:])[0, 1]), 3), round(float(np.corrcoef(y[:-1], x[1:])[0, 1]), 3))
+```
+
+```{.text .run-output}
+0.705 0.005
+```
+::::
+:::
+::::

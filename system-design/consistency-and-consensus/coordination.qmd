@@ -1,0 +1,918 @@
+---
+pagetitle: "Coordination services: locks, leases and fencing"
+---
+
+# Coordination services: locks, leases and fencing {#sec-coordination}
+
+Few applications run consensus themselves. They use a coordination service that runs it for them and offers locks, small files and notifications. Chubby is the model: "a lock service, which is intended to provide
+coarse-grained locking as well as reliable (though low-volume) storage for a loosely-coupled distributed system" [@burrows2006chubby, Abstract]. Tan describes the role in general terms: "a coordination service, a third-party
+component that chooses a leader node or set of leader nodes" [@tanAcingSystemDesign2024, Sec. 3.5.2, p. 68]. A lock in a distributed system is subtle because its holder can be paused or cut off without knowing it.
+This section defines locks, sessions, leases and fencing tokens as Chubby provides them, and proves when leases and tokens keep a stale holder harmless.
+
+For more on this topic, see @burrows2006chubby [Secs. 2.1-2.8] and @tanAcingSystemDesign2024 [Sec. 3.5.2].
+
+## Locks, sessions, leases and sequencers
+
+A Chubby cell is a small consensus group whose master serves clients. @fig-coord-cell shows its parts.
+
+![A coordination cell: five replicas elect a master by consensus; clients keep sessions with the master through KeepAlive calls, hold advisory locks, and pass sequencers to the servers whose resources the locks
+protect.](figures/chubby_cell.svg){#fig-coord-cell width=85%}
+
+:::: {.statement-box}
+::: {#def-coordination}
+#### Locks, leases and fencing tokens
+
+1. A **lock service** is a replicated state machine (@def-consensus) whose state holds named locks, each free or held in exclusive or shared mode; locks are **advisory**, conflicting only with other attempts to acquire them.
+2. A **session** relates a client to the service; it carries a **lease**, an interval during which the service promises not to end the session, extended by periodic **KeepAlive** calls. The client keeps a **local lease
+   timeout**, a conservative estimate of the service's; when it passes, the client must stop relying on its locks.
+3. A **master lease** is a promise by a majority of replicas not to elect another master for an interval, during which the master may serve reads alone.
+4. A **fencing token** (Chubby's **sequencer**) is a number issued with each grant of a lock, larger than any issued before for that lock; a resource protected by the lock accepts a request only if its token is at least
+   the largest it has seen, and records that token.
+5. A **lock-delay** is an interval after a lock holder fails during which the service refuses to grant the lock to anyone else.
+:::
+
+::::
+
+Item 4 follows Chubby: "a lock holder may request a sequencer, an opaque byte-string that describes the state of the lock immediately after acquisition. It contains the name of the lock, the mode in which it was acquired
+(exclusive or shared), and the lock generation number", and "the recipient server is expected to test whether the sequencer is still valid" [@burrows2006chubby, Sec. 2.4]. Item 2's lease is "an interval of time
+extending into the future during which the master guarantees not to terminate the session unilaterally" (Sec. 2.8).
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A Chubby cell has five replicas and one master. Writes go through consensus.
+
+::: {#exm-coord-cell}
+#### A Chubby cell
+
+"A Chubby cell consists of a small set of servers (typically five) known as replicas", which "use a distributed consensus protocol to elect a master"; "write requests are propagated via the consensus protocol to all
+replicas; such requests are acknowledged when the write has reached a majority" [@burrows2006chubby, Sec. 2.2].
+:::
+
+A delayed request can arrive after the lock has moved. Chubby explains the danger.
+
+::: {#exm-coord-delayed}
+#### A delayed request
+
+"A process holding a lock L may issue a request R, but then fail. Another process may acquire L and perform some action before R arrives at its destination. If R later arrives, it may be acted on without the protection of
+L, and potentially on inconsistent data" [@burrows2006chubby, Sec. 2.4].
+:::
+
+Primary election is a lock. The winner writes its name into the file.
+
+::: {#exm-coord-election}
+#### Electing a primary with a lock
+
+"All potential primaries open the lock file and attempt to acquire the lock. One succeeds and becomes the primary", writes its identity into the file, and "ideally, the primary obtains a sequencer ... which it then passes to
+servers it communicates with; they should confirm with CheckSequencer() that it is still the primary" [@burrows2006chubby, Sec. 2.6].
+:::
+
+Sessions are kept alive by blocking calls. The default extension is twelve seconds.
+
+::: {#exm-coord-keepalive}
+#### KeepAlives
+
+"On receiving a KeepAlive, the master typically blocks the RPC ... until the client's previous lease interval is close to expiring", and "the default extension is 12s, but an overloaded master may use higher values"
+[@burrows2006chubby, Sec. 2.8]. A client therefore has almost always one KeepAlive waiting at the master.
+:::
+
+When its lease runs out, a client waits before giving up. The grace period covers master failover.
+
+::: {#exm-coord-grace}
+#### Jeopardy and grace
+
+"If a client's local lease timeout expires, it becomes unsure whether the master has terminated its session. The client empties and disables its cache, and we say that its session is in jeopardy. The client waits a further
+interval called the grace period, 45s by default" [@burrows2006chubby, Sec. 2.8].
+:::
+
+Reads from the master alone are safe under its lease. No other master can exist.
+
+::: {#exm-coord-master-lease}
+#### Master reads
+
+"Read requests are satisfied by the master alone; this is safe provided the master lease has not expired, as no other master can possibly exist. If a master fails, the other replicas run the election protocol when their
+master leases expire; a new master will typically be elected in a few seconds" [@burrows2006chubby, Sec. 2.2].
+:::
+
+Lock-delay protects servers that do not check sequencers. It is a timeout on reuse.
+
+::: {#exm-coord-lock-delay}
+#### Lock-delay
+
+"If a lock becomes free because the holder has failed or become inaccessible, the lock server will prevent other clients from claiming the lock for a period called the lock-delay. Clients may specify any lock-delay up to
+some bound, currently one minute" [@burrows2006chubby, Sec. 2.4].
+:::
+
+Locks are advisory. Chubby gives its reasons.
+
+::: {#exm-coord-advisory}
+#### Advisory locks
+
+"Holding a lock called F neither is necessary to access the file F, nor prevents other clients from doing so"; mandatory locks were rejected because "Chubby locks often protect resources implemented by other services"
+[@burrows2006chubby, Sec. 2.4]. The protected resource must cooperate, which is what item 4 asks of it.
+:::
+
+Tan counts the benefits of a coordination service. And its cost.
+
+::: {#exm-coord-tan}
+#### Why a coordination service
+
+ZooKeeper gives access control, in-memory storage, scaling and "guaranteed eventual consistency within a specified time bound or strong consistency with higher cost"; it "trades off availability for consistency; it is
+a CP system", and "complexity is the main disadvantage" [@tanAcingSystemDesign2024, Sec. 3.5.2, pp. 68-69].
+:::
+
+The photo service's metadata leader holds a lock. Its writes carry the token.
+
+::: {#exm-coord-photo}
+#### Guarding the metadata leader
+
+The metadata leader acquires the lock `/photo/meta/leader`, receives token $17$, and tags every write to the storage layer with it; after a failover the new leader holds token $18$, and the storage layer refuses any
+late write tagged $17$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise shows a paused holder corrupting data. Without tokens nothing stops it.
+
+::: {#exr-coord-pause}
+#### A paused lock holder
+
+Client A holds a lock with a $10\,\mathrm{s}$ lease, pauses for $15\,\mathrm{s}$ in garbage collection, and then writes; meanwhile the lease expired and client B acquired the lock and wrote. Simulate the storage's final
+value without and with fencing tokens.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without tokens the storage accepts A's late write and overwrites B's: two holders acted in one period. With tokens A's write carries $1$ and B's carries $2$; the storage has seen $2$ and refuses $1$.
+
+## Python
+
+The two storages.
+
+```{.python .run}
+def storage(fencing):
+    state = {"value": None, "max_token": 0}
+    def write(v, token):
+        if fencing and token < state["max_token"]: return "refused"
+        state["max_token"] = max(state["max_token"], token); state["value"] = v; return "ok"
+    return state, write
+for fencing in (False, True):
+    st, write = storage(fencing)
+    write("B's data", 2)                  # B acquired the lock after A's lease expired
+    r = write("A's stale data", 1)        # A wakes up and writes
+    print(f"fencing {fencing}: A's write {r}, final value {st['value']!r}")
+```
+
+```{.text .run-output}
+fencing False: A's write ok, final value "A's stale data"
+fencing True: A's write refused, final value "B's data"
+```
+::::
+:::
+
+The second exercise sizes the local lease timeout. Clock drift shortens it.
+
+::: {#exr-coord-drift}
+#### A conservative lease
+
+The master grants $12\,\mathrm{s}$ and its clock may run up to $1\%$ faster than the client's. How long after sending its KeepAlive may the client rely on the lease, and why measured from sending?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$12/1.01 = 11.88\,\mathrm{s}$ of the client's clock, counted from when it sent the request: the master granted the lease at some later instant, so counting from sending can only make the client stop earlier. Chubby "must make
+conservative assumptions both of the time its KeepAlive reply spent in flight, and the rate at which the master's clock is advancing" [@burrows2006chubby, Sec. 2.8].
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(f"{12 / 1.01:.2f} s")
+```
+
+```{.text .run-output}
+11.88 s
+```
+::::
+:::
+
+The third exercise asks what lock-delay costs. A failed holder blocks the resource.
+
+::: {#exr-coord-lock-delay-cost}
+#### The price of lock-delay
+
+With a lock-delay of $60\,\mathrm{s}$ and a holder that fails twice a day, how long is the protected resource without an owner per day, and why does a sequencer-aware resource not need lock-delay?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two minutes a day, plus detection. A resource that checks tokens refuses the old holder's late requests whatever their timing, so the lock can be granted again at once; lock-delay is the "imperfect but easier mechanism" for
+resources that do not.
+
+## Python
+
+The time.
+
+```{.python .run}
+print(2 * 60, "s per day")
+```
+
+```{.text .run-output}
+120 s per day
+```
+::::
+:::
+
+The fourth exercise implements primary election with a lock. Two candidates, one winner.
+
+::: {#exr-coord-election}
+#### Election by lock
+
+Implement the election of @exm-coord-election on a single linearisable lock table (a dictionary standing for the replicated state machine), with three candidates trying in random order, and show that exactly one becomes
+primary and that its token is the largest issued.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The lock table is linearisable, so acquisitions are ordered; the first acquires the lock and the others fail while it is held. The token increments on each grant, so the current holder always has the largest.
+
+## Python
+
+The election.
+
+```{.python .run}
+import random
+random.seed(10)
+locks = {"/photo/meta/leader": {"holder": None, "gen": 0}}
+def acquire(name, who):
+    L = locks[name]
+    if L["holder"] is None:
+        L["holder"] = who; L["gen"] += 1; return L["gen"]
+    return None
+results = {c: acquire("/photo/meta/leader", c) for c in random.sample(["s1", "s2", "s3"], 3)}
+print(results, "| holder", locks["/photo/meta/leader"]["holder"])
+```
+
+```{.text .run-output}
+{'s3': 1, 's1': None, 's2': None} | holder s3
+```
+::::
+:::
+
+The fifth exercise explains Chubby's choice of a lock service over a Paxos library. Reasons of practice.
+
+::: {#exr-coord-why-service}
+#### A service, not a library
+
+Burrows argues that "one might argue that we should have built a library embodying" consensus, but chose a service because, among other reasons, "a client Paxos library would depend on no other servers" while the service
+needs only a few [@burrows2006chubby, Sec. 2.1]. Using @prp-consensus-quorums (b), say how many replicas an application needs to tolerate two failures with its own consensus, and with a shared cell.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Five replicas of its own, by part (b), for each application; with a shared five-replica cell, an application of any size, even a single primary and backup, gets the same tolerance for its coordination, and needs only to
+hold a lock.
+
+## Python
+
+Replicas for ten applications.
+
+```{.python .run}
+apps = 10
+print("own consensus:", 5 * apps, "replicas | shared cell:", 5)
+```
+
+```{.text .run-output}
+own consensus: 50 replicas | shared cell: 5
+```
+::::
+:::
+
+The sixth exercise shows that a lease without fencing still needs bounded pauses. A pause defeats the clock.
+
+::: {#exr-coord-lease-pause}
+#### A lease is not enough
+
+A client checks its local lease before each write, finds it valid, and is paused for $20\,\mathrm{s}$ between the check and the write. Explain why the lease alone cannot prevent the late write, and which item of
+@def-coordination does.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The check and the write are separate instants; the lease was valid at the check and expired before the write, and the client cannot notice during the pause. Only the resource, which sees the write's token after the newer
+holder's, can refuse it: item 4.
+
+## Python
+
+The timeline.
+
+```{.python .run}
+lease_end, check, pause = 10.0, 9.0, 20.0
+print(f"lease valid at check: {check < lease_end}; write happens at {check + pause} s, {check + pause - lease_end} s after the lease ended")
+```
+
+```{.text .run-output}
+lease valid at check: True; write happens at 29.0 s, 19.0 s after the lease ended
+```
+::::
+:::
+
+The seventh exercise measures how fast a Chubby client notices a master failover. Lease, then grace.
+
+::: {#exr-coord-failover}
+#### Surviving a master failover
+
+With $12\,\mathrm{s}$ leases, a $45\,\mathrm{s}$ grace period and elections that take "6s and 4s, but ... as high as 30s" [@burrows2006chubby, Sec. 2.2], does a client's session survive each of these failovers?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The client's lease ends at most $12\,\mathrm{s}$ after the failure and the grace period gives $45\,\mathrm{s}$ more: a new master elected within about $57\,\mathrm{s}$ can resume the session. All three elections fit: "the grace period allows sessions to be
+maintained across fail-overs that exceed the normal lease timeout" [@burrows2006chubby, Sec. 2.9].
+
+## Python
+
+The comparison.
+
+```{.python .run}
+for e in (4, 6, 30):
+    print(f"election {e:2d} s: survives {e <= 12 + 45}")
+```
+
+```{.text .run-output}
+election  4 s: survives True
+election  6 s: survives True
+election 30 s: survives True
+```
+::::
+:::
+
+The eighth exercise compares shared and exclusive modes. Readers can share.
+
+::: {#exr-coord-modes}
+#### Shared and exclusive
+
+Chubby locks are "reader-writer" locks: "either one client handle may hold the lock in exclusive (writer) mode, or any number of client handles may hold the lock in shared (reader) mode" [@burrows2006chubby, Sec. 2.4].
+Implement the compatibility rule and check three requests.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A request is granted if the lock is free, or if the request and all current holders are shared; an exclusive request waits for every holder to release.
+
+## Python
+
+The rule.
+
+```{.python .run}
+holders = []
+def request(who, mode):
+    if not holders or (mode == "shared" and all(m == "shared" for _, m in holders)):
+        holders.append((who, mode)); return "granted"
+    return "wait"
+print(request("a", "shared"), request("b", "shared"), request("c", "exclusive"))
+```
+
+```{.text .run-output}
+granted granted wait
+```
+::::
+:::
+
+The ninth exercise relates the lock service to CAP. It is CP.
+
+::: {#exr-coord-cap}
+#### A CP lock service
+
+Using @thm-cap, explain why a lock service that never grants one exclusive lock to two clients must refuse requests in a minority partition, and what clients there should do.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Granting a lock in the minority while the majority may grant it too is the write and read of the proof (@exm-capt-locks); to keep exclusivity the minority must not answer. Its clients see their sessions in jeopardy and must stop
+acting as holders when their local lease timeouts pass.
+
+## Python
+
+Which side may grant.
+
+```{.python .run}
+for side in ({1, 2}, {3, 4, 5}):
+    print(sorted(side), "may grant locks:", len(side) >= 3)
+```
+
+```{.text .run-output}
+[1, 2] may grant locks: False
+[3, 4, 5] may grant locks: True
+```
+::::
+:::
+
+The tenth exercise chooses lock parameters for the photo service. Leases and delays in numbers.
+
+::: {#exr-coord-photo}
+#### Parameters for the metadata lock
+
+The metadata leader of @exm-coord-photo must stop writing within $15\,\mathrm{s}$ of losing contact, clock rates differ by at most $1\%$, and the storage layer checks tokens. Choose the lease length and the lock-delay.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A $12\,\mathrm{s}$ lease, which the leader treats as $11.88\,\mathrm{s}$ (@exr-coord-drift), stops it well within $15\,\mathrm{s}$. Since the storage checks tokens, no lock-delay is needed for safety; a few seconds avoid churn
+when a leader briefly loses contact.
+
+## Python
+
+The parameters.
+
+```{.python .run}
+print({"lease s": 12, "client view s": round(12 / 1.01, 2), "lock-delay s": 0, "tokens checked": True})
+```
+
+```{.text .run-output}
+{'lease s': 12, 'client view s': 11.88, 'lock-delay s': 0, 'tokens checked': True}
+```
+::::
+:::
+::::
+
+## When leases and tokens are safe
+
+A lease is safe if its holder stops believing in it before the service gives the lock away; a token is safe if the resource refuses whatever comes from a superseded holder. The proposition makes both precise.
+
+:::: {.statement-box}
+::: {#prp-lease-fencing}
+#### Safety of leases, fencing tokens and lock-delay
+
+(a) (**Leases**) Let the service grant a lease of length $L$ by its own clock at some instant after the client sends its request, and let the service's clock run at most $1 + \rho$ times as fast as the client's. If the client
+relies on the lease only until its own clock has advanced $L/(1 + \rho)$ since it sent the request, it stops relying on it no later than the service considers it expired.
+
+(b) (**Fencing tokens**) If the resource follows item 4 of @def-coordination, then once it has accepted a request with token $\tau'$, it never accepts a request with a token $\tau < \tau'$; in particular, after a request of
+the current holder has been accepted, no request of an earlier holder is.
+
+(c) (**Lock-delay**) If every request reaches the resource within $d$ of being sent and the lock is not granted again until a lock-delay $\Delta \geq d$ has passed since the holder failed, then no request of the failed holder
+reaches the resource after the lock has been granted again.
+:::
+
+::::
+
+*Proof.* (a) Let the client send its request at real time $t_0$ and the service grant at $t_1 \geq t_0$. Let the service's clock run at rate $r_s$ and the client's at $r_c$, with $r_s \leq (1 + \rho)r_c$. The service
+considers the lease expired when its clock has advanced $L$ since $t_1$, at real time $t_1 + L/r_s$. The client stops at real time $t_0 + L/((1 + \rho)r_c) \leq t_0 + L/r_s \leq t_1 + L/r_s$.
+
+(b) The resource's recorded maximum never decreases. After accepting $\tau'$ it is at least $\tau'$, and a request with $\tau < \tau'$ fails the test. Tokens increase with each grant, so an earlier holder's token is smaller than
+the current holder's.
+
+(c) The failed holder sends nothing after failing, at time $t_f$, so its requests arrive by $t_f + d \leq t_f + \Delta$, which is no later than the next grant. $\square$
+
+Parts (a) and (c) depend on clocks and delays, part (b) on nothing but the resource's memory, which is why Chubby calls lock-delay "imperfect" and prefers sequencers. Part (a) is the rule behind Chubby's conservative local
+timeout, whose correctness Burrows ties to the requirement "that the server's clock advance no faster than a known constant factor faster than the client's" [@burrows2006chubby, Sec. 2.8].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) with Chubby's numbers. One percent of drift costs about a tenth of a second.
+
+::: {#exm-lease-chubby}
+#### Twelve seconds
+
+With $L = 12\,\mathrm{s}$ and $\rho = 0.01$, the client stops after $11.88\,\mathrm{s}$ of its own clock from sending; even if the grant was delayed and the service's clock ran fast, the service still considers the lease valid then.
+:::
+
+Part (a) fails if the client counts from receipt. The reply's flight time is lost.
+
+::: {#exm-lease-receipt}
+#### Counting from the reply
+
+If the client counted $L/(1 + \rho)$ from when it received the reply, and the reply took $2\,\mathrm{s}$ to arrive, it would rely on the lease up to $2\,\mathrm{s}$ past the service's expiry. Counting from sending, as part (a)
+does, includes the grant instant in the client's interval.
+:::
+
+Part (b) needs only one comparison. The resource keeps one number.
+
+::: {#exm-lease-one-number}
+#### One number per lock
+
+Chubby's recipient server can check a sequencer "against the most recent sequencer that the server has observed" [@burrows2006chubby, Sec. 2.4]: one stored number per lock, as in part (b)'s proof.
+:::
+
+Part (b) is not mutual exclusion. Two holders can still both act.
+
+::: {#exm-lease-not-exclusion}
+#### What tokens do not prevent
+
+If the old holder writes with token $1$ before the new holder's first write with token $2$ reaches the resource, both writes are accepted; part (b) only orders them, refusing $1$ after $2$. Operations of the old holder that
+precede the new holder's at the resource are not undone.
+:::
+
+Part (c)'s bound $d$ can be violated. Then lock-delay is unsafe.
+
+::: {#exm-lease-delay-violated}
+#### A message slower than the lock-delay
+
+With $\Delta = 60\,\mathrm{s}$, a request delayed for $90\,\mathrm{s}$ in a congested queue arrives after the lock was granted again and is accepted by a resource that does not check tokens. Part (c) assumed $d \leq \Delta$.
+:::
+
+The master lease is part (a) applied to replicas. Their promise expires after the master's.
+
+::: {#exm-lease-master}
+#### The master lease as a lease
+
+Replicas that promised not to elect a new master for an interval play the service of part (a), and the master plays the client: if the master serves reads only within its conservatively measured lease, no new master
+exists while it serves, which is Chubby's justification for reads by the master alone.
+:::
+
+Tokens should be issued by the consensus group. They then increase across failovers.
+
+::: {#exm-lease-generation}
+#### Generation numbers
+
+Chubby's sequencer contains "the lock generation number" [@burrows2006chubby, Sec. 2.4], kept in the replicated state, so a new master continues the numbering; a token kept in one server's memory could restart at $1$ after a
+failover and break part (b).
+:::
+
+Clock drift is small but not zero. Part (a) budgets for it.
+
+::: {#exm-lease-drift-sizes}
+#### How much drift
+
+Crystal oscillators drift by tens of parts per million, so $\rho = 10^{-4}$ would be generous; $\rho = 0.01$, as in @exr-coord-drift, covers virtual machines whose clocks are adjusted abruptly. The lease cost is
+$L\rho/(1 + \rho)$: $1.2\,\mathrm{ms}$ and $0.12\,\mathrm{s}$ for $L = 12\,\mathrm{s}$.
+
+```{.python .run}
+for rho in (1e-4, 1e-2):
+    print(f"rho = {rho}: lease shortened by {12 * rho / (1 + rho) * 1e3:.1f} ms")
+```
+
+```{.text .run-output}
+rho = 0.0001: lease shortened by 1.2 ms
+rho = 0.01: lease shortened by 118.8 ms
+```
+:::
+
+Part (b) also handles duplicated requests. A retry with an old token is refused.
+
+::: {#exm-lease-retry}
+#### Retries
+
+A request of the old holder that the network duplicates and delivers again after the new holder's writes carries the old token and is refused; a duplicate of the new holder's request is accepted, so writes must be idempotent or
+carry request identifiers as well.
+:::
+
+The photo service uses part (b). Its storage keeps the largest token.
+
+::: {#exm-lease-photo}
+#### The metadata leader's writes
+
+In @exm-coord-photo the storage layer keeps the largest token per partition; by part (b), once leader $18$ has written, no write of leader $17$ is accepted, however late it arrives.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise simulates part (a) with random drifts and delays. The client never outlives the lease.
+
+::: {#exr-lease-simulate}
+#### Leases under drift
+
+Draw clock rates with $r_s/r_c \leq 1.01$, request delays up to $1\,\mathrm{s}$ and $L = 12\,\mathrm{s}$; check that the client's end of reliance never comes after the service's expiry.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (a) says it never does; the margin is the request delay plus the drift allowance.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(11)
+rc = rng.uniform(0.99, 1.01, 10**5); rs = rc * rng.uniform(0.98, 1.01, 10**5)
+t0 = 0.0; t1 = rng.uniform(0, 1, 10**5); L = 12.0
+client_end = t0 + L / (1.01 * rc); service_end = t1 + L / rs
+print("violations:", int(np.sum(client_end > service_end)), "| minimum margin", f"{np.min(service_end - client_end):.3f} s")
+```
+
+```{.text .run-output}
+violations: 0 | minimum margin 0.001 s
+```
+::::
+:::
+
+The second exercise breaks part (a) with too much drift. The assumption is necessary.
+
+::: {#exr-lease-too-much-drift}
+#### When drift exceeds the bound
+
+Repeat @exr-lease-simulate with service clocks up to $5\%$ faster than assumed, and count violations.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When $r_s > (1 + \rho)r_c$ the service's expiry can come before the client stops, by up to $L(r_s/r_c - 1 - \rho)/r_s$; for $5\%$ that is about $0.45\,\mathrm{s}$ minus the request delay, and some runs violate part (a).
+
+## Python
+
+The simulation with excess drift.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(12)
+rc = np.ones(10**5); rs = rng.uniform(1.0, 1.05, 10**5)
+t1 = rng.uniform(0, 0.2, 10**5); L = 12.0
+print("violations:", int(np.sum(L / (1.01 * rc) > t1 + L / rs)), "of 100000")
+```
+
+```{.text .run-output}
+violations: 62790 of 100000
+```
+::::
+:::
+
+The third exercise checks part (b) on random histories of grants and writes. The resource refuses every stale write.
+
+::: {#exr-lease-tokens-random}
+#### Random grants and writes
+
+Generate random interleavings of lock grants to clients and writes by any client that has ever held the lock, delivered to a resource that checks tokens; check that no write with a smaller token is accepted after a larger one.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (b) says the sequence of accepted tokens is non-decreasing in every run.
+
+## Python
+
+The check.
+
+```{.python .run}
+import random
+random.seed(13)
+bad = 0
+for _ in range(2000):
+    gen, tokens, max_seen, accepted = 0, {}, 0, []
+    for _ in range(30):
+        if random.random() < 0.3:
+            gen += 1; tokens[random.choice("abc")] = gen
+        elif tokens:
+            c = random.choice(list(tokens)); t = tokens[c]
+            if t >= max_seen: max_seen = t; accepted.append(t)
+    bad += accepted != sorted(accepted)
+print("runs with a decreasing accepted token:", bad)
+```
+
+```{.text .run-output}
+runs with a decreasing accepted token: 0
+```
+::::
+:::
+
+The fourth exercise proves that tokens must be issued by the replicated state. A restart breaks them otherwise.
+
+::: {#exr-lease-restart}
+#### Tokens across failover
+
+Show that if a new master starts its token counter at $1$, part (b) can fail, and that keeping the counter in the replicated state of @def-consensus prevents it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Old holder: token $5$, already accepted. New master restarts at $1$ and grants token $1$ to the new holder, whose writes are refused (or, if the resource is reset, the old holder's are accepted again): the order is lost. With the
+counter in the replicated log, every master continues from the committed value and tokens increase across failovers.
+
+## Python
+
+The two counters.
+
+```{.python .run}
+seen = 5
+for name, new_token in (("restarted counter", 1), ("replicated counter", 6)):
+    print(f"{name}: new holder's write {'accepted' if new_token >= seen else 'refused'}")
+```
+
+```{.text .run-output}
+restarted counter: new holder's write refused
+replicated counter: new holder's write accepted
+```
+::::
+:::
+
+The fifth exercise sizes the lock-delay of part (c). Delays have tails.
+
+::: {#exr-lease-delay-tail}
+#### How long a lock-delay
+
+Request delays are exponential with mean $50\,\mathrm{ms}$ in normal operation. Choose $\Delta$ so that a request outlives it with probability $10^{-9}$, and comment on Chubby's one-minute bound.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbb P(\text{delay} > \Delta) = e^{-\Delta/0.05}$, so $\Delta = 0.05\ln 10^9 = 1.04\,\mathrm{s}$. A minute covers far heavier tails, retransmissions and queues, at the cost of a resource without owner for a minute after
+each failure; and no $\Delta$ covers unbounded delays, which is why part (c) is weaker than part (b).
+
+## Python
+
+The value.
+
+```{.python .run}
+import math
+print(f"Delta = {0.05 * math.log(1e9):.2f} s")
+```
+
+```{.text .run-output}
+Delta = 1.04 s
+```
+::::
+:::
+
+The sixth exercise combines parts (a) and (b). Defence in depth.
+
+::: {#exr-lease-both}
+#### Both mechanisms
+
+A client uses a conservative lease (part (a)) and tokens (part (b)). Which failure does each catch that the other misses?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The lease makes a correct but cut-off client stop on its own, so resources that cannot check tokens are protected as long as the client is not paused; tokens catch a paused or slow client whose requests arrive late, whatever its
+clock, but only at resources that check them. Together they cover cut-off clients everywhere and paused clients at checking resources.
+
+## Python
+
+The cases.
+
+```{.python .run}
+cases = {"cut off, not paused": ("lease", "tokens"), "paused past the lease": ("tokens",)}
+for case, caught in cases.items():
+    print(f"{case:24s} caught by: {', '.join(caught)}")
+```
+
+```{.text .run-output}
+cut off, not paused      caught by: lease, tokens
+paused past the lease    caught by: tokens
+```
+::::
+:::
+
+The seventh exercise checks part (c) by simulation. Requests within the delay bound are safe.
+
+::: {#exr-lease-delay-sim}
+#### Lock-delay by simulation
+
+A holder sends requests until it fails at a random time; delays are uniform on $[0, d]$ with $d = 2\,\mathrm{s}$; the lock is regranted after $\Delta$. Count requests arriving after the regrant for $\Delta = 1$ and $\Delta = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $\Delta = 2 \geq d$ none arrive late, as part (c) says; with $\Delta = 1$ some do.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(14)
+for Delta in (1.0, 2.0):
+    late = 0
+    for _ in range(2000):
+        tf = rng.uniform(5, 10); sends = np.arange(0, tf, 0.2)
+        arrive = sends + rng.uniform(0, 2.0, sends.size)
+        late += int(np.sum(arrive > tf + Delta))
+    print(f"Delta = {Delta}: late requests {late}")
+```
+
+```{.text .run-output}
+Delta = 1.0: late requests 2501
+Delta = 2.0: late requests 0
+```
+::::
+:::
+
+The eighth exercise shows that a lease bounds unavailability after a crash. The holder's lease must run out first.
+
+::: {#exr-lease-unavailability}
+#### Waiting for a dead holder
+
+A lock holder crashes. The service cannot regrant the lock before the holder's lease expires. With $L = 12\,\mathrm{s}$, bound the time without a holder, and compare with a holder that releases the lock normally.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Up to $12\,\mathrm{s}$ plus any lock-delay after a crash, against nearly zero for a normal release, which "is immediately available for other clients to claim" [@burrows2006chubby, Sec. 2.4]. Shorter leases shorten the wait and
+increase KeepAlive traffic.
+
+## Python
+
+The comparison for three lease lengths.
+
+```{.python .run}
+for L in (5, 12, 30):
+    print(f"lease {L:2d} s: up to {L} s without a holder after a crash, KeepAlives per client per hour {3600 / L:.0f}")
+```
+
+```{.text .run-output}
+lease  5 s: up to 5 s without a holder after a crash, KeepAlives per client per hour 720
+lease 12 s: up to 12 s without a holder after a crash, KeepAlives per client per hour 300
+lease 30 s: up to 30 s without a holder after a crash, KeepAlives per client per hour 120
+```
+::::
+:::
+
+The ninth exercise proves part (b)'s second clause from the first. Tokens increase with grants.
+
+::: {#exr-lease-holders}
+#### Earlier holders
+
+Prove that if grants receive increasing tokens and each holder uses only its own token, then after a request of the $k$-th holder is accepted, no request of any holder $j < k$ is accepted.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Holder $j$'s token $\tau_j$ is smaller than $\tau_k$ because grants are numbered increasingly. After accepting $\tau_k$, the recorded maximum is at least $\tau_k > \tau_j$, so by the first clause $\tau_j$ is refused.
+
+## Python
+
+Tokens of successive holders.
+
+```{.python .run}
+tokens = {1: 3, 2: 4, 3: 7}
+max_seen = tokens[3]
+print("earlier holders refused:", all(tokens[j] < max_seen for j in (1, 2)))
+```
+
+```{.text .run-output}
+earlier holders refused: True
+```
+::::
+:::
+
+The tenth exercise designs a fenced metadata write path. Every layer that stores data checks.
+
+::: {#exr-lease-photo-path}
+#### Fencing the write path
+
+The metadata leader writes to a database partition and to an object store. Which of them must check tokens for part (b) to protect the photo metadata, and what must the object store do if it cannot?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every store that the lock protects: the database partition, by keeping the largest token per partition, and the object store, for example by writing objects under keys that include the token or by conditional writes on a stored
+token. A store that can do neither falls back to lock-delay and conservative leases, parts (c) and (a), with their timing assumptions.
+
+## Python
+
+A key that includes the token makes late writes harmless.
+
+```{.python .run}
+store = {}
+def put(photo, token, data):
+    store[f"{photo}/t{token}"] = data
+put("p1", 18, "new"); put("p1", 17, "stale")
+print("latest by token:", store[max(store, key=lambda k: int(k.split('/t')[1]))])
+```
+
+```{.text .run-output}
+latest by token: new
+```
+::::
+:::
+::::

@@ -1,0 +1,1126 @@
+---
+pagetitle: "Retrieval-augmented generation"
+---
+
+# Retrieval-augmented generation {#sec-rag}
+
+A model knows what it was trained on; a system can give it what it needs at request time. Lewis and co-authors: "models which combine pre-trained parametric and non-parametric memory for language
+generation" [@lewisRetrievalAugmentedGenerationKnowledgeIntensive2020, Abstract]. This section defines retrieval-augmented generation, its indexing pipeline, approximate nearest-neighbour indexes,
+hybrid search, semantic caches and retrieval metrics, building on the caches of @def-cache-patterns and the inverted index of @def-inverted-index, and proves what an approximate index scans and
+finds and what chunk overlap guarantees.
+
+For more on this topic, see @lewisRetrievalAugmentedGenerationKnowledgeIntensive2020 [Secs. 1-2], @kamathLargeLanguageModels2024 [Ch. 7, pp. 275-306], @johnsonBillionscaleSimilaritySearch2017 [Sec. 2]
+and @malkovEfficientRobustApproximate2016 [Secs. 1 and 4].
+
+## Embeddings, indexes and retrieval metrics
+
+Retrieval turns text into vectors once, and each question into a vector at query time. @fig-rag-pipeline shows the two paths.
+
+![The indexing path chunks documents, embeds the chunks and stores them in a vector index; the query path embeds the question, retrieves the nearest chunks, and passes them with the question to the model.](figures/rag_pipeline.svg){#fig-rag-pipeline width=95%}
+
+:::: {.statement-box}
+::: {#def-rag}
+#### Retrieval-augmented generation, chunking, approximate nearest-neighbour indexes, hybrid search, semantic caches and retrieval metrics
+
+1. In **retrieval-augmented generation** (RAG) a **retriever** finds the $K$ documents most relevant to a query in an external collection, and a **generator** produces the answer conditioned on the query and
+   those documents.
+2. The **indexing pipeline** splits documents into **chunks**, of a chosen size and with a chosen **overlap** between consecutive chunks, maps each chunk to an **embedding**, a vector, with an embedding
+   model, and stores the vectors in a **vector index**. At query time the query is embedded with the same model and the chunks with the most similar vectors, by inner product or cosine similarity,
+   are retrieved.
+3. An **approximate nearest-neighbour** (ANN) index answers similarity queries without comparing the query with every vector. An **inverted-file** (IVF) index partitions the vectors into $C$ cells around
+   centroids and scans only the $n_p$ cells whose centroids are nearest the query; a **hierarchical navigable small world** (HNSW) index links the vectors in a hierarchy of proximity graphs and searches
+   greedily from the top layer down.
+4. **Hybrid search** combines a lexical ranking, such as BM25 over an inverted index, with a vector ranking; **reciprocal rank fusion** scores a document $\sum_r1/(k_{\mathrm{rrf}} + \rho_r)$ over the rankings $r$ in which it
+   appears at rank $\rho_r$, with $k_{\mathrm{rrf}} = 60$. A **reranker** reorders a larger retrieved set with a more expensive model.
+5. A **semantic cache** stores answers keyed by query embeddings and answers a new query from the cache when a stored query's similarity to it exceeds a threshold.
+6. **Recall@K** is the fraction of a query's relevant items found among the $K$ retrieved; **precision@K** the fraction of the $K$ that are relevant; the **mean reciprocal rank** (MRR) the average over queries of
+   $1/\rho$ for the rank $\rho$ of the first relevant item ($0$ if none); the **hit rate** the fraction of queries with a relevant item among the $K$.
+:::
+
+::::
+
+Item 1 is Lewis and co-authors': "the parametric memory is a pre-trained seq2seq model and the non-parametric memory is a dense vector index of Wikipedia, accessed with a pre-trained neural retriever",
+with "Maximum Inner Product Search (MIPS) to find the top-K documents" [@lewisRetrievalAugmentedGenerationKnowledgeIntensive2020, Abstract and Fig. 1]. Item 2 follows Kamath and co-authors' four steps,
+indexing, querying, retrieval and generation, in which "A series of documents are chunked into text segments, and each segment is transformed into a text embedding" and segments are compared "typically using
+cosine distance" [@kamathLargeLanguageModels2024, Sec. 7.2, p. 276], with the chunk-size trade-off "Smaller chunks allow for more granular information in each vector but may also be too small to capture the
+relevant context" [@kamathLargeLanguageModels2024, Sec. 7.3, p. 279]; chunk overlap is a standard parameter not defined there. Item 3's IVF is Johnson and co-authors': "the inverted file, groups the
+vectors $y_i$ into $|C_1|$ inverted lists ... and boils down to linearly scanning $\tau$ inverted lists" [@johnsonBillionscaleSimilaritySearch2017, Sec. 2]; HNSW is Malkov and Yashunin's: "Starting search from the
+upper layer together with utilizing the scale separation boosts the performance compared to NSW and allows a logarithmic complexity scaling" [@malkovEfficientRobustApproximate2016, Abstract]. Item 4's fusion is
+Kamath and co-authors' "$\mathrm{Score}_{\mathrm{RRF}} = 1/(r + 60)$", summed over the searches in which a document appears [@kamathLargeLanguageModels2024, Sec. 7.4.2, p. 284, Eq. (7.1)], and reranking their
+Sec. 7.4.3.1 [p. 287]. The semantic cache of item 5 is a standard pattern not described in the sources read. Item 6's metrics are Kamath and co-authors' [@kamathLargeLanguageModels2024, Sec. 7.5.1, pp. 295-297].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 1 for the running example. The collection is the user's captions and album notes.
+
+::: {#exm-rag-assistant}
+#### RAG for the photo assistant
+
+"When was I last in Lisbon?" is embedded, the nearest captions and album notes of that user are retrieved, and the model answers from them with dates; without retrieval it could only guess. The
+retriever must filter by user before ranking, an access rule the index enforces.
+:::
+
+Item 2's similarity on stub embeddings. Normalised vectors make it an inner product.
+
+::: {#exm-rag-cosine}
+#### Cosine similarity
+
+Three stub embeddings and a query:
+
+```{.python .run}
+import numpy as np
+E = np.array([[0.9, 0.1, 0.0], [0.1, 0.9, 0.2], [0.7, 0.6, 0.1]]); q = np.array([0.8, 0.3, 0.0])
+En, qn = E / np.linalg.norm(E, axis=1, keepdims=True), q / np.linalg.norm(q)
+print(np.round(En @ qn, 3), int(np.argmax(En @ qn)))
+```
+
+```{.text .run-output}
+[0.969 0.442 0.934] 0
+```
+:::
+
+Item 2's chunks with overlap. Consecutive chunks share their edges.
+
+::: {#exm-rag-chunks}
+#### Chunking a document
+
+A $1000$-token album description in chunks of $200$ with overlap $50$ starts chunks every $150$ tokens: $7$ chunks.
+
+```{.python .run}
+L, c, o = 1000, 200, 50
+starts = list(range(0, max(L - o, 1), c - o))
+print(len(starts), [(s, min(s + c, L)) for s in starts][-2:])
+```
+
+```{.text .run-output}
+7 [(750, 950), (900, 1000)]
+```
+:::
+
+Item 3's IVF on seeded clustered vectors. Probing a few cells finds most neighbours.
+
+::: {#exm-rag-ivf}
+#### IVF against brute force
+
+$20\,000$ vectors of dimension $32$ in $100$ cells; recall@10 and the fraction of vectors scanned for $n_p = 1, 3, 10$:
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1320)
+N, d, C = 20000, 32, 100
+centres = rng.normal(size=(40, d)) * 3
+X = (centres[rng.integers(40, size=N)] + rng.normal(size=(N, d))).astype(np.float32)
+Q = (centres[rng.integers(40, size=200)] + rng.normal(size=(200, d))).astype(np.float32)
+def sqd(A, B): return (A * A).sum(1)[:, None] - 2 * A @ B.T + (B * B).sum(1)[None, :]
+def knn(Q, X, k): return np.argsort(sqd(Q, X), axis=1)[:, :k]
+cent = X[rng.choice(N, C, replace=False)]
+for _ in range(10):                                  # a few Lloyd iterations for the coarse quantizer
+    lab = np.argmin(sqd(X, cent), axis=1)
+    cent = np.array([X[lab == c].mean(0) if (lab == c).any() else cent[c] for c in range(C)])
+lab = np.argmin(sqd(X, cent), axis=1)
+lists = [np.where(lab == c)[0] for c in range(C)]
+def ivf_search(q, k, nprobe):
+    probe = np.argsort(((cent - q) ** 2).sum(-1))[:nprobe]
+    cand = np.concatenate([lists[c] for c in probe])
+    best = cand[np.argsort(((X[cand] - q) ** 2).sum(-1))[:k]]
+    return best, len(cand)
+truth = knn(Q, X, 10)
+for npb in (1, 3, 10):
+    res = [ivf_search(q, 10, npb) for q in Q]
+    rec = np.mean([len(set(r[0]) & set(t)) / 10 for r, t in zip(res, truth)])
+    print(npb, round(float(rec), 3), round(float(np.mean([r[1] for r in res])) / N, 3))
+```
+
+```{.text .run-output}
+1 0.715 0.015
+3 0.968 0.033
+10 1.0 0.108
+```
+:::
+
+Johnson and co-authors report recall against speed. Approximate indexes trade one for the other.
+
+::: {#exm-rag-faiss-recall}
+#### Recall at a time budget
+
+On Sift1M, a competing GPU method "obtain[s] a nearest neighbor recall at 1 (fraction of queries where the true nearest neighbor is in the top 1 result) of R@1 = 0.51, and R@100 = 0.86 in 0.02 ms per query";
+"For the same time budget, our implementation obtains R@1 = 0.80 and R@100 = 0.95" [@johnsonBillionscaleSimilaritySearch2017, Sec. 6].
+:::
+
+Item 4's fusion of a lexical and a vector ranking. Documents high in both win.
+
+::: {#exm-rag-rrf}
+#### Reciprocal rank fusion
+
+BM25 ranks A, B, C; the vector index ranks C, A, D:
+
+```{.python .run}
+rank = {"bm25": ["A", "B", "C"], "vector": ["C", "A", "D"]}
+score = {}
+for r in rank.values():
+    for i, doc in enumerate(r, start=1): score[doc] = score.get(doc, 0) + 1 / (60 + i)
+print(sorted(score, key=score.get, reverse=True), {k: round(v, 4) for k, v in score.items()})
+```
+
+```{.text .run-output}
+['A', 'C', 'B', 'D'] {'A': 0.0325, 'B': 0.0161, 'C': 0.0323, 'D': 0.0159}
+```
+:::
+
+Item 6's metrics computed. MRR rewards a relevant item at the top.
+
+::: {#exm-rag-metrics}
+#### Retrieval metrics on three queries
+
+Retrieved lists of $3$ with relevant items marked:
+
+```{.python .run}
+runs = [([1, 0, 0], 1), ([0, 0, 1], 2), ([0, 0, 0], 1)]   # (relevance of the 3 retrieved, number relevant in the corpus)
+rec = sum(sum(r) / n for r, n in runs) / len(runs); prec = sum(sum(r) / 3 for r, _ in runs) / len(runs)
+mrr = sum(next((1 / (i + 1) for i, x in enumerate(r) if x), 0) for r, _ in runs) / len(runs)
+hit = sum(any(r) for r, _ in runs) / len(runs)
+print(round(rec, 3), round(prec, 3), round(mrr, 3), round(hit, 3))
+```
+
+```{.text .run-output}
+0.5 0.222 0.444 0.667
+```
+:::
+
+Item 5 on stub embeddings. A close paraphrase hits; a different question does not.
+
+::: {#exm-rag-semantic-cache}
+#### A semantic cache
+
+With threshold $0.95$:
+
+```{.python .run}
+import numpy as np
+def emb(v): v = np.array(v, float); return v / np.linalg.norm(v)
+cache = {"how many photos from Lisbon": emb([0.9, 0.4, 0.1])}
+def lookup(q):
+    best = max(cache, key=lambda k: float(cache[k] @ q)); return best if float(cache[best] @ q) >= 0.95 else None
+print(lookup(emb([0.88, 0.45, 0.12])), lookup(emb([0.2, 0.9, 0.3])))
+```
+
+```{.text .run-output}
+how many photos from Lisbon None
+```
+:::
+
+Item 4's reranker. A cheap retriever casts the net; an expensive model sorts the catch.
+
+::: {#exm-rag-rerank}
+#### Retrieve wide, rerank narrow
+
+Kamath and co-authors: "a smaller embedding model is used for initial retrieval, and a large number of the top documents are returned – perhaps 20-30 documents ... then embedded again with a much larger and more
+semantically rich model" [@kamathLargeLanguageModels2024, Sec. 7.4.3.1, p. 287]. In their tutorial, reranking raised context relevance but "actually decreased the metrics for answer relevance"
+[@kamathLargeLanguageModels2024, Sec. 7.6.3, p. 310], so each stage must be measured.
+:::
+
+Item 3's hierarchy, as a skip list of graphs. Upper layers are sparse, the bottom holds every vector.
+
+::: {#exm-rag-hnsw}
+#### HNSW's layers
+
+Malkov and Yashunin describe HNSW as "an extension of the probabilistic skip list structure ... with proximity graphs instead of the linked lists" [@malkovEfficientRobustApproximate2016, Sec. 1], and an element's top layer
+is drawn "with an exponentially decaying probability distribution" [@malkovEfficientRobustApproximate2016, Abstract]. If each layer holds a sixteenth of the one below (a parameter choice taken as given), $10^6$
+vectors need about $5$ layers above the bottom.
+
+```{.python .run}
+import math
+print(round(math.log(1e6) / math.log(16), 1))
+```
+
+```{.text .run-output}
+5.0
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise sizes item 2's vector index. Dimensions and bytes multiply.
+
+::: {#exr-rag-index-size}
+#### The size of the index
+
+$2 \times 10^9$ captions, one chunk each, $768$-dimensional embeddings in $32$-bit floats: how large is the index, and with $8$-bit quantisation of each component (taken as given)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2 \times 10^9 \times 768 \times 4 = 6.1\,\mathrm{TB}$; quantised to bytes, $1.5\,\mathrm{TB}$, partitioned over many nodes (@def-partitioning). Johnson and co-authors' product quantisation compresses further
+[@johnsonBillionscaleSimilaritySearch2017, Sec. 2].
+
+## Python
+
+The sizes.
+
+```{.python .run}
+n, d = 2e9, 768
+print(n * d * 4 / 1e12, n * d / 1e12, "TB")
+```
+
+```{.text .run-output}
+6.144 1.536 TB
+```
+::::
+:::
+
+The second exercise trades item 2's parameters. Small chunks are precise, large ones keep context.
+
+::: {#exr-rag-chunk-choice}
+#### Choosing chunk size
+
+Album notes average $1200$ tokens and questions concern single trips of about $150$ tokens of text. Propose a chunk size and overlap, and count chunks per note.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Chunks of $300$ with overlap $150$ contain every trip description of up to $151$ tokens whole (checked directly below), at $\lceil(1200 - 150)/150\rceil = 7$ chunks per
+note.
+
+## Python
+
+The chunks and a check that every span of $151$ tokens fits in one.
+
+```{.python .run}
+L, c, o = 1200, 300, 150
+starts = list(range(0, L - o, c - o))
+ok = all(any(s <= x and x + 150 <= s + c for s in starts) for x in range(0, L - 150))
+print(len(starts), ok)
+```
+
+```{.text .run-output}
+7 True
+```
+::::
+:::
+
+The third exercise picks item 3's probes from @exm-rag-ivf. A recall target sets the scan.
+
+::: {#exr-rag-ivf-recall-cost}
+#### Choosing $n_p$
+
+From the IVF run, choose the smallest $n_p$ with recall@10 at least $0.95$, and state the fraction scanned.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$n_p = 3$, with recall@10 $0.968$ while scanning $3.3\%$ of the vectors; $n_p = 2$ gives only $0.893$. The scanned fraction grows roughly as $n_p/C$.
+
+## Python
+
+A finer scan of $n_p$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1320)
+N, d, C = 20000, 32, 100
+centres = rng.normal(size=(40, d)) * 3
+X = (centres[rng.integers(40, size=N)] + rng.normal(size=(N, d))).astype(np.float32)
+Q = (centres[rng.integers(40, size=200)] + rng.normal(size=(200, d))).astype(np.float32)
+def sqd(A, B): return (A * A).sum(1)[:, None] - 2 * A @ B.T + (B * B).sum(1)[None, :]
+def knn(Q, X, k): return np.argsort(sqd(Q, X), axis=1)[:, :k]
+cent = X[rng.choice(N, C, replace=False)]
+for _ in range(10):                                  # a few Lloyd iterations for the coarse quantizer
+    lab = np.argmin(sqd(X, cent), axis=1)
+    cent = np.array([X[lab == c].mean(0) if (lab == c).any() else cent[c] for c in range(C)])
+lab = np.argmin(sqd(X, cent), axis=1)
+lists = [np.where(lab == c)[0] for c in range(C)]
+def ivf_search(q, k, nprobe):
+    probe = np.argsort(((cent - q) ** 2).sum(-1))[:nprobe]
+    cand = np.concatenate([lists[c] for c in probe])
+    best = cand[np.argsort(((X[cand] - q) ** 2).sum(-1))[:k]]
+    return best, len(cand)
+truth = knn(Q, X, 10)
+for npb in (2, 3, 4, 6):
+    res = [ivf_search(q, 10, npb) for q in Q]
+    rec = np.mean([len(set(r[0]) & set(t)) / 10 for r, t in zip(res, truth)])
+    print(npb, round(float(rec), 3), round(float(np.mean([r[1] for r in res])) / N, 3))
+```
+
+```{.text .run-output}
+2 0.893 0.024
+3 0.968 0.033
+4 0.993 0.043
+6 1.0 0.065
+```
+::::
+:::
+
+The fourth exercise motivates item 4. Exact names and codes are lexical.
+
+::: {#exr-rag-hybrid}
+#### When lexical search helps
+
+A user asks for "IMG_4471". Why does a vector index fail and BM25 succeed, and what does fusion do with both?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An identifier carries little meaning for an embedding model, so its nearest vectors are arbitrary; BM25 matches the exact token. Fusion ranks the exact match high because it is first in the lexical
+ranking, while semantic queries still benefit from the vector ranking.
+
+## Python
+
+RRF with the exact match first in BM25 and absent from the vector ranking.
+
+```{.python .run}
+rank = {"bm25": ["IMG_4471"], "vector": ["IMG_4470", "IMG_9001", "IMG_4471"]}
+score = {}
+for r in rank.values():
+    for i, doc in enumerate(r, start=1): score[doc] = score.get(doc, 0) + 1 / (60 + i)
+print(max(score, key=score.get))
+```
+
+```{.text .run-output}
+IMG_4471
+```
+::::
+:::
+
+The fifth exercise sets item 5's threshold. A low threshold serves wrong answers.
+
+::: {#exr-rag-cache-threshold}
+#### Tuning a semantic cache
+
+"Photos from Lisbon in 2024" and "photos from Lisbon in 2025" are close in embedding space. What goes wrong at a threshold of $0.9$, and how can the cache be made safe?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The second question gets the first's answer: a false hit. Raise the threshold, include structured parameters (year, user) in the key exactly, and cache only answers that do not depend on such details.
+
+## Python
+
+Similarity of two stub embeddings differing in one coordinate.
+
+```{.python .run}
+import numpy as np
+a, b = np.array([0.9, 0.4, 0.1, 0.10]), np.array([0.9, 0.4, 0.1, 0.12])
+print(round(float(a @ b / np.linalg.norm(a) / np.linalg.norm(b)), 5))
+```
+
+```{.text .run-output}
+0.9998
+```
+::::
+:::
+
+The sixth exercise measures item 6's metrics. Labels pair queries with relevant chunks.
+
+::: {#exr-rag-eval-set}
+#### Building a retrieval test set
+
+How many labelled queries are needed to estimate the hit rate within $\pm 0.05$ with probability at least $0.95$, using Chebyshev's inequality on a proportion?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The estimate's variance is at most $1/(4n)$; Chebyshev gives $\mathbb P(|\hat h - h| \geq 0.05) \leq 1/(4n \times 0.0025) \leq 0.05$ for $n \geq 2000$.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(round(1 / (4 * 0.05 ** 2 * 0.05)))
+```
+
+```{.text .run-output}
+2000
+```
+::::
+:::
+
+The seventh exercise connects item 2's pipeline to change data capture. New captions must be embedded.
+
+::: {#exr-rag-freshness}
+#### Keeping the index fresh
+
+Captions change when users edit them. How should the index follow, and how stale may it be?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Publish caption changes as events (@def-event-sourcing (4)), embed them in a stream job and upsert the vectors; staleness is the pipeline's lag, seconds to minutes, which suits an assistant.
+
+## Python
+
+Events to embed per day if $2\%$ of $2 \times 10^7$ daily uploads are later edited.
+
+```{.python .run}
+print(2e7 + 0.02 * 2e7)
+```
+
+```{.text .run-output}
+20400000.0
+```
+::::
+:::
+
+The eighth exercise budgets the RAG path. Retrieval adds a step before prefill.
+
+::: {#exr-rag-latency}
+#### Retrieval's place in the latency budget
+
+Embedding the query takes $15\,\mathrm{ms}$, IVF search $10\,\mathrm{ms}$, reranking $20$ candidates $60\,\mathrm{ms}$, and the retrieved $3000$ tokens add $0.6\,\mathrm{s}$ of prefill. What does RAG add to the time to first
+token?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.685\,\mathrm{s}$, most of it the longer prompt; retrieving fewer, better chunks shortens the prefill more than a faster index would.
+
+## Python
+
+The sum.
+
+```{.python .run}
+print(round(0.015 + 0.010 + 0.060 + 3000 / 5000, 3))
+```
+
+```{.text .run-output}
+0.685
+```
+::::
+:::
+
+The ninth exercise applies least privilege to retrieval. The index must not leak another user's photos.
+
+::: {#exr-rag-access}
+#### Retrieval must respect permissions
+
+Why must the filter by user happen inside retrieval rather than after it, and what fails otherwise?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If the top $K$ are chosen across all users and then filtered, a user may get fewer than $K$ chunks, or none, while the retriever has seen others' data; worse, an unfiltered index lets a crafted query surface
+another user's captions. Filtering inside the search (per-user partitions or a metadata filter) is least privilege for data (@def-security-operations (1)).
+
+## Python
+
+Results left after post-filtering a top-$10$ over $1000$ users.
+
+```{.python .run}
+import random
+random.seed(1321)
+owners = [random.randrange(1000) for _ in range(10)]
+print(owners.count(7))
+```
+
+```{.text .run-output}
+0
+```
+::::
+:::
+
+The tenth exercise combines the items. Index, chunks, search, cache and metrics.
+
+::: {#exr-rag-design}
+#### Designing the assistant's retrieval
+
+Design retrieval for the photo assistant.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Chunks of captions and album notes ($300$ tokens, overlap $150$) embedded on change; an HNSW or IVF index partitioned by user; hybrid search with BM25 for names and identifiers, fused by RRF; a reranker on the top $20$; a
+semantic cache with exact user and date keys; a labelled set of $2000$ queries measuring recall@5, MRR and hit rate before each change.
+
+## Python
+
+The configuration.
+
+```{.python .run}
+print({"chunk": 300, "overlap": 150, "index": "per-user IVF/HNSW", "fusion": "RRF k=60", "rerank_top": 20, "eval_queries": 2000})
+```
+
+```{.text .run-output}
+{'chunk': 300, 'overlap': 150, 'index': 'per-user IVF/HNSW', 'fusion': 'RRF k=60', 'rerank_top': 20, 'eval_queries': 2000}
+```
+::::
+:::
+
+::::
+
+## What an index scans and finds
+
+An approximate index saves work by not looking everywhere, and chunking saves context by not passing whole documents. The proposition prices the first, says what it can miss, and guarantees what the
+second keeps together.
+
+:::: {.statement-box}
+::: {#prp-retrieval}
+#### Cost and recall of an inverted-file index, chunk coverage and semantic caching
+
+(a) Brute-force search over $N$ vectors of dimension $d$ costs $Nd$ multiply-adds per query. An IVF index with $C$ cells of about $N/C$ vectors each, probing $n_p$ cells, costs about $d(C + n_pN/C)$, which is
+minimised over $C$ at $C = \sqrt{n_pN}$, with cost $2d\sqrt{n_pN}$.
+
+(b) If an IVF index probes cells in order of centroid distance and ranks the candidates in its probed cells by exact distance, a true nearest neighbour is returned if and only if its cell is probed and it ranks among the top $K$ of the candidates; recall@K is
+non-decreasing in $n_p$ and equals $1$ when $n_p = C$.
+
+(c) Let a document of $L$ tokens be cut into chunks of $c$ tokens starting at $0, c - o, 2(c - o), \dots$, with overlap $0 \leq o < c$, the last chunk ending at $L$. Every span of at most $o + 1$ consecutive tokens lies
+wholly inside some chunk, and there are $\lceil(L - o)/(c - o)\rceil$ chunks when $L > c$.
+
+(d) If a semantic cache answers a fraction $h$ of queries, of which a fraction $\phi$ are false hits, a model call costs $c_m$ and a cache lookup $c_\ell$, the expected cost per query is $c_\ell + (1 - h)c_m$ and the
+fraction of answers taken from a wrong cached query is $h\phi$.
+:::
+
+::::
+
+*Proof.* (a) Comparing the query with every vector costs $d$ per vector. With IVF, the query is compared with the $C$ centroids, then with the $n_pN/C$ vectors of the probed cells. The function $C + n_pN/C$ has
+derivative $1 - n_pN/C^2$, zero at $C = \sqrt{n_pN}$, where its value is $2\sqrt{n_pN}$; by the inequality of arithmetic and geometric means it is at least that everywhere.
+
+(b) Only vectors of probed cells are candidates, and among candidates the exact ranking returns the top $K$; so a true neighbour is returned exactly when both conditions hold. Probing more cells, in order of
+centroid distance, enlarges the candidate set to a superset; a true top-$K$ neighbour that was a candidate stays among the top $K$ candidates, since the candidates it may now be compared with include only vectors
+farther than it from the query or other true top-$K$ neighbours. With $n_p = C$ every vector is a candidate and the search is exact.
+
+(c) The chunk starts are $s_j = j(c - o)$ for $j = 0, \dots, J$, where $J$ is the least index with $s_J + c \geq L$; chunks $j < J$ cover $[s_j, s_j + c - 1]$ and the last covers $[s_J, L - 1]$. Let a span cover
+tokens $x, \dots, x + m - 1$ with $m \leq o + 1$, and let $s_j$ be the largest start at most $x$. If $j = J$, the span lies in $[s_J, L - 1]$. If $j < J$, then $s_{j + 1} > x$, so $s_j > x - (c - o)$, and the chunk
+ends at $s_j + c - 1 > x + o - 1$, that is at or after $x + o \geq x + m - 1$. Finally $J = \lceil(L - c)/(c - o)\rceil$ when $L > c$, and $J + 1 = \lceil(L - c + c - o)/(c - o)\rceil = \lceil(L - o)/(c - o)\rceil$.
+
+(d) Every query pays the lookup; the misses pay the model call; a fraction $\phi$ of the hits return an answer to a different question. $\square$
+
+Part (a) is why IVF scales as the square root of the collection for a fixed number of probes, and why indexes such as HNSW, whose cost Malkov and Yashunin find logarithmic, are used beyond that. Part (b) says
+what IVF can miss: neighbours across a cell boundary, which more probes recover. Part (c) is the reason for overlap: a fact shorter than the overlap is never cut in two.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Brute force against IVF for $2 \times 10^9$ vectors. The square root changes the scale.
+
+::: {#exm-ann-cost}
+#### Part (a) for the caption index
+
+With $N = 2 \times 10^9$, $d = 768$, $n_p = 16$: brute force $1.5 \times 10^{12}$ multiply-adds per query, IVF at $C = \sqrt{n_pN} = 1.8 \times 10^5$ about $2.7 \times 10^8$, five thousand times less.
+
+```{.python .run}
+import math
+N, d, npb = 2e9, 768, 16
+C = math.sqrt(npb * N)
+print(f"{N * d:.1e} {C:.1e} {2 * d * C:.1e} {N * d / (2 * d * C):.0f}")
+```
+
+```{.text .run-output}
+1.5e+12 1.8e+05 2.7e+08 5590
+```
+:::
+
+The scanned count of @exm-rag-ivf against part (a). With $100$ cells and $3$ probes, the optimum is near.
+
+::: {#exm-ann-optimum}
+#### Part (a)'s optimum on the seeded data
+
+For $N = 20\,000$ and $n_p = 3$, $\sqrt{n_pN} = 245$; with $C = 100$, the cost $C + n_pN/C = 700$ against the optimum $490$.
+
+```{.python .run}
+import math
+N, npb = 20000, 3
+print(round(math.sqrt(npb * N)), 100 + npb * N / 100, round(2 * math.sqrt(npb * N)))
+```
+
+```{.text .run-output}
+245 700.0 490
+```
+:::
+
+Recall grows with probes. All cells give exact search.
+
+::: {#exm-ann-recall-monotone}
+#### Part (b) on the seeded data
+
+Recall@10 at $n_p = 1, 10, 100$ on the data of @exm-rag-ivf:
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1320)
+N, d, C = 20000, 32, 100
+centres = rng.normal(size=(40, d)) * 3
+X = (centres[rng.integers(40, size=N)] + rng.normal(size=(N, d))).astype(np.float32)
+Q = (centres[rng.integers(40, size=200)] + rng.normal(size=(200, d))).astype(np.float32)
+def sqd(A, B): return (A * A).sum(1)[:, None] - 2 * A @ B.T + (B * B).sum(1)[None, :]
+def knn(Q, X, k): return np.argsort(sqd(Q, X), axis=1)[:, :k]
+cent = X[rng.choice(N, C, replace=False)]
+for _ in range(10):                                  # a few Lloyd iterations for the coarse quantizer
+    lab = np.argmin(sqd(X, cent), axis=1)
+    cent = np.array([X[lab == c].mean(0) if (lab == c).any() else cent[c] for c in range(C)])
+lab = np.argmin(sqd(X, cent), axis=1)
+lists = [np.where(lab == c)[0] for c in range(C)]
+def ivf_search(q, k, nprobe):
+    probe = np.argsort(((cent - q) ** 2).sum(-1))[:nprobe]
+    cand = np.concatenate([lists[c] for c in probe])
+    best = cand[np.argsort(((X[cand] - q) ** 2).sum(-1))[:k]]
+    return best, len(cand)
+truth = knn(Q[:50], X, 10)
+for npb in (1, 10, 100):
+    rec = np.mean([len(set(ivf_search(q, 10, npb)[0]) & set(t)) / 10 for q, t in zip(Q[:50], truth)])
+    print(npb, round(float(rec), 3))
+```
+
+```{.text .run-output}
+1 0.676
+10 1.0
+100 1.0
+```
+:::
+
+Chunk counts and coverage for two settings. More overlap, more chunks.
+
+::: {#exm-ann-chunks}
+#### Part (c) for the album notes
+
+$L = 1200$: chunks of $300$ with overlap $150$ number $7$ and keep spans of $151$ tokens whole; with overlap $50$, $5$ chunks and spans of $51$.
+
+```{.python .run}
+import math
+for c, o in ((300, 150), (300, 50)): print(c, o, math.ceil((1200 - o) / (c - o)), o + 1)
+```
+
+```{.text .run-output}
+300 150 7 151
+300 50 5 51
+```
+:::
+
+A semantic cache's saving and its error. Cheap lookups, expensive calls.
+
+::: {#exm-ann-cache}
+#### Part (d) for the assistant
+
+With $h = 0.3$, $\phi = 0.02$, $c_m = \$0.002$ and $c_\ell = \$0.00002$: cost per query $\$0.00142$, a saving of $29\%$, at the price of $0.6\%$ of answers being to a different question.
+
+```{.python .run}
+h, phi, cm, cl = 0.3, 0.02, 0.002, 0.00002
+print(round(cl + (1 - h) * cm, 6), round(1 - (cl + (1 - h) * cm) / cm, 3), h * phi)
+```
+
+```{.text .run-output}
+0.00142 0.29 0.006
+```
+:::
+
+HNSW's reported scaling against IVF's square root. At large $N$ the logarithm wins.
+
+::: {#exm-ann-hnsw-cost}
+#### Logarithmic search, taken as given
+
+If HNSW's cost grows like $\log N$, as Malkov and Yashunin report, and IVF's like $\sqrt N$ (part (a)), multiplying $N$ by $100$ multiplies IVF's cost by $10$ and adds a constant to HNSW's; memory for the graph's links is
+HNSW's price.
+
+```{.python .run}
+import math
+for N in (1e6, 1e8): print(f"{N:.0e}", round(math.sqrt(16 * N)), round(math.log(N), 1))
+```
+
+```{.text .run-output}
+1e+06 4000 13.8
+1e+08 40000 18.4
+```
+:::
+
+Part (b)'s failure case. The nearest vector sits in the second-nearest cell.
+
+::: {#exm-ann-boundary}
+#### A neighbour across a boundary
+
+In one dimension with centroids at $0$ and $10$, a query at $4.9$ probes the cell of $0$; a vector at $5.1$ belongs to the cell of $10$ and, though nearest, is missed with $n_p = 1$.
+
+```{.python .run}
+cent, q, vecs = [0, 10], 4.9, [1.0, 5.1, 9.0]
+cell = lambda x: min(range(2), key=lambda c: abs(x - cent[c]))
+probed = [v for v in vecs if cell(v) == cell(q)]
+print(min(vecs, key=lambda v: abs(v - q)), min(probed, key=lambda v: abs(v - q)))
+```
+
+```{.text .run-output}
+5.1 1.0
+```
+:::
+
+Part (c)'s chunk count grows as the stride shrinks. Overlap costs storage and embedding.
+
+::: {#exm-ann-chunk-cost}
+#### The price of overlap
+
+For $10^8$ notes of $1200$ tokens, overlap $150$ needs $7 \times 10^8$ chunks, overlap $0$ needs $4 \times 10^8$: $75\%$ more vectors.
+
+```{.python .run}
+import math
+for o in (150, 0): print(o, math.ceil((1200 - o) / (300 - o)) * 1e8)
+```
+
+```{.text .run-output}
+150 700000000.0
+0 400000000.0
+```
+:::
+
+Item 4's scores are decreasing in rank. A document first in both rankings wins.
+
+::: {#exm-ann-rrf-monotone}
+#### Fusion rewards agreement
+
+$1/61 + 1/61 = 0.0328$ beats $1/61 + 1/90 = 0.0275$ and any document in one ranking only, whose score is at most $1/61 = 0.0164$.
+
+```{.python .run}
+print(round(2 / 61, 4), round(1 / 61 + 1 / 90, 4), round(1 / 61, 4))
+```
+
+```{.text .run-output}
+0.0328 0.0275 0.0164
+```
+:::
+
+Part (d) with retrieval's cost. A cache hit skips retrieval too.
+
+::: {#exm-ann-cache-plus-index}
+#### Cache, index and model together
+
+If a miss costs retrieval ($\$0.0001$) plus the model ($\$0.002$), a hit rate of $0.3$ saves $\$0.00063$ per query; at $1.5 \times 10^6$ queries a day, $\$945$ a day.
+
+```{.python .run}
+print(round(0.3 * 0.0021 * 1.5e6))
+```
+
+```{.text .run-output}
+945
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves part (a)'s minimum without calculus. The arithmetic-geometric mean inequality suffices.
+
+::: {#exr-ann-proof-a-amgm}
+#### Part (a) by inequality
+
+Show that $C + n_pN/C \geq 2\sqrt{n_pN}$ for all $C > 0$, with equality only at $C = \sqrt{n_pN}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$C + n_pN/C - 2\sqrt{n_pN} = (\sqrt C - \sqrt{n_pN/C})^2 \geq 0$, zero exactly when $C = n_pN/C$.
+
+## Python
+
+The cost around the optimum.
+
+```{.python .run}
+import math
+N, npb = 20000, 3
+print([round(C + npb * N / C) for C in (100, 245, 600)])
+```
+
+```{.text .run-output}
+[700, 490, 700]
+```
+::::
+:::
+
+The second exercise sets both IVF parameters. Recall needs probes; cost wants few cells scanned.
+
+::: {#exr-ann-nprobe-design}
+#### Choosing $C$ and $n_p$ together
+
+For $N = 10^8$ and a budget of $2 \times 10^5$ vector comparisons per query, which $n_p$ is affordable at the optimal $C$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2\sqrt{n_pN} \leq 2 \times 10^5$ gives $n_p \leq 100$, at $C = 10^5$ cells; whether $100$ probes reach the recall target depends on the data, measured as in @exm-rag-ivf.
+
+## Python
+
+The bound.
+
+```{.python .run}
+N = 1e8
+print((2e5 / 2) ** 2 / N, (100 * N) ** 0.5)
+```
+
+```{.text .run-output}
+100.0 100000.0
+```
+::::
+:::
+
+The third exercise shows a longer span can be cut. Spans of $o + 2$ tokens may straddle two chunks.
+
+::: {#exr-ann-proof-c-small}
+#### Part (c) is sharp
+
+Give a span of $o + 2$ tokens that lies in no single chunk, for $c = 10$, $o = 3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Chunks start at $0, 7, 14, \dots$ and cover $[0, 9], [7, 16], \dots$. The span $[5, 9]$ has $5 = o + 2$ tokens; it lies in $[0, 9]$. Take $[6, 10]$ instead: $[0, 9]$ misses token $10$, and $[7, 16]$ misses token $6$.
+
+## Python
+
+A search for uncovered spans.
+
+```{.python .run}
+c, o, L = 10, 3, 40
+starts = list(range(0, L - o, c - o))
+span = lambda x: any(s <= x and x + o + 1 <= s + c - 1 for s in starts)   # tokens x .. x+o+1 in one chunk
+print([x for x in range(L - (o + 2) + 1) if not span(x)][:3])
+```
+
+```{.text .run-output}
+[6, 13, 20]
+```
+::::
+:::
+
+The fourth exercise applies part (d). The lookup must cost less than the calls it saves.
+
+::: {#exr-ann-cache-break-even}
+#### When a semantic cache pays
+
+Show that the cache lowers the expected cost if and only if $c_\ell < hc_m$, and evaluate it for $h = 0.05$, $c_\ell = \$0.0002$, $c_m = \$0.002$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$c_\ell + (1 - h)c_m < c_m$ is $c_\ell < hc_m$. Here $hc_m = 0.0001 < 0.0002$: the cache costs more than it saves at so low a hit rate.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+print(0.0002 < 0.05 * 0.002)
+```
+
+```{.text .run-output}
+False
+```
+::::
+:::
+
+The fifth exercise checks part (b)'s monotonicity. More probes in centroid order only add candidates.
+
+::: {#exr-ann-proof-b-order}
+#### Part (b) needs probing in centroid order
+
+Show that with probes chosen in order of centroid distance, the candidate set for $n_p + 1$ contains that for $n_p$, and conclude that the number of true top-$K$ neighbours among the candidates is non-decreasing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The $n_p + 1$ nearest centroids include the $n_p$ nearest, so the probed cells, and their vectors, form a superset. The true top-$K$ neighbours present in the smaller set are present in the larger one; ranking by exact
+distance returns each of them among the top $K$, because at most $K - 1$ vectors are closer to the query than any true top-$K$ neighbour.
+
+## Python
+
+Recall over increasing probes on a small sample.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1320)
+N, d, C = 20000, 32, 100
+centres = rng.normal(size=(40, d)) * 3
+X = (centres[rng.integers(40, size=N)] + rng.normal(size=(N, d))).astype(np.float32)
+Q = (centres[rng.integers(40, size=200)] + rng.normal(size=(200, d))).astype(np.float32)
+def sqd(A, B): return (A * A).sum(1)[:, None] - 2 * A @ B.T + (B * B).sum(1)[None, :]
+def knn(Q, X, k): return np.argsort(sqd(Q, X), axis=1)[:, :k]
+cent = X[rng.choice(N, C, replace=False)]
+for _ in range(10):                                  # a few Lloyd iterations for the coarse quantizer
+    lab = np.argmin(sqd(X, cent), axis=1)
+    cent = np.array([X[lab == c].mean(0) if (lab == c).any() else cent[c] for c in range(C)])
+lab = np.argmin(sqd(X, cent), axis=1)
+lists = [np.where(lab == c)[0] for c in range(C)]
+def ivf_search(q, k, nprobe):
+    probe = np.argsort(((cent - q) ** 2).sum(-1))[:nprobe]
+    cand = np.concatenate([lists[c] for c in probe])
+    best = cand[np.argsort(((X[cand] - q) ** 2).sum(-1))[:k]]
+    return best, len(cand)
+truth = knn(Q[:20], X, 10)
+recs = [float(np.mean([len(set(ivf_search(q, 10, n)[0]) & set(t)) / 10 for q, t in zip(Q[:20], truth)])) for n in range(1, 8)]
+print([round(r, 3) for r in recs], all(a <= b for a, b in zip(recs, recs[1:])))
+```
+
+```{.text .run-output}
+[0.7, 0.9, 0.965, 0.995, 1.0, 1.0, 1.0] True
+```
+::::
+:::
+
+The sixth exercise bounds part (d)'s errors. Wrong answers spend an error budget.
+
+::: {#exr-ann-false-hit-budget}
+#### False hits against an SLO
+
+If the assistant's SLO allows $1\%$ wrong answers and the model alone gives $0.6\%$, what false-hit fraction $\phi$ can a cache with $h = 0.3$ have?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.006(1 - h\phi) + h\phi \leq 0.01$, approximately $0.006 + 0.3\phi \leq 0.01$: $\phi \leq 1.3\%$.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(round((0.01 - 0.006) / (0.3 * (1 - 0.006)), 4))
+```
+
+```{.text .run-output}
+0.0134
+```
+::::
+:::
+
+The seventh exercise distributes part (a)'s work. Each shard searches its part and the results merge.
+
+::: {#exr-ann-shard}
+#### Sharding the index
+
+The caption index is split over $64$ shards by user. How does a query's cost change, and why is sharding by user better than by vector here?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A query for one user goes to one shard, with $N/64$ vectors: part (a)'s cost falls by $\sqrt{64} = 8$ at a fixed $n_p$. Sharding by vector would send every query to all $64$ shards and merge, a fan-out with the tail
+of @prp-fan-out-tail.
+
+## Python
+
+The factor.
+
+```{.python .run}
+print(64 ** 0.5)
+```
+
+```{.text .run-output}
+8.0
+```
+::::
+:::
+
+The eighth exercise interprets item 6's metrics with Kamath's advice. A hit rate above MRR points to ranking.
+
+::: {#exr-ann-mrr-vs-hit}
+#### Reading MRR and hit rate together
+
+A run gives hit rate@5 $= 0.9$ and MRR $= 0.40$. What does it suggest?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Relevant chunks are usually retrieved but rarely first; Kamath and co-authors note that a hit rate higher than MRR can point to remediation "such as the introduction of a reranker prior to generation"
+[@kamathLargeLanguageModels2024, Sec. 7.5.1, p. 296].
+
+## Python
+
+A hit rate of $0.9$ with relevant items mostly at ranks $2$ and $3$.
+
+```{.python .run}
+ranks = [2, 3, 2, 3, 1, 4, 5, 2, 3, None]        # first relevant rank for ten queries, None if absent from the top 5
+print(sum(r is not None for r in ranks) / 10, round(sum(1 / r for r in ranks if r) / 10, 3))
+```
+
+```{.text .run-output}
+0.9 0.395
+```
+::::
+:::
+
+The ninth exercise prices a re-embedding when the embedding model changes. Every vector must be recomputed.
+
+::: {#exr-ann-reindex}
+#### Rebuilding the index
+
+A new embedding model requires re-embedding $7 \times 10^8$ chunks at $2000$ chunks a second per GPU. How many GPU-hours, and how can queries keep working meanwhile?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$7 \times 10^8/2000 = 3.5 \times 10^5\,\mathrm{s}$, about $97$ GPU-hours. Build the new index beside the old one and switch reads when it is complete, a blue-green change (@def-safe-change (2)); queries must be embedded with the
+model that matches the index they search.
+
+## Python
+
+The hours.
+
+```{.python .run}
+print(round(7e8 / 2000 / 3600, 1))
+```
+
+```{.text .run-output}
+97.2
+```
+::::
+:::
+
+The tenth exercise chooses between brute force, IVF and HNSW. Size and update rate decide.
+
+::: {#exr-ann-design}
+#### Choosing an index
+
+Choose an index for (i) one user's $2000$ captions, (ii) all $2 \times 10^9$ captions for a global search.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) Brute force: $2000 \times 768$ multiply-adds, under a millisecond, exact and trivial to update. (ii) An ANN index sharded over many nodes, IVF with $C$ near $\sqrt{n_pN}$ per shard or HNSW where memory allows,
+with recall measured against a brute-force sample (part (b)).
+
+## Python
+
+Brute-force cost for (i).
+
+```{.python .run}
+print(2000 * 768)
+```
+
+```{.text .run-output}
+1536000
+```
+::::
+:::
+
+::::

@@ -1,0 +1,678 @@
+---
+pagetitle: "Correlation networks"
+---
+
+# Correlation networks {#sec-correlation-networks}
+
+Many networks are not observed but inferred. When $N$ variables, such as stock prices, gene expression levels or brain regions, are measured $T$ times, the links of a functional network join the variables whose observations are
+correlated [@thurnerIntroductionTheoryComplex2018, Sec. 4.7]. Building such a network is a problem of statistics: every one of the $N(N - 1)/2$ pairs is a hypothesis test, and without a correction for multiple testing the network is
+dominated by chance correlations. And a link means only that some process affects both variables, not that one acts on the other [@thurnerIntroductionTheoryComplex2018, Sec. 4.7]. The coverage record lists this topic as a gap of
+the chapter, treated in one section.
+
+For more on this topic, see @thurnerIntroductionTheoryComplex2018 [Sec. 4.7].
+
+## Correlation networks and their filtering
+
+Thurner and coauthors measure the correlation of continuous variables by Pearson's coefficient, eq. (4.47), test it with the statistic of eq. (4.48), and filter the resulting network by global thresholds, by the Bonferroni and
+Benjamini-Hochberg corrections, by the maximum spanning tree and by the disparity filter [@thurnerIntroductionTheoryComplex2018, Secs. 4.7.1.2 and 4.7.2].
+
+:::: {.statement-box}
+::: {#def-correlation-network}
+#### Correlation network, multiple-testing filters and backbones
+
+Let $x_i(t)$, $i = 1, \dots, N$, $t = 1, \dots, T$, be observations of $N$ variables, with $T > 2$. The **correlation** of $i$ and $j$ is Pearson's sample coefficient
+$$
+\rho_{ij} = \frac{\sum_t(x_i(t) - \bar x_i)(x_j(t) - \bar x_j)}{\sqrt{\sum_t(x_i(t) - \bar x_i)^2\sum_t(x_j(t) - \bar x_j)^2}},
+$$
+and its **$p$-value** $p_{ij}$ is the two-sided tail probability of $t_{ij} = \rho_{ij}\sqrt{(T - 2)/(1 - \rho_{ij}^2)}$ under Student's $t$ distribution with $T - 2$ degrees of freedom. For a level $a$, the **correlation network** links
+$i$ and $j$ iff $p_{ij} \leq a$. With $m = N(N - 1)/2$ tests, the **Bonferroni** filter uses $a = \alpha/m$; the **Benjamini-Hochberg** filter at rate $Q$ sorts the $p$-values, $p_{(1)} \leq \dots \leq p_{(m)}$, finds the largest $r$
+with $p_{(r)} \leq rQ/m$, and links the $r$ pairs of smallest $p$-value. The **maximum spanning tree** is a spanning tree of the complete network with weights $\rho_{ij}$ of largest total weight. For a network with nonnegative weights
+$w_{ij}$, strengths $s_i = \sum_jw_{ij}$ and degrees $k_i$, the **disparity filter** at level $\alpha$ keeps a link if $(1 - w_{ij}/s_i)^{k_i - 1} < \alpha$ for $i$ or for $j$.
+:::
+
+::::
+
+Under the null hypothesis that the observations of $i$ and $j$ are independent samples of a bivariate normal distribution, $t_{ij}$ follows Student's $t$ distribution with $T - 2$ degrees of freedom [@thurnerIntroductionTheoryComplex2018,
+Sec. 4.7.1.2], a classical result that the examples check by simulation. The Bonferroni filter controls the probability of any false link, the family-wise error rate, and the Benjamini-Hochberg filter the expected share of false
+links among the links kept, the false discovery rate [@thurnerIntroductionTheoryComplex2018, Sec. 4.7.2.2]. The package simulates the data and analyses the networks, but has no correlation matrices, multiple-testing filters, spanning
+trees or backbones (scikit-complexity #68), so these come from NumPy, SciPy and NetworkX.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example builds data with a known structure from the package's random walks. Each of $60$ variables is the sum of the walk of its group and a walk of its own, so variables of the same group are correlated.
+
+::: {#exm-cn-groups}
+#### Three groups from random walks
+
+With group walks of rate $1$ and individual walks of rate $4$, the increments of two variables of the same group have correlation $1/(1 + 4) = 0.2$, and of different groups $0$. The Bonferroni network at $\alpha = 0.05$ keeps most
+within-group pairs and almost no others, and the package's Louvain communities of this network are the three groups.
+
+```{.python .run}
+# Fallback for the correlation matrix and p-values: the package has no correlation networks (scikit-complexity #68).
+import networkx as nx
+import numpy as np
+from scipy import stats
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+T, N = 500, 60
+common = np.diff(np.asarray(simulate(RandomWalkSystem(3, rate=1.0), until=T, dt=1.0, random_state=1).get_values("walkers.x")), axis=0)
+own = np.diff(np.asarray(simulate(RandomWalkSystem(N, rate=4.0), until=T, dt=1.0, random_state=2).get_values("walkers.x")), axis=0)
+group = np.repeat([0, 1, 2], 20)
+x = common[:, group] + own
+rho = np.corrcoef(x.T)
+t = rho * np.sqrt((T - 2) / (1 - np.minimum(rho ** 2, 1 - 1e-12)))
+p = 2 * stats.t.sf(np.abs(t), T - 2)
+iu = np.triu_indices(N, 1)
+keep = p[iu] <= 0.05 / len(iu[0])
+same = group[iu[0]] == group[iu[1]]
+G = nx.Graph()
+G.add_nodes_from(range(N))
+G.add_edges_from(zip(iu[0][keep], iu[1][keep]))
+nx.set_node_attributes(G, dict(enumerate(group.tolist())), "group")
+r = network_measures(G, kind="communities", reference="group", random_state=3)
+print(f"mean correlation within groups {rho[iu][same].mean():.3f}, between {rho[iu][~same].mean():.3f}")
+print(f"links kept: {keep[same].sum()} of {same.sum()} within, {keep[~same].sum()} of {(~same).sum()} between; Louvain agreement {r.agreement[0]:.3f}")
+```
+
+```{.text .run-output}
+mean correlation within groups 0.198, between 0.003
+links kept: 347 of 570 within, 0 of 1200 between; Louvain agreement 1.000
+```
+:::
+
+The $p$-values follow from Student's $t$ distribution. SciPy's `pearsonr` computes the same test.
+
+::: {#exm-cn-t-test}
+#### The $t$ statistic
+
+For two of the variables of the previous example, eq. (4.48) and SciPy give the same $p$-value.
+
+```{.python .run}
+import numpy as np
+from scipy import stats
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+T = 500
+common = np.diff(np.asarray(simulate(RandomWalkSystem(3, rate=1.0), until=T, dt=1.0, random_state=1).get_values("walkers.x")), axis=0)
+own = np.diff(np.asarray(simulate(RandomWalkSystem(60, rate=4.0), until=T, dt=1.0, random_state=2).get_values("walkers.x")), axis=0)
+a, b = common[:, 0] + own[:, 0], common[:, 0] + own[:, 1]
+rho = np.corrcoef(a, b)[0, 1]
+t = rho * np.sqrt((T - 2) / (1 - rho ** 2))
+print(f"rho = {rho:.4f}; t = {t:.3f}; p = {2 * stats.t.sf(abs(t), T - 2):.3e}; SciPy p = {stats.pearsonr(a, b).pvalue:.3e}")
+```
+
+```{.text .run-output}
+rho = 0.2155; t = 4.924; p = 1.157e-06; SciPy p = 1.157e-06
+```
+:::
+
+Independent data produce false links. Thurner and coauthors count $pN(N - 1)/2$ expected false positives at level $p$ [@thurnerIntroductionTheoryComplex2018, Sec. 4.7.2].
+
+::: {#exm-cn-false}
+#### Chance correlations
+
+For $100$ independent random walks of the package, $T = 500$, about $0.05 \times 4950 \approx 248$ pairs pass the uncorrected level $0.05$, and essentially none pass the Bonferroni level.
+
+```{.python .run}
+# Fallback for the correlation matrix and p-values: the package has no correlation networks (scikit-complexity #68).
+import numpy as np
+from scipy import stats
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+T, N = 500, 100
+x = np.diff(np.asarray(simulate(RandomWalkSystem(N, rate=4.0), until=T, dt=1.0, random_state=4).get_values("walkers.x")), axis=0)
+rho = np.corrcoef(x.T)[np.triu_indices(N, 1)]
+p = 2 * stats.t.sf(np.abs(rho * np.sqrt((T - 2) / (1 - rho ** 2))), T - 2)
+print(f"pairs {len(p)}; p <= 0.05: {np.sum(p <= 0.05)} (expected {0.05 * len(p):.1f}); Bonferroni: {np.sum(p <= 0.05 / len(p))}")
+```
+
+```{.text .run-output}
+pairs 4950; p <= 0.05: 233 (expected 247.5); Bonferroni: 0
+```
+:::
+
+The Benjamini-Hochberg filter keeps more true links than Bonferroni at a controlled share of false ones. Thurner and coauthors describe the procedure step by step [@thurnerIntroductionTheoryComplex2018, Sec. 4.7.2.2].
+
+::: {#exm-cn-bh}
+#### False discovery rate
+
+On the grouped data of @exm-cn-groups, Benjamini-Hochberg at $Q = 0.05$ keeps more of the within-group pairs than Bonferroni, and the share of between-group links among those kept stays below $Q$.
+
+```{.python .run}
+# Fallback for the correlations and the filter: the package has no correlation networks (scikit-complexity #68).
+import numpy as np
+from scipy import stats
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+T, N = 500, 60
+common = np.diff(np.asarray(simulate(RandomWalkSystem(3, rate=1.0), until=T, dt=1.0, random_state=1).get_values("walkers.x")), axis=0)
+own = np.diff(np.asarray(simulate(RandomWalkSystem(N, rate=4.0), until=T, dt=1.0, random_state=2).get_values("walkers.x")), axis=0)
+group = np.repeat([0, 1, 2], 20)
+iu = np.triu_indices(N, 1)
+rho = np.corrcoef((common[:, group] + own).T)[iu]
+p = 2 * stats.t.sf(np.abs(rho * np.sqrt((T - 2) / (1 - rho ** 2))), T - 2)
+same = group[iu[0]] == group[iu[1]]
+m = len(p)
+order = np.argsort(p)
+passed = np.nonzero(p[order] <= np.arange(1, m + 1) * 0.05 / m)[0]
+bh = np.zeros(m, bool)
+bh[order[: passed[-1] + 1]] = True
+bonf = p <= 0.05 / m
+for name, kept in (("Bonferroni", bonf), ("Benjamini-Hochberg", bh)):
+    print(f"{name}: {kept.sum()} links, {kept[same].sum()} within groups, share between groups {kept[~same].sum() / kept.sum():.4f}")
+```
+
+```{.text .run-output}
+Bonferroni: 347 links, 347 within groups, share between groups 0.0000
+Benjamini-Hochberg: 580 links, 560 within groups, share between groups 0.0345
+```
+:::
+
+The maximum spanning tree keeps the strongest correlations that connect everything. Thurner and coauthors construct it by Kruskal's algorithm [@thurnerIntroductionTheoryComplex2018, Sec. 4.7.2.3]; the algorithm is the lesson here, and
+NetworkX's spanning tree is printed as the check.
+
+::: {#exm-cn-mst}
+#### Kruskal's algorithm
+
+Kruskal's algorithm sorts the pairs by correlation and adds a pair whenever it joins two pieces of the growing forest. On the grouped data the tree has $59$ links, almost all within groups, and its total weight equals NetworkX's.
+
+```{.python .run}
+# Fallback to NetworkX for the check: the package has no spanning trees (scikit-complexity #68).
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+T, N = 500, 60
+common = np.diff(np.asarray(simulate(RandomWalkSystem(3, rate=1.0), until=T, dt=1.0, random_state=1).get_values("walkers.x")), axis=0)
+own = np.diff(np.asarray(simulate(RandomWalkSystem(N, rate=4.0), until=T, dt=1.0, random_state=2).get_values("walkers.x")), axis=0)
+group = np.repeat([0, 1, 2], 20)
+rho = np.corrcoef((common[:, group] + own).T)
+root = list(range(N))
+def find(i):
+    while root[i] != i:
+        root[i] = root[root[i]]
+        i = root[i]
+    return i
+tree = []
+for i, j in sorted(((i, j) for i in range(N) for j in range(i + 1, N)), key=lambda e: -rho[e]):
+    a, b = find(i), find(j)
+    if a != b:
+        root[a] = b
+        tree.append((i, j))
+W = nx.from_numpy_array(rho - np.eye(N))
+print(f"links {len(tree)}; within groups {sum(group[i] == group[j] for i, j in tree)}; weight {sum(rho[e] for e in tree):.6f}; NetworkX {nx.maximum_spanning_tree(W).size(weight='weight'):.6f}")
+```
+
+```{.text .run-output}
+links 59; within groups 57; weight 15.285835; NetworkX 15.285835
+```
+:::
+
+The disparity filter judges each link against the other links of its node. Thurner and coauthors give the $p$-value $(1 - w_{ij})^{k_i - 1}$ for the normalised weight $w_{ij}$ [@thurnerIntroductionTheoryComplex2018, Sec. 4.7.2.4].
+
+::: {#exm-cn-disparity}
+#### A backbone
+
+For a node with ten links, one of weight $5$ and nine of weight $1$, the strong link has normalised weight $5/14$ and $p = (9/14)^9 \approx 0.019$, significant at $0.05$, while each weak link has $p = (13/14)^9 \approx 0.51$.
+
+```{.python .run}
+w = [5] + [1] * 9
+s, k = sum(w), len(w)
+print([round((1 - wi / s) ** (k - 1), 4) for wi in (5, 1)])
+```
+
+```{.text .run-output}
+[0.0188, 0.5133]
+```
+:::
+
+Rank correlations resist outliers. Thurner and coauthors recommend Spearman's coefficient as a check on Pearson's [@thurnerIntroductionTheoryComplex2018, Sec. 4.7.1.2].
+
+::: {#exm-cn-outlier}
+#### One outlier
+
+Two independent walks of the package become strongly Pearson-correlated when one observation of both is replaced by a large value, while Spearman's coefficient stays near $0$.
+
+```{.python .run}
+import numpy as np
+from scipy import stats
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+x = np.diff(np.asarray(simulate(RandomWalkSystem(2, rate=4.0), until=500, dt=1.0, random_state=5).get_values("walkers.x")), axis=0).astype(float)
+print(f"before: Pearson {stats.pearsonr(x[:, 0], x[:, 1]).statistic:.3f}, Spearman {stats.spearmanr(x[:, 0], x[:, 1]).statistic:.3f}")
+x[0] = 60
+print(f"after: Pearson {stats.pearsonr(x[:, 0], x[:, 1]).statistic:.3f}, Spearman {stats.spearmanr(x[:, 0], x[:, 1]).statistic:.3f}")
+```
+
+```{.text .run-output}
+before: Pearson 0.008, Spearman 0.000
+after: Pearson 0.656, Spearman 0.006
+```
+:::
+
+Binary data are tested with a contingency table. Thurner and coauthors define the $\chi^2$ statistic of eq. (4.45) with the expected counts $n(x = a)n(y = b)/T$ and one degree of freedom, eq. (4.46) [@thurnerIntroductionTheoryComplex2018, Sec. 4.7.1.1].
+
+::: {#exm-cn-binary}
+#### Two binary variables
+
+Turning the steps of two correlated walks into up-or-down observations, the $\chi^2$ statistic by hand equals SciPy's without continuity correction.
+
+```{.python .run}
+import numpy as np
+from scipy import stats
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+common = np.diff(np.asarray(simulate(RandomWalkSystem(1, rate=2.0), until=500, dt=1.0, random_state=6).get_values("walkers.x")), axis=0)[:, 0]
+own = np.diff(np.asarray(simulate(RandomWalkSystem(2, rate=2.0), until=500, dt=1.0, random_state=7).get_values("walkers.x")), axis=0)
+a, b = (common + own[:, 0] > 0).astype(int), (common + own[:, 1] > 0).astype(int)
+n = np.array([[np.sum((a == u) & (b == v)) for v in (0, 1)] for u in (0, 1)])
+expected = np.outer(n.sum(axis=1), n.sum(axis=0)) / n.sum()
+chi2 = ((n - expected) ** 2 / expected).sum()
+print(n.tolist(), f"chi2 = {chi2:.3f}, p = {stats.chi2.sf(chi2, 1):.2e}; SciPy {stats.chi2_contingency(n, correction=False)[0]:.3f}")
+```
+
+```{.text .run-output}
+[[217, 73], [93, 117]] chi2 = 48.224, p = 3.80e-12; SciPy 48.224
+```
+:::
+
+A correlation is not a causal link. The package's correlated geometric Brownian motions share a Wiener process, so their log returns are correlated although neither price acts on the other.
+
+::: {#exm-cn-common}
+#### A common driver
+
+With correlation $0.7$ between the driving processes, the log returns of the two assets over steps of $0.001$ have correlation close to $0.7$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.finance import CorrelatedGeometricBrownianMotionSystem
+trajectory = simulate(CorrelatedGeometricBrownianMotionSystem(rho=0.7), until=2.0, dt=0.001, random_state=8)
+r1, r2 = (np.diff(np.log(np.asarray(trajectory.get_values(name)).ravel())) for name in ("first.price", "second.price"))
+print(f"correlation of log returns {np.corrcoef(r1, r2)[0, 1]:.4f}")
+```
+
+```{.text .run-output}
+correlation of log returns 0.6880
+```
+:::
+
+A global threshold is often chosen for visibility. Thurner and coauthors mention the criterion that the mean degree should not be much larger than one [@thurnerIntroductionTheoryComplex2018, Sec. 4.7.2.1].
+
+::: {#exm-cn-threshold}
+#### Thresholds and mean degree
+
+On the grouped data, raising the threshold $\rho_c$ lowers the mean degree. At $\rho_c = 0.2$, the true within-group correlation, the three groups appear as the components; at $\rho_c = 0.3$ the mean degree has fallen far below $1$ and
+almost no links remain. The criterion of a mean degree near $1$ would put the threshold between the two, where the groups are already falling apart.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import clusters
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+T, N = 500, 60
+common = np.diff(np.asarray(simulate(RandomWalkSystem(3, rate=1.0), until=T, dt=1.0, random_state=1).get_values("walkers.x")), axis=0)
+own = np.diff(np.asarray(simulate(RandomWalkSystem(N, rate=4.0), until=T, dt=1.0, random_state=2).get_values("walkers.x")), axis=0)
+rho = np.corrcoef((common[:, np.repeat([0, 1, 2], 20)] + own).T)
+for rc in (0.1, 0.2, 0.3):
+    G = nx.from_numpy_array((np.abs(rho) >= rc) & ~np.eye(N, dtype=bool))
+    print(f"rho_c = {rc}: mean degree {2 * G.number_of_edges() / N:.2f}, component sizes {clusters(G, kind='sizes').sizes[:5].tolist()}")
+```
+
+```{.text .run-output}
+rho_c = 0.1: mean degree 19.83, component sizes [60]
+rho_c = 0.2: mean degree 9.43, component sizes [20, 20, 20]
+rho_c = 0.3: mean degree 0.07, component sizes [2, 2, 1, 1, 1]
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise reads the correlation as an angle. Thurner and coauthors write $\rho = \cos\theta$ in eq. (4.47).
+
+::: {#exr-cn-angle}
+#### Correlation as a cosine
+
+Show that $\rho_{ij}$ is the cosine of the angle between the centred vectors $\mathbf x_i - \bar x_i\mathbf 1$ and $\mathbf x_j - \bar x_j\mathbf 1$ of $\mathbb R^T$, and conclude $|\rho_{ij}| \leq 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The numerator is the scalar product of the centred vectors and the denominator the product of their lengths, which is the cosine of the angle between them; the Cauchy-Schwarz inequality bounds it by $1$ in absolute value.
+
+## Python
+
+The cosine by hand against NumPy.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(0)
+a, b = rng.normal(size=(2, 50))
+u, v = a - a.mean(), b - b.mean()
+print(round(u @ v / np.linalg.norm(u) / np.linalg.norm(v), 10), round(np.corrcoef(a, b)[0, 1], 10))
+```
+
+```{.text .run-output}
+-0.1078184234 -0.1078184234
+```
+::::
+:::
+
+The second exercise checks the null distribution of the test statistic by simulation. The data are the package's independent walks.
+
+::: {#exr-cn-null}
+#### The null distribution
+
+For $500$ pairs of independent package walks with $T = 50$ steps, compare the distribution of $t = \rho\sqrt{(T - 2)/(1 - \rho^2)}$ with Student's $t$ distribution with $48$ degrees of freedom by a Kolmogorov-Smirnov test.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The increments of independent walks are independent, and over a unit time with rate $16$ nearly normal, so $t$ should follow the Student law; the Kolmogorov-Smirnov test finds no significant deviation. With rate $4$ and more pairs the
+test does detect a small deviation, caused by the discreteness of the increments: the Student law is exact only for normal data.
+
+## Python
+
+$1000$ walks in one run of the package, paired.
+
+```{.python .run}
+import numpy as np
+from scipy import stats
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+T = 50
+x = np.diff(np.asarray(simulate(RandomWalkSystem(1000, rate=16.0), until=T, dt=1.0, random_state=9).get_values("walkers.x")), axis=0).astype(float)
+a, b = x[:, 0::2], x[:, 1::2]
+a, b = a - a.mean(axis=0), b - b.mean(axis=0)
+rho = (a * b).sum(axis=0) / np.sqrt((a ** 2).sum(axis=0) * (b ** 2).sum(axis=0))
+t = rho * np.sqrt((T - 2) / (1 - rho ** 2))
+print(f"KS statistic {stats.kstest(t, stats.t(T - 2).cdf).statistic:.4f}, p = {stats.kstest(t, stats.t(T - 2).cdf).pvalue:.3f}")
+```
+
+```{.text .run-output}
+KS statistic 0.0376, p = 0.468
+```
+::::
+:::
+
+The third exercise recomputes Thurner's example. It uses the count of tests.
+
+::: {#exr-cn-thurner}
+#### Twenty-five thousand false links
+
+For $N = 1000$ and $p = 0.05$, compute the expected number of false links and the Bonferroni level at $\alpha = 0.05$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$m = 499\,500$ tests give $0.05m = 24\,975$ expected false links, Thurner's $25\,000$, and the Bonferroni level $0.05/m \approx 10^{-7}$, the significance of a correlation of about $5.3$ standard errors.
+
+## Python
+
+The level and the corresponding normal quantile.
+
+```{.python .run}
+from scipy import stats
+m = 1000 * 999 // 2
+print(m, 0.05 * m, f"{0.05 / m:.2e}", round(float(stats.norm.isf(0.05 / m / 2)), 2))
+```
+
+```{.text .run-output}
+499500 24975.0 1.00e-07 5.33
+```
+::::
+:::
+
+The fourth exercise proves that Bonferroni controls the family-wise error rate. It is a union bound.
+
+::: {#exr-cn-bonferroni}
+#### The union bound
+
+Show that if each of $m$ true null hypotheses is rejected with probability at most $\alpha/m$, the probability of rejecting at least one is at most $\alpha$, whatever the dependence between the tests. Check on the package's independent walks.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$P(\bigcup_kA_k) \leq \sum_kP(A_k) \leq m \cdot \alpha/m = \alpha$. For the walks of @exm-cn-false, the share of datasets with at least one Bonferroni link should be at most $0.05$; with few repetitions the run shows only that false links are rare.
+
+## Python
+
+Ten datasets of $40$ walks.
+
+```{.python .run}
+import numpy as np
+from scipy import stats
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+T, N = 200, 40
+x = np.diff(np.asarray(simulate(RandomWalkSystem(10 * N, rate=4.0), until=T, dt=1.0, random_state=10).get_values("walkers.x")), axis=0)
+iu = np.triu_indices(N, 1)
+hits = []
+for d in range(10):
+    rho = np.corrcoef(x[:, d * N:(d + 1) * N].T)[iu]
+    p = 2 * stats.t.sf(np.abs(rho * np.sqrt((T - 2) / (1 - rho ** 2))), T - 2)
+    hits.append(int(np.sum(p <= 0.05 / len(p))))
+print("Bonferroni links per dataset", hits)
+```
+
+```{.text .run-output}
+Bonferroni links per dataset [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+```
+::::
+:::
+
+The fifth exercise runs the Benjamini-Hochberg procedure by hand. A short list of $p$-values suffices.
+
+::: {#exr-cn-bh}
+#### By hand
+
+For the $m = 8$ $p$-values $0.001, 0.008, 0.012, 0.03, 0.04, 0.2, 0.5, 0.9$ and $Q = 0.05$, which hypotheses does Benjamini-Hochberg reject, and which does Bonferroni at $\alpha = 0.05$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The thresholds $rQ/m$ are $0.00625, 0.0125, 0.01875, 0.025, 0.03125, \dots$; $p_{(3)} = 0.012 \leq 0.01875$, but $p_{(4)} = 0.03 > 0.025$ and $p_{(5)} = 0.04 > 0.03125$, and the later ones fail too, so $r = 3$: the three smallest
+are rejected. Bonferroni's level $0.05/8 = 0.00625$ rejects only the first.
+
+## Python
+
+SciPy's implementation as the check.
+
+```{.python .run}
+import numpy as np
+from scipy import stats
+p = np.array([0.001, 0.008, 0.012, 0.03, 0.04, 0.2, 0.5, 0.9])
+print((stats.false_discovery_control(p) <= 0.05).astype(int).tolist(), (p <= 0.05 / 8).astype(int).tolist())
+```
+
+```{.text .run-output}
+[1, 1, 1, 0, 0, 0, 0, 0] [1, 0, 0, 0, 0, 0, 0, 0]
+```
+::::
+:::
+
+The sixth exercise checks a formula of the rank-sum test. Thurner and coauthors define $U_g$ from the rank sum $R_g$, eq. (4.50), and state $U_1 + U_2 = n_1n_2$ [@thurnerIntroductionTheoryComplex2018, Sec. 4.7.1.3].
+
+::: {#exr-cn-u}
+#### The rank-sum identity
+
+Show that $U_g = R_g - n_g(n_g + 1)/2$ satisfies $U_1 + U_2 = n_1n_2$. Which offset does the identity require, given that the text prints $n_g(n_g - 1)/2$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$R_1 + R_2 = T(T + 1)/2$ with $T = n_1 + n_2$, and $T(T + 1)/2 - n_1(n_1 + 1)/2 - n_2(n_2 + 1)/2 = n_1n_2$. With the offset $n_g(n_g - 1)/2$ the sum would be $n_1n_2 + n_1 + n_2$, so the identity, and the mean $n_1n_2/2$, require
+$n_g(n_g + 1)/2$, the usual Mann-Whitney statistic; the printed offset is read as a misprint.
+
+## Python
+
+SciPy's statistic against the formula.
+
+```{.python .run}
+import numpy as np
+from scipy import stats
+rng = np.random.default_rng(11)
+x, y = rng.normal(size=12), rng.normal(0.5, 1, size=9)
+ranks = stats.rankdata(np.concatenate([x, y]))
+U1 = ranks[:12].sum() - 12 * 13 / 2
+U2 = ranks[12:].sum() - 9 * 10 / 2
+print(U1, U2, U1 + U2, 12 * 9, stats.mannwhitneyu(x, y).statistic)
+```
+
+```{.text .run-output}
+40.0 68.0 108.0 108 40.0
+```
+::::
+:::
+
+The seventh exercise applies the Jarque-Bera test. Thurner and coauthors use it to decide between the $t$ test and the rank-sum test, eq. (4.51).
+
+::: {#exr-cn-jb}
+#### Testing normality
+
+Compute $JB = \frac T6(\beta^2 + \frac14(K - 3)^2)$ for the increments of a package walk with rate $4$ and for squared increments, and compare with SciPy. Which sample is normal?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The increments of a walk with rate $4$ per unit time are a difference of Poisson variables, close to normal, with small skewness and kurtosis near $3$; the squared increments are skewed, and their $JB$ is huge.
+
+## Python
+
+Skewness and kurtosis from SciPy's moments.
+
+```{.python .run}
+import numpy as np
+from scipy import stats
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.stochastic_processes import RandomWalkSystem
+x = np.diff(np.asarray(simulate(RandomWalkSystem(1, rate=4.0), until=2000, dt=1.0, random_state=12).get_values("walkers.x")), axis=0)[:, 0].astype(float)
+for name, v in (("increments", x), ("squares", x ** 2)):
+    beta, K = stats.skew(v), stats.kurtosis(v, fisher=False)
+    print(f"{name}: JB = {len(v) / 6 * (beta ** 2 + (K - 3) ** 2 / 4):.2f}; SciPy {stats.jarque_bera(v).statistic:.2f}, p = {stats.jarque_bera(v).pvalue:.3g}")
+```
+
+```{.text .run-output}
+increments: JB = 0.98; SciPy 0.98, p = 0.612
+squares: JB = 19093.41; SciPy 19093.41, p = 0
+```
+::::
+:::
+
+The eighth exercise derives the null model of the disparity filter. It is a statement about random points on an interval.
+
+::: {#exr-cn-disparity}
+#### Broken sticks
+
+Drop $k - 1$ uniform points on $[0, 1]$. Show that the probability that a given one of the $k$ pieces, the first, has length at least $w$ is $(1 - w)^{k - 1}$, and check by simulation for $k = 10$, $w = 0.3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first piece is $[0, \min_iU_i]$, longer than $w$ iff all $k - 1$ points exceed $w$, with probability $(1 - w)^{k - 1}$; by symmetry of the uniform spacings, every piece has the same law. Thurner and coauthors phrase it as all points
+falling in an interval of length $1 - w$; for a specific piece this is the exact $p$-value of the filter.
+
+## Python
+
+$4 \times 10^5$ draws.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(13)
+u = np.sort(rng.uniform(size=(400000, 9)), axis=1)
+pieces = np.diff(np.concatenate([np.zeros((400000, 1)), u, np.ones((400000, 1))], axis=1), axis=1)
+print(round(float(np.mean(pieces[:, 4] >= 0.3)), 4), round(0.7 ** 9, 4))
+```
+
+```{.text .run-output}
+0.0401 0.0404
+```
+::::
+:::
+
+The ninth exercise proves that Kruskal's algorithm finds a maximum spanning tree. It rests on the cut property.
+
+::: {#exr-cn-kruskal}
+#### Why Kruskal is right
+
+Show that for every partition of the nodes into two sets, a heaviest link across the partition belongs to some maximum spanning tree, and conclude that Kruskal's algorithm is correct. How many links does the tree have?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If a maximum tree avoids a heaviest crossing link $e$, adding $e$ closes a cycle that crosses the partition again through a link $f$ of weight at most that of $e$; swapping $f$ for $e$ gives a spanning tree at least as heavy. Kruskal adds each
+link that joins two pieces of its forest, and that link is the heaviest crossing the partition between one of these pieces and the rest, since heavier crossing links were considered earlier and rejected only if they lay within a piece.
+A spanning tree of $N$ nodes has $N - 1$ links.
+
+## Python
+
+A brute-force check over all spanning trees of a small complete network with random weights.
+
+```{.python .run}
+import itertools
+import networkx as nx
+import numpy as np
+rng = np.random.default_rng(14)
+W = rng.uniform(size=(6, 6))
+W = (W + W.T) / 2
+edges = list(itertools.combinations(range(6), 2))
+best = max(sum(W[e] for e in tree) for tree in itertools.combinations(edges, 5) if nx.is_tree(nx.Graph(list(tree))))
+print(round(best, 6), round(nx.maximum_spanning_tree(nx.from_numpy_array(W - np.diag(np.diag(W)))).size(weight="weight"), 6))
+```
+
+```{.text .run-output}
+3.779868 3.779868
+```
+::::
+:::
+
+The last exercise asks how the strength of correlations limits detection. The standard error of $\rho$ under the null is about $1/\sqrt T$.
+
+::: {#exr-cn-power}
+#### How long must the series be
+
+For a true correlation of $0.2$ among $m = 1770$ pairs, estimate the $T$ at which a typical within-group correlation passes the Bonferroni level $0.05/m$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The Bonferroni level corresponds to $|t| \approx z = 4.2$ standard errors, and $t \approx 0.2\sqrt{T}$, so $T \approx (4.2/0.2)^2 \approx 440$: the $500$ observations of @exm-cn-groups are just enough for a typical pair, and the pairs whose
+sample correlation falls below $0.2$ by chance are missed, which is why only about $60\%$ of the within-group pairs are kept there.
+
+## Python
+
+The quantile and the length.
+
+```{.python .run}
+from scipy import stats
+z = float(stats.norm.isf(0.05 / 1770 / 2))
+print(round(z, 3), round((z / 0.2) ** 2))
+```
+
+```{.text .run-output}
+4.187 438
+```
+::::
+:::
+::::

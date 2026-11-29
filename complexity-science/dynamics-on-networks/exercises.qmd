@@ -1,0 +1,148 @@
+---
+pagetitle: "Spreading and dynamics on networks: exercises"
+---
+
+# Exercises {#sec-dynamics-on-networks-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections. The first asks which nodes to immunize.
+
+::: {#exr-dynamics-on-networks-int-1}
+#### Immunizing hubs
+
+On a package Barabási-Albert graph of $1000$ nodes with $m = 2$: (a) use @prp-epidemic-threshold to compare the quenched threshold $1/\lambda_1$ after removing $5\%$ of the nodes at random and after removing the $5\%$ of largest degree;
+(b) run the package's quenched SIS at $\lambda = 0.15$ on both; (c) relate the result to @prp-robustness.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Removing hubs lowers $k_{\max}$ and with it $\lambda_1 \geq \sqrt{k_{\max}}$, so the threshold rises far more than after random removal, which leaves the hubs. (b) At $\lambda = 0.15$ the epidemic persists after random removal and dies, or
+nearly so, after removing the hubs. (c) The same hubs carry the giant component of statement (2) of @prp-robustness: targeted immunization works because epidemics and connectivity both rest on the high-degree nodes.
+
+## Python
+
+NumPy's leading eigenvalue and the package's quenched model.
+
+```{.python .run}
+# Fallback to SciPy for lambda_1: the package has no graph spectra (scikit-complexity #67).
+import networkx as nx
+import numpy as np
+import scipy.sparse.linalg as sla
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.epidemiology import QuenchedMeanFieldSISSystem
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(1000, random_state=1), until=997, random_state=1).get_network(-1).get_graph()
+rng = np.random.default_rng(1101)
+removed = {"random": rng.choice(1000, 50, replace=False).tolist(), "hubs": sorted(G, key=G.degree, reverse=True)[:50]}
+for name, nodes in removed.items():
+    H = G.subgraph(set(G) - set(nodes)).copy()
+    H = H.subgraph(max(nx.connected_components(H), key=len)).copy()
+    lam1 = sla.eigsh(nx.to_scipy_sparse_array(H, dtype=float), k=1, which="LA")[0][0]
+    p = np.asarray(simulate(QuenchedMeanFieldSISSystem(H, lam=0.15), until=500, dt=10.0).get_values("nodes.p"))[-1]
+    print(f"{name}: 1/lambda_1 = {1 / lam1:.4f}; prevalence at lambda = 0.15: {abs(p.mean()):.4f}")
+```
+
+```{.text .run-output}
+random: 1/lambda_1 = 0.0962; prevalence at lambda = 0.15: 0.0627
+hubs: 1/lambda_1 = 0.2685; prevalence at lambda = 0.15: 0.0000
+```
+::::
+:::
+
+The second exercise asks which centrality predicts infection. Walk-based centralities of @sec-random-walks compete with the degree.
+
+::: {#exr-dynamics-on-networks-int-2}
+#### Who gets infected
+
+On the same Barabási-Albert graph, compare the Spearman correlations of the package's quenched infection probabilities at $\lambda = 0.15$ with degree, PageRank and eigenvector centrality. Which is best, and why is that consistent with the
+linearisation of @prp-epidemic-threshold?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Near the threshold, the infection probabilities are close to the leading eigenvector of $\mathbf A$, the unstable direction of the linearised quenched equations, so eigenvector centrality should predict them best. On this network it does by far:
+the leading eigenvector of a Barabási-Albert graph is concentrated around the largest hubs, a localization known from the literature, so a node's infection depends on how close it is to them more than on its own degree, and the degree
+and PageRank correlate only moderately with the probabilities.
+
+## Python
+
+The package's centralities and quenched probabilities.
+
+```{.python .run}
+import numpy as np
+from scipy.stats import spearmanr
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.epidemiology import QuenchedMeanFieldSISSystem
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(1000, random_state=1), until=997, random_state=1).get_network(-1).get_graph()
+nodes = sorted(G)
+p = np.asarray(simulate(QuenchedMeanFieldSISSystem(G, lam=0.15), until=500, dt=10.0).get_values("nodes.p"))[-1]
+for measure in ("degree", "pagerank", "eigenvector"):
+    c = network_measures(G, kind="centrality", measure=measure).centrality[0]
+    print(measure, round(float(spearmanr(p, [c[v] for v in nodes]).statistic), 4))
+```
+
+```{.text .run-output}
+degree 0.4825
+pagerank 0.216
+eigenvector 0.9601
+```
+::::
+:::
+
+The third exercise compares systemic risk with PageRank. Thurner and coauthors ask why PageRank is not used for systemic risk [@thurnerIntroductionTheoryComplex2018, Sec. 4.10.1].
+
+::: {#exr-dynamics-on-networks-int-3}
+#### DebtRank against PageRank
+
+For a package random banking network of $10$ banks, compute each bank's DebtRank and the PageRank of the impact network $W_{ij}$, read as an undirected network of the summed impacts in both directions. How similar are the rankings, and
+which properties of DebtRank of @def-cascade explain the difference?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+PageRank lets walkers circulate around loops forever and ignores the capitals and the values, while DebtRank lets each bank pass on distress once, caps distress at $1$ and weights it by economic value, so the rankings agree only partly;
+the run gives their rank correlation. The undirected reading discards the direction of the impacts, a further difference.
+
+## Python
+
+The package's DebtRanks and PageRank, with the impact matrix built from the loans of a small explicit network, since the package's random banking network does not expose its loans (scikit-complexity #74).
+
+```{.python .run}
+# The loans are drawn here because DebtrankSystem does not expose the matrix of its random network (scikit-complexity #74).
+import networkx as nx
+import numpy as np
+from scipy.stats import spearmanr
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.economics.finance import DebtrankSystem
+from skcomplex.systems.mathematics.networks import PagerankSystem
+rng = np.random.default_rng(1103)
+n = 10
+M = np.where(rng.random((n, n)) < 0.3, rng.uniform(1, 10, (n, n)), 0.0)
+np.fill_diagonal(M, 0)
+C = rng.uniform(5, 20, n)
+R = []
+for i in range(n):
+    var = np.asarray(simulate(DebtrankSystem(M.tolist(), C.tolist(), distressed=[i]), until=n + 2).get_values("value_at_risk")).ravel()
+    R.append(var[-1] - var[0])
+W = np.minimum(1, M / C[None, :])
+G = nx.from_numpy_array(W + W.T)
+r = np.asarray(simulate(PagerankSystem(G), until=200).get_values("pages.rank"))[-1]
+print("DebtRanks", np.round(R, 3).tolist())
+print("PageRank", np.round(r, 3).tolist(), "; Spearman", round(float(spearmanr(R, r).statistic), 3))
+```
+
+```{.text .run-output}
+DebtRanks [0.764, 0.18, 0.356, 0.522, 0.518, 0.606, 0.534, 0.732, 0.122, 0.304]
+PageRank [0.067, 0.102, 0.102, 0.104, 0.105, 0.086, 0.16, 0.14, 0.068, 0.067] ; Spearman 0.176
+```
+::::
+:::
+::::

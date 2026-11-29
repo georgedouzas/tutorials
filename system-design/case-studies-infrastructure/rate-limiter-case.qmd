@@ -1,0 +1,508 @@
+---
+pagetitle: "A rate-limiting service"
+---
+
+# A rate-limiting service {#sec-rate-limiter-case}
+
+The rate limiters of @def-overload become a shared service when many products need them. Tan: "Rate limiting is a basic functionality required by virtually any service" and "is not essential to a
+service's availability, so we can trade off high availability and fault-tolerance" [@tanAcingSystemDesign2024, Sec. 8.4, p. 175]. This section designs that service from the limiters of
+@thm-rate-limits, partitioning (@def-partitioning) and replication (@def-leader-follower).
+
+For more on this topic, see @tanAcingSystemDesign2024 [Ch. 8, pp. 171-195], @SystemDesignInterview2021 [Ch. 4] and @liuSystemDesignInterview2020 [Ch. 6, "Rate Limiter"].
+
+## The design
+
+@fig-rls-arch shows the service: rules in a replicated store, counters sharded by key, a decision in the request path.
+
+![The rate-limiting service: gateways ask the limiter for a decision; the limiter reads cached rules from a rules service and updates the requester's counter on the shard that owns its key, answering allow or 429.](figures/rate_limiter.svg){#fig-rls-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-rate-limiter-service}
+#### Rate-limiting service
+
+1. Callers, usually gateways or service sidecars, ask the service whether a request with a given **key** (client, user, IP address, endpoint) may proceed; the service answers allow, or reject with
+   status $429$ and the time to retry.
+2. **Rules** (limits per key class and endpoint) are kept in a replicated store, written rarely by administrators and cached by the limiter hosts.
+3. **Counters** (token buckets or window counters, @def-overload) are **sharded** by key, so that one host owns each key's state, or **replicated** to every host, which then decide locally and synchronise
+   counts periodically.
+4. When the service is unavailable, callers **fail open** with a local default limit or **fail closed** (@def-overload (6)).
+:::
+
+::::
+
+Item 1 follows Xu's middleware that "throttles the third request and returns a HTTP status code 429" [@SystemDesignInterview2021, Ch. 4] and Tan's steps: "Get the service's rate limit from the Rules
+service ... Determine the service's current request rate, including this request ... Return a response that indicates if the request should be rate-limited" [@tanAcingSystemDesign2024, Sec. 8.6, p. 177].
+Item 2 is Tan's: Rules service users "make all their SQL queries, both reads and writes to the leader node", the backend reads from followers, and "we can add a Redis cache to the Rules service"
+[@tanAcingSystemDesign2024, Sec. 8.6, pp. 178-179]. Item 3 is Tan's choice between "A host serves a fixed set of users and stores its user's data", the stateful approach, and storing "all counts in every
+host" [@tanAcingSystemDesign2024, Secs. 8.6-8.8, pp. 179-187]. Item 4 is Liu's "Fail to Close" and "Fail to Open" [@liuSystemDesignInterview2020, Ch. 6, "Rate Limiter Failure Scenario"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Tan's storage estimate, redone. Only recent requests matter.
+
+::: {#exm-rls-estimate}
+#### The estimate
+
+Tan keeps $100$ timestamps of $64$ bits for up to $10^7$ active users across $100$ services: "100 * 64 * 101 * 10M = 808 GB" [@tanAcingSystemDesign2024, Sec. 8.4.1, p. 175], counted in bits, since
+$6.5 \times 10^{12}$ bits are $808\,\mathrm{GB}$. Token buckets need two numbers per key: $10^7 \times 100 \times 16 = 16\,\mathrm{GB}$.
+
+```{.python .run}
+bits = 100 * 64 * 101 * 1e7
+print(bits / 8 / 1e9, "GB of logs;", 1e7 * 100 * 16 / 1e9, "GB of buckets")
+```
+
+```{.text .run-output}
+808.0 GB of logs; 16.0 GB of buckets
+```
+:::
+
+The algorithmic core: a token bucket per key on a seeded bursty trace. The bound of @thm-rate-limits (a) holds.
+
+::: {#exm-rls-bursty}
+#### A limiter under bursty traffic
+
+Twenty keys, each sending bursts of $50$ requests at random times, limited to $b = 10$, $r = 1$ per second:
+
+```{.python .run}
+import random
+random.seed(1401)
+class Bucket:
+    def __init__(s, b, r): s.b, s.r, s.t, s.k = b, r, 0.0, b
+    def allow(s, t):
+        s.k = min(s.b, s.k + s.r * (t - s.t)); s.t = t
+        if s.k >= 1: s.k -= 1; return True
+        return False
+events = sorted((t0 + 0.01 * i, key) for key in range(20) for t0 in random.sample(range(0, 600, 10), 6) for i in range(50))
+buckets, ok = {k: Bucket(10, 1) for k in range(20)}, {k: [] for k in range(20)}
+for t, key in events:
+    if buckets[key].allow(t): ok[key].append(t)
+worst = max(sum(1 for u in ts if s <= u <= s + 60) for ts in ok.values() for s in ts)
+print(sum(map(len, ok.values())), "of", len(events), "admitted; most in any minute for one key:", worst, "<=", 10 + 60)
+```
+
+```{.text .run-output}
+1200 of 6000 admitted; most in any minute for one key: 30 <= 70
+```
+:::
+
+Item 3's stateful approach. Each key's counter lives on one host, chosen by hashing.
+
+::: {#exm-rls-shard}
+#### Sharding counters by key
+
+With $16$ limiter hosts and keys hashed onto them, each host owns about $6\%$ of the keys; a gateway sends each decision to the owner, and consistent hashing (@thm-consistent-hashing) moves only a sixteenth of the
+keys when a host is added.
+
+```{.python .run}
+import collections, hashlib
+owner = lambda key, n: int(hashlib.md5(key.encode()).hexdigest(), 16) % n
+c = collections.Counter(owner(f"user{i}", 16) for i in range(100000))
+print(min(c.values()), max(c.values()))
+```
+
+```{.text .run-output}
+6145 6365
+```
+:::
+
+Item 1 adds a call to every request. Its latency comes from the request's budget.
+
+::: {#exm-rls-latency}
+#### A decision in the request path
+
+A decision takes a network round trip of $0.5\,\mathrm{ms}$ in the data centre and a few microseconds of work; at $10^5$ decisions a second, each host doing $2 \times 10^4$, five hosts suffice, and the request's
+latency budget (@prp-latency-budget) loses half a millisecond.
+
+```{.python .run}
+import math
+print(math.ceil(1e5 / 2e4))
+```
+
+```{.text .run-output}
+5
+```
+:::
+
+Item 2's rules as data. A key class, an endpoint and a limit.
+
+::: {#exm-rls-rules}
+#### A rule set
+
+Illustrative rules:
+
+```{.yaml .illustrative}
+- service: photos-api
+  key: user
+  endpoint: POST /upload
+  limit: {bucket: 20, refill_per_hour: 100}
+- service: photos-api
+  key: ip
+  endpoint: "*"
+  limit: {bucket: 200, refill_per_second: 50}
+- service: url-shortener
+  key: client
+  endpoint: POST /api/v1/data/shorten
+  limit: {bucket: 20, refill_per_day: 50}
+```
+
+:::
+
+Item 1's answer carries the state. Clients can back off without guessing.
+
+::: {#exm-rls-headers}
+#### Telling clients the limit
+
+Xu's limiter returns headers with the remaining quota and the time to wait, such as `X-Ratelimit-Remaining`, `X-Ratelimit-Limit` and `X-Ratelimit-Retry-After` [@SystemDesignInterview2021, Ch. 4,
+"Rate limiting rules" and "Exceeding the rate limit"]; a client honouring `Retry-After` avoids the retry storms of @prp-retry-load.
+:::
+
+Item 3's replicated counters. Every host decides alone and synchronises later.
+
+::: {#exm-rls-local}
+#### Deciding locally
+
+With counts replicated to $h$ hosts and synchronised every second, a key may exceed its limit by up to $(h - 1)$ times its per-second allowance between synchronisations (@exr-rlm-sync-error); the gain is a
+decision with no network hop.
+
+```{.python .run}
+h, per_second = 8, 10
+print("worst admitted in one second:", h * per_second, "against", per_second)
+```
+
+```{.text .run-output}
+worst admitted in one second: 80 against 10
+```
+:::
+
+Tan's sidecar pattern puts the decision beside the service. Rules come from a control plane.
+
+::: {#exm-rls-sidecar}
+#### A limiter in a sidecar
+
+Tan: "an administrator can configure a user service's rate limiting policies in the control plane, which distributes them to the sidecar hosts", so "user service hosts do not need to make requests to our
+rate-limiting service to look up their rate-limiting policies" [@tanAcingSystemDesign2024, Sec. 8.10, p. 193]; counters then live in the sidecars, as in item 3's replicated option.
+:::
+
+Item 4 in the request path. A timeout on the limiter must not become an outage.
+
+::: {#exm-rls-fail-open}
+#### Failing open
+
+The gateway calls the limiter with a $5\,\mathrm{ms}$ timeout; on timeout it applies a local bucket of $10$ times the normal limit and logs the event. A limiter outage then costs accuracy, not
+availability, the trade Tan accepts in his non-functional requirements.
+:::
+
+Item 3's sharding meets a key that one host cannot serve. A shared IP address behind a NAT is one.
+
+::: {#exm-rls-hot-key}
+#### A hot key
+
+A university's NAT sends $5 \times 10^4$ requests a second from one IP; the owner of that key does $2 \times 10^4$ decisions a second. Splitting the key's limit over $4$ sub-keys on $4$ hosts, each with a quarter of the
+limit, serves it, at the cost of sub-limits that can each be exhausted while others are idle.
+
+```{.python .run}
+import math
+print(math.ceil(5e4 / 2e4) + 1)
+```
+
+```{.text .run-output}
+4
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise redoes the estimate for buckets. Two numbers per key and rule.
+
+::: {#exr-rls-storage}
+#### Storage for buckets
+
+With $10^7$ active keys, $3$ rules each and two $8$-byte numbers per bucket, how much memory, and with three replicas?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10^7 \times 3 \times 16 = 480\,\mathrm{MB}$; $1.44\,\mathrm{GB}$ replicated: one host's memory, so sharding is for throughput, not storage.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+m = 1e7 * 3 * 16
+print(m / 1e6, 3 * m / 1e9)
+```
+
+```{.text .run-output}
+480.0 1.44
+```
+::::
+:::
+
+The second exercise checks Tan's units. The product counts bits.
+
+::: {#exr-rls-tan-bits}
+#### Bits and bytes in Tan's estimate
+
+Show that Tan's "100 * 64 * 101 * 10M = 808 GB" is right only if the $64$ is bits and the result is divided by $8$, and give the per-user value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$100 \times 64 \times 101 \times 10^7 = 6.46 \times 10^{12}$, which is $808\,\mathrm{GB}$ only as bits divided by $8$; per user, $100 \times 64$ bits $= 800$ bytes, as Tan says [@tanAcingSystemDesign2024, Sec. 8.4.1, p. 175].
+
+## Python
+
+The products.
+
+```{.python .run}
+x = 100 * 64 * 101 * 1e7
+print(f"{x:.3e}", x / 8 / 1e9, 100 * 64 / 8)
+```
+
+```{.text .run-output}
+6.464e+12 808.0 800.0
+```
+::::
+:::
+
+The third exercise matches rules to @thm-rate-limits. Each part fits a need.
+
+::: {#exr-rls-which-algorithm}
+#### Which algorithm for which rule
+
+Choose limiters for (i) uploads per user, (ii) a partner's contract "at most $1000$ calls in any minute", (iii) requests per IP for abuse control.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) A token bucket, which allows bursts (part (a)); (ii) a sliding log, exact in every window (part (b)); (iii) a sliding window counter, cheap per key and within $2L$ (part (d)).
+
+## Python
+
+The table.
+
+```{.python .run}
+print({"uploads": "token bucket", "partner": "sliding log", "abuse": "sliding counter"})
+```
+
+```{.text .run-output}
+{'uploads': 'token bucket', 'partner': 'sliding log', 'abuse': 'sliding counter'}
+```
+::::
+:::
+
+The fourth exercise bounds item 3's replicated error. The interval is the knob.
+
+::: {#exr-rls-consistency}
+#### Synchronising replicated counters
+
+With $8$ hosts deciding locally and synchronising every $T$ seconds, how small must $T$ be for a key with limit $100$ a minute to exceed it by at most $10\%$ in the worst case, if each host may admit the
+per-minute rate times $T$ between synchronisations?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each host may admit $100T/60$ beyond the shared count; $8 \times 100T/60 \leq 10$ gives $T \leq 0.75\,\mathrm{s}$.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(10 * 60 / (8 * 100))
+```
+
+```{.text .run-output}
+0.75
+```
+::::
+:::
+
+The fifth exercise prices item 4 with @prp-series-parallel-availability. In series, the limiter lowers every service's availability.
+
+::: {#exr-rls-availability}
+#### The limiter's availability
+
+Services of availability $0.9995$ call a limiter of $0.999$ in series. What is their availability if they fail closed, and if they fail open?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Closed: $0.9995 \times 0.999 = 0.9985$. Open: $0.9995$, since a limiter outage only removes limiting. Tan's choice of availability as a trade-off assumes failing open.
+
+## Python
+
+The products.
+
+```{.python .run}
+print(round(0.9995 * 0.999, 5), 0.9995)
+```
+
+```{.text .run-output}
+0.9985 0.9995
+```
+::::
+:::
+
+The sixth exercise uses a key-value cache for counters. Atomic increments avoid races.
+
+::: {#exr-rls-redis}
+#### Counters in a shared cache
+
+Implement item 3's fixed-window counter with a key-value store's atomic increment and expiry, and say what race the atomic increment avoids.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Key `user:window`, `INCR` then `EXPIRE` on the first increment, admit if the result is at most $L$, Xu's "INCR" and "EXPIRE" [@SystemDesignInterview2021, Ch. 4]. A read followed by a write would let two hosts both read
+$L - 1$ and both admit.
+
+## Python
+
+The race, simulated with and without atomicity.
+
+```{.python .run}
+store = {"k": 9}
+a, b = store["k"], store["k"]; store["k"] = a + 1; store["k"] = b + 1      # two hosts read 9, both admit
+print("non-atomic count:", store["k"], "admitted 2 at the limit")
+store["k"] = 9; store["k"] += 1; first = store["k"] <= 10; store["k"] += 1; second = store["k"] <= 10
+print("atomic:", first, second)
+```
+
+```{.text .run-output}
+non-atomic count: 10 admitted 2 at the limit
+atomic: True False
+```
+::::
+:::
+
+The seventh exercise sizes item 3's shards. Throughput, not memory, sets the number.
+
+::: {#exr-rls-shard-count}
+#### How many shards
+
+At $3 \times 10^5$ decisions a second at the peak and $2 \times 10^4$ per host at $70\%$ utilisation, how many hosts, and how many with one spare per zone in three zones (@prp-regions (b))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\lceil 3 \times 10^5/(0.7 \times 2 \times 10^4)\rceil = 22$; to survive a zone, the other two must carry the peak: $33$ hosts, $11$ per zone.
+
+## Python
+
+The counts.
+
+```{.python .run}
+import math
+n = math.ceil(3e5 / (0.7 * 2e4)); print(n, 3 * math.ceil(n / 2))
+```
+
+```{.text .run-output}
+22 33
+```
+::::
+:::
+
+The eighth exercise extends the service to two regions. A global limit needs coordination.
+
+::: {#exr-rls-multi-region}
+#### Limits across regions
+
+A user's limit is $100$ a minute globally, and the user's requests go to either region. What are the options?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Split the limit, $50$ per region, which wrongs a user who stays in one region; route each user's decisions to a home region, adding a cross-region hop for travellers; or synchronise asynchronously and accept
+overshoot of up to one interval's traffic per region.
+
+## Python
+
+Worst-case admissions per minute under the three options.
+
+```{.python .run}
+print({"split": 100, "home region": 100, "async sync, 10 s interval": round(100 + 100 * 10 / 60)})
+```
+
+```{.text .run-output}
+{'split': 100, 'home region': 100, 'async sync, 10 s interval': 117}
+```
+::::
+:::
+
+The ninth exercise compares Liu's four options. Each trades accuracy, availability and complexity.
+
+::: {#exr-rls-liu-fail}
+#### Liu's failure options
+
+Rank Liu's fail-closed, fail-open, leader-follower and CRDT options for the photo service's upload limiter.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Fail open with a local default first (uploads must work); leader-follower replication of counters second, since "the leader election takes time, so there'll be a temporary stop"; a CRDT of per-node counts
+last, the most complex; fail closed only for abuse-sensitive endpoints [@liuSystemDesignInterview2020, Ch. 6, "Rate Limiter Failure Scenario"].
+
+## Python
+
+The ranking.
+
+```{.python .run}
+print(["fail open + local default", "leader-follower", "CRDT", "fail closed (abuse endpoints only)"])
+```
+
+```{.text .run-output}
+['fail open + local default', 'leader-follower', 'CRDT', 'fail closed (abuse endpoints only)']
+```
+::::
+:::
+
+The tenth exercise summarises the service. Estimate, algorithms, placement, failure.
+
+::: {#exr-rls-design}
+#### The full design
+
+Summarise the design for $3 \times 10^5$ decisions a second.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Token buckets and sliding counters per rule; $1.44\,\mathrm{GB}$ of state, sharded by key over $33$ hosts in three zones; rules in a leader-follower store, cached on hosts; decisions within $1\,\mathrm{ms}$; callers fail
+open with a local bucket; hot keys split into sub-keys.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"decisions/s": 3e5, "state_GB": 1.44, "hosts": 33, "zones": 3, "failure": "open, local bucket"})
+```
+
+```{.text .run-output}
+{'decisions/s': 300000.0, 'state_GB': 1.44, 'hosts': 33, 'zones': 3, 'failure': 'open, local bucket'}
+```
+::::
+:::
+
+::::

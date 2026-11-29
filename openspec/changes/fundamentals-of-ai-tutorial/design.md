@@ -239,6 +239,13 @@ then how it is trained, then how it runs, then how it is adapted, then what is b
 - Where a source's symbol clashes with an existing one, the notation page's conventions section records the clash,
   using subscripts where two meanings meet, as in the other tutorials.
 
+### Chapter pages (2026-11-29, from `site-performance`)
+
+Every chapter is a folder of pages, not one `index.qmd`: the chapter page from `openspec/templates/chapter.qmd`, one
+page per section from `openspec/templates/section.qmd`, and `exercises.qmd` from `openspec/templates/exercises.qmd`.
+The chapter is a section entry of the sidebar listing its pages in reading order. The content rules are unchanged;
+units are `##` headings on a section page. `check_content.py` reads the pages of a chapter as one chapter.
+
 ## Risks / Trade-offs
 
 - **[Library churn]** `transformers` and `diffusers` change quickly, and a patch release can shift printed digits.

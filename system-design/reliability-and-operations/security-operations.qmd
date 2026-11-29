@@ -1,0 +1,491 @@
+---
+pagetitle: "Security operations"
+---
+
+# Security operations {#sec-security-operations}
+
+Most breaches are operational. Reis: "Most cloud security breaches continue to be caused by end users, not the cloud. Breaches occur because of unintended misconfigurations, mistakes, oversights,
+and sloppiness" [@reisFundamentalsDataEngineering2022, Ch. 10, p. 372]. This section defines the operational controls: least privilege, secrets management, encryption in transit and at rest, and
+audit, building on the authentication and authorisation of @def-auth-session-token. The design of authentication protocols, threat modelling and cryptography itself are outside its scope.
+
+For more on this topic, see @gilbertSoftwareArchitecturePatterns2024 [Ch. 10], @reisFundamentalsDataEngineering2022 [Ch. 10, pp. 371-376] and @tanAcingSystemDesign2024 [Sec. 3.9, p. 73].
+
+## Least privilege, secrets, encryption and audit
+
+Each control limits what one mistake or one stolen credential can do. Together they are the security counterpart of a failure domain.
+
+:::: {.statement-box}
+::: {#def-security-operations}
+#### Least privilege, secrets, encryption and audit
+
+1. Under the **principle of least privilege** every principal, person or service, holds only the permissions its task needs, and only while it needs them; an emergency **break-glass**
+   procedure grants more after approval, and revokes it afterwards.
+2. A **secret** is a credential held by a system, such as a password, an API key or a token. **Secrets management** keeps secrets out of code, configuration in version control and logs, stores them
+   encrypted in a secrets manager with least-privileged access, and **rotates** them, replacing each after a set period.
+3. **Encryption in transit** protects data on the network, as TLS does for HTTP; **TLS termination** decrypts at a boundary such as a load balancer, after which traffic inside travels in the clear
+   unless it is encrypted again.
+4. **Encryption at rest** protects stored data. In **envelope encryption** data is encrypted with a **data key**, the data key with a **master key**, and the encrypted data key is stored with the data;
+   **crypto-shredding** makes data unreadable by deleting its data key.
+5. An **audit log** records who did what, to what, when and from where, for every access to protected resources and every change of permissions; **continuous auditing** checks configurations and
+   permissions against policy automatically, at build time and at run time.
+:::
+
+::::
+
+Item 1 is Reis's: "a person or system should be given only the privileges and data they need to complete the task at hand and nothing more ... and only for the timespan when needed", with "a broken
+glass process: users can access it only after going through an emergency approval process" [@reisFundamentalsDataEngineering2022, Ch. 10, p. 372]; Gilbert applies it between resources too: "we must
+also assign permissions between resources" [@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "Least privilege"]. Item 2 combines Reis's policy, "Don't put your credentials in code. Handle secrets as
+configuration and never commit them to version control. Use a secrets manager where possible" [@reisFundamentalsDataEngineering2022, Ch. 10, p. 373], with Gilbert's: "A secret must be encrypted at
+rest and the ESG service should have the least privileged access to the secret ... The actual value of the secret must never be logged", the token "long-lived and periodically rotated"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "Securing shared secrets"]. Item 3 is Tan's distinction between "TLS termination versus keeping data encrypted between services or hosts in a data
+center (called encryption in transit)" [@tanAcingSystemDesign2024, Sec. 3.9, p. 73] and Reis's "Encryption over the wire" [@reisFundamentalsDataEngineering2022, Ch. 10, p. 375]. Item 4 is Gilbert's:
+"We encrypt sensitive data with a data key and then we encrypt the data key with a master key", and crypto-shredding "renders data useless without deleting the data. We simply need to delete the data
+key" [@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "Envelope encryption" and "Crypto-shredding"]. Item 5 combines Reis's monitoring of access, "Who's accessing what, when, and from where? What new
+accesses were granted?" [@reisFundamentalsDataEngineering2022, Ch. 10, p. 376], and Gilbert's "audit who did what, and when" and continuous auditing "at build-time and runtime"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "Auditing continuously" and "Change event audit"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 1 for one service's role. It reads what it serves and writes nothing else.
+
+::: {#exm-sop-feed-role}
+#### Least privilege for the feed service
+
+The feed's role may read the feed table and the profile cache, publish to the feed-events topic, and call Search; it may not write photos or read payment data. In Gilbert's style:
+
+```{.yaml .illustrative}
+iamRoleStatements:
+  - Effect: Allow
+    Action: [dynamodb:Query, dynamodb:GetItem]
+    Resource: arn:aws:dynamodb:eu-west-1:123456789012:table/feed
+  - Effect: Allow
+    Action: [sns:Publish]
+    Resource: arn:aws:sns:eu-west-1:123456789012:feed-events
+```
+
+:::
+
+Reis names the antipattern item 1 forbids. One stolen laptop then opens everything.
+
+::: {#exm-sop-admin-antipattern}
+#### Administrator for everyone
+
+"we see an antipattern in the cloud: a regular user is given administrative access to everything, when that person may need just a handful of IAM roles to do their work"
+[@reisFundamentalsDataEngineering2022, Ch. 10, p. 372]. With $30$ engineers as administrators, any one compromised account exposes every resource.
+:::
+
+Item 2's first rule. A committed key is exposed to everyone who can read the history.
+
+::: {#exm-sop-secret-in-repo}
+#### A secret in the repository
+
+A database password committed to the repository, then removed, remains in its history: everyone who ever cloned it holds the password, and it must be rotated at once. Reading it from a secrets manager
+at start-up, and caching it in memory, keeps it out of the code.
+
+```{.python .run}
+import re
+config = 'db_url = "postgres://feed:hunter2@db:5432/feed"\napi_key = "AKIA0123456789ABCDEF"'
+print(re.findall(r"://[^:]+:[^@]+@|AKIA[0-9A-Z]{16}", config))
+```
+
+```{.text .run-output}
+['://feed:hunter2@', 'AKIA0123456789ABCDEF']
+```
+:::
+
+Item 2 and the logging rules of @def-observability (2) meet. A redaction step removes both.
+
+::: {#exm-sop-redact}
+#### Secrets and personal data out of logs
+
+Logs pass through a filter that replaces values of fields named like secrets and masks email addresses before they are written.
+
+```{.python .run}
+import re
+SECRET_KEYS = {"password", "token", "api_key", "authorization"}
+def redact(entry):
+    out = {k: ("[REDACTED]" if k.lower() in SECRET_KEYS else v) for k, v in entry.items()}
+    return {k: re.sub(r"[\w.]+@[\w.]+", "[EMAIL]", v) if isinstance(v, str) else v for k, v in out.items()}
+print(redact({"user": "ana@example.com", "authorization": "Bearer abc", "route": "/feed"}))
+```
+
+```{.text .run-output}
+{'user': '[EMAIL]', 'authorization': '[REDACTED]', 'route': '/feed'}
+```
+:::
+
+Item 3's termination point. Inside the boundary, traffic is in the clear unless re-encrypted.
+
+::: {#exm-sop-tls-termination}
+#### Where TLS ends
+
+TLS terminates at the photo service's load balancer; feed servers receive plain HTTP inside the network. Tan: "TLS termination is usually done to save processing because encryption between hosts in a
+data center is usually not required. There may be exceptions for sensitive data" [@tanAcingSystemDesign2024, Sec. 3.9, p. 73]; payment calls are re-encrypted end to end, and a service mesh's sidecars
+can encrypt all internal traffic.
+:::
+
+Item 4's two keys, with a toy cipher. Rotating the master key re-encrypts only the data keys.
+
+::: {#exm-sop-envelope}
+#### Envelope encryption
+
+A toy XOR cipher stands in for a real one to show the structure only; real systems use authenticated encryption from a vetted library.
+
+```{.python .run}
+import os, hashlib
+def xor(data, key): return bytes(d ^ k for d, k in zip(data, hashlib.shake_256(key).digest(len(data))))
+master, data_key = os.urandom(32), os.urandom(32)
+record = {"ciphertext": xor(b"Ana Silva", data_key), "wrapped_key": xor(data_key, master)}
+print(xor(record["ciphertext"], xor(record["wrapped_key"], master)))
+```
+
+```{.text .run-output}
+b'Ana Silva'
+```
+:::
+
+Item 4's erasure. Deleting one key erases a user's data in every copy.
+
+::: {#exm-sop-shred}
+#### Crypto-shredding a user
+
+If each user's personal fields are encrypted under a per-user data key, a deletion request deletes the key; the encrypted fields in backups, event logs and replicas become unreadable without being
+found and rewritten. Gilbert uses this for GDPR erasure in event lakes [@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "Crypto-shredding"].
+:::
+
+Item 5's who, what, when and where. Permission changes are audited like data access.
+
+::: {#exm-sop-audit-entry}
+#### An audit log entry
+
+One entry per access to a protected resource.
+
+```{.python .run}
+import json
+print(json.dumps({"ts": "2026-11-28T09:02:11Z", "principal": "role/support-breakglass", "actor": "eng-17",
+                  "action": "read", "resource": "users/ana", "source_ip": "10.2.3.4", "approved_by": "oncall-lead"}))
+```
+
+```{.text .run-output}
+{"ts": "2026-11-28T09:02:11Z", "principal": "role/support-breakglass", "actor": "eng-17", "action": "read", "resource": "users/ana", "source_ip": "10.2.3.4", "approved_by": "oncall-lead"}
+```
+:::
+
+Reis's list for item 5. Each item is a metric with an alert.
+
+::: {#exm-sop-monitor}
+#### What to monitor for security
+
+Access ("Who's accessing what, when, and from where?"), resources ("disk, CPU, memory, and I/O for patterns that seem out of the ordinary"), billing ("If an unexpected spike occurs in your billing,
+this might indicate someone or something is utilizing your resources for malicious purposes") and excess permissions [@reisFundamentalsDataEngineering2022, Ch. 10, pp. 375-376]: the anomaly detection of
+@def-observability (5) applied to security.
+:::
+
+Item 3 protects the tokens of the web chapter. Anyone holding one can use it.
+
+::: {#exm-sop-bearer}
+#### Why bearer tokens need encryption in transit
+
+A bearer token can be used by "any party in possession of the token" (@def-auth-session-token (4)); Gilbert: "At a minimum, this is necessary to secure the JWT bearer token. A bearer token gives access to
+any bearer of the token, so we must not expose it in transit" [@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "Encryption in transit"].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise measures item 1 by exposure. Fewer permissions mean less exposed.
+
+::: {#exr-sop-blast-radius}
+#### The blast radius of a leaked credential
+
+The photo service has $12$ data stores. A shared service account can read all of them; per-service roles let each service read on average $1.5$. If one service's credential leaks, how many stores are
+exposed in each case?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$12$ against $1.5$ on average, an eighth: least privilege is a bulkhead (@def-fault-tolerance (4)) for credentials.
+
+## Python
+
+The exposures.
+
+```{.python .run}
+print(12, 1.5, round(1.5 / 12, 3))
+```
+
+```{.text .run-output}
+12 1.5 0.125
+```
+::::
+:::
+
+The second exercise prices rotation. A secret leaked at a random time works until the next rotation.
+
+::: {#exr-sop-rotation}
+#### How long a leaked secret works
+
+If a secret leaks at a uniformly random time and is rotated every $P$ days (and the leak is never detected), how long is it usable on average? Compare $P = 90$ and $P = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The time to the next rotation is uniform on $[0, P]$, mean $P/2$: $45$ days against half a day. Rotation does not prevent a leak, it bounds its use.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import random
+random.seed(1232)
+for P in (90, 1): print(P, round(sum(P - random.uniform(0, P) for _ in range(10**5)) / 10**5, 2))
+```
+
+```{.text .run-output}
+90 45.07
+1 0.5
+```
+::::
+:::
+
+The third exercise prices item 1's 'only while needed'. Exposure scales with the time a permission is held.
+
+::: {#exr-sop-just-in-time}
+#### Time-limited access
+
+An engineer needs production database access $2$ hours a month. Compare the hours of standing access a year with a just-in-time grant.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Standing: $8760$ hours a year; just in time: $24$. A stolen credential is useful for privileged access only during the grants, a $365$-fold reduction.
+
+## Python
+
+The ratio.
+
+```{.python .run}
+print(8760, 24, 8760 / 24)
+```
+
+```{.text .run-output}
+8760 24 365.0
+```
+::::
+:::
+
+The fourth exercise uses item 4's layers. Rotation touches keys, not data.
+
+::: {#exr-sop-rotate-master}
+#### Rotating a master key
+
+With $10^9$ photo records each under its own data key of $32$ bytes, rotating the master key re-encrypts how much, against re-encrypting the records ($2\,\mathrm{kB}$ each)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$32\,\mathrm{GB}$ of wrapped keys against $2\,\mathrm{TB}$ of records: sixty-four times less. With one data key per user instead of per record, far less again.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+n = 1e9
+print(n * 32 / 1e9, "GB vs", n * 2000 / 1e12, "TB")
+```
+
+```{.text .run-output}
+32.0 GB vs 2.0 TB
+```
+::::
+:::
+
+The fifth exercise sizes item 5's log. Auditing every request is affordable for protected resources.
+
+::: {#exr-sop-audit-volume}
+#### The size of an audit log
+
+Auditing every read of personal data, $3 \times 10^7$ a day at $400$ bytes, kept for a year: how large?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1.2 \times 10^{10}$ bytes a day, $4.4\,\mathrm{TB}$ a year; it should be append-only and readable only by auditors, so that an attacker with access cannot erase their traces.
+
+## Python
+
+The size.
+
+```{.python .run}
+print(3e7 * 400 * 365 / 1e12, "TB")
+```
+
+```{.text .run-output}
+4.38 TB
+```
+::::
+:::
+
+The sixth exercise writes a check for item 5. It runs on every change to the infrastructure's code.
+
+::: {#exr-sop-continuous-audit}
+#### A continuous audit rule
+
+Write a check that fails a change if any role grants a wildcard action or resource.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Parse the role statements and reject `*` in actions or resources; Gilbert's build-time auditing seeds "complete and compliant" templates and checks changes against them
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 10, "Build-time and runtime auditing"].
+
+## Python
+
+The check.
+
+```{.python .run}
+roles = {"feed": [{"Action": ["dynamodb:Query"], "Resource": "table/feed"}],
+         "ops": [{"Action": ["*"], "Resource": "*"}]}
+print({name: all("*" not in s["Action"] and s["Resource"] != "*" for s in stmts) for name, stmts in roles.items()})
+```
+
+```{.text .run-output}
+{'feed': True, 'ops': False}
+```
+::::
+:::
+
+The seventh exercise decides on item 3 inside the network. Termination at the edge is not always enough.
+
+::: {#exr-sop-internal-tls}
+#### Encrypting internal traffic
+
+The feed's internal calls carry bearer tokens and user profiles. Should they be encrypted after TLS termination, and at what cost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Yes: bearer tokens grant access to whoever holds them (@exm-sop-bearer), and an attacker inside the network could read them. Mutual TLS between services, often done by a mesh's sidecars, costs a handshake
+per connection and a few percent of CPU, small against the exposure.
+
+## Python
+
+Handshakes per second with connection reuse of $1000$ requests per connection at the feed's peak.
+
+```{.python .run}
+print(12000 / 1000)
+```
+
+```{.text .run-output}
+12.0
+```
+::::
+:::
+
+The eighth exercise designs item 1's emergency access. It must be fast, approved and audited.
+
+::: {#exr-sop-break-glass}
+#### A break-glass procedure
+
+Design the support team's emergency access to a user's data.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Request with a ticket and reason; approval by the on-call lead; a role granted for $1$ hour; every access written to the audit log (item 5) and reviewed the next day; automatic revocation. Reis: "Access is
+revoked immediately once the work is done" [@reisFundamentalsDataEngineering2022, Ch. 10, p. 372].
+
+## Python
+
+The grant's lifetime check.
+
+```{.python .run}
+grant = {"role": "support-breakglass", "granted_at": 0, "ttl_s": 3600}
+print([t for t in (10, 3599, 3600, 7200) if t - grant["granted_at"] < grant["ttl_s"]])
+```
+
+```{.text .run-output}
+[10, 3599]
+```
+::::
+:::
+
+The ninth exercise joins items 4 and 5 with backups. A backup is a copy of every secret it contains.
+
+::: {#exr-sop-backup-encryption}
+#### Encrypted backups
+
+Why must backups be encrypted and their keys managed apart from them, and what does crypto-shredding imply for restoring an old backup?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A stolen unencrypted backup is a breach of everything in it; Reis: "All data backups for archival purposes should also be encrypted" [@reisFundamentalsDataEngineering2022, Ch. 10, p. 375]. After
+crypto-shredding, a restored backup still holds the erased user's fields, but encrypted under a deleted key: unreadable, as the erasure requires.
+
+## Python
+
+A restored record whose key was shredded.
+
+```{.python .run}
+keys = {"ana": None, "ben": b"k2"}
+print({u: ("readable" if k else "unreadable") for u, k in keys.items()})
+```
+
+```{.text .run-output}
+{'ana': 'unreadable', 'ben': 'readable'}
+```
+::::
+:::
+
+The tenth exercise turns the definition into a checklist. Each item is checkable.
+
+::: {#exr-sop-checklist}
+#### An operational checklist
+
+Write a checklist of six checkable items for the photo service.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(1) No wildcard roles; (2) no secrets found by a scanner in repositories or logs; (3) every secret younger than its rotation period; (4) TLS on every external endpoint and on calls carrying tokens;
+(5) every data store encrypted at rest, keys in a key manager; (6) audit logs for every access to personal data, append-only, with alerts on unusual access.
+
+## Python
+
+The checklist as data.
+
+```{.python .run}
+checks = ["no wildcard roles", "no secrets in repos/logs", "secrets rotated", "TLS external + token calls",
+          "encryption at rest", "audit logs + alerts"]
+print(len(checks))
+```
+
+```{.text .run-output}
+6
+```
+::::
+:::
+
+::::

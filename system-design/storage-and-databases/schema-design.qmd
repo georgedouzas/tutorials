@@ -1,0 +1,1114 @@
+---
+pagetitle: "Schema design and normalisation"
+---
+
+# Schema design and normalisation {#sec-schema-design}
+
+A relational schema can store the same fact in many rows. Then an update must change all of them, a deletion can remove a fact
+that was only stored alongside another, and an insertion can be impossible without inventing one. Reis and Housley summarise
+Codd's remedy: normalisation's goal "is to remove the redundancy of data within a database and ensure referential integrity",
+in short "don't repeat yourself (DRY) applied to data in a database" [@reisFundamentalsDataEngineering2022, Ch. 8, p. 290].
+Redundancy is not always wrong, and Tan notes that "denormalization is frequently done" because joins are slow
+[@tanAcingSystemDesign2024, Sec. 4.7, p. 99]. This section defines functional dependencies, keys and normal forms, and proves
+the theorem that tells when splitting a table loses nothing.
+
+For more on this topic, see @reisFundamentalsDataEngineering2022 [Ch. 8, "Normalization", pp. 290-294],
+@tanAcingSystemDesign2024 [Secs. 2.4 and 4.7], @liuSystemDesignInterview2020 [Ch. 2, Step 4, and Ch. 5, "Schema Design"] and
+@gilbertSoftwareArchitecturePatterns2024 [Ch. 13, "Duplicate data is good"].
+
+## Functional dependencies and normal forms
+
+A redundancy is a value that other values determine. If every order line for SKU 1 says "Thingamajig", the product name is
+determined by the SKU and need only be stored once. Functional dependencies make "determined by" precise, and normal forms are
+conditions on them.
+
+:::: {.statement-box}
+::: {#def-normal-forms}
+#### Functional dependencies, keys and normal forms
+
+Let a relation $r$ have attributes $U$. For sets $X, Y \subseteq U$, the **functional dependency** $X \to Y$ holds in $r$ if any two
+rows that agree on $X$ agree on $Y$; it is **trivial** if $Y \subseteq X$. A **superkey** is a set $X$ with $X \to U$, and a
+**candidate key** is a superkey of which no proper subset is a superkey; an attribute is **prime** if it belongs to some candidate key.
+
+1. $r$ is in **first normal form** (1NF) if every value is atomic (no nested or repeated groups).
+2. In **second normal form** (2NF) if it is in 1NF and no non-prime attribute depends on a proper subset of a candidate key.
+3. In **third normal form** (3NF) if for every nontrivial $X \to A$ with a single attribute $A$, either $X$ is a superkey or $A$ is
+   prime.
+4. In **Boyce-Codd normal form** (BCNF) if for every nontrivial $X \to Y$, $X$ is a superkey.
+
+A **decomposition** of $r$ into attribute sets $S_1, \dots, S_k$ with $\bigcup_iS_i = U$ replaces $r$ by the projections
+$\pi_{S_i}(r)$; it is **lossless** if the natural join of the projections is $r$. **Denormalisation** stores a join, or a value
+derived from other rows, so that reads need not compute it.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Reis and Housley's example begins with an order whose line items are nested. Removing the nesting is item 1.
+
+::: {#exm-nf-first}
+#### First normal form
+
+The denormalised `OrderDetail` row for order 100 holds an `OrderItems` field with two nested objects; to reach 1NF they "move
+OrderItems into four fields", one row per item, so that "fields do not contain repeats or nested data"
+[@reisFundamentalsDataEngineering2022, Ch. 8, Tables 8-1 and 8-2, p. 292]. Order 100 now has two rows, and `OrderID` is no longer
+a key.
+:::
+
+The new table needs a key. A line number within the order provides one.
+
+::: {#exm-nf-composite-key}
+#### A composite key
+
+Adding `LineItemNumber` makes "the composite key (OrderID, LineItemNumber) ... a unique primary key"
+[@reisFundamentalsDataEngineering2022, Ch. 8, Table 8-4, p. 293]. In the terms of the definition, $\{\mathrm{OrderID},
+\mathrm{LineItemNumber}\} \to U$, and neither attribute alone is a superkey: it is a candidate key.
+:::
+
+The customer and the date depend on the order alone. That is the partial dependency that 2NF forbids.
+
+::: {#exm-nf-second}
+#### Second normal form
+
+`OrderID` determines `CustomerID`, `CustomerName` and `OrderDate`, a proper subset of the key determining non-prime attributes;
+"to fix this problem, let's split OrderDetail into two tables: Orders and OrderLineItem" [@reisFundamentalsDataEngineering2022,
+Ch. 8, Tables 8-5 and 8-6, p. 293]. Each customer name is now stored once per order instead of once per line.
+:::
+
+The product name depends on the SKU, which is not a key. That is a transitive dependency.
+
+::: {#exm-nf-third}
+#### Third normal form
+
+"Sku determines ProductName in OrderLineItem. That is, Sku depends on the composite key, and ProductName depends on Sku. This is a
+transitive dependency", removed by splitting off `Skus(Sku, ProductName)` [@reisFundamentalsDataEngineering2022, Ch. 8, Tables 8-7
+and 8-8, pp. 293-294]. $\mathrm{Sku} \to \mathrm{ProductName}$ has a left side that is not a superkey and a right side that is not
+prime, which item 3 forbids.
+:::
+
+Redundancy causes anomalies. Codd's first objective names them.
+
+::: {#exm-nf-anomalies}
+#### Update, insertion and deletion anomalies
+
+Codd's first objective was "to free the collection of relations from undesirable insertion, update, and deletion dependencies"
+[@reisFundamentalsDataEngineering2022, Ch. 8, p. 291]. In Table 8-4, renaming "Thingamajig" means updating every line that sold it,
+and missing one leaves two names for SKU 1; a new product cannot be recorded until someone orders it; deleting order 101 deletes the
+only record that SKU 3 is called "Whozeewhatzit". After the 3NF split each fact has one row.
+:::
+
+3NF allows a dependency whose right side is prime. BCNF does not, and the classic example shows the difference.
+
+::: {#exm-nf-bcnf}
+#### 3NF but not BCNF
+
+In `Teaching(student, course, instructor)` each instructor teaches one course, $\mathrm{instructor} \to \mathrm{course}$, and each
+student has one instructor per course, $\{\mathrm{student}, \mathrm{course}\} \to \mathrm{instructor}$. The candidate keys are
+$\{\mathrm{student}, \mathrm{course}\}$ and $\{\mathrm{student}, \mathrm{instructor}\}$, so `course` is prime and the table is in 3NF;
+but `instructor` is not a superkey, so it is not in BCNF, and an instructor's course is repeated for every student.
+:::
+
+Tan lists the costs and benefits of normalising. Joins are the main cost.
+
+::: {#exm-nf-tan-trade-off}
+#### Tan's trade-off
+
+Normalised schemas "are consistent, with no duplicate data", give a "smaller database size" and tables with "fewer indexes", but
+"JOIN queries are much slower than queries on individual tables. In practice, denormalization is frequently done because of this"
+[@tanAcingSystemDesign2024, Sec. 4.7, pp. 98-99]. Denormalisation trades storage and the effort of keeping copies consistent for
+reads without joins.
+:::
+
+Liu's advice for a design review is to normalise first. The question of denormalising comes with measurements.
+
+::: {#exm-nf-liu-advice}
+#### Normalise first
+
+"Our suggestion is to keep things normalized with the proper logical separation, so the entities are clear and well defined", and to
+bring denormalisation up "if you identify the read throughput to be an issue", since "companies do both, and it's hard to tell which
+one is better without real-world metrics" [@liuSystemDesignInterview2020, Ch. 5, "Normalization vs Denormalization"].
+:::
+
+Gilbert argues that duplication is already everywhere. Indexes and replicas are copies too.
+
+::: {#exm-nf-gilbert-duplicates}
+#### Duplication is everywhere
+
+"There is a lot of duplicate data in our traditional relational database systems. There is the transaction log, which retains every
+action, and the tables, which retain the most recent state. Then there are all the indexes, plus the materialized views"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 13, "Duplicate data is good"]. The definition's denormalisation is one more copy, kept
+deliberately; what matters is who keeps it consistent.
+:::
+
+Tan's lock columns are a deliberate violation. He says so himself.
+
+::: {#exm-nf-tan-lock-columns}
+#### A pragmatic violation
+
+To lock a configuration while it is edited, Tan adds the columns `unix_locked`, `edit_username` and `edit_email` to its table and
+notes: "This schema design is not normalized, but it is usually ok in practice" [@tanAcingSystemDesign2024, Sec. 2.4.2, p. 31]. The
+editor's email depends on the editor's username, a transitive dependency; storing it saves a join on every lock check.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise answers the question Reis and Housley leave to the reader. Their `Orders` table is not in 3NF.
+
+::: {#exr-nf-orders-3nf}
+#### The remaining transitive dependency
+
+"Notice that Orders does not satisfy 3NF. What transitive dependencies are present? How would you fix this?"
+[@reisFundamentalsDataEngineering2022, Ch. 8, p. 294]. Answer with the definition, and check the dependency on Table 8-5.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In `Orders(OrderID, CustomerID, CustomerName, OrderDate)` the key is `OrderID`, and $\mathrm{CustomerID} \to \mathrm{CustomerName}$
+holds: `CustomerID` is not a superkey and `CustomerName` is not prime, which violates item 3. The fix splits off
+`Customers(CustomerID, CustomerName)` and keeps `Orders(OrderID, CustomerID, OrderDate)`. On three rows the run also finds dependencies
+that are accidents of the sample, such as $\mathrm{CustomerID} \to \mathrm{OrderDate}$, true only because all three orders have the same
+date; a schema records the dependencies the business guarantees.
+
+## Python
+
+A check of every single-attribute dependency on the rows of Table 8-5.
+
+```{.python .run}
+from itertools import permutations
+rows = [dict(OrderID=100, CustomerID=5, CustomerName="Joe Reis", OrderDate="2022-03-01"),
+        dict(OrderID=101, CustomerID=7, CustomerName="Matt Housley", OrderDate="2022-03-01"),
+        dict(OrderID=102, CustomerID=7, CustomerName="Matt Housley", OrderDate="2022-03-01")]
+def holds(rows, x, y):
+    seen = {}
+    return all(seen.setdefault(r[x], r[y]) == r[y] for r in rows)
+for x, y in permutations(rows[0], 2):
+    if x != "OrderID" and holds(rows, x, y):
+        print(f"{x} -> {y}")
+```
+
+```{.text .run-output}
+CustomerID -> CustomerName
+CustomerID -> OrderDate
+CustomerName -> CustomerID
+CustomerName -> OrderDate
+```
+::::
+:::
+
+The second exercise computes which dependencies hold on a table. A dependency that holds on a sample may still fail on the data.
+
+::: {#exr-nf-fd-on-sample}
+#### Dependencies on a sample
+
+On the four rows of Table 8-4, list the single-attribute dependencies $A \to B$ that hold, and say which of them are facts of the
+business and which are accidents of the sample.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Among others, $\mathrm{Sku} \to \mathrm{ProductName}$ and $\mathrm{CustomerID} \to \mathrm{CustomerName}$ hold, and are facts of the
+business. $\mathrm{Sku} \to \mathrm{Price}$ also holds on the sample, but prices change over time, so it is a fact only if the
+business fixes prices per SKU; and $\mathrm{OrderDate}$ is determined by everything because all rows have the same date, an accident.
+A schema encodes the dependencies that must hold, not those that happen to.
+
+## Python
+
+Every single-attribute dependency on the sample.
+
+```{.python .run}
+cols = ["OrderID", "Line", "Sku", "Price", "Quantity", "ProductName", "CustomerID", "CustomerName", "OrderDate"]
+data = [(100, 1, 1, 50, 1, "Thingamajig", 5, "Joe Reis", "2022-03-01"),
+        (100, 2, 2, 25, 2, "Whatchamacallit", 5, "Joe Reis", "2022-03-01"),
+        (101, 1, 3, 75, 1, "Whozeewhatzit", 7, "Matt Housley", "2022-03-01"),
+        (102, 1, 1, 50, 1, "Thingamajig", 7, "Matt Housley", "2022-03-01")]
+rows = [dict(zip(cols, d)) for d in data]
+def holds(x, y):
+    seen = {}
+    return all(seen.setdefault(r[x], r[y]) == r[y] for r in rows)
+for x in ("Sku", "CustomerID", "Price", "Quantity"):
+    print(f"{x:10s} -> " + ", ".join(y for y in cols if y != x and holds(x, y)))
+```
+
+```{.text .run-output}
+Sku        -> Line, Price, Quantity, ProductName, OrderDate
+CustomerID -> CustomerName, OrderDate
+Price      -> Line, Sku, Quantity, ProductName, OrderDate
+Quantity   -> Line, OrderDate
+```
+::::
+:::
+
+The third exercise computes the closure of a set of attributes. Keys follow from it.
+
+::: {#exr-nf-closure}
+#### Closures and keys
+
+Given dependencies, the **closure** $X^+$ of $X$ is obtained by repeatedly adding $B$ whenever some $Y \to B$ has $Y \subseteq X^+$.
+Prove that $X \to X^+$ holds in every relation satisfying the dependencies, and use the closure to find the candidate keys of Table
+8-4 under $\{\mathrm{OrderID}, \mathrm{Line}\} \to \mathrm{Sku}, \mathrm{Quantity}$; $\mathrm{OrderID} \to \mathrm{CustomerID},
+\mathrm{OrderDate}$; $\mathrm{CustomerID} \to \mathrm{CustomerName}$; $\mathrm{Sku} \to \mathrm{ProductName}, \mathrm{Price}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By induction on the steps: two rows that agree on $X$ agree on every attribute added so far, and if they agree on $Y \subseteq X^+$
+they agree on $B$ by $Y \to B$. So they agree on $X^+$. The closure of $\{\mathrm{OrderID}, \mathrm{Line}\}$ is all attributes, and
+neither attribute's closure is, so it is a candidate key; it is the only one, since every key must contain `Line` and `OrderID`, which no
+dependency determines.
+
+## Python
+
+The closure algorithm and a search over attribute sets.
+
+```{.python .run}
+from itertools import combinations
+U = ["OrderID", "Line", "Sku", "Price", "Quantity", "ProductName", "CustomerID", "CustomerName", "OrderDate"]
+F = [({"OrderID", "Line"}, {"Sku", "Quantity"}), ({"OrderID"}, {"CustomerID", "OrderDate"}),
+     ({"CustomerID"}, {"CustomerName"}), ({"Sku"}, {"ProductName", "Price"})]
+def closure(X):
+    X = set(X)
+    changed = True
+    while changed:
+        changed = False
+        for lhs, rhs in F:
+            if lhs <= X and not rhs <= X:
+                X |= rhs; changed = True
+    return X
+keys = [set(c) for k in range(1, 4) for c in combinations(U, k) if closure(c) == set(U)]
+keys = [k for k in keys if not any(o < k for o in keys)]
+print("closure of {OrderID}:", sorted(closure({"OrderID"}))); print("candidate keys:", [sorted(k) for k in keys])
+```
+
+```{.text .run-output}
+closure of {OrderID}: ['CustomerID', 'CustomerName', 'OrderDate', 'OrderID']
+candidate keys: [['Line', 'OrderID']]
+```
+::::
+:::
+
+The fourth exercise counts the work of an update in both schemas. Renaming a product is the test.
+
+::: {#exr-nf-update-count}
+#### Renaming a product
+
+A shop has $10^6$ order lines over $10^4$ products, each product on $100$ lines. Count the rows changed by renaming one product in the
+denormalised table of Table 8-4 and in the 3NF schema, and the rows a reader must touch to show $50$ lines with their product names.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Denormalised, the rename changes $100$ rows and showing $50$ lines reads $50$ rows. In 3NF the rename changes one row of `Skus`, and
+the display reads the $50$ lines plus up to $50$ product rows by key, a join. Normalisation makes writes local and reads wider.
+
+## Python
+
+The same operations in SQLite, counting changed rows.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.executescript("""CREATE TABLE lines_denorm(id INTEGER PRIMARY KEY, sku INT, name TEXT);
+                    CREATE TABLE lines(id INTEGER PRIMARY KEY, sku INT); CREATE TABLE skus(sku INTEGER PRIMARY KEY, name TEXT);""")
+db.executemany("INSERT INTO lines_denorm VALUES (?, ?, ?)", ((i, i % 10_000, f"p{i % 10_000}") for i in range(10**6)))
+db.executemany("INSERT INTO lines VALUES (?, ?)", ((i, i % 10_000) for i in range(10**6)))
+db.executemany("INSERT INTO skus VALUES (?, ?)", ((s, f"p{s}") for s in range(10_000)))
+print("denormalised rename:", db.execute("UPDATE lines_denorm SET name = 'new' WHERE sku = 7").rowcount, "rows")
+print("3NF rename:", db.execute("UPDATE skus SET name = 'new' WHERE sku = 7").rowcount, "row")
+```
+
+```{.text .run-output}
+denormalised rename: 100 rows
+3NF rename: 1 row
+```
+::::
+:::
+
+The fifth exercise corrects a remark of Reis and Housley's about higher normal forms. It uses item 4 of the definition.
+
+::: {#exr-nf-bcnf-remark}
+#### Boyce-Codd and the higher forms
+
+Reis and Housley write that "additional normal forms exist (up to 6NF in the Boyce-Codd system)" [@reisFundamentalsDataEngineering2022,
+Ch. 8, p. 294]. Using the definition, prove that every BCNF relation is in 3NF, and say where BCNF stands among the normal forms.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+In BCNF every nontrivial $X \to A$ has $X$ a superkey, which satisfies the first alternative of item 3; so BCNF implies 3NF. The
+converse fails (@exm-nf-bcnf). BCNF is one normal form, stricter than 3NF; the fourth, fifth and sixth normal forms, which concern
+other kinds of dependency, come after it. There is no "Boyce-Codd system" of six forms: the sentence conflates BCNF with the sequence of
+normal forms.
+
+## Python
+
+A BCNF test on the Teaching example, which shows it is 3NF but not BCNF.
+
+```{.python .run}
+U = {"student", "course", "instructor"}
+F = [({"instructor"}, {"course"}), ({"student", "course"}, {"instructor"})]
+def closure(X):
+    X = set(X)
+    while True:
+        new = set().union(X, *(r for l, r in F if l <= X))
+        if new == X:
+            return X
+        X = new
+prime = {"student", "course", "instructor"}               # keys {student, course} and {student, instructor}
+for lhs, rhs in F:
+    superkey = closure(lhs) == U
+    print(f"{sorted(lhs)} -> {sorted(rhs)}: superkey {superkey}, rhs prime {rhs <= prime}")
+```
+
+```{.text .run-output}
+['instructor'] -> ['course']: superkey False, rhs prime True
+['course', 'student'] -> ['instructor']: superkey True, rhs prime True
+```
+::::
+:::
+
+The sixth exercise denormalises a count and keeps it consistent with a trigger. The database maintains the copy.
+
+::: {#exr-nf-like-count}
+#### A denormalised like count
+
+Add a column `like_count` to `photos` and keep it equal to the number of rows of `likes` for the photo with SQLite triggers on insert
+and delete. Check the invariant after random likes and unlikes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The count is derived data, a denormalisation: reading it costs one row instead of counting likes. Triggers run in the same transaction
+as the change, so the copy cannot drift as long as every change goes through the database; a copy maintained by application code can.
+
+## Python
+
+The triggers and the check.
+
+```{.python .run}
+import sqlite3, random
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, like_count INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE likes(user_id INT, photo_id INT, PRIMARY KEY (user_id, photo_id));
+CREATE TRIGGER like_add AFTER INSERT ON likes BEGIN UPDATE photos SET like_count = like_count + 1 WHERE photo_id = NEW.photo_id; END;
+CREATE TRIGGER like_del AFTER DELETE ON likes BEGIN UPDATE photos SET like_count = like_count - 1 WHERE photo_id = OLD.photo_id; END;
+""")
+db.executemany("INSERT INTO photos(photo_id) VALUES (?)", [(p,) for p in range(5)])
+random.seed(3)
+for _ in range(2000):
+    u, p = random.randrange(50), random.randrange(5)
+    if random.random() < 0.6:
+        db.execute("INSERT OR IGNORE INTO likes VALUES (?, ?)", (u, p))
+    else:
+        db.execute("DELETE FROM likes WHERE user_id = ? AND photo_id = ?", (u, p))
+bad = db.execute("""SELECT COUNT(*) FROM photos p WHERE like_count <> (SELECT COUNT(*) FROM likes l WHERE l.photo_id = p.photo_id)""").fetchone()[0]
+print("counts:", db.execute("SELECT like_count FROM photos").fetchall(), "| inconsistent photos:", bad)
+```
+
+```{.text .run-output}
+counts: [(26,), (32,), (30,), (29,), (33,)] | inconsistent photos: 0
+```
+::::
+:::
+
+The seventh exercise measures the storage that the 2NF split saves. Repeated customer names are the cost of the denormalised form.
+
+::: {#exr-nf-storage}
+#### What the split saves
+
+An order has $4$ lines on average; customer names average $20$ bytes and dates $10$. For $10^8$ orders, compare the bytes of customer
+name and date stored in Table 8-4's form and after the 2NF split.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In Table 8-4 each of the $4 \times 10^8$ lines stores $30$ bytes, $12\,\mathrm{GB}$; after the split each order stores them once,
+$3\,\mathrm{GB}$, and the lines store nothing extra. The split saves three quarters, at the cost of a join on `OrderID` to show a line
+with its customer.
+
+## Python
+
+The two totals.
+
+```{.python .run}
+orders, lines_per, name, date = 1e8, 4, 20, 10
+print(f"denormalised {orders * lines_per * (name + date) / 1e9:.0f} GB, after 2NF {orders * (name + date) / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+denormalised 12 GB, after 2NF 3 GB
+```
+::::
+:::
+
+The eighth exercise proves that 2NF needs a composite key to matter. With single-attribute keys it is automatic.
+
+::: {#exr-nf-2nf-single-keys}
+#### When 2NF is automatic
+
+Prove that a 1NF relation all of whose candidate keys have a single attribute is in 2NF.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The only proper subset of a single-attribute key is the empty set. A dependency $\emptyset \to A$ says that $A$ is constant in the
+relation. If such an $A$ is non-prime, 2NF is violated; so the claim needs the reading, standard in practice, that dependencies on the
+empty set are excluded or that no non-prime column is constant by design. With that reading, no non-prime attribute depends on a proper
+subset of a key, and the relation is in 2NF. Reis and Housley's remark that "partial dependencies can occur only when the primary key
+is composite" [@reisFundamentalsDataEngineering2022, Ch. 8, p. 293] is this statement.
+
+## Python
+
+The proper subsets of keys of size one and two.
+
+```{.python .run}
+from itertools import combinations
+for key in (("photo_id",), ("OrderID", "Line")):
+    subsets = [c for k in range(1, len(key)) for c in combinations(key, k)]
+    print(f"key {key}: nonempty proper subsets {subsets}")
+```
+
+```{.text .run-output}
+key ('photo_id',): nonempty proper subsets []
+key ('OrderID', 'Line'): nonempty proper subsets [('OrderID',), ('Line',)]
+```
+::::
+:::
+
+The ninth exercise shows that a key implies every dependency on it. It is the definition of a superkey read on rows.
+
+::: {#exr-nf-key-uniqueness}
+#### Keys and unique rows
+
+Prove that $X$ is a superkey of $r$ if and only if no two distinct rows of $r$ agree on $X$, and use SQLite's `PRIMARY KEY` to show that
+the database enforces it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $X \to U$ and two rows agree on $X$, they agree on all of $U$, so they are the same row ($r$ is a set). Conversely, if no two
+distinct rows agree on $X$, then any two rows that agree on $X$ are equal and agree on $U$. A primary key declares the dependency, and
+the database rejects a second row with the same key.
+
+## Python
+
+The rejected insertion.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE orders(order_id INTEGER PRIMARY KEY, customer_id INT)")
+db.execute("INSERT INTO orders VALUES (100, 5)")
+try:
+    db.execute("INSERT INTO orders VALUES (100, 7)")
+except sqlite3.IntegrityError as e:
+    print("rejected:", e)
+```
+
+```{.text .run-output}
+rejected: UNIQUE constraint failed: orders.order_id
+```
+::::
+:::
+
+The tenth exercise normalises the photo service's draft table. It applies the definition from 1NF to 3NF.
+
+::: {#exr-nf-photoshare-draft}
+#### Normalising a draft table
+
+A draft table `photo_view(photo_id, owner_id, owner_name, caption, tag_list, liker_ids)` stores tags and likers as comma-separated
+strings. Bring it to 3NF and give the resulting tables and keys.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+1NF: `tag_list` and `liker_ids` are repeated groups; move them to `photo_tags(photo_id, tag)` and `likes(photo_id, user_id)`, each keyed
+by both columns. 3NF: in `photos(photo_id, owner_id, owner_name, caption)` the dependency $\mathrm{owner\_id} \to \mathrm{owner\_name}$ is
+transitive; move the name to `users(user_id, name)`. The result is `users`, `photos(photo_id, owner_id, caption)`, `photo_tags` and
+`likes`, the schema of @exm-dm-photoshare-tables with tags.
+
+## Python
+
+The transformation of two draft rows.
+
+```{.python .run}
+draft = [(10, 2, "ben", "harbour", "sea,boat", "1,3"), (11, 3, "cai", "market", "food", "1")]
+users = sorted({(o, n) for _, o, n, *_ in draft})
+photos = [(p, o, c) for p, o, _, c, _, _ in draft]
+tags = [(p, t) for p, *_, tl, _ in draft for t in tl.split(",")]
+likes = [(p, int(u)) for p, *_, lk in draft for u in lk.split(",")]
+print("users", users); print("photos", photos); print("photo_tags", tags); print("likes", likes)
+```
+
+```{.text .run-output}
+users [(2, 'ben'), (3, 'cai')]
+photos [(10, 2, 'harbour'), (11, 3, 'market')]
+photo_tags [(10, 'sea'), (10, 'boat'), (11, 'food')]
+likes [(10, 1), (10, 3), (11, 1)]
+```
+::::
+:::
+::::
+
+## Lossless decomposition
+
+Every step of @exm-nf-second and @exm-nf-third split a table in two. A split is useful only if the original table can be recovered by
+joining the parts; otherwise the join invents rows that were never stored. The theorem below, due to Heath, says that a split along a
+functional dependency always recovers the table, and the inclusion that holds for every split shows what can go wrong otherwise.
+
+:::: {.statement-box}
+::: {#prp-lossless-decomposition}
+#### Lossless decomposition along a dependency
+
+Let $r$ be a relation whose attributes are the disjoint union of non-empty sets $X$, $Y$ and $Z$, and let $r_1 = \pi_{X \cup Y}(r)$ and
+$r_2 = \pi_{X \cup Z}(r)$.
+
+(a) $r \subseteq r_1 \bowtie r_2$ for every $r$.
+
+(b) If $X \to Y$ holds in $r$, or $X \to Z$ holds in $r$, then $r = r_1 \bowtie r_2$: the decomposition is lossless.
+
+(c) Without either dependency the inclusion can be strict: there are relations with $r \subsetneq r_1 \bowtie r_2$.
+:::
+
+::::
+
+*Proof.* Write a row as $(x, y, z)$ with its values on $X$, $Y$ and $Z$; the natural join consists of the $(x, y, z)$ with $(x, y) \in r_1$
+and $(x, z) \in r_2$.
+
+(a) If $(x, y, z) \in r$, its projections $(x, y)$ and $(x, z)$ lie in $r_1$ and $r_2$, so $(x, y, z)$ is in the join.
+
+(b) Suppose $X \to Y$ and let $(x, y, z)$ be in the join. Then $(x, y)$ is the projection of some row $(x, y, z') \in r$ and $(x, z)$ of some
+row $(x, y', z) \in r$. These two rows agree on $X$, so by $X \to Y$ they agree on $Y$: $y' = y$. Hence $(x, y, z) = (x, y', z) \in r$.
+Together with (a), $r = r_1 \bowtie r_2$. The case $X \to Z$ is symmetric, exchanging the roles of $Y$ and $Z$.
+
+(c) Take $X = \{B\}$, $Y = \{A\}$, $Z = \{C\}$ and $r = \{(a_1, b, c_1), (a_2, b, c_2)\}$ in the order $(A, B, C)$. Then $r_1 = \{(a_1, b), (a_2,
+b)\}$ and $r_2 = \{(b, c_1), (b, c_2)\}$, whose join has the four rows $(a_i, b, c_j)$, two of them not in $r$. $\square$
+
+The spurious rows of (c) are what "lossy" means: the parts hold every stored fact but also allow combinations that were never stored,
+and the original table cannot be told apart from them. Part (b) is why the normalisation steps of the section are safe: each splits off
+the attributes determined by the left side of a dependency.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The 2NF step of Reis and Housley splits along a dependency. Part (b) says it is lossless.
+
+::: {#exm-ld-orders-split}
+#### The 2NF split is lossless
+
+The split of `OrderDetail` into `Orders` and `OrderLineItem` takes $X = \{\mathrm{OrderID}\}$, $Y = \{\mathrm{CustomerID},
+\mathrm{CustomerName}, \mathrm{OrderDate}\}$ and $Z$ the line attributes. Since $\mathrm{OrderID} \to Y$, part (b) applies: joining the two
+tables on `OrderID` returns Table 8-4 exactly.
+:::
+
+The 3NF step is another instance. The dependency is $\mathrm{Sku} \to \mathrm{ProductName}$.
+
+::: {#exm-ld-skus-split}
+#### The 3NF split is lossless
+
+Splitting `OrderLineItem` into `OrderLineItem(OrderID, Line, Sku, Price, Quantity)` and `Skus(Sku, ProductName)` takes $X = \{\mathrm{Sku}\}$,
+$Y = \{\mathrm{ProductName}\}$, and part (b) applies with $X \to Y$.
+:::
+
+A split that does not follow a dependency can invent rows. The orders table of Reis and Housley shows it.
+
+::: {#exm-ld-lossy}
+#### A lossy split
+
+Splitting Table 8-4 into `(OrderID, Sku)` and `(Sku, CustomerID)` along `Sku`, which does not determine either side, makes the join pair
+order 100 with customer 7, because SKU 1 was bought by both customers: part (c) in practice. The run below counts the spurious rows.
+
+```{.python .run}
+r = {(100, 1, 5), (100, 2, 5), (101, 3, 7), (102, 1, 7)}                 # (OrderID, Sku, CustomerID)
+r1 = {(o, s) for o, s, c in r}; r2 = {(s, c) for o, s, c in r}
+join = {(o, s, c) for o, s in r1 for s2, c in r2 if s2 == s}
+print("join has", len(join), "rows; spurious:", sorted(join - r))
+```
+
+```{.text .run-output}
+join has 6 rows; spurious: [(100, 1, 7), (102, 1, 5)]
+```
+:::
+
+Part (a) holds for every split. The join never loses a row, it can only add some.
+
+::: {#exm-ld-never-fewer}
+#### The join never loses a row
+
+Whatever the attributes chosen, every stored row is recovered by the join, by part (a). "Lossy" therefore always means "too many rows":
+a lossy decomposition loses information about which combinations were stored, not the combinations themselves.
+:::
+
+SQLite recovers the normalised order lines by joins. The result equals the original table.
+
+::: {#exm-ld-sqlite-join}
+#### Rejoining in SQLite
+
+The run below stores Table 8-4 as `Orders`, `OrderLineItem` and `Skus` and joins them; comparing the result with the original rows
+confirms part (b) twice.
+
+```{.python .run}
+import sqlite3
+rows = [(100, 1, 1, 50, 1, "Thingamajig", 5, "Joe Reis", "2022-03-01"), (100, 2, 2, 25, 2, "Whatchamacallit", 5, "Joe Reis", "2022-03-01"),
+        (101, 1, 3, 75, 1, "Whozeewhatzit", 7, "Matt Housley", "2022-03-01"), (102, 1, 1, 50, 1, "Thingamajig", 7, "Matt Housley", "2022-03-01")]
+db = sqlite3.connect(":memory:")
+db.executescript("""CREATE TABLE orders(oid PRIMARY KEY, cid, cname, odate); CREATE TABLE lines(oid, line, sku, price, qty, PRIMARY KEY(oid, line));
+                    CREATE TABLE skus(sku PRIMARY KEY, pname);""")
+db.executemany("INSERT OR IGNORE INTO orders VALUES (?, ?, ?, ?)", [(r[0], r[6], r[7], r[8]) for r in rows])
+db.executemany("INSERT INTO lines VALUES (?, ?, ?, ?, ?)", [r[:5] for r in rows])
+db.executemany("INSERT OR IGNORE INTO skus VALUES (?, ?)", [(r[2], r[5]) for r in rows])
+back = db.execute("""SELECT l.oid, l.line, l.sku, l.price, l.qty, s.pname, o.cid, o.cname, o.odate
+                     FROM lines l JOIN skus s USING (sku) JOIN orders o USING (oid)""").fetchall()
+print("rejoined equals original:", set(back) == set(rows), "| rows:", len(back))
+```
+
+```{.text .run-output}
+rejoined equals original: True | rows: 4
+```
+:::
+
+Part (b) needs only one of the two dependencies. Which side is determined does not matter.
+
+::: {#exm-ld-either-side}
+#### Either side will do
+
+For `Teaching(student, course, instructor)` of @exm-nf-bcnf, splitting along `instructor` into `(instructor, course)` and `(instructor,
+student)` is lossless because $\mathrm{instructor} \to \mathrm{course}$, by part (b) with $X = \{\mathrm{instructor}\}$; the BCNF
+decomposition of that table is this split.
+:::
+
+A lossless split can exist without a functional dependency. Part (b) is sufficient, not necessary.
+
+::: {#exm-ld-not-necessary}
+#### Lossless without a dependency
+
+The relation $r = \{(a_1, b, c_1), (a_1, b, c_2), (a_2, b, c_1), (a_2, b, c_2)\}$ is the full product of its $A$ and $C$ values for $b$, so
+the split into $(A, B)$ and $(B, C)$ rejoins to $r$ exactly, although neither $B \to A$ nor $B \to C$ holds. Such product-shaped relations
+are described by multivalued dependencies, which the higher normal forms of @exr-nf-bcnf-remark handle.
+:::
+
+Decompositions can be repeated. Each lossless step keeps the whole chain lossless.
+
+::: {#exm-ld-chain}
+#### A chain of splits
+
+The two steps from Table 8-4 to the 3NF schema are each lossless, so joining all three tables returns Table 8-4, which
+@exm-ld-sqlite-join checked.
+:::
+
+Denormalisation is the reverse step: it stores the join. Part (b) says the stored join is the original table.
+
+::: {#exm-ld-denormalise}
+#### Storing the join
+
+A read-optimised copy that stores `lines JOIN skus JOIN orders` is, by part (b), exactly the 1NF table of Table 8-4: denormalising a
+lossless decomposition reintroduces the redundancy and the anomalies of @exm-nf-anomalies, no more and no less.
+:::
+
+A split along a key is always lossless. A key determines everything.
+
+::: {#exm-ld-key-split}
+#### Splitting along a key
+
+If $X$ is a superkey, $X \to Y$ holds for every $Y$, so any split of the form $X \cup Y$, $X \cup Z$ is lossless: tables that share their
+key, such as `users(user_id, name)` and `user_settings(user_id, theme, language)`, can always be rejoined. Vertical partitioning of a
+wide table by key is safe for this reason.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (b) on random relations. The dependency is enforced by construction.
+
+::: {#exr-ld-random}
+#### Random relations
+
+Generate random relations over $(X, Y, Z)$ in which $X \to Y$ holds (choose $y$ as a function of $x$) and others in which it need not,
+split each into $(X, Y)$ and $(X, Z)$, and count how often the join equals the relation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With the dependency every split is lossless, as part (b) says; without it most random relations with repeated $x$ values gain spurious
+rows, and none loses a row, by part (a).
+
+## Python
+
+Two hundred relations of each kind.
+
+```{.python .run}
+import random
+random.seed(5)
+def split_ok(r):
+    r1 = {(x, y) for x, y, z in r}; r2 = {(x, z) for x, y, z in r}
+    join = {(x, y, z) for x, y in r1 for x2, z in r2 if x2 == x}
+    return join == r, r <= join
+with_fd = without = 0
+for _ in range(200):
+    f = {x: random.randrange(3) for x in range(4)}
+    r = {(x, f[x], random.randrange(5)) for x in (random.randrange(4) for _ in range(8))}
+    with_fd += split_ok(r)[0]
+    r = {(random.randrange(4), random.randrange(3), random.randrange(5)) for _ in range(8)}
+    ok, contained = split_ok(r); without += ok
+    assert contained
+print(f"lossless with X -> Y: {with_fd}/200; without: {without}/200; the original was always contained in the join")
+```
+
+```{.text .run-output}
+lossless with X -> Y: 200/200; without: 2/200; the original was always contained in the join
+```
+::::
+:::
+
+The second exercise proves that a chain of lossless splits is lossless. The proof is an induction on the number of splits.
+
+::: {#exr-ld-chain}
+#### Chains of splits
+
+Prove that if $r$ decomposes losslessly into $r_1 = \pi_{S_1}(r)$ and $r_2 = \pi_{S_2}(r)$, and $r_2$ decomposes losslessly into $\pi_{T_1}(r_2)$
+and $\pi_{T_2}(r_2)$ with $T_1 \cup T_2 = S_2$, then $r = r_1 \bowtie \pi_{T_1}(r) \bowtie \pi_{T_2}(r)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Since $T_i \subseteq S_2$, $\pi_{T_i}(r_2) = \pi_{T_i}(\pi_{S_2}(r)) = \pi_{T_i}(r)$. By the second hypothesis $r_2 = \pi_{T_1}(r) \bowtie
+\pi_{T_2}(r)$, and substituting in $r = r_1 \bowtie r_2$ gives the claim, the natural join being associative. By induction, any sequence of
+lossless two-way splits is lossless.
+
+## Python
+
+The three-table chain of Table 8-4, as sets.
+
+```{.python .run}
+rows = {(100, 1, 1, "Thingamajig", 5, "Joe"), (100, 2, 2, "Whatchamacallit", 5, "Joe"), (101, 1, 3, "Whozeewhatzit", 7, "Matt"),
+        (102, 1, 1, "Thingamajig", 7, "Matt")}                         # (oid, line, sku, pname, cid, cname)
+orders = {(o, c, n) for o, l, s, p, c, n in rows}
+lines = {(o, l, s) for o, l, s, p, c, n in rows}
+skus = {(s, p) for o, l, s, p, c, n in rows}
+join = {(o, l, s, p, c, n) for o, l, s in lines for s2, p in skus if s2 == s for o2, c, n in orders if o2 == o}
+print("chain is lossless:", join == rows)
+```
+
+```{.text .run-output}
+chain is lossless: True
+```
+::::
+:::
+
+The third exercise counts the spurious rows of a lossy split. The worst case is a product.
+
+::: {#exr-ld-spurious-count}
+#### How many spurious rows?
+
+Let $r$ have, for one value $b$ of $X$, $k$ rows $(a_i, b, c_i)$ with distinct $a_i$ and distinct $c_i$. Prove that the split into $(A, B)$ and
+$(B, C)$ produces $k^2$ rows for $b$, of which $k^2 - k$ are spurious, and check for $k = 1, \dots, 5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The projections contain the $k$ pairs $(a_i, b)$ and the $k$ pairs $(b, c_j)$, and the join pairs every $a_i$ with every $c_j$: $k^2$ rows.
+Exactly the $k$ pairs with $i = j$ were stored, so $k^2 - k$ are spurious. For $k = 1$ the split is lossless.
+
+## Python
+
+The counts.
+
+```{.python .run}
+for k in range(1, 6):
+    r = {(f"a{i}", "b", f"c{i}") for i in range(k)}
+    join = {(a, "b", c) for a, _, _ in r for _, _, c in r}
+    print(f"k = {k}: join {len(join)}, spurious {len(join - r)}")
+```
+
+```{.text .run-output}
+k = 1: join 1, spurious 0
+k = 2: join 4, spurious 2
+k = 3: join 9, spurious 6
+k = 4: join 16, spurious 12
+k = 5: join 25, spurious 20
+```
+::::
+:::
+
+The fourth exercise tests a decomposition for losslessness from the dependencies alone. Part (b) gives a sufficient test.
+
+::: {#exr-ld-test}
+#### A test from the dependencies
+
+For a split of $U$ into $S_1$ and $S_2$, prove that if $S_1 \cap S_2 \to S_1$ or $S_1 \cap S_2 \to S_2$ follows from the dependencies (by
+closure, @exr-nf-closure), the split is lossless. Apply the test to splitting Table 8-4's attributes into $\{\mathrm{Sku},
+\mathrm{ProductName}, \mathrm{Price}\}$ and the rest plus $\mathrm{Sku}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Put $X = S_1 \cap S_2$, $Y = S_1 \setminus X$ and $Z = S_2 \setminus X$. If $X \to S_1$ holds then so does $X \to Y$, and part (b) applies; likewise
+for $S_2$. In the example $X = \{\mathrm{Sku}\}$ and $\mathrm{Sku}^+ \supseteq \{\mathrm{Sku}, \mathrm{ProductName}, \mathrm{Price}\} = S_1$, so the
+split is lossless.
+
+## Python
+
+The closure test.
+
+```{.python .run}
+F = [({"Sku"}, {"ProductName", "Price"}), ({"OrderID"}, {"CustomerID"})]
+def closure(X):
+    X = set(X)
+    while True:
+        new = set().union(X, *(r for l, r in F if l <= X))
+        if new == X:
+            return X
+        X = new
+S1 = {"Sku", "ProductName", "Price"}; S2 = {"OrderID", "Line", "Sku", "Quantity", "CustomerID"}
+X = S1 & S2
+print(f"X = {X}, X+ = {sorted(closure(X))}, lossless by the test: {S1 <= closure(X) or S2 <= closure(X)}")
+```
+
+```{.text .run-output}
+X = {'Sku'}, X+ = ['Price', 'ProductName', 'Sku'], lossless by the test: True
+```
+::::
+:::
+
+The fifth exercise asks what a lossy split does to a query. Answers change, not only storage.
+
+::: {#exr-ld-query-answer}
+#### A wrong answer
+
+With the lossy split of @exm-ld-lossy, compute "the customers who bought SKU 2" and "the customers of order 100" from the original
+table and from the join of the parts.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Only customer 5 bought SKU 2, and SKU 2 was sold once, so the join answers the first query correctly. The second query returns customer 5
+from the original but customers 5 and 7 from the join, because SKU 1 links order 100 to customer 7: a lossy decomposition gives wrong
+answers to queries that follow the invented links.
+
+## Python
+
+Both queries on both representations.
+
+```{.python .run}
+r = {(100, 1, 5), (100, 2, 5), (101, 3, 7), (102, 1, 7)}
+r1 = {(o, s) for o, s, c in r}; r2 = {(s, c) for o, s, c in r}
+join = {(o, s, c) for o, s in r1 for s2, c in r2 if s2 == s}
+for name, rel in (("original", r), ("join", join)):
+    print(f"{name:8s}: customers of SKU 2 {sorted({c for o, s, c in rel if s == 2})}, "
+          f"customers of order 100 {sorted({c for o, s, c in rel if o == 100})}")
+```
+
+```{.text .run-output}
+original: customers of SKU 2 [5], customers of order 100 [5]
+join    : customers of SKU 2 [5], customers of order 100 [5, 7]
+```
+::::
+:::
+
+The sixth exercise proves the symmetric half of part (b) directly. The proof does not need to appeal to symmetry.
+
+::: {#exr-ld-symmetric}
+#### The other dependency
+
+Prove directly that if $X \to Z$ holds in $r$, then $r_1 \bowtie r_2 \subseteq r$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $(x, y, z)$ be in the join, from rows $(x, y, z') \in r$ and $(x, y', z) \in r$. These agree on $X$, so by $X \to Z$ they agree on $Z$: $z' = z$,
+and $(x, y, z) = (x, y, z') \in r$.
+
+## Python
+
+A relation with $X \to Z$ but not $X \to Y$, whose split is lossless.
+
+```{.python .run}
+r = {(1, "a", "p"), (1, "b", "p"), (2, "c", "q")}            # x -> z holds, x -> y does not
+r1 = {(x, y) for x, y, z in r}; r2 = {(x, z) for x, y, z in r}
+join = {(x, y, z) for x, y in r1 for x2, z in r2 if x2 == x}
+print("lossless:", join == r)
+```
+
+```{.text .run-output}
+lossless: True
+```
+::::
+:::
+
+The seventh exercise checks the BCNF decomposition of @exm-ld-either-side on data. The anomaly disappears.
+
+::: {#exr-ld-teaching}
+#### Decomposing Teaching
+
+For four rows of `Teaching` in which instructor Ng teaches databases to three students, split along `instructor`, rejoin, and count how
+often the fact "Ng teaches databases" is stored before and after.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Before the split the fact is stored once per student, three times; after it once, in `(instructor, course)`. The join returns the four rows
+because $\mathrm{instructor} \to \mathrm{course}$.
+
+## Python
+
+The split and the counts.
+
+```{.python .run}
+teaching = {("ana", "databases", "Ng"), ("ben", "databases", "Ng"), ("cai", "databases", "Ng"), ("ana", "networks", "Ito")}
+ic = {(i, c) for s, c, i in teaching}; isd = {(i, s) for s, c, i in teaching}
+join = {(s, c, i) for i, c in ic for i2, s in isd if i2 == i}
+print("lossless:", join == teaching, "| 'Ng teaches databases' stored", sum(1 for s, c, i in teaching if i == "Ng"), "times before,",
+      sum(1 for i, c in ic if i == "Ng"), "after")
+```
+
+```{.text .run-output}
+lossless: True | 'Ng teaches databases' stored 3 times before, 1 after
+```
+::::
+:::
+
+The eighth exercise measures the price of the joins that a decomposition requires. The query plan shows them.
+
+::: {#exr-ld-join-cost}
+#### What the join costs
+
+With $10^5$ orders of $4$ lines and $10^3$ SKUs in the 3NF schema, report SQLite's plan for "the $50$ latest lines with product and customer
+names", and compare its cost in row reads with the same query on a denormalised table.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+SQLite reads the lines in key order from their primary-key index and, for each of the $50$, searches `skus` and `orders` by primary key:
+about $100$ index lookups besides the $50$ line reads, where the denormalised table reads $50$ rows. Without keys on `skus` and `orders`
+each join would scan a table.
+
+## Python
+
+The query plan of the joined query.
+
+```{.python .run}
+import sqlite3, random
+random.seed(6)
+db = sqlite3.connect(":memory:")
+db.executescript("""CREATE TABLE orders(oid INTEGER PRIMARY KEY, cname TEXT); CREATE TABLE skus(sku INTEGER PRIMARY KEY, pname TEXT);
+                    CREATE TABLE lines(oid INT, line INT, sku INT, PRIMARY KEY(oid, line));""")
+db.executemany("INSERT INTO orders VALUES (?, ?)", ((o, f"c{o % 997}") for o in range(10**5)))
+db.executemany("INSERT INTO skus VALUES (?, ?)", ((s, f"p{s}") for s in range(1000)))
+db.executemany("INSERT INTO lines VALUES (?, ?, ?)", ((o, l, random.randrange(1000)) for o in range(10**5) for l in range(4)))
+q = """SELECT l.oid, l.line, s.pname, o.cname FROM lines l JOIN skus s ON s.sku = l.sku JOIN orders o ON o.oid = l.oid
+       ORDER BY l.oid DESC, l.line DESC LIMIT 50"""
+for row in db.execute("EXPLAIN QUERY PLAN " + q):
+    print(row[-1])
+print("rows:", len(db.execute(q).fetchall()))
+```
+
+```{.text .run-output}
+SCAN l USING INDEX sqlite_autoindex_lines_1
+SEARCH s USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH o USING INTEGER PRIMARY KEY (rowid=?)
+rows: 50
+```
+::::
+:::
+
+The ninth exercise proves that the normalised schema of the section answers the same queries as Table 8-4. It is part (b) applied to
+queries.
+
+::: {#exr-ld-same-answers}
+#### Same answers
+
+Prove that if a decomposition is lossless, every query on $r$ can be answered from the parts by first joining them, and give one query on
+Table 8-4 that needs only one part.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Losslessness says $r = r_1 \bowtie r_2$, so evaluating any query on the join evaluates it on $r$. Many queries need fewer parts: "the
+product name of SKU 3" reads only `Skus`, and gets the same answer because $\pi_{\{\mathrm{Sku}, \mathrm{ProductName}\}}(r)$ is that table.
+
+## Python
+
+The query on both representations.
+
+```{.python .run}
+r = {(101, 3, "Whozeewhatzit", 7), (100, 1, "Thingamajig", 5), (102, 1, "Thingamajig", 7)}
+skus = {(s, p) for o, s, p, c in r}
+print("from r:", {p for o, s, p, c in r if s == 3}, "| from Skus:", {p for s, p in skus if s == 3})
+```
+
+```{.text .run-output}
+from r: {'Whozeewhatzit'} | from Skus: {'Whozeewhatzit'}
+```
+::::
+:::
+
+The tenth exercise decomposes the photo service's draft table of @exr-nf-photoshare-draft and checks each step with part (b). The
+repeated groups are treated first.
+
+::: {#exr-ld-photoshare}
+#### Checking the photo schema
+
+After the 1NF step, `photo_view(photo_id, owner_id, owner_name, caption)` is split into `photos(photo_id, owner_id, caption)` and
+`users(owner_id, owner_name)`. Name the dependency that makes the split lossless, and verify the join on sample rows in which one owner
+has two photos.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The common attribute is `owner_id`, and $\mathrm{owner\_id} \to \mathrm{owner\_name}$ holds; by part (b) with $X = \{\mathrm{owner\_id}\}$ the
+split is lossless, and the owner's name, stored twice before, is stored once after.
+
+## Python
+
+The split and the join.
+
+```{.python .run}
+view = {(10, 2, "ben", "harbour"), (12, 2, "ben", "night"), (11, 3, "cai", "market")}
+photos = {(p, o, c) for p, o, n, c in view}; users = {(o, n) for p, o, n, c in view}
+join = {(p, o, n, c) for p, o, c in photos for o2, n in users if o2 == o}
+print("lossless:", join == view, "| owner names stored:", len(users), "instead of", len(view))
+```
+
+```{.text .run-output}
+lossless: True | owner names stored: 2 instead of 3
+```
+::::
+:::
+::::

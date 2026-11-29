@@ -1,0 +1,1034 @@
+---
+pagetitle: "Failure detection and membership"
+---
+
+# Failure detection and membership {#sec-failure-detection}
+
+Every mechanism of the chapter acts on failures it must first notice: a failover needs to know that the leader is gone, a sloppy quorum needs to know which nodes are
+healthy, a ring needs to know who its members are. A node cannot tell a crashed peer from a slow one, so failure detection is a matter of timeouts, and Xu's first rule is
+caution: "it is insufficient to believe that a server is down because another server says so. Usually, it requires at least two independent sources of information to mark
+a server down" [@SystemDesignInterview2021, Ch. 6, "Failure detection"]. This section defines heartbeat failure detectors and gossip membership, and proves how quickly a
+heartbeat detector notices a crash and how rarely it suspects a live node.
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 6, "Handling failures"], @decandia2007dynamo [Sec. 4.8], @tanAcingSystemDesign2024 [Secs. 3.5.1 and 3.5.4,
+pp. 67-70], @sinhaSystemDesignGuide2024 [Ch. 5, "Ring membership promotion for failure detection"] and @chang2006bigtable [Sec. 5.2].
+
+## Heartbeats, suspicion and gossip
+
+A failure detector is a module that outputs suspicions. Its quality is measured by two properties, and gossip is the cheapest way to share what it learns.
+
+:::: {.statement-box}
+::: {#def-failure-detector}
+#### Failure detectors and gossip membership
+
+1. A **failure detector** at a node $o$ outputs, at each time, a set of nodes it **suspects** of having crashed. It is **complete** if every crashed node is eventually suspected
+   permanently by every correct node, and **accurate** if no correct node is suspected.
+2. A **heartbeat detector** has each monitored node $p$ send a **heartbeat** every $\Delta_{\mathrm{hb}}$ seconds; $o$ suspects $p$ when it has received no heartbeat from $p$ for
+   a **timeout** $\theta$, and stops suspecting it when a heartbeat arrives.
+3. A **gossip protocol** proceeds in rounds: in each round every node sends its state to one or more peers chosen at random, and a node that receives a state merges it into
+   its own.
+4. In **gossip membership**, a node's state is a **membership list** of (member, heartbeat counter, time of last increase) entries; each node increments its own counter
+   periodically, merges by keeping the larger counter of each member, and considers a member failed when its counter has not increased for a period $T_{\mathrm{fail}}$.
+   **Seed** nodes, known to all, ensure that every node eventually merges with every other's state.
+:::
+
+::::
+
+Item 4 is Xu's protocol: "each node maintains a node membership list, which contains member IDs and heartbeat counters", "each node periodically sends heartbeats to a set
+of random nodes, which in turn propagate to another set of nodes", and "if the heartbeat has not increased for more than predefined periods, the member is considered as
+offline" [@SystemDesignInterview2021, Ch. 6, "Failure detection"]. The heartbeat interval $\Delta_{\mathrm{hb}}$ is the one of the web-stack chapter's long-lived connections
+(@def-real-time-delivery).
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's membership list shows item 4 in one picture. One member's counter has stopped.
+
+::: {#exm-fd-xu-list}
+#### A stalled counter
+
+"Node s0 notices that node s2's (member ID = 2) heartbeat counter has not increased for a long time", and "sends heartbeats that include s2's info to a set of random nodes. Once
+other nodes confirm that s2's heartbeat counter has not been updated for a long time, node s2 is marked down" [@SystemDesignInterview2021, Ch. 6, "Failure detection"].
+:::
+
+All-to-all heartbeats are simple and quadratic. Tan and Xu both say so.
+
+::: {#exm-fd-full-mesh}
+#### Full mesh
+
+In a full mesh "every host in the cluster has the address of every other host and broadcasts messages to all of them"; "the number of messages grows quadratically with the number
+of hosts" [@tanAcingSystemDesign2024, Sec. 3.5.1, p. 67]. Xu: all-to-all multicasting "is inefficient when many servers are in the system" [@SystemDesignInterview2021, Ch. 6].
+For $1000$ nodes and one heartbeat per second each, a full mesh sends about $10^6$ messages a second; gossip to one peer sends $1000$.
+:::
+
+Dynamo propagates membership by gossip once a second. Peers are random.
+
+::: {#exm-fd-dynamo-gossip}
+#### Membership in Dynamo
+
+"A gossip-based protocol propagates membership changes and maintains an eventually consistent view of membership. Each node contacts a peer chosen at random every second and the two
+nodes efficiently reconcile their persisted membership change histories" [@decandia2007dynamo, Sec. 4.8.1, p. 212].
+:::
+
+Dynamo's failure detection is local. A node suspects a peer that does not answer it.
+
+::: {#exm-fd-dynamo-local}
+#### A local notion of failure
+
+"A purely local notion of failure detection is entirely sufficient: node A may consider node B failed if node B does not respond to node A's messages (even if B is responsive to
+node C's messages)"; client traffic plays the part of heartbeats, and "A periodically retries B to check for the latter's recovery" [@decandia2007dynamo, Sec. 4.8.3, p. 213].
+:::
+
+Seeds prevent a ring from splitting into rings that do not know each other. Dynamo explains how.
+
+::: {#exm-fd-seeds}
+#### Seeds
+
+If an administrator joins A and then B to the ring, "nodes A and B would each consider itself a member of the ring, yet neither would be immediately aware of the other. To prevent
+logical partitions, some Dynamo nodes play the role of seeds"; "because all nodes eventually reconcile their membership with a seed, logical partitions are highly unlikely"
+[@decandia2007dynamo, Sec. 4.8.2, p. 213].
+:::
+
+Bigtable detects tablet-server failure through a lock service. Losing the lock means stopping.
+
+::: {#exm-fd-bigtable}
+#### Locks as liveness
+
+"When a tablet server starts, it creates, and acquires an exclusive lock on, a uniquely-named file in a specific Chubby directory"; "a tablet server stops serving its tablets if it
+loses its exclusive lock". The master "periodically asks each tablet server for the status of its lock", and if it cannot reach a server it takes the lock itself and deletes the
+file, so that the server "can never serve again" [@chang2006bigtable, Sec. 5.2, pp. 4-5].
+:::
+
+Gossip spreads a rumour in about logarithmically many rounds. The run counts rounds for push gossip.
+
+::: {#exm-fd-gossip-rounds}
+#### How fast gossip spreads
+
+In push gossip each informed node tells one random other node per round. For $n = 1000$ nodes the run needs about $18$ rounds, close to $\log_2 n + \ln n = 16.9$; the informed set roughly
+doubles at first and the last few nodes take a few extra rounds.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(31)
+def rounds(n):
+    informed = np.zeros(n, bool); informed[0] = True; r = 0
+    while not informed.all():
+        senders = np.flatnonzero(informed)
+        targets = (senders + rng.integers(1, n, senders.size)) % n       # a random other node
+        informed[targets] = True; r += 1
+    return r
+print(f"n = 1000: mean rounds {np.mean([rounds(1000) for _ in range(200)]):.1f}; log2 n + ln n = {np.log2(1000) + np.log(1000):.1f}")
+```
+
+```{.text .run-output}
+n = 1000: mean rounds 18.0; log2 n + ln n = 16.9
+```
+:::
+
+Sinha describes membership histories reconciled by gossip. Every node eventually knows every change.
+
+::: {#exm-fd-sinha}
+#### Membership histories
+
+"Planned commissioning and decommissioning of nodes lead to membership changes. These changes form a history, recorded persistently on each node's storage and reconciled among ring
+members using a gossip protocol"; "eventually, every node becomes aware of every other node's information" [@sinhaSystemDesignGuide2024, Ch. 5].
+:::
+
+Gossip merges by maximum. The membership list is a CRDT.
+
+::: {#exm-fd-merge}
+#### Merging lists
+
+Merging two membership lists by the larger counter of each member is the componentwise maximum of @def-happens-before item 5, so merges in any order converge, and a counter, once
+heard of, is never forgotten.
+
+```{.python .run}
+a = {"s0": 12, "s1": 7, "s2": 3}; b = {"s0": 10, "s1": 9, "s3": 1}
+merge = lambda x, y: {k: max(x.get(k, 0), y.get(k, 0)) for k in x.keys() | y.keys()}
+print(sorted(merge(a, b).items()), "| order irrelevant:", merge(a, b) == merge(b, a))
+```
+
+```{.text .run-output}
+[('s0', 12), ('s1', 9), ('s2', 3), ('s3', 1)] | order irrelevant: True
+```
+:::
+
+Dynamo keeps transient failures out of the ring. Only explicit commands change membership.
+
+::: {#exm-fd-explicit}
+#### Explicit joins and leaves
+
+"A node outage rarely signifies a permanent departure and therefore should not result in rebalancing of the partition assignment or repair of the unreachable replicas", so "an
+administrator uses a command line tool or a browser ... to join a node to a ring or remove a node from a ring" [@decandia2007dynamo, Sec. 4.8.1, p. 212]. Suspicion changes where
+requests go; membership changes where data lives.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise counts heartbeat messages. Gossip is linear.
+
+::: {#exr-fd-messages}
+#### Messages per second
+
+Compare the heartbeat messages per second of a full mesh and of gossip to $f = 3$ random peers, for $n = 100$, $1000$ and $10^4$ nodes, each sending once per second.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Full mesh: $n(n - 1)$ messages per second; gossip: $fn$. At $10^4$ nodes, $10^8$ against $3 \times 10^4$. Gossip messages are larger, since they carry the whole list, which is why Dynamo
+reconciles "histories" efficiently rather than sending everything.
+
+## Python
+
+The table.
+
+```{.python .run}
+for n in (100, 1000, 10_000):
+    print(f"n = {n:6d}: full mesh {n * (n - 1):.1e}, gossip {3 * n:.1e}")
+```
+
+```{.text .run-output}
+n =    100: full mesh 9.9e+03, gossip 3.0e+02
+n =   1000: full mesh 1.0e+06, gossip 3.0e+03
+n =  10000: full mesh 1.0e+08, gossip 3.0e+04
+```
+::::
+:::
+
+The second exercise studies the growth of gossip rounds with $n$. The logarithm shows in a table.
+
+::: {#exr-fd-gossip-growth}
+#### Rounds against size
+
+Run the push gossip of @exm-fd-gossip-rounds for $n = 10, 100, 1000, 10^4$ and compare the mean number of rounds with $\log_2 n + \ln n$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The rounds grow by a constant each time $n$ is multiplied by ten, as a logarithm does, and stay close to $\log_2 n + \ln n$: the doubling phase takes about $\log_2 n$ rounds and the final phase,
+in which uninformed nodes are found by chance, about $\ln n$.
+
+## Python
+
+The table.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(32)
+def rounds(n):
+    informed = np.zeros(n, bool); informed[0] = True; r = 0
+    while not informed.all():
+        s = np.flatnonzero(informed); informed[(s + rng.integers(1, n, s.size)) % n] = True; r += 1
+    return r
+for n in (10, 100, 1000, 10_000):
+    print(f"n = {n:6d}: rounds {np.mean([rounds(n) for _ in range(50)]):5.1f}, log2 n + ln n = {np.log2(n) + np.log(n):5.1f}")
+```
+
+```{.text .run-output}
+n =     10: rounds   6.1, log2 n + ln n =   5.6
+n =    100: rounds  11.8, log2 n + ln n =  11.2
+n =   1000: rounds  18.2, log2 n + ln n =  16.9
+n =  10000: rounds  23.9, log2 n + ln n =  22.5
+```
+::::
+:::
+
+The third exercise proves the final phase of gossip shrinks geometrically. The expectation is exact.
+
+::: {#exr-fd-endgame}
+#### The final phase
+
+In push gossip with $I$ informed and $U = n - I$ uninformed nodes, each informed node picks one of the $n - 1$ others uniformly. Prove that $\mathbb E[U_{\text{next}} \mid U, I] = U(1 -
+1/(n - 1))^I \leq Ue^{-I/(n-1)}$, and deduce that once $I \geq n/2$, the expected number of uninformed nodes falls by a factor at least $e^{-1/2}$ per round.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+An uninformed node stays uninformed if none of the $I$ informed nodes picks it; each misses it with probability $1 - 1/(n - 1)$, independently, so it stays with probability $(1 - 1/(n -
+1))^I$, and by linearity of expectation $\mathbb E U_{\text{next}} = U(1 - 1/(n-1))^I \leq Ue^{-I/(n-1)}$. With $I \geq n/2$, $I/(n - 1) \geq 1/2$. Since informed nodes stay informed, $I$ only
+grows, so the factor applies to every later round, and after $r$ such rounds $\mathbb EU \leq ne^{-r/2}$, which is below $1/n$ when $r \geq 4\ln n$: then by Markov's inequality all nodes are informed
+with probability at least $1 - 1/n$.
+
+## Python
+
+The exact one-round expectation against simulation for $n = 100$, $I = 60$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(33)
+n, I = 100, 60
+left = []
+for _ in range(20_000):
+    t = (np.arange(I) + rng.integers(1, n, I)) % n          # informed nodes are 0..I-1
+    left.append(n - I - np.count_nonzero(np.unique(t) >= I))
+print(f"simulated {np.mean(left):.3f}, formula {(n - I) * (1 - 1 / (n - 1))**I:.3f}")
+```
+
+```{.text .run-output}
+simulated 21.747, formula 21.753
+```
+::::
+:::
+
+The fourth exercise corrects Tan's description of DynamoDB. Vector clocks are not a gossip protocol.
+
+::: {#exr-fd-tan-claim}
+#### Gossip and vector clocks
+
+Tan writes that "DynamoDB uses a gossip protocol called 'vector clocks' to maintain consistency across multiple data centers" [@tanAcingSystemDesign2024, Sec. 3.5.4, p. 70]. Using
+@def-failure-detector and @def-happens-before, say what each of the two mechanisms does in Dynamo.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Gossip (item 3) disseminates membership and token information between nodes [@decandia2007dynamo, Sec. 4.8]. Vector clocks (version vectors) label versions of one data item so that ancestors
+and conflicts can be told apart (Sec. 4.4). They are different mechanisms for different data; the sentence conflates them, and the paper describes Dynamo, the 2007 system, not the later
+DynamoDB service.
+
+## Python
+
+The two mechanisms side by side on toy data.
+
+```{.python .run}
+membership = [{"s0": 5, "s1": 2}, {"s0": 4, "s1": 3}]
+gossip = {k: max(m.get(k, 0) for m in membership) for k in ("s0", "s1")}
+versions = [{"Sx": 2, "Sy": 1}, {"Sx": 2, "Sz": 1}]
+leq = lambda u, v: all(u.get(k, 0) <= v.get(k, 0) for k in u.keys() | v.keys())
+print("gossip merges membership:", gossip, "| vector clocks classify versions:", "conflict" if not (leq(*versions) or leq(*versions[::-1])) else "ordered")
+```
+
+```{.text .run-output}
+gossip merges membership: {'s0': 5, 's1': 3} | vector clocks classify versions: conflict
+```
+::::
+:::
+
+The fifth exercise shows a logical partition without seeds. Two rings form.
+
+::: {#exr-fd-no-seeds}
+#### Two rings
+
+Simulate gossip between nodes that only contact peers they already know. Start with two groups $\{A, B, C\}$ and $\{D, E\}$ that know only each other, run $50$ rounds, then add a seed $S$ known to
+all and run again. Who knows whom?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without a common acquaintance, no message ever crosses between the groups: two logical rings, Dynamo's logical partition. A seed known to everyone receives both groups' lists and passes them on,
+and after a few rounds every node knows every other.
+
+## Python
+
+Gossip over the acquaintance graph.
+
+```{.python .run}
+import random
+random.seed(34)
+def run(knows, rounds=50):
+    for _ in range(rounds):
+        for n in list(knows):
+            peer = random.choice(sorted(knows[n] - {n}))
+            merged = knows[n] | knows[peer]
+            knows[n] = set(merged); knows[peer] = set(merged)
+    return {n: sorted(k) for n, k in knows.items()}
+g1 = {n: set("ABC") for n in "ABC"} | {n: set("DE") for n in "DE"}
+print("without seed:", run(g1))
+g2 = {n: set("ABCS") for n in "ABC"} | {n: set("DES") for n in "DE"} | {"S": set("S")}
+print("with seed:   ", run(g2))
+```
+
+```{.text .run-output}
+without seed: {'A': ['A', 'B', 'C'], 'B': ['A', 'B', 'C'], 'C': ['A', 'B', 'C'], 'D': ['D', 'E'], 'E': ['D', 'E']}
+with seed:    {'A': ['A', 'B', 'C', 'D', 'E', 'S'], 'B': ['A', 'B', 'C', 'D', 'E', 'S'], 'C': ['A', 'B', 'C', 'D', 'E', 'S'], 'D': ['A', 'B', 'C', 'D', 'E', 'S'], 'E': ['A', 'B', 'C', 'D', 'E', 'S'], 'S': ['A', 'B', 'C', 'D', 'E', 'S']}
+```
+::::
+:::
+
+The sixth exercise chooses Xu's $T_{\mathrm{fail}}$. It must exceed the time a counter takes to spread.
+
+::: {#exr-fd-tfail}
+#### How long to wait
+
+With $1000$ nodes gossiping once per second, a counter increase takes about $18$ rounds to reach everyone (@exm-fd-gossip-rounds). Why must $T_{\mathrm{fail}}$ exceed this spread time plus the
+counter's increment period, and what does a smaller value cause?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A node far from $p$ in the gossip order hears of $p$'s latest increase up to the spread time late. If $T_{\mathrm{fail}}$ is shorter than that delay plus the increment period, a node can see $p$'s
+counter stalled although $p$ is alive: a false suspicion that violates accuracy. A safe choice is a few multiples of the spread time, for example $60\,\mathrm{s}$ here.
+
+## Python
+
+The tail of the spread time from simulation, to set $T_{\mathrm{fail}}$ above it.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(35)
+def rounds(n=1000):
+    informed = np.zeros(n, bool); informed[0] = True; r = 0
+    while not informed.all():
+        s = np.flatnonzero(informed); informed[(s + rng.integers(1, n, s.size)) % n] = True; r += 1
+    return r
+r = np.array([rounds() for _ in range(300)])
+print(f"spread rounds: mean {r.mean():.1f}, 99th percentile {np.percentile(r, 99):.0f}, max {r.max()}")
+```
+
+```{.text .run-output}
+spread rounds: mean 18.0, 99th percentile 22, max 22
+```
+::::
+:::
+
+The seventh exercise explains why a Bigtable server kills itself. It is the fencing of @exr-lf-epochs.
+
+::: {#exr-fd-bigtable-fence}
+#### Why stop serving
+
+Bigtable's tablet server stops serving if it loses its lock, and "if the file no longer exists, then the tablet server will never be able to serve again, so it kills itself" [@chang2006bigtable,
+Sec. 5.2, p. 4]. What would go wrong if a server that lost its Chubby session kept serving its tablets?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The master, unable to reach the server, deletes its file and reassigns its tablets. If the old server kept serving, two servers would serve the same tablet, split brain (@def-leader-follower item 4).
+Tying the right to serve to holding the lock makes the master's suspicion safe even when it is wrong: a falsely suspected server stops on its own.
+
+## Python
+
+A server that checks its lease before each request.
+
+```{.python .run}
+lock_files = {"ts1"}
+def serve(server):
+    return "served" if server in lock_files else "refused: lock lost"
+print(serve("ts1")); lock_files.discard("ts1"); print(serve("ts1"))
+```
+
+```{.text .run-output}
+served
+refused: lock lost
+```
+::::
+:::
+
+The eighth exercise follows Xu's advice of two sources. Requiring two suspicions makes false suspicions rarer.
+
+::: {#exr-fd-two-sources}
+#### Two independent sources
+
+If each of two observers falsely suspects a live node in a given minute with probability $10^{-3}$, independently, how often is the node marked down when both must agree, and what does the rule cost in
+detection time?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both suspect with probability $10^{-6}$ per minute instead of $10^{-3}$, by [independence](../../fundamentals-of-mathematics-for-physicists/probability/probability-spaces.qmd#def-independence). A real crash is
+marked only when the slower observer suspects it, so detection takes the maximum of the two detection times.
+
+## Python
+
+The rates per day.
+
+```{.python .run}
+print(f"one observer: {1e-3 * 1440:.2f} false marks per day; two must agree: {1e-6 * 1440:.4f}")
+```
+
+```{.text .run-output}
+one observer: 1.44 false marks per day; two must agree: 0.0014
+```
+::::
+:::
+
+The ninth exercise shows a network partition fooling every detector. Accuracy and completeness cannot both be had.
+
+::: {#exr-fd-partition}
+#### A partition
+
+A network partition separates nodes $\{1, 2\}$ from $\{3, 4, 5\}$, and no node has crashed. What do heartbeat detectors on each side report, and which property of item 1 fails?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each side stops receiving the other's heartbeats and, after $\theta$, suspects all of them: accuracy fails, since every suspected node is alive. A detector that never suspected would be accurate and
+incomplete. With timeouts, a crash and a partition look the same from one side, which is why systems pair detection with fencing (@exr-fd-bigtable-fence) or majorities.
+
+## Python
+
+The suspicion sets after $\theta$.
+
+```{.python .run}
+sides = [{1, 2}, {3, 4, 5}]
+for side in sides:
+    other = set().union(*sides) - side
+    print(f"nodes {sorted(side)} suspect {sorted(other)}")
+```
+
+```{.text .run-output}
+nodes [1, 2] suspect [3, 4, 5]
+nodes [3, 4, 5] suspect [1, 2]
+```
+::::
+:::
+
+The tenth exercise adapts the timeout to observed delays. A quantile of the inter-arrival times is a common rule.
+
+::: {#exr-fd-adaptive}
+#### An adaptive timeout
+
+Heartbeats are sent every second and arrive with a jitter whose last $1000$ samples are recorded. Set $\theta$ to the $99.9$-th percentile of the observed gaps plus a margin of $0.5\,\mathrm{s}$, and
+compute it for normal jitter of standard deviation $50\,\mathrm{ms}$ and for a heavy-tailed jitter.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With normal jitter the gaps stay within a few hundred milliseconds of $1\,\mathrm{s}$, and $\theta$ comes out near $1.7\,\mathrm{s}$. A heavy tail stretches the high percentile and the timeout with it: the
+detector becomes slower where the network is less predictable, trading detection time for accuracy automatically.
+
+## Python
+
+The two timeouts, using the empirical quantile of @prp-quantile-estimate.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(36)
+normal = 1 + rng.normal(0, 0.05, 1000) - rng.normal(0, 0.05, 1000)
+heavy = 1 + 0.05 * rng.standard_t(2, 1000) - 0.05 * rng.standard_t(2, 1000)
+for name, g in (("normal", normal), ("heavy-tailed", heavy)):
+    print(f"{name:12s}: theta = {np.quantile(g, 0.999) + 0.5:.2f} s")
+```
+
+```{.text .run-output}
+normal      : theta = 1.69 s
+heavy-tailed: theta = 2.89 s
+```
+::::
+:::
+::::
+
+## Speed and accuracy of a heartbeat detector
+
+A heartbeat detector has two knobs, $\Delta_{\mathrm{hb}}$ and $\theta$, and two qualities, how soon it notices a crash and how often it suspects a live node. The proposition makes the trade-off exact under
+two assumptions: delays are bounded and losses are independent.
+
+:::: {.statement-box}
+::: {#prp-heartbeat-detector}
+#### Detection time and false suspicion of heartbeats
+
+Let $p$ send heartbeats to $o$ every $\Delta_{\mathrm{hb}}$, each delivered within a delay of at most $D$ or lost, losses independent with probability $q$, and let $o$ suspect $p$ after a silence of
+$\theta$.
+
+(a) (**Completeness**) If $p$ crashes at time $t$ and $o$ had received a heartbeat from it, $o$ suspects $p$ from some time no later than $t + D + \theta$ on, permanently.
+
+(b) (**Accuracy**) If $p$ is alive and $\theta \geq k\Delta_{\mathrm{hb}} + D$ for an integer $k \geq 1$, then $o$ suspects $p$ at a given time only if the $k$ heartbeats sent last before that time minus
+$D$ were all lost; this has probability at most $q^k$.
+
+(c) Over a period containing $H$ heartbeats, the expected number of times a suspicion of the live $p$ begins is at most $Hq^k$.
+:::
+
+::::
+
+*Proof.* (a) After $t$, $p$ sends nothing, so the last heartbeat $o$ receives arrives by $t + D$. From then on there is silence, so $o$ suspects $p$ by $t + D + \theta$ and, no heartbeat ever arriving, never
+stops.
+
+(b) Suppose $o$ suspects $p$ at time $\tau$: it received nothing in $(\tau - \theta, \tau]$. A heartbeat sent in $(\tau - \theta, \tau - D]$ would have arrived in that window unless lost, so all heartbeats
+sent then were lost. That interval has length $\theta - D \geq k\Delta_{\mathrm{hb}}$, so it contains at least $k$ sending times, the last $k$ before $\tau - D$. By independence all are lost with probability
+at most $q^k$.
+
+(c) Each suspicion that begins is preceded by a run of at least $k$ consecutive lost heartbeats, ending at the onset, and two onsets are separated by a received heartbeat, so they belong to different
+maximal runs. Assign each onset to the first heartbeat of its run; distinct onsets get distinct heartbeats. A run of at least $k$ losses begins at a given heartbeat with probability at most $q^k$, so by
+linearity of expectation the number of onsets has mean at most $Hq^k$. $\square$
+
+The trade-off is that $\theta$ enters both bounds: detection takes up to $D + \theta \geq k\Delta_{\mathrm{hb}} + 2D$, and false suspicions fall like $q^k$. Halving $\Delta_{\mathrm{hb}}$ halves the detection
+time at the same $k$, at twice the traffic. Both assumptions can fail: a process that pauses for longer than $\theta$ (a long garbage collection, a swapped-out machine) looks crashed although part (b)'s losses
+did not happen, and losses on a congested link come in bursts.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A one-second heartbeat with a five-second timeout is a common setting. Part (a) gives its detection time.
+
+::: {#exm-phd-default}
+#### One second, five seconds
+
+With $\Delta_{\mathrm{hb}} = 1\,\mathrm{s}$, $\theta = 5\,\mathrm{s}$ and $D = 0.1\,\mathrm{s}$, a crash is suspected within $5.1\,\mathrm{s}$, and $k = 4$ (since $4 + 0.1 \leq 5$), so with $q = 0.01$ a live node is
+suspected at a given time with probability at most $10^{-8}$.
+:::
+
+Part (c) turns the bound into a rate. A day has many heartbeats.
+
+::: {#exm-phd-per-day}
+#### False suspicions per day
+
+With one heartbeat per second, a day has $86\,400$; with $q = 0.01$, part (c) bounds the expected false suspicions per day by $0.086$ for $k = 3$ and $8.6 \times 10^{-4}$ for $k = 4$.
+
+```{.python .run}
+for k in (2, 3, 4):
+    print(f"k = {k}: at most {86_400 * 0.01**k:.2e} false suspicions per day")
+```
+
+```{.text .run-output}
+k = 2: at most 8.64e+00 false suspicions per day
+k = 3: at most 8.64e-02 false suspicions per day
+k = 4: at most 8.64e-04 false suspicions per day
+```
+:::
+
+A table shows the trade-off. Detection time grows with $k$, false suspicions fall.
+
+::: {#exm-phd-table}
+#### The trade-off
+
+For $\Delta_{\mathrm{hb}} = 0.5\,\mathrm{s}$, $D = 0.05\,\mathrm{s}$ and $q = 0.01$:
+
+```{.python .run}
+dhb, D, q = 0.5, 0.05, 0.01
+for k in range(1, 6):
+    theta = k * dhb + D
+    print(f"k = {k}: theta {theta:.2f} s, detection <= {theta + D:.2f} s, false suspicions per day <= {86_400 / dhb * q**k:.2e}")
+```
+
+```{.text .run-output}
+k = 1: theta 0.55 s, detection <= 0.60 s, false suspicions per day <= 1.73e+03
+k = 2: theta 1.05 s, detection <= 1.10 s, false suspicions per day <= 1.73e+01
+k = 3: theta 1.55 s, detection <= 1.60 s, false suspicions per day <= 1.73e-01
+k = 4: theta 2.05 s, detection <= 2.10 s, false suspicions per day <= 1.73e-03
+k = 5: theta 2.55 s, detection <= 2.60 s, false suspicions per day <= 1.73e-05
+```
+:::
+
+A simulation checks part (b). Suspicion is measured at random times.
+
+::: {#exm-phd-simulation}
+#### Simulated accuracy
+
+With $q = 0.2$, $k = 3$ and random delays in $[0, D]$, the fraction of random times at which a live node is suspected stays below $0.2^3 = 0.008$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(37)
+dhb, D, q, k = 1.0, 0.2, 0.2, 3
+theta = k * dhb + D
+send = np.arange(0, 10**5) * dhb
+arr = np.sort((send + rng.uniform(0, D, send.size))[rng.random(send.size) > q])
+probes = rng.uniform(100, send[-1], 10**5)
+last = arr[np.searchsorted(arr, probes) - 1]
+print(f"suspected at {np.mean(probes - last > theta):.4f} of probe times; bound {q**k}")
+```
+
+```{.text .run-output}
+suspected at 0.0068 of probe times; bound 0.008000000000000002
+```
+:::
+
+Liu's "couple of seconds" is part (a) plus an election. Detection dominates.
+
+::: {#exm-phd-liu}
+#### Seconds of downtime
+
+Liu warns that a leader failover leaves the system "down for a couple of seconds or more because it takes time to determine a leader is down using timeouts" [@liuSystemDesignInterview2020, Ch. 5]. With
+$\Delta_{\mathrm{hb}} = 0.5\,\mathrm{s}$ and $k = 3$, part (a) alone gives up to $1.6\,\mathrm{s}$ before any election starts.
+:::
+
+Dynamo's detector uses client traffic as heartbeats. Its $\Delta_{\mathrm{hb}}$ is the gap between requests.
+
+::: {#exm-phd-dynamo}
+#### Requests as heartbeats
+
+In Dynamo "a node A quickly discovers that a node B is unresponsive when B fails to respond to a message" [@decandia2007dynamo, Sec. 4.8.3, p. 213]: requests between A and B act as heartbeats, at the
+request rate, so busy pairs detect quickly and idle pairs not at all, which Dynamo accepts since "in the absence of client requests ... neither node really needs to know".
+:::
+
+A long pause defeats part (b). The bounded-delay assumption fails.
+
+::: {#exm-phd-pause}
+#### A garbage-collection pause
+
+A live process that stops for $8\,\mathrm{s}$ sends no heartbeats; with $\theta = 5\,\mathrm{s}$ it is suspected for $3\,\mathrm{s}$ although no heartbeat was lost. Part (b) assumes that heartbeats are sent
+on time, and a paused process breaks that, which is why Bigtable makes a server that lost its lock stop serving (@exr-fd-bigtable-fence).
+:::
+
+Bigtable's master counts failed attempts. That is $k$ in part (b).
+
+::: {#exm-phd-bigtable}
+#### Several attempts
+
+The master acts "if a tablet server reports that it has lost its lock, or if the master was unable to reach a server during its last several attempts" [@chang2006bigtable, Sec. 5.2, p. 4]. Requiring $k$
+failed polls, each failing for a live server independently with probability $q$, is part (b) with polls as heartbeats: a live server is wrongly pursued with probability $q^k$ per check.
+:::
+
+Correlated losses change the bound. A burst loses many heartbeats at once.
+
+::: {#exm-phd-burst}
+#### Bursts
+
+If losses come in bursts, for example a link that is down for $3\,\mathrm{s}$ with probability $10^{-4}$ per second, then $k = 3$ consecutive losses at $\Delta_{\mathrm{hb}} = 1\,\mathrm{s}$ happen with
+probability about $10^{-4}$ per second, not $q^3$: the independence in part (b) matters more than $q$.
+:::
+
+The proposition also prices the web stack's heartbeats. A WebSocket connection is a monitored node.
+
+::: {#exm-phd-websocket}
+#### Heartbeats on a connection
+
+For the heartbeats of @def-real-time-delivery at $\Delta_{\mathrm{hb}} = 30\,\mathrm{s}$, a server that closes connections silent for $\theta = 65\,\mathrm{s}$ detects a dead client within about $65\,\mathrm{s}$
+plus the delay, and with $k = 2$ and $q = 0.01$ closes a live one with probability at most $10^{-4}$ at a given moment.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise chooses $k$ for a target. Part (c) gives the inequality.
+
+::: {#exr-phd-choose-k}
+#### Choosing $k$
+
+A cluster of $1000$ monitored nodes, each observed by one detector with $\Delta_{\mathrm{hb}} = 1\,\mathrm{s}$ and $q = 0.005$, should see at most one false suspicion a year in total. Find the smallest $k$
+and the resulting detection time with $D = 0.1\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A year of heartbeats from $1000$ nodes is $H = 3.15 \times 10^{10}$; part (c) needs $Hq^k \leq 1$, so $k \geq \ln H/\ln(1/q) = 4.6$, $k = 5$. Then $\theta = 5.1\,\mathrm{s}$ and detection takes up to
+$5.2\,\mathrm{s}$.
+
+## Python
+
+The computation.
+
+```{.python .run}
+import math
+H, q = 1000 * 365 * 86_400, 0.005
+k = math.ceil(math.log(H) / math.log(1 / q))
+print(f"k = {k}, expected false suspicions per year <= {H * q**k:.3f}, detection <= {k * 1 + 0.1 + 0.1:.1f} s")
+```
+
+```{.text .run-output}
+k = 5, expected false suspicions per year <= 0.099, detection <= 5.2 s
+```
+::::
+:::
+
+The second exercise computes the mean detection time. A crash falls at a random point of the heartbeat cycle.
+
+::: {#exr-phd-mean-detection}
+#### Mean detection time
+
+With no losses and a constant delay $D$, a crash at a uniform time within a heartbeat interval is suspected at $\theta$ after the last heartbeat's arrival. Prove that the mean detection time is
+$\theta + D - \Delta_{\mathrm{hb}}/2$, and evaluate for the setting of @exm-phd-default.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If the last heartbeat before the crash was sent at $s$ and the crash is at $s + u$ with $u$ uniform on $[0, \Delta_{\mathrm{hb}})$, suspicion begins at $s + D + \theta$, so the detection time is $D + \theta - u$, with
+mean $D + \theta - \Delta_{\mathrm{hb}}/2$: $4.6\,\mathrm{s}$ for the default setting.
+
+## Python
+
+A simulation of crash times.
+
+```{.python .run}
+import numpy as np
+dhb, theta, D = 1.0, 5.0, 0.1
+u = np.random.default_rng(38).uniform(0, dhb, 10**6)
+print(f"mean detection {np.mean(D + theta - u):.3f} s, formula {theta + D - dhb / 2:.3f} s")
+```
+
+```{.text .run-output}
+mean detection 4.601 s, formula 4.600 s
+```
+::::
+:::
+
+The third exercise shows that part (b) is tight. Exactly $k$ heartbeats can fit.
+
+::: {#exr-phd-tight}
+#### Tightness of part (b)
+
+Show that with $\theta = k\Delta_{\mathrm{hb}} + D$ and delays exactly $D$, the probability of suspicion just before a heartbeat arrives is exactly $q^k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Just before the arrival of the heartbeat sent at $s$, the window $(\tau - \theta, \tau]$ contains the arrivals of exactly the $k$ previous heartbeats (sent at $s - \Delta_{\mathrm{hb}}, \dots, s - k\Delta_{\mathrm{hb}}$),
+and the one sent at $s - (k+1)\Delta_{\mathrm{hb}}$ arrives just outside it. Suspicion means those $k$ were lost: probability $q^k$.
+
+## Python
+
+A simulation at those instants.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(39)
+q, k, T = 0.3, 2, 10**6
+lost = rng.random(T) < q
+runs = np.all([lost[k - j: T - j] for j in range(1, k + 1)], axis=0)
+print(f"fraction of instants suspected {runs.mean():.4f}, q^k = {q**k:.4f}")
+```
+
+```{.text .run-output}
+fraction of instants suspected 0.0905, q^k = 0.0900
+```
+::::
+:::
+
+The fourth exercise simulates bursty losses. Part (b) underestimates them.
+
+::: {#exr-phd-bursty}
+#### A two-state link
+
+A link alternates between a good state (loss $0.001$) and a bad state (loss $0.5$), moving from good to bad with probability $0.001$ per heartbeat and back with probability $0.2$. Compare the frequency of
+three consecutive losses with $\bar q^3$, where $\bar q$ is the long-run loss rate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The link is bad about $0.5\%$ of the time, so $\bar q \approx 0.0035$ and $\bar q^3 \approx 4 \times 10^{-8}$; but runs of three losses happen mostly inside bad periods, at a rate of a few times $10^{-4}$
+per heartbeat, four orders of magnitude above $\bar q^3$. Independence fails, and the bound of part (b) is off by orders of magnitude.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(40)
+T = 2 * 10**6; bad = np.zeros(T, bool); s = False; u = rng.random(T)
+for i in range(T):
+    s = (u[i] < 0.001) if not s else (u[i] >= 0.2); bad[i] = s
+lost = rng.random(T) < np.where(bad, 0.5, 0.001)
+run3 = np.mean(lost[2:] & lost[1:-1] & lost[:-2])
+print(f"loss rate {lost.mean():.4f}, three in a row {run3:.2e}, independent prediction {lost.mean()**3:.2e}")
+```
+
+```{.text .run-output}
+loss rate 0.0036, three in a row 4.14e-04, independent prediction 4.51e-08
+```
+::::
+:::
+
+The fifth exercise scales part (c) to a cluster. Many monitored pairs add up.
+
+::: {#exr-phd-cluster}
+#### All pairs
+
+In a full mesh of $n$ nodes every node monitors every other. With $k = 3$, $q = 0.01$ and one heartbeat per second, how many false suspicions per day occur in total for $n = 100$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+There are $n(n - 1) = 9900$ monitored pairs, each with at most $86\,400 \times 10^{-6} = 0.086$ per day by part (c): up to $855$ false suspicions a day cluster-wide. Requiring two independent observers
+(@exr-fd-two-sources) or a larger $k$ is needed at this scale.
+
+## Python
+
+The total.
+
+```{.python .run}
+n = 100
+print(f"at most {n * (n - 1) * 86_400 * 0.01**3:.0f} false suspicions per day")
+```
+
+```{.text .run-output}
+at most 855 false suspicions per day
+```
+::::
+:::
+
+The sixth exercise asks what part (a) needs from the delay bound. Unbounded delays delay detection only.
+
+::: {#exr-phd-unbounded}
+#### Without a delay bound
+
+Show that completeness (part (a)) does not need $D$ to be known, only that delays are finite, while accuracy (part (b)) fails for every $\theta$ if delays are unbounded.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+After a crash only finitely many heartbeats are in flight; each arrives at some finite time, and $\theta$ after the last of them $o$ suspects $p$ forever. For accuracy, if delays can exceed any bound, then for any
+$\theta$ there is positive probability that $k$ consecutive heartbeats are each delayed by more than $\theta$, and $p$ is suspected while alive. No timeout makes a detector both complete and accurate when delays
+are unbounded.
+
+## Python
+
+Exponential delays: the probability that a heartbeat takes longer than $\theta$ is positive for every $\theta$.
+
+```{.python .run}
+import math
+for theta in (1, 5, 20):
+    print(f"theta = {theta:2d} s: P(delay > theta) = {math.exp(-theta / 0.5):.2e} for exponential delays of mean 0.5 s")
+```
+
+```{.text .run-output}
+theta =  1 s: P(delay > theta) = 1.35e-01 for exponential delays of mean 0.5 s
+theta =  5 s: P(delay > theta) = 4.54e-05 for exponential delays of mean 0.5 s
+theta = 20 s: P(delay > theta) = 4.25e-18 for exponential delays of mean 0.5 s
+```
+::::
+:::
+
+The seventh exercise doubles the heartbeat rate. The proposition says what changes.
+
+::: {#exr-phd-double}
+#### Twice as many heartbeats
+
+Starting from $\Delta_{\mathrm{hb}} = 1\,\mathrm{s}$, $k = 3$, halve $\Delta_{\mathrm{hb}}$. Either keep $\theta$ (and double $k$) or keep $k$ (and halve $\theta$). Compare the detection times and false-suspicion
+rates with $q = 0.01$, $D = 0.1\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keeping $\theta = 3.1\,\mathrm{s}$ gives $k = 6$: the same detection time and $q^6$ per heartbeat at twice the heartbeats, $2 \times 10^{-12}$ against $10^{-6}$ per second. Keeping $k = 3$ gives
+$\theta = 1.6\,\mathrm{s}$: detection in $1.7\,\mathrm{s}$ instead of $3.2$, and twice the false-suspicion rate, $2 \times 10^{-6}$ per second. Faster heartbeats buy either accuracy or speed.
+
+## Python
+
+The three settings.
+
+```{.python .run}
+q, D = 0.01, 0.1
+for dhb, k in ((1.0, 3), (0.5, 6), (0.5, 3)):
+    theta = k * dhb + D
+    print(f"dhb {dhb}, k {k}: detection <= {theta + D:.1f} s, false onsets per second <= {q**k / dhb:.1e}")
+```
+
+```{.text .run-output}
+dhb 1.0, k 3: detection <= 3.2 s, false onsets per second <= 1.0e-06
+dhb 0.5, k 6: detection <= 3.2 s, false onsets per second <= 2.0e-12
+dhb 0.5, k 3: detection <= 1.7 s, false onsets per second <= 2.0e-06
+```
+::::
+:::
+
+The eighth exercise compares heartbeats with gossip-based detection. Gossip adds the spread time.
+
+::: {#exr-phd-gossip-detection}
+#### Detection through gossip
+
+With gossip membership, a node learns that $p$'s counter stopped only after the last increase has spread to it. With $1000$ nodes gossiping once per second, compare the detection time with $T_{\mathrm{fail}} =
+20\,\mathrm{s}$ against a direct heartbeat detector with $\theta = 5\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The last increase reaches a node within the spread time, about $18$ rounds on average (@exm-fd-gossip-rounds), and the node marks $p$ failed $T_{\mathrm{fail}}$ after it saw that increase: between
+$20$ and about $38\,\mathrm{s}$ after the crash. The direct detector takes about $5\,\mathrm{s}$ but needs $n(n-1)$ heartbeat streams; gossip is slower and far cheaper.
+
+## Python
+
+The range.
+
+```{.python .run}
+spread, tfail = 18, 20
+print(f"gossip detection between {tfail} and about {tfail + spread} s; direct heartbeats about 5 s")
+```
+
+```{.text .run-output}
+gossip detection between 20 and about 38 s; direct heartbeats about 5 s
+```
+::::
+:::
+
+The ninth exercise proves part (c)'s assignment injective. The proof needs care with overlapping runs.
+
+::: {#exr-phd-injective}
+#### Onsets and runs
+
+Prove that two distinct onsets of suspicion are assigned to different first heartbeats in the proof of part (c).
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Between two onsets the suspicion must end, which requires a heartbeat to arrive, so some heartbeat between them was received. The run of losses before the later onset therefore begins after that received
+heartbeat, and the run before the earlier onset ends before it: the runs are disjoint, and so are their first heartbeats.
+
+## Python
+
+Onsets and runs in a simulated loss sequence with $k = 2$.
+
+```{.python .run}
+import numpy as np
+lost = np.random.default_rng(41).random(10**5) < 0.3
+k, onsets, starts, run = 2, 0, set(), 0
+for i, x in enumerate(lost):
+    run = run + 1 if x else 0
+    if run == k:
+        onsets += 1; starts.add(i - k + 1)
+print("onsets", onsets, "| distinct run starts", len(starts))
+```
+
+```{.text .run-output}
+onsets 6186 | distinct run starts 6186
+```
+::::
+:::
+
+The tenth exercise sets the failure detector of the photo service's metadata leader. It combines this section with the first.
+
+::: {#exr-phd-photo}
+#### Detecting the metadata leader's failure
+
+The metadata leader of @sec-leader-follower writes $2000$ entries per second with asynchronous replication. Choose $\Delta_{\mathrm{hb}}$ and $k$ for detection within $2\,\mathrm{s}$ and at most one false
+failover a year with $q = 0.001$, $D = 0.05\,\mathrm{s}$, and estimate the writes rejected during a detection.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One false failover a year needs $Hq^k \leq 1$ with $H = 3.15 \times 10^7/\Delta_{\mathrm{hb}}$ heartbeats; detection needs $k\Delta_{\mathrm{hb}} + 2D \leq 2$. With $\Delta_{\mathrm{hb}} = 0.25\,\mathrm{s}$, $H = 1.3 \times 10^8$ and
+$k = 3$ gives $0.13$ per year and detection within $0.85\,\mathrm{s}$. During that time about $2000 \times 0.85 = 1700$ writes fail and must be retried.
+
+## Python
+
+A search over heartbeat intervals.
+
+```{.python .run}
+import math
+q, D, year = 0.001, 0.05, 365 * 86_400
+for dhb in (1.0, 0.5, 0.25):
+    H = year / dhb; k = math.ceil(math.log(H) / math.log(1 / q)); det = k * dhb + 2 * D
+    print(f"dhb {dhb}: k = {k}, false per year {H * q**k:.2f}, detection <= {det:.2f} s, writes failed ~ {2000 * det:.0f}")
+```
+
+```{.text .run-output}
+dhb 1.0: k = 3, false per year 0.03, detection <= 3.10 s, writes failed ~ 6200
+dhb 0.5: k = 3, false per year 0.06, detection <= 1.60 s, writes failed ~ 3200
+dhb 0.25: k = 3, false per year 0.13, detection <= 0.85 s, writes failed ~ 1700
+```
+::::
+:::
+::::

@@ -1,0 +1,1081 @@
+---
+pagetitle: "Serving large language models"
+---
+
+# Serving large language models {#sec-llm-serving}
+
+An LLM is served like any model, with two differences that dominate its capacity: it produces its output one token at a time, and it keeps a growing cache for every sequence in flight.
+Kwon and co-authors: for the 13B-parameter OPT model "the KV cache of a single token demands 800 KB of space ... the memory required to store the KV cache of one request can be as much
+as 1.6 GB" [@kwonEfficientMemoryManagement2023, Sec. 3]. This section defines prefill and decode, the KV cache as a capacity constraint, batching as the latency-throughput knob and the cost
+per token, taking the internal quantities as given, and proves how many sequences fit, what a batch buys and what a token costs. How attention, KV caches, continuous batching, paged memory
+and speculative decoding work inside is left to the planned Fundamentals of AI tutorial.
+
+For more on this topic, see @popeEfficientlyScalingTransformer2022 [Secs. 1-2], @yuOrcaDistributedServing2022 [Secs. 2-4], @kwonEfficientMemoryManagement2023 [Secs. 1-3] and
+@kamathLargeLanguageModels2024 [Secs. 8.5.3-8.5.4 and 8.7.2, pp. 337-354].
+
+## Prefill, decode, the KV cache and batching
+
+A request is a prompt of $n_p$ tokens and an output of $n_o$ tokens. The server sees two kinds of work in it.
+
+:::: {.statement-box}
+::: {#def-llm-serving}
+#### Prefill and decode, the KV cache, batching policies and cost per token
+
+1. Serving a request has two phases: **prefill**, which processes the $n_p$ prompt tokens together and produces the first output token, and **decode**, which produces the remaining output tokens one
+   per **step**, each step depending on all earlier tokens. The **time to first token** is the delay until the first output token; the **time per output token** is the mean time between later ones.
+2. The **KV cache** holds, for every token of every sequence being served, the attention keys and values of each layer; it is taken here as given that for a model with $L$ layers, hidden size $d$
+   and $b$ bytes per number it needs $\kappa = 2dLb$ bytes per token (with full multi-head attention), and that it must reside in accelerator memory beside the model's weights for as long as the
+   sequence is served.
+3. Decode steps of several sequences are **batched**: one step advances every sequence in the batch by one token. In **request-level** (static) batching a batch keeps its sequences until all have
+   finished; in **iteration-level** (continuous) batching, finished sequences leave and waiting ones join after every step. A **paged** KV cache allocates each sequence's cache in fixed-size
+   blocks as it grows instead of reserving its maximum length. **Speculative decoding** lets a small model propose several tokens that the large model checks in one step, without changing the
+   output distribution.
+4. A server's **throughput** is the number of tokens it generates per unit time; its **cost per token** is its cost per unit time divided by its throughput.
+:::
+
+::::
+
+Item 1 is Pope and co-authors': latency "can be broken down into the time to process the input tokens present at the start of the inference (which we call 'prefill') and the time to
+autoregressively generate output tokens (which we term 'decode')" [@popeEfficientlyScalingTransformer2022, Sec. 2]; Kamath and co-authors add that prefill has "relatively high latency (compared
+to the decode step) and high compute utilization", while decode has "relatively low per-output-token latency, but also low compute utilization" [@kamathLargeLanguageModels2024, Sec. 8.5.3, p. 338],
+and Kwon and co-authors that decode "becomes memory-bound, being responsible for most portion of the latency of a single request" [@kwonEfficientMemoryManagement2023, Sec. 2.2]. The names time to
+first token and time per output token are standard but not used in the sources read. Item 2's formula is Kwon and co-authors' "2 (key and value vectors) × 5120 (hidden state size) × 40 (number of
+layers) × 2 (bytes per FP16)" [@kwonEfficientMemoryManagement2023, Sec. 3], and Pope and co-authors' observation that "the KV cache, must also be stored in memory for the duration of decoding"
+[@popeEfficientlyScalingTransformer2022, Sec. 1]. Item 3's iteration-level scheduling is Orca's: it "schedules execution at the granularity of iteration (instead of request)", because with
+request-level scheduling "requests that have finished earlier than other requests in a batch cannot return to the client, while newly arrived requests have to wait until the current batch completely
+finishes" [@yuOrcaDistributedServing2022, Abstract and Sec. 3]; Kamath and co-authors call it continuous batching [@kamathLargeLanguageModels2024, Sec. 8.7.2.1, p. 353]. The paged cache is vLLM's
+PagedAttention, "inspired by the classical virtual memory and paging techniques in operating systems" [@kwonEfficientMemoryManagement2023, Sec. 1]; speculative decoding is Leviathan and co-authors',
+"an algorithm to sample from autoregressive models faster without any changes to the outputs, by computing several tokens in parallel" [@leviathanFastInferenceTransformers2022, Sec. 1]. Item 4's cost
+per token is Pope and co-authors' measure, "low cost per token at any latency" for throughput-oriented uses [@popeEfficientlyScalingTransformer2022, Sec. 1].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 2's formula with OPT-13B's numbers. A full-length sequence needs over a gigabyte.
+
+::: {#exm-llm-kv-opt}
+#### Kwon's KV-cache figure
+
+$\kappa = 2 \times 5120 \times 40 \times 2 = 819\,200$ bytes, the "800 KB" per token; at $2048$ tokens, $1.68\,\mathrm{GB}$ per sequence.
+
+```{.python .run}
+kappa = 2 * 5120 * 40 * 2
+print(kappa, round(kappa * 2048 / 1e9, 2), "GB")
+```
+
+```{.text .run-output}
+819200 1.68 GB
+```
+:::
+
+Kwon's memory layout for a 13B model on a 40 GB GPU. Weights take most of it.
+
+::: {#exm-llm-memory-split}
+#### Where the memory goes
+
+"Approximately 65% of the memory is allocated for the model weights" [@kwonEfficientMemoryManagement2023, Sec. 1], $26\,\mathrm{GB}$; if $2\,\mathrm{GB}$ go to activations, $12\,\mathrm{GB}$ remain for KV caches:
+$14\,600$ tokens, seven sequences of $2048$.
+
+```{.python .run}
+kv = 40e9 - 26e9 - 2e9
+print(round(kv / 819200), int(kv // (819200 * 2048)))
+```
+
+```{.text .run-output}
+14648 7
+```
+:::
+
+Item 1's two phases for an assistant's answer. Decode dominates for long outputs.
+
+::: {#exm-llm-phases}
+#### Prefill and decode of one request
+
+With a prompt of $1500$ tokens prefilled at $5000$ tokens a second and $300$ output tokens at $30\,\mathrm{ms}$ each, the time to first token is $0.3\,\mathrm{s}$ and the whole answer takes $9.3\,\mathrm{s}$.
+Kamath and co-authors' example: lengthening the input from $51$ to $232$ tokens changed latency negligibly, lengthening the output from $1$ to $26$ tokens almost tripled it
+[@kamathLargeLanguageModels2024, Sec. 8.5.3, p. 338].
+
+```{.python .run}
+ttft = 1500 / 5000; total = ttft + 299 * 0.030
+print(ttft, round(total, 2))
+```
+
+```{.text .run-output}
+0.3 9.27
+```
+:::
+
+Item 3's two policies in SimPy, with a stub step time. Continuous batching sustains more load at lower latency.
+
+::: {#exm-llm-static-continuous}
+#### Static and continuous batching simulated
+
+Requests at $4$ a second with geometric output lengths (mean $200$), $16$ slots and a step time of $20 + b$ ms for $b$ active sequences; tokens per second, mean latency, and requests still queued after ten
+minutes:
+
+```{.python .run}
+import random, simpy
+def llm_server(policy, lam=4.0, slots=16, t0=0.020, t1=0.001, T=600, seed=1310):
+    """Decode-step simulation: requests at rate lam with geometric output lengths (mean 200, cap 1000);
+    a step over b active sequences takes t0 + t1*b. 'static' admits a new batch only when the old one is done;
+    'continuous' refills free slots at every step."""
+    rnd, env = random.Random(seed), simpy.Environment()
+    queue, done, tokens = [], [], [0]
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(lam))
+            n = min(1000, int(rnd.expovariate(1 / 200)) + 1); queue.append([env.now, n])
+    def engine(env):
+        active = []
+        while True:
+            if policy == "continuous" or not active:
+                while queue and len(active) < slots: active.append(queue.pop(0))
+            if not active: yield env.timeout(0.005); continue
+            yield env.timeout(t0 + t1 * len(active))
+            for r in active: r[1] -= 1
+            tokens[0] += len(active)
+            for r in [r for r in active if r[1] == 0]: done.append(env.now - r[0])
+            active = [r for r in active if r[1] > 0]
+    env.process(source(env)); env.process(engine(env)); env.run(until=T)
+    done.sort()
+    return round(tokens[0] / T), round(sum(done) / len(done), 1), len(queue)
+for policy in ("static", "continuous"): print(policy, llm_server(policy))
+```
+
+```{.text .run-output}
+static (202, 219.6, 1726)
+continuous (443, 139.2, 957)
+```
+:::
+
+Item 3's mechanisms, by their papers' reported gains. They are taken as given here.
+
+::: {#exm-llm-orca-gain}
+#### What the mechanisms bought
+
+Orca reports "36.9× throughput improvement at the same level of latency" over FasterTransformer on GPT-3 175B [@yuOrcaDistributedServing2022, Abstract]; vLLM "improves the throughput of popular
+LLMs by 2-4× with the same level of latency compared to the state-of-the-art systems, such as FasterTransformer and Orca" [@kwonEfficientMemoryManagement2023, Abstract], having found that existing
+systems used "only 20.4% - 38.2% of the KV cache memory ... to store the actual token states" [@kwonEfficientMemoryManagement2023, Sec. 1]; speculative decoding shows "a 2X-3X acceleration compared to
+the standard T5X implementation, with identical outputs" [@leviathanFastInferenceTransformers2022, Abstract].
+:::
+
+Pope's operating points for PaLM 540B. Latency and efficiency pull apart.
+
+::: {#exm-llm-pope-latency}
+#### Low latency at large scale
+
+Pope and co-authors "achieve a low-batch-size latency of 29ms per token during generation (using int8 weight quantization) and a 76% MFU during large-batch-size processing of input tokens"
+[@popeEfficientlyScalingTransformer2022, Abstract]: the same model, two batch sizes, two purposes.
+:::
+
+Item 4 for one GPU. Throughput sets the price.
+
+::: {#exm-llm-cost-token}
+#### Cost per token
+
+A GPU at $\$2.50$ an hour generating $1000$ tokens a second costs $\$0.69$ per million tokens; at $100$ tokens a second, $\$6.9$.
+
+```{.python .run}
+for x in (1000, 100): print(x, round(2.5 / 3600 / x * 1e6, 2), "$ per million tokens")
+```
+
+```{.text .run-output}
+1000 0.69 $ per million tokens
+100 6.94 $ per million tokens
+```
+:::
+
+Leviathan's Equation (1), taken as given. With acceptance rate $\alpha$ and $\gamma$ proposals, a step yields on average $(1 - \alpha^{\gamma + 1})/(1 - \alpha)$ tokens.
+
+::: {#exm-llm-speculative-tokens}
+#### Tokens per speculative step
+
+Quoted from @leviathanFastInferenceTransformers2022 [Sec. 3.1, Eq. (1)], under their assumption that acceptances are independent with mean $\alpha$: for $\alpha = 0.8$, $\gamma = 4$ the expected tokens per step are
+$3.36$; their Theorem 3.8 gives the wall-time improvement $(1 - \alpha^{\gamma + 1})/((1 - \alpha)(\gamma c + 1))$ with cost ratio $c$ of the small to the large model, $2.8$ for $c = 0.05$.
+
+```{.python .run}
+a, g, c = 0.8, 4, 0.05
+E = (1 - a ** (g + 1)) / (1 - a)
+print(round(E, 2), round(E / (g * c + 1), 2))
+```
+
+```{.text .run-output}
+3.36 2.8
+```
+:::
+
+Pope's memory time, as given. Each step reads the weights once.
+
+::: {#exm-llm-weights-time}
+#### Why decode is memory-bound
+
+Pope and co-authors: weights and KV cache "need to be transferred from HBM to the compute cores of the chip once per forward pass (prefill or decode step)"; "At small batch sizes and sequence lengths, the
+time to load weights dominates" [@popeEfficientlyScalingTransformer2022, Sec. 2]. Reading $26\,\mathrm{GB}$ at $1.5\,\mathrm{TB/s}$ takes $17\,\mathrm{ms}$, a floor on the step time however small the batch.
+
+```{.python .run}
+print(round(26e9 / 1.5e12 * 1000, 1), "ms")
+```
+
+```{.text .run-output}
+17.3 ms
+```
+:::
+
+Item 4 and the running example. Tokens per day set the bill.
+
+::: {#exm-llm-assistant}
+#### Sizing the photo assistant
+
+If $5 \times 10^5$ users ask $3$ questions a day, each with $1500$ prompt and $200$ output tokens, the assistant processes $2.25 \times 10^9$ prompt and $3 \times 10^8$ output tokens a day.
+
+```{.python .run}
+q = 5e5 * 3
+print(f"{q * 1500:.2e} {q * 200:.2e}")
+```
+
+```{.text .run-output}
+2.25e+09 3.00e+08
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies item 2. A model with grouped key-value heads stores fewer keys.
+
+::: {#exr-llm-kv-llama}
+#### KV cache for another model
+
+A model with $L = 32$, $d = 4096$, $16$-bit numbers: what is $\kappa$ with full multi-head attention, and with keys and values shared among groups of $4$ heads, if the cache shrinks in proportion (taken as given)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\kappa = 2 \times 4096 \times 32 \times 2 = 524\,288$ bytes, $0.5\,\mathrm{MB}$ per token; shared among groups of $4$, $128\,\mathrm{kB}$. Pope and co-authors report that multiquery attention, which shares a single
+key and value head, "enables scaling up to 32× larger context lengths" [@popeEfficientlyScalingTransformer2022, Abstract].
+
+## Python
+
+The sizes.
+
+```{.python .run}
+k = 2 * 4096 * 32 * 2
+print(k, k // 4)
+```
+
+```{.text .run-output}
+524288 131072
+```
+::::
+:::
+
+The second exercise writes an SLO for item 1. Users wait for the first token, then read.
+
+::: {#exr-llm-ttft-slo}
+#### An SLO on the first token
+
+Write latency SLOs for the assistant, and say which phase each constrains.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For example: $95\%$ of requests have a time to first token under $1\,\mathrm{s}$ (prefill and queueing), and $95\%$ a time per output token under $50\,\mathrm{ms}$ (decode, set by the batch size). Reading speed makes
+faster decode of little value to a reader, a chat-specific SLI in the sense of @def-slo.
+
+## Python
+
+Reading speed against $50\,\mathrm{ms}$ per token.
+
+```{.python .run}
+print(1 / 0.050, "tokens per second generated;", round(250 / 60 * 1.3, 1), "tokens per second read at 250 words a minute")
+```
+
+```{.text .run-output}
+20.0 tokens per second generated; 5.4 tokens per second read at 250 words a minute
+```
+::::
+:::
+
+The third exercise measures item 3's static batching. Slots wait for the longest sequence.
+
+::: {#exr-llm-static-waste}
+#### Waste in static batching
+
+A static batch of $16$ sequences with geometric output lengths of mean $200$: what fraction of slot-steps does useful work, by simulation?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The batch runs as long as its longest sequence, about $3.4$ times the mean for $16$ geometric lengths, so under a third of slot-steps are useful.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1311)
+n = rng.geometric(1 / 200, size=(10000, 16))
+print(round(float((n.sum(1) / (16 * n.max(1))).mean()), 3))
+```
+
+```{.text .run-output}
+0.316
+```
+::::
+:::
+
+The fourth exercise splits the GPU's work. Long prompts make prefill significant.
+
+::: {#exr-llm-prefill-share}
+#### Prefill in the GPU's time
+
+With $1500$ prompt tokens at $5000$ a second and $200$ output tokens at $30\,\mathrm{ms}$ a step in batches of $16$, what share of GPU time goes to prefill?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Per request, prefill $0.3\,\mathrm{s}$ of GPU time; decode $200 \times 0.030/16 = 0.375\,\mathrm{s}$ of GPU time shared; prefill is $44\%$. Anything that lengthens prompts costs
+prefill time.
+
+## Python
+
+The share.
+
+```{.python .run}
+pre, dec = 1500 / 5000, 200 * 0.030 / 16
+print(round(pre / (pre + dec), 3))
+```
+
+```{.text .run-output}
+0.444
+```
+::::
+:::
+
+The fifth exercise combines items 2 and 3. Memory caps the batch.
+
+::: {#exr-llm-batch-memory}
+#### Batch size limited by memory
+
+With $12\,\mathrm{GB}$ for KV caches, $\kappa = 0.8\,\mathrm{MB}$, and sequences of $1700$ tokens on average, how many sequences can be batched, and how many if each must reserve $2048$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$12 \times 10^9/(819\,200 \times 1700) = 8.6$, so $8$ when memory follows actual lengths; $7$ when each reserves $2048$. The difference grows when lengths vary widely.
+
+## Python
+
+The counts.
+
+```{.python .run}
+kv, k = 12e9, 819200
+print(int(kv // (k * 1700)), int(kv // (k * 2048)))
+```
+
+```{.text .run-output}
+8 7
+```
+::::
+:::
+
+The sixth exercise prices item 4 against a per-token price. Utilisation decides.
+
+::: {#exr-llm-cost-compare}
+#### Self-hosting or an API
+
+An API charges $\$0.50$ per million output tokens. A self-hosted GPU at $\$2.50$ an hour generates $1000$ tokens a second at full load. At what average utilisation does self-hosting break even?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At full load the GPU costs $\$0.69$ per million tokens, above the API price: self-hosting never breaks even at these numbers, and at $50\%$ utilisation it costs $\$1.39$. Kamath and co-authors note that cost
+considerations extend beyond "the per-token costs of inference" [@kamathLargeLanguageModels2024, Sec. 8.5.4, p. 339].
+
+## Python
+
+Cost per million tokens at three utilisations.
+
+```{.python .run}
+for u in (1.0, 0.5, 0.25): print(u, round(2.5 / 3600 / (1000 * u) * 1e6, 2))
+```
+
+```{.text .run-output}
+1.0 0.69
+0.5 1.39
+0.25 2.78
+```
+::::
+:::
+
+The seventh exercise reads @exm-llm-static-continuous at a lower load. Even when both keep up, static batching makes requests wait.
+
+::: {#exr-llm-continuous-latency}
+#### Latency under the two policies
+
+Rerun the simulation at $2$ requests a second and compare mean latencies.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Continuous batching keeps up, with a mean latency of $7.7\,\mathrm{s}$, close to a request's own decode time; static batching still falls behind, its queue growing, because each batch waits for its longest
+sequence before admitting new requests.
+
+## Python
+
+The runs.
+
+```{.python .run}
+import random, simpy
+def llm_server(policy, lam=4.0, slots=16, t0=0.020, t1=0.001, T=600, seed=1310):
+    """Decode-step simulation: requests at rate lam with geometric output lengths (mean 200, cap 1000);
+    a step over b active sequences takes t0 + t1*b. 'static' admits a new batch only when the old one is done;
+    'continuous' refills free slots at every step."""
+    rnd, env = random.Random(seed), simpy.Environment()
+    queue, done, tokens = [], [], [0]
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(lam))
+            n = min(1000, int(rnd.expovariate(1 / 200)) + 1); queue.append([env.now, n])
+    def engine(env):
+        active = []
+        while True:
+            if policy == "continuous" or not active:
+                while queue and len(active) < slots: active.append(queue.pop(0))
+            if not active: yield env.timeout(0.005); continue
+            yield env.timeout(t0 + t1 * len(active))
+            for r in active: r[1] -= 1
+            tokens[0] += len(active)
+            for r in [r for r in active if r[1] == 0]: done.append(env.now - r[0])
+            active = [r for r in active if r[1] > 0]
+    env.process(source(env)); env.process(engine(env)); env.run(until=T)
+    done.sort()
+    return round(tokens[0] / T), round(sum(done) / len(done), 1), len(queue)
+for policy in ("static", "continuous"): print(policy, llm_server(policy, lam=2.0))
+```
+
+```{.text .run-output}
+static (205, 144.4, 588)
+continuous (394, 7.7, 0)
+```
+::::
+:::
+
+The eighth exercise applies Leviathan's Theorem 3.8 as given. Low acceptance or a costly proposer removes the gain.
+
+::: {#exr-llm-speculative-when}
+#### When speculation pays
+
+Using the quoted improvement factor of @exm-llm-speculative-tokens, compute it for $\alpha = 0.5$, $\gamma = 4$, $c = 0.05$ and for $\alpha = 0.8$, $\gamma = 4$, $c = 0.3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1.6$ and $1.5$; speculation helps less when proposals are often rejected or the small model is not much cheaper. Leviathan and co-authors found $c$ "always less than 0.05" in their experiments
+[@leviathanFastInferenceTransformers2022, Sec. 3.3].
+
+## Python
+
+The factors.
+
+```{.python .run}
+f = lambda a, g, c: (1 - a ** (g + 1)) / ((1 - a) * (g * c + 1))
+print(round(f(0.5, 4, 0.05), 2), round(f(0.8, 4, 0.3), 2))
+```
+
+```{.text .run-output}
+1.61 1.53
+```
+::::
+:::
+
+The ninth exercise uses vLLM's memory sharing, as given. A common prefix is stored once.
+
+::: {#exr-llm-shared-prefix}
+#### Sharing a system prompt
+
+Every assistant request starts with the same $800$-token system prompt. If the KV cache of a shared prefix is stored once for all sequences in a batch of $8$, how much memory is saved?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$7 \times 800 \times 0.82\,\mathrm{MB} = 4.6\,\mathrm{GB}$, more than a third of the $12\,\mathrm{GB}$ budget; Kwon and co-authors' example of shared prompts is their Fig. 10 [@kwonEfficientMemoryManagement2023,
+Sec. 4.4].
+
+## Python
+
+The saving.
+
+```{.python .run}
+print(round(7 * 800 * 819200 / 1e9, 2), "GB")
+```
+
+```{.text .run-output}
+4.59 GB
+```
+::::
+:::
+
+The tenth exercise combines the items. Capacity, batching, SLOs and cost.
+
+::: {#exr-llm-design}
+#### Serving the assistant
+
+Using @exm-llm-assistant's load, $1000$ output tokens a second per GPU at a batch meeting the decode SLO, and a peak twice the average, how many GPUs are needed for decode, and what is the daily decode cost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$3 \times 10^8/86\,400 = 3472$ output tokens a second on average, $6944$ at the peak: $7$ GPUs for decode at the peak, $\$420$ a day for $7$ GPUs at $\$2.50$ an hour. Prefill needs its own share
+(@exr-llm-prefill-share).
+
+## Python
+
+The counts.
+
+```{.python .run}
+import math
+avg = 3e8 / 86400; peak = 2 * avg
+print(round(avg), math.ceil(peak / 1000), math.ceil(peak / 1000) * 2.5 * 24)
+```
+
+```{.text .run-output}
+3472 7 420.0
+```
+::::
+:::
+
+::::
+
+## Memory, throughput and cost
+
+The KV cache bounds how many sequences run at once, and the batch size sets both throughput and per-token latency. The proposition makes both limits exact under a linear step-time model, prices a
+token, and measures what static batching wastes.
+
+:::: {.statement-box}
+::: {#prp-llm-capacity}
+#### Concurrency, the batch knob, cost per token and batching waste
+
+Let a server have memory $M$, of which $W$ holds the weights and other fixed state, a KV cache of $\kappa$ bytes per token (@def-llm-serving (2)), and a decode step that takes $t(b) = t_0 + t_1b$ for a
+batch of $b$ sequences, with $t_0, t_1 > 0$.
+
+(a) If every sequence reserves cache for its maximum length $\ell$, at most $\lfloor(M - W)/(\kappa\ell)\rfloor$ run at once. If cache is allocated in blocks of $\beta$ tokens as sequences grow, a sequence of
+$n$ tokens holds $\kappa\beta\lceil n/\beta\rceil$, less than $\kappa(n + \beta)$, and sequences of lengths $n_1, \dots, n_b$ fit whenever $\kappa\sum_i(n_i + \beta) \leq M - W$.
+
+(b) A batch of $b$ generates $b/t(b)$ tokens per unit time, increasing in $b$ with limit $1/t_1$, while each sequence receives one token per $t(b)$. The largest batch with time per output token at most $\theta$
+is $\lfloor(\theta - t_0)/t_1\rfloor$, when $\theta \geq t_0 + t_1$.
+
+(c) At a cost $p$ per unit time, the cost per generated token is $p\,t(b)/b$, decreasing in $b$ to $pt_1$.
+
+(d) Under request-level batching, a batch whose sequences produce $n_1, \dots, n_b$ tokens runs $\max_in_i$ steps, and the fraction of its slot-steps that produce tokens is $\bar n/\max_in_i$, with $\bar n$ the mean
+of the $n_i$. Under iteration-level batching with at least $b$ sequences waiting at every step, every slot produces a token at every step.
+:::
+
+::::
+
+*Proof.* (a) Each sequence then needs $\kappa\ell$, and $k$ sequences fit if and only if $k\kappa\ell \leq M - W$. With blocks, a sequence of $n$ tokens holds $\lceil n/\beta\rceil$ blocks of $\beta$ tokens, and
+$\beta\lceil n/\beta\rceil < n + \beta$; the sum over the batch bounds the memory held.
+
+(b) $b/(t_0 + t_1b)$ has derivative $t_0/(t_0 + t_1b)^2 > 0$ and limit $1/t_1$. A sequence advances one token per step, of length $t(b)$. $t_0 + t_1b \leq \theta$ if and only if $b \leq (\theta - t_0)/t_1$.
+
+(c) The server costs $p\,t(b)$ per step and generates $b$ tokens in it; $t(b)/b = t_0/b + t_1$ decreases to $t_1$.
+
+(d) The batch keeps its slots until its longest sequence finishes, $\max_in_i$ steps, during which $\sum_in_i$ tokens are produced in $b\max_in_i$ slot-steps; the ratio is $\bar n/\max_in_i$. With iteration-level
+batching a finished sequence's slot is refilled at the next step from the waiting sequences, so no slot is ever empty. $\square$
+
+Parts (b) and (c) are the knob of Pope's Pareto frontiers and Orca's maximum batch size: a larger batch lowers the cost per token and raises the time per token. Part (a) is why paging raises the batch that
+memory allows, and part (d) why iteration-level batching raises throughput: both are the mechanisms' effects, stated here without their mechanisms.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Reserving the maximum against allocating as needed. The paged cache fits more sequences.
+
+::: {#exm-kvc-reserve}
+#### Part (a) with and without paging
+
+$M - W = 12\,\mathrm{GB}$, $\kappa = 0.82\,\mathrm{MB}$, $\ell = 2048$: $7$ sequences reserving their maximum; with blocks of $16$ tokens and sequences of $600$ tokens on average, $24$.
+
+```{.python .run}
+import math
+kv, k = 12e9, 819200
+print(int(kv // (k * 2048)), int(kv // (k * 16 * math.ceil(600 / 16))))
+```
+
+```{.text .run-output}
+7 24
+```
+:::
+
+The batch that meets a time per output token. Throughput at that batch.
+
+::: {#exm-kvc-knob}
+#### Part (b) for a $50\,\mathrm{ms}$ target
+
+With $t(b) = 20 + b$ ms and $\theta = 50\,\mathrm{ms}$, $b \leq 30$, giving $600$ tokens a second; at $b = 8$, $286$ tokens a second and $28\,\mathrm{ms}$ per token.
+
+```{.python .run}
+t = lambda b: 0.020 + 0.001 * b
+for b in (8, 30): print(b, round(b / t(b)), round(1000 * t(b)))
+```
+
+```{.text .run-output}
+8 286 28
+30 600 50
+```
+:::
+
+The cost per token falls with the batch. Its floor is $pt_1$.
+
+::: {#exm-kvc-cost-curve}
+#### Part (c): cost against batch
+
+At $\$2.50$ an hour: $\$14.6$ per million tokens at $b = 1$, $\$1.56$ at $b = 16$, $\$0.91$ at $b = 64$, with floor $\$0.69$.
+
+```{.python .run}
+p = 2.5 / 3600
+for b in (1, 16, 64, 10**6): print(b, round(p * (0.020 + 0.001 * b) / b * 1e6, 2))
+```
+
+```{.text .run-output}
+1 14.58
+16 1.56
+64 0.91
+1000000 0.69
+```
+:::
+
+The useful fraction of a static batch. Long tails waste most slots.
+
+::: {#exm-kvc-waste}
+#### Part (d) for geometric lengths
+
+For $16$ outputs drawn geometrically with mean $200$, $\bar n/\max n_i$ averages about $0.30$ (@exr-llm-static-waste); continuous batching, given enough waiting requests, reaches $1$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1312)
+n = rng.geometric(1 / 200, size=(5000, 16))
+print(round(float((n.mean(1) / n.max(1)).mean()), 3))
+```
+
+```{.text .run-output}
+0.314
+```
+:::
+
+Parts (a) and (b) both cap the batch. The smaller cap binds.
+
+::: {#exm-kvc-both}
+#### Memory and latency together
+
+Memory allows $24$ sequences of $600$ tokens; the $50\,\mathrm{ms}$ target allows $30$. Memory binds, and throughput is $24/0.044 = 545$ tokens a second.
+
+```{.python .run}
+b = min(24, 30); print(b, round(b / (0.020 + 0.001 * b)))
+```
+
+```{.text .run-output}
+24 545
+```
+:::
+
+Blocks waste less than one block per sequence. Small blocks waste less.
+
+::: {#exm-kvc-block-waste}
+#### The waste of part (a)'s blocks
+
+With $\beta = 16$, a sequence wastes on average about $8$ token slots, $1.3\%$ of a $600$-token sequence; reserving $2048$ wastes $71\%$.
+
+```{.python .run}
+print(round(8 / 600, 3), round(1 - 600 / 2048, 3))
+```
+
+```{.text .run-output}
+0.013 0.707
+```
+:::
+
+The continuous run of @exm-llm-static-continuous, against part (b). Throughput follows the active batch.
+
+::: {#exm-kvc-sim-throughput}
+#### Part (b) in the simulation
+
+The continuous run of @exm-llm-static-continuous produced $443$ tokens a second: at $4$ requests a second it was overloaded, so its $16$ slots were always full, and part (b) gives $16/0.036 = 444$.
+
+```{.python .run}
+for b in (13, 16): print(b, round(b / (0.020 + 0.001 * b)))
+```
+
+```{.text .run-output}
+13 394
+16 444
+```
+:::
+
+Part (b)'s knob set differently for two classes. The same GPU serves both at different times.
+
+::: {#exm-kvc-two-objectives}
+#### Interactive and batch traffic
+
+Interactive requests need $\theta = 30\,\mathrm{ms}$, allowing $b \leq 10$ ($333$ tokens a second); overnight summarisation has no per-token target, so $b = 64$ ($762$ tokens a second) at less than half the cost per token.
+
+```{.python .run}
+for b in (10, 64): print(b, round(b / (0.020 + 0.001 * b)), round(2.5 / 3600 * (0.020 + 0.001 * b) / b * 1e6, 2))
+```
+
+```{.text .run-output}
+10 333 2.08
+64 762 0.91
+```
+:::
+
+Part (a) with a long prompt. Retrieval and history make prompts long.
+
+::: {#exm-kvc-long-context}
+#### Long contexts shrink the batch
+
+Prompts of $6000$ tokens plus $400$ output tokens: $12\,\mathrm{GB}/(0.82\,\mathrm{MB} \times 6400) = 2$ sequences at once, throughput $91$ tokens a second; long contexts cost memory, not just prefill.
+
+```{.python .run}
+b = int(12e9 // (819200 * 6400)); print(b, round(b / (0.020 + 0.001 * b)))
+```
+
+```{.text .run-output}
+2 91
+```
+:::
+
+Splitting the model over two GPUs halves $W$ per GPU. Part (a)'s room grows faster than linearly.
+
+::: {#exm-kvc-tensor-parallel}
+#### More GPUs, more memory
+
+On two $40\,\mathrm{GB}$ GPUs with the weights split, $M - W = 80 - 26 - 4 = 50\,\mathrm{GB}$, room for $29$ full-length sequences against $7$ on one GPU; the cost is the communication between GPUs that Pope and
+co-authors analyse [@popeEfficientlyScalingTransformer2022, Sec. 2.1].
+
+```{.python .run}
+print(int(50e9 // (819200 * 2048)))
+```
+
+```{.text .run-output}
+29
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise shows the waste can approach a block. One token past a block boundary needs a new block.
+
+::: {#exr-kvc-proof-a-tight}
+#### Part (a)'s block bound is tight
+
+Show that a sequence of $n = k\beta + 1$ tokens holds $\kappa\beta(k + 1)$, wasting $\kappa(\beta - 1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\lceil(k\beta + 1)/\beta\rceil = k + 1$ blocks of $\beta$ tokens, $\beta(k + 1)$ slots for $k\beta + 1$ tokens: $\beta - 1$ unused slots.
+
+## Python
+
+The count for $\beta = 16$.
+
+```{.python .run}
+import math
+b, k = 16, 10; n = k * b + 1
+print(b * math.ceil(n / b) - n)
+```
+
+```{.text .run-output}
+15
+```
+::::
+:::
+
+The second exercise inverts part (b). A target time per token fixes the batch.
+
+::: {#exr-kvc-choose-batch}
+#### The batch for an SLO
+
+With $t(b) = 25 + 1.5b$ ms, what batch meets $\theta = 70\,\mathrm{ms}$, and what throughput and cost per million tokens at $\$2.50$ an hour?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$b \leq 30$; throughput $30/0.070 = 429$ tokens a second; cost $\$1.62$ per million.
+
+## Python
+
+The values.
+
+```{.python .run}
+b = int((0.070 - 0.025) / 0.0015 + 1e-9); t = 0.025 + 0.0015 * b
+print(b, round(b / t), round(2.5 / 3600 * t / b * 1e6, 2))
+```
+
+```{.text .run-output}
+30 429 1.62
+```
+::::
+:::
+
+The third exercise bounds part (d) in expectation. The longest of many is much longer than the mean.
+
+::: {#exr-kvc-proof-d-expect}
+#### Part (d)'s expected waste
+
+Show that for i.i.d. lengths with mean $\mu$, $\mathbb E\max_in_i \geq \mu$, and that for exponential lengths $\mathbb E\max_{i \leq b}n_i = \mu\sum_{j \leq b}1/j$, so the useful fraction is about $1/\ln b$ for large $b$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\max_in_i \geq n_1$, so $\mathbb E\max \geq \mu$. For exponential lengths the maximum of $b$ is the sum of independent exponentials of means $\mu/b, \mu/(b - 1), \dots, \mu$ (the gaps between order statistics), so its mean is
+$\mu H_b$, with $H_b \approx \ln b$; the ratio $\bar n/\max$ is then about $1/H_b$ for large $b$.
+
+## Python
+
+$1/H_{16}$ against the simulated ratio.
+
+```{.python .run}
+H = sum(1 / j for j in range(1, 17))
+print(round(1 / H, 3))
+```
+
+```{.text .run-output}
+0.296
+```
+::::
+:::
+
+The fourth exercise prices part (b)'s constraint with part (c). A tighter SLO costs more per token.
+
+::: {#exr-kvc-cost-slo}
+#### The price of a latency SLO
+
+Compare the cost per million tokens at $\theta = 30$, $50$ and $100\,\mathrm{ms}$ with $t(b) = 20 + b$ ms.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Batches $10$, $30$, $80$; costs $\$2.08$, $\$1.16$, $\$0.87$ per million: halving the time per token from $100$ to $50\,\mathrm{ms}$ costs a third more, from $50$ to $30$ nearly twice.
+
+## Python
+
+The costs.
+
+```{.python .run}
+p = 2.5 / 3600
+for th in (0.030, 0.050, 0.100):
+    b = int((th - 0.020) / 0.001 + 1e-9); print(th, b, round(p * (0.020 + 0.001 * b) / b * 1e6, 2))
+```
+
+```{.text .run-output}
+0.03 10 2.08
+0.05 30 1.16
+0.1 80 0.87
+```
+::::
+:::
+
+The fifth exercise caps $\ell$ in part (a). A cap raises concurrency when reserving.
+
+::: {#exr-kvc-max-length}
+#### Capping output length
+
+Halving the maximum length from $2048$ to $1024$: how many sequences fit when reserving, and what is lost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$14$ instead of $7$; answers longer than the cap are cut off. With paging the cap matters little for memory, since sequences hold what they use.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(int(12e9 // (819200 * 1024)))
+```
+
+```{.text .run-output}
+14
+```
+::::
+:::
+
+The sixth exercise treats sequences as customers of a multi-slot server. Little's law gives the queue.
+
+::: {#exr-kvc-queueing}
+#### Queueing in front of the GPU
+
+A server with $16$ slots serves requests of mean $200$ output tokens at $36\,\mathrm{ms}$ a step. What request rate saturates it, and what is the mean number in service at $4$ requests a second (@thm-littles-law)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each request occupies a slot for $200 \times 0.036 = 7.2\,\mathrm{s}$, so $16$ slots serve at most $2.2$ requests a second at full batch; at $4$ a second the server is overloaded, as the static run of
+@exm-llm-static-continuous shows with its growing queue. Little's law at $2$ a second gives $14.4$ in service.
+
+## Python
+
+Capacity and $L = \lambda W$.
+
+```{.python .run}
+W = 200 * (0.020 + 0.001 * 16)
+print(round(16 / W, 2), round(2 * W, 1))
+```
+
+```{.text .run-output}
+2.22 14.4
+```
+::::
+:::
+
+The seventh exercise interprets part (c)'s limit. The floor is the marginal cost of one more sequence.
+
+::: {#exr-kvc-proof-c-floor}
+#### Part (c)'s floor
+
+Show that $pt_1$ is the cost of the extra step time one more sequence adds, and that the cost per token is within $10\%$ of it once $b \geq 10t_0/t_1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Adding a sequence adds $t_1$ to each step, cost $pt_1$, for one more token. $p\,t(b)/b = pt_1(1 + t_0/(t_1b)) \leq 1.1\,pt_1$ when $t_0/(t_1b) \leq 0.1$.
+
+## Python
+
+The batch for $10\%$.
+
+```{.python .run}
+print(10 * 0.020 / 0.001)
+```
+
+```{.text .run-output}
+200.0
+```
+::::
+:::
+
+The eighth exercise mixes short and long answers. One long answer holds a static batch.
+
+::: {#exr-kvc-mixed-lengths}
+#### Part (d) with mixed traffic
+
+A static batch of $16$ has $15$ answers of $50$ tokens and one of $1000$. What is part (d)'s fraction, and how long do the short answers' users wait for their batch's slots to free?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\bar n = 109$, fraction $0.11$; with request-level scheduling the short requests finish early but "cannot return to the client" until the batch completes [@yuOrcaDistributedServing2022, Abstract], $1000$ steps.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+n = [50] * 15 + [1000]
+print(round(sum(n) / len(n) / max(n), 3))
+```
+
+```{.text .run-output}
+0.109
+```
+::::
+:::
+
+The ninth exercise sizes LLM capacity for failover. @prp-regions (b) applies to GPUs too.
+
+::: {#exr-kvc-region}
+#### Capacity for two regions
+
+The assistant needs $7$ decode GPUs at the peak (@exr-llm-design). How many per region for two active regions at $N + 1$, and three?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two regions: each must carry the whole peak, $7$ each, $14$ in all. Three: each carries half, $4$ each, $12$ in all.
+
+## Python
+
+The counts.
+
+```{.python .run}
+import math
+print(7, 2 * 7, math.ceil(7 / 2), 3 * math.ceil(7 / 2))
+```
+
+```{.text .run-output}
+7 14 4 12
+```
+::::
+:::
+
+The tenth exercise combines the parts. Memory, SLO and cost choose the operating point.
+
+::: {#exr-kvc-design}
+#### Choosing a batch policy
+
+For the assistant with $12\,\mathrm{GB}$ of cache, sequences of $1700$ tokens on average, $t(b) = 20 + b$ ms and a $50\,\mathrm{ms}$ target, choose the batch policy and compute the throughput and cost per million tokens.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Paged memory allows $8$ (@exr-llm-batch-memory), the target $30$: memory binds at $8$, giving $286$ tokens a second and $\$2.43$ per million; continuous batching keeps the $8$ slots full. More memory per GPU, or a
+model with a smaller $\kappa$, would raise the batch toward the latency limit.
+
+## Python
+
+The operating point.
+
+```{.python .run}
+b = 8; t = 0.020 + 0.001 * b
+print(b, round(b / t), round(2.5 / 3600 * t / b * 1e6, 2))
+```
+
+```{.text .run-output}
+8 286 2.43
+```
+::::
+:::
+
+::::

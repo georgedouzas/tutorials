@@ -1,0 +1,563 @@
+---
+pagetitle: "The microkernel architecture"
+---
+
+# The microkernel architecture {#sec-microkernel}
+
+Some systems are mostly the same for every customer and differ in a part that varies. The microkernel style puts the stable part in a core and the varying part in plugins. Gandhi: "A microkernel
+architecture consists of two primary parts: its core and its plugins (any number of them). The core is singular and static" [@gandhiHeadFirstSoftware2024, Ch. 8, p. 251]. This section defines the
+style, its plugins and their contracts.
+
+For more on this topic, see @gandhiHeadFirstSoftware2024 [Ch. 8, pp. 251-268].
+
+## Core, plugins and contracts
+
+A core calls its plugins through one contract. @fig-mk-core shows the photo service's print feature with one plugin per print shop.
+
+![A microkernel for print orders: the core handles orders and payment, and each print shop's plugin implements the same contract. A registry tells the core which plugins exist.](figures/microkernel.svg){#fig-mk-core width=75%}
+
+:::: {.statement-box}
+::: {#def-microkernel}
+#### Microkernel architecture
+
+1. A **microkernel** architecture has one **core**, which provides minimal functionality, contains no custom behaviour and rarely changes, and any number of **plugins**, which provide all custom
+   behaviour, work in isolation from one another and are deployed independently.
+2. The core calls each plugin through a **contract**, an interface common to all plugins of a kind, and finds them through a **registry**. Plugins communicate only with the core, not with each other.
+3. **Encapsulated** plugins run in the core's process, as libraries; **distributed** plugins run as separate services that the core calls over the network, synchronously or asynchronously.
+:::
+
+::::
+
+Item 1 is Gandhi's list: the core "provides minimal functionality", "rarely changes after its initial implementation" and "does not provide custom behavior", while plugins "provide all custom behavior",
+"work in isolation from one another" and "are deployed independently" [@gandhiHeadFirstSoftware2024, Ch. 8, p. 251]. Item 2: "we usually ensure that the core calls plugins using a contract (another word
+for interface). That communication is solely between the plugin and the core, not between plugins" [@gandhiHeadFirstSoftware2024, Ch. 8, p. 264]. Item 3 is Gandhi's encapsulated versus distributed
+plugins [@gandhiHeadFirstSoftware2024, Ch. 8, pp. 257-259]. The registry is this chapter's name for how the core knows its plugins.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The running example's print feature in code. The core picks a shop through the contract only.
+
+::: {#exm-mk-prints}
+#### Print shops as plugins
+
+Two shops implement the contract; the core chooses the cheaper for an order of $10$ and of $40$ photos.
+
+```{.python .run}
+class PrintShopPlugin:                                   # the contract
+    name = "base"
+    def quote(self, photos): raise NotImplementedError
+    def submit(self, order): raise NotImplementedError
+class LisbonPrints(PrintShopPlugin):
+    name = "lisbon"
+    def quote(self, photos): return 0.30 * len(photos) + 2.0
+    def submit(self, order): return f"lisbon accepted {order}"
+class AthensPhoto(PrintShopPlugin):
+    name = "athens"
+    def quote(self, photos): return 0.25 * len(photos) + 3.5
+    def submit(self, order): return f"athens accepted {order}"
+registry = {p.name: p() for p in (LisbonPrints, AthensPhoto)}
+def core_cheapest(photos):                               # the core knows only the contract
+    return min(registry.values(), key=lambda p: p.quote(photos)).name
+print(core_cheapest(["p"] * 10), core_cheapest(["p"] * 40))
+```
+
+```{.text .run-output}
+lisbon athens
+```
+:::
+
+The name comes from operating systems. Their kernels are small.
+
+::: {#exm-mk-name}
+#### Why microkernel
+
+"The microkernel architecture derives its name from operating system design. The kernel, or core, of an operating system is very small, offering only the most basic capabilities"
+[@gandhiHeadFirstSoftware2024, Ch. 8, p. 251].
+:::
+
+Not every system with plugins is a microkernel. It depends on what the core does alone.
+
+::: {#exm-mk-spectrum}
+#### Degrees of microkernel
+
+Gandhi measures "microkern-ality" by "how functional its core is without any plugins and how volatile its core is": the Eclipse IDE is a "pure" microkernel, a web browser "perfectly useful without any
+plugins, so it's not much of a microkernel" [@gandhiHeadFirstSoftware2024, Ch. 8, pp. 252-253].
+:::
+
+Gandhi's middle case is insurance claims. Standard rules in the core, local rules in plugins.
+
+::: {#exm-mk-insurance}
+#### An insurance system
+
+An insurance application "has standard rules for each policy yet allows customization for unique local rules and regulations, so it has a medium level of functionality without plugins"
+[@gandhiHeadFirstSoftware2024, Ch. 8, p. 253].
+:::
+
+A microkernel is usually technically partitioned and monolithic. Plugins can follow the domain.
+
+::: {#exm-mk-partitioning}
+#### Which partitioning
+
+"Most microkernel architectures are technically partitioned ... However, microkernel is one of those strange architectural styles that can also be domain-partitioned, depending on how you design your
+plugins. As for deployment models, microkernel architectures are usually monolithic" [@gandhiHeadFirstSoftware2024, Ch. 8, p. 251].
+:::
+
+A plugin can be a remote service. It then pays network costs and gains independence.
+
+::: {#exm-mk-distributed}
+#### Distributed plugins
+
+Distributed plugins "can scale better, and you can write them in a variety of languages", at the cost of performance [@gandhiHeadFirstSoftware2024, Ch. 8, p. 260]; a print shop's own API, called by the
+core, is such a plugin.
+:::
+
+Item 2 forbids plugins calling each other. Gandhi explains the cost.
+
+::: {#exm-mk-inter-plugin}
+#### No calls between plugins
+
+Inter-plugin communication "requires consistent contracts between the core and the plugins, which eventually involves versioning", and Eclipse's complexity comes partly from "the transitive dependencies
+between its" plugins [@gandhiHeadFirstSoftware2024, Ch. 8, p. 263]. In the coupling terms of @def-components, a plugin with no edges to other plugins has $C_a = 0$ from them.
+:::
+
+The core discovers plugins at start-up. Adding a shop means adding an entry.
+
+::: {#exm-mk-registry}
+#### A registry
+
+A new shop registers itself; the core's code is unchanged.
+
+```{.python .run}
+class PrintShopPlugin:                                   # the contract
+    name = "base"
+    def quote(self, photos): raise NotImplementedError
+    def submit(self, order): raise NotImplementedError
+class LisbonPrints(PrintShopPlugin):
+    name = "lisbon"
+    def quote(self, photos): return 0.30 * len(photos) + 2.0
+    def submit(self, order): return f"lisbon accepted {order}"
+class AthensPhoto(PrintShopPlugin):
+    name = "athens"
+    def quote(self, photos): return 0.25 * len(photos) + 3.5
+    def submit(self, order): return f"athens accepted {order}"
+registry = {p.name: p() for p in (LisbonPrints, AthensPhoto)}
+def core_cheapest(photos):                               # the core knows only the contract
+    return min(registry.values(), key=lambda p: p.quote(photos)).name
+class PortoLab(PrintShopPlugin):
+    name = "porto"
+    def quote(self, photos): return 0.20 * len(photos) + 6.0
+    def submit(self, order): return f"porto accepted {order}"
+registry["porto"] = PortoLab()
+print(sorted(registry), core_cheapest(["p"] * 100))
+```
+
+```{.text .run-output}
+['athens', 'lisbon', 'porto'] porto
+```
+:::
+
+Many development tools are microkernels. Their rules and steps are plugins.
+
+::: {#exm-mk-tools}
+#### Linters and CI servers
+
+Linters "use plugins to parse source code and apply style and syntax rules", and a CI server like Jenkins "works as a standalone" tool extended by plugins [@gandhiHeadFirstSoftware2024, Ch. 8,
+p. 253].
+:::
+
+In the graph of @def-components, every plugin depends on the core's contract. Nothing else.
+
+::: {#exm-mk-coupling}
+#### Coupling of a microkernel
+
+With $m$ plugins, the contract has $C_a = m + 1$, the plugins and the core, and each plugin $C_e = 1$; by @prp-coupling (c), a change to a plugin reaches nothing, a change to the contract reaches all $m$ plugins: the contract
+must be stable.
+
+```{.python .run}
+m = 5
+edges = [(f"plugin{i}", "contract") for i in range(m)] + [("core", "contract")]
+print("contract Ca", sum(1 for a, b in edges if b == "contract"), "| plugin0 dependents", sum(1 for a, b in edges if b == "plugin0"))
+```
+
+```{.text .run-output}
+contract Ca 6 | plugin0 dependents 0
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise classifies three systems. The core's usefulness without plugins decides.
+
+::: {#exr-mk-which}
+#### Is it a microkernel?
+
+Classify by Gandhi's spectrum: the photo service's filters (a core that applies plugin filters to photos), the feed (with optional ranking plugins), and a tax engine with a plugin per country.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The tax engine is close to a pure microkernel: without a country plugin it computes nothing. The filters are a medium case: the core stores and shows photos without filters. The feed is barely one: it works
+fully without ranking plugins, like the browser.
+
+## Python
+
+A crude score: share of functionality in plugins.
+
+```{.python .run}
+share = {"tax engine": 0.9, "filters": 0.5, "feed ranking": 0.1}
+for k, v in share.items(): print(f"{k:12s} {v:.0%} of behaviour in plugins")
+```
+
+```{.text .run-output}
+tax engine   90% of behaviour in plugins
+filters      50% of behaviour in plugins
+feed ranking 10% of behaviour in plugins
+```
+::::
+:::
+
+The second exercise adds a method to the contract. Every plugin is affected unless the change is additive.
+
+::: {#exr-mk-contract-change}
+#### Changing the contract
+
+The core needs a delivery-time estimate from every shop. How can the contract change without breaking existing plugins?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Add the method with a default in the base contract, returning "unknown", so old plugins still satisfy it; new plugins override it. A breaking change would reach all plugins by @exm-mk-coupling; an additive one reaches
+none, as for backward-compatible interfaces (@def-web-api).
+
+## Python
+
+The additive change.
+
+```{.python .run}
+class PrintShopPlugin:                                   # the contract
+    name = "base"
+    def quote(self, photos): raise NotImplementedError
+    def submit(self, order): raise NotImplementedError
+class LisbonPrints(PrintShopPlugin):
+    name = "lisbon"
+    def quote(self, photos): return 0.30 * len(photos) + 2.0
+    def submit(self, order): return f"lisbon accepted {order}"
+class AthensPhoto(PrintShopPlugin):
+    name = "athens"
+    def quote(self, photos): return 0.25 * len(photos) + 3.5
+    def submit(self, order): return f"athens accepted {order}"
+registry = {p.name: p() for p in (LisbonPrints, AthensPhoto)}
+def core_cheapest(photos):                               # the core knows only the contract
+    return min(registry.values(), key=lambda p: p.quote(photos)).name
+PrintShopPlugin.delivery_days = lambda self: None          # default for old plugins
+class LisbonFast(LisbonPrints):
+    def delivery_days(self): return 2
+registry["lisbon"] = LisbonFast()
+print({k: p.delivery_days() for k, p in registry.items()})
+```
+
+```{.text .run-output}
+{'lisbon': 2, 'athens': None}
+```
+::::
+:::
+
+The third exercise breaks one plugin. The core must contain the failure.
+
+::: {#exr-mk-isolation}
+#### A plugin that fails
+
+The Athens plugin raises an error on quotes. Make the core skip a failing plugin, and say what isolation item 1 requires of encapsulated plugins.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Catch the error per plugin and ignore its quote; in-process plugins share the core's process, so a crash or a leak in one can still take the core down, which distributed plugins avoid at a network cost.
+
+## Python
+
+The core with a failing plugin.
+
+```{.python .run}
+class PrintShopPlugin:                                   # the contract
+    name = "base"
+    def quote(self, photos): raise NotImplementedError
+    def submit(self, order): raise NotImplementedError
+class LisbonPrints(PrintShopPlugin):
+    name = "lisbon"
+    def quote(self, photos): return 0.30 * len(photos) + 2.0
+    def submit(self, order): return f"lisbon accepted {order}"
+class AthensPhoto(PrintShopPlugin):
+    name = "athens"
+    def quote(self, photos): return 0.25 * len(photos) + 3.5
+    def submit(self, order): return f"athens accepted {order}"
+registry = {p.name: p() for p in (LisbonPrints, AthensPhoto)}
+def core_cheapest(photos):                               # the core knows only the contract
+    return min(registry.values(), key=lambda p: p.quote(photos)).name
+class Broken(AthensPhoto):
+    def quote(self, photos): raise RuntimeError("shop offline")
+registry["athens"] = Broken()
+quotes = {}
+for k, p in registry.items():
+    try: quotes[k] = p.quote(["x"] * 10)
+    except Exception as e: quotes[k] = f"skipped ({e})"
+print(quotes)
+```
+
+```{.text .run-output}
+{'lisbon': 5.0, 'athens': 'skipped (shop offline)'}
+```
+::::
+:::
+
+The fourth exercise prices the two plugin kinds. A quote from every shop is a fan-out.
+
+::: {#exr-mk-latency}
+#### Encapsulated or distributed
+
+The core asks all $m$ shops for a quote. Encapsulated calls take $10\,\mu\mathrm{s}$; distributed ones $50\,\mathrm{ms}$ with independent exponential delays. Compare sequential and parallel fan-out for
+$m = 10$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Encapsulated: $0.1\,\mathrm{ms}$ in all. Distributed sequential: $500\,\mathrm{ms}$ on average; parallel: the maximum of ten exponentials of mean $50$, $50 H_{10} = 146\,\mathrm{ms}$ on average, the fan-out of
+@prp-fan-out-tail.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(111)
+d = rng.exponential(50, (20000, 10))
+print(f"sequential {d.sum(axis=1).mean():.0f} ms, parallel {d.max(axis=1).mean():.0f} ms, encapsulated {10 * 0.01:.1f} ms")
+```
+
+```{.text .run-output}
+sequential 500 ms, parallel 146 ms, encapsulated 0.1 ms
+```
+::::
+:::
+
+The fifth exercise runs plugins written for two contract versions. The core adapts the old ones.
+
+::: {#exr-mk-versioning}
+#### Plugins of different versions
+
+Version 2 of the contract renames `quote` to `price`. How does the core keep version 1 plugins working?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An adapter wraps each version 1 plugin and presents `price` by calling its `quote`; the registry records each plugin's contract version. This is the versioning Gandhi warns about, kept in the core.
+
+## Python
+
+An adapter.
+
+```{.python .run}
+class PrintShopPlugin:                                   # the contract
+    name = "base"
+    def quote(self, photos): raise NotImplementedError
+    def submit(self, order): raise NotImplementedError
+class LisbonPrints(PrintShopPlugin):
+    name = "lisbon"
+    def quote(self, photos): return 0.30 * len(photos) + 2.0
+    def submit(self, order): return f"lisbon accepted {order}"
+class AthensPhoto(PrintShopPlugin):
+    name = "athens"
+    def quote(self, photos): return 0.25 * len(photos) + 3.5
+    def submit(self, order): return f"athens accepted {order}"
+registry = {p.name: p() for p in (LisbonPrints, AthensPhoto)}
+def core_cheapest(photos):                               # the core knows only the contract
+    return min(registry.values(), key=lambda p: p.quote(photos)).name
+class V1Adapter:
+    def __init__(self, p): self.p, self.name = p, p.name
+    def price(self, photos): return self.p.quote(photos)
+v2 = {k: V1Adapter(p) for k, p in registry.items()}
+print({k: round(p.price(["x"] * 10), 2) for k, p in v2.items()})
+```
+
+```{.text .run-output}
+{'lisbon': 5.0, 'athens': 6.0}
+```
+::::
+:::
+
+The sixth exercise measures item 1's stability. Changes should land in plugins.
+
+::: {#exr-mk-core-change}
+#### How often the core changes
+
+Over a year, $40$ changes were made to print features: $35$ added or changed shops, $5$ changed order handling. Where should each land in a microkernel, and what does a high share of core changes
+indicate?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Shop changes in plugins, order handling in the core: $5$ core changes against $35$ plugin changes. If most changes hit the core, the variation is in the wrong place, and the style is not paying off.
+
+## Python
+
+The shares.
+
+```{.python .run}
+print(f"core {5 / 40:.0%}, plugins {35 / 40:.0%}")
+```
+
+```{.text .run-output}
+core 12%, plugins 88%
+```
+::::
+:::
+
+The seventh exercise asks what a third-party plugin may do. Encapsulated plugins run with the core's rights.
+
+::: {#exr-mk-security}
+#### Trusting plugins
+
+A print shop supplies its own plugin. What can it reach if encapsulated, and what does running it as a distributed plugin change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Encapsulated, it runs in the core's process with access to its memory and credentials, including other customers' orders. Distributed, it reaches only what the contract sends it over the network, which can be
+limited to the order at hand.
+
+## Python
+
+What each kind can read.
+
+```{.python .run}
+core_memory = {"orders": ["o1", "o2"], "api_keys": ["k"]}
+print("encapsulated can read:", sorted(core_memory), "| distributed receives: the order it is given")
+```
+
+```{.text .run-output}
+encapsulated can read: ['api_keys', 'orders'] | distributed receives: the order it is given
+```
+::::
+:::
+
+The eighth exercise loads plugins from configuration. The core does not import them by name.
+
+::: {#exr-mk-registry-file}
+#### A registry in configuration
+
+Write a registry that builds plugins from a configuration list of class names, so that enabling a shop is a configuration change.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Look the names up in a table of known plugin classes and instantiate them; adding a shop to the configuration enables it without a change to the core's code.
+
+## Python
+
+Configuration-driven loading.
+
+```{.python .run}
+class PrintShopPlugin:                                   # the contract
+    name = "base"
+    def quote(self, photos): raise NotImplementedError
+    def submit(self, order): raise NotImplementedError
+class LisbonPrints(PrintShopPlugin):
+    name = "lisbon"
+    def quote(self, photos): return 0.30 * len(photos) + 2.0
+    def submit(self, order): return f"lisbon accepted {order}"
+class AthensPhoto(PrintShopPlugin):
+    name = "athens"
+    def quote(self, photos): return 0.25 * len(photos) + 3.5
+    def submit(self, order): return f"athens accepted {order}"
+registry = {p.name: p() for p in (LisbonPrints, AthensPhoto)}
+def core_cheapest(photos):                               # the core knows only the contract
+    return min(registry.values(), key=lambda p: p.quote(photos)).name
+known = {c.__name__: c for c in (LisbonPrints, AthensPhoto)}
+config = ["AthensPhoto"]
+registry = {known[n].name: known[n]() for n in config}
+print(sorted(registry), core_cheapest(["p"] * 10))
+```
+
+```{.text .run-output}
+['athens'] athens
+```
+::::
+:::
+
+The ninth exercise sizes customisation. Each customer may enable a subset of plugins.
+
+::: {#exr-mk-count}
+#### Plugins per customer
+
+With $8$ available plugins and each customer enabling any subset, how many configurations must the core support, and why is testing each plugin against the contract enough?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2^8 = 256$ configurations. Since plugins do not call each other (item 2), each interacts only with the core through the contract, so testing each plugin with the core covers its behaviour in any configuration;
+inter-plugin calls would make the configurations interact.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(2 ** 8)
+```
+
+```{.text .run-output}
+256
+```
+::::
+:::
+
+The tenth exercise compares two monolithic styles. One varies by customer, the other by domain.
+
+::: {#exr-mk-vs-modular}
+#### Microkernel or modular monolith
+
+When would the print feature be better as a module of a modular monolith than as a microkernel?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When there is one way to print and changes follow the domain, a module suffices. A microkernel pays off when the same function must vary across many independent implementations, here shops, behind one
+contract.
+
+## Python
+
+A rule of thumb in code.
+
+```{.python .run}
+def style(variants): return "microkernel" if variants > 2 else "module"
+print(style(1), style(12))
+```
+
+```{.text .run-output}
+module microkernel
+```
+::::
+:::
+
+::::

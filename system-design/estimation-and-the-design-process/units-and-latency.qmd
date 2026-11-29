@@ -1,0 +1,647 @@
+---
+pagetitle: "Units, powers of two and latency numbers"
+---
+
+# Units, powers of two and latency numbers {#sec-units-and-latency}
+
+An estimate is only as good as its units. Xu's tips for estimation end with "Label your units", because "when you write
+down '5', does it mean 5 KB or 5 MB?" [@SystemDesignInterview2021, Ch. 2], and Liu reports candidates who were off "by a
+magnitude of 1,000 because they confused GB with TB" [@liuSystemDesignInterview2020, Ch. 5, "Common Mistakes"]. This
+section fixes the units of the tutorial and the reference latencies that estimates start from, and then proves the rule
+by which the latencies of the stages of a request combine into the latency of the request. The rule is simple for means
+and subtle for quantiles, and the quantiles are what requirements are written in.
+
+Sizes are counted in bytes ($\mathrm B$) and rates on networks in bits ($\mathrm b$), with $1\,\mathrm B = 8\,\mathrm b$.
+Decimal prefixes are powers of ten, $1\,\mathrm{kB} = 10^3\,\mathrm B$, $1\,\mathrm{MB} = 10^6\,\mathrm B$, up to
+$1\,\mathrm{PB} = 10^{15}\,\mathrm B$, which is how Liu's conversion table pairs "thousand" with KB and "quadrillion" with
+PB [@liuSystemDesignInterview2020, App. 1]. Binary prefixes are powers of two, $1\,\mathrm{KiB} = 2^{10}\,\mathrm B =
+1024\,\mathrm B$ and $1\,\mathrm{GiB} = 2^{30}\,\mathrm B$; Xu's table of data volumes uses powers of two
+[@SystemDesignInterview2021, Ch. 2, "Power of two"]. The two agree to $2.4\%$ at the kilo level and drift apart by the
+same factor at each step, $7.4\%$ at giga and $12.6\%$ at peta. A day has $86\,400\,\mathrm s$ and a 30-day month
+$2.592 \times 10^6\,\mathrm s$.
+
+The reference latencies below are Liu's, which follow the numbers Dean published for Google's machines and Xu
+reproduces [@liuSystemDesignInterview2020, App. 3; @SystemDesignInterview2021, Ch. 2]. They change with hardware, by
+factors rather than orders of magnitude, and their use is to compare designs, not to predict a measurement.
+
+| Operation | Latency |
+|---|---|
+| main-memory reference | $100\,\mathrm{ns}$ |
+| read $1\,\mathrm{MB}$ sequentially from memory | $10\,\mu\mathrm s$ |
+| random read from an SSD | $15\,\mu\mathrm s$ |
+| read $1\,\mathrm{MB}$ sequentially from an SSD | $200\,\mu\mathrm s$ |
+| round trip within a data centre | $0.5\,\mathrm{ms}$ |
+| disk seek | $2\,\mathrm{ms}$ |
+| read $1\,\mathrm{MB}$ sequentially from a disk | $1\,\mathrm{ms}$ |
+| round trip California to Virginia | $60\,\mathrm{ms}$ |
+| round trip California to the Netherlands | $150\,\mathrm{ms}$ |
+
+Xu draws the lessons that "memory is fast but the disk is slow", that one should "avoid disk seeks if possible", and
+that it "takes time to send data between" data centres in different regions [@SystemDesignInterview2021, Ch. 2]. Dean
+and Barroso give the user's side: systems that respond "within 100ms" feel "more fluid and natural" than those that take
+longer [@dean2013tail, p. 74]. The proposition below says how such numbers add up along a request.
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 2], @liuSystemDesignInterview2020 [Apps. 1-3],
+@sinhaSystemDesignGuide2024 [Ch. 2, "Latency"] and @tanAcingSystemDesign2024 [Sec. 3.4].
+
+## Latency budgets of a request path
+
+A request that passes through several stages one after another takes the sum of their times, and a designer who must
+meet a target for the whole request splits it into a **budget** for each stage. For means the split is exact, because
+expectations add. For quantiles it is not: the 99th percentile of a sum is not the sum of the 99th percentiles. The
+proposition shows what can be said instead, with and without independence between the stages. It uses the union bound
+and independence from
+[Probability and statistics](../../fundamentals-of-mathematics-for-physicists/probability/probability-spaces.qmd#prp-probability-rules).
+
+:::: {.statement-box}
+::: {#prp-latency-budget}
+#### Latency budgets of sequential stages
+
+Let a request pass through stages $1, \dots, k$ one after another, stage $i$ taking time $T_i \geq 0$, where $T_1, \dots,
+T_k$ are random variables on one probability space, and let $T = T_1 + \dots + T_k$.
+
+(a) If every $\mathbb E[T_i]$ is finite, then $\mathbb E[T] = \mathbb E[T_1] + \dots + \mathbb E[T_k]$.
+
+(b) If $\mathbb P(T_i > \tau_i) \leq \varepsilon_i$ for each $i$, then
+$$
+\mathbb P(T > \tau_1 + \dots + \tau_k) \leq \varepsilon_1 + \dots + \varepsilon_k,
+$$
+whatever the dependence between the stages.
+
+(c) If moreover $T_1, \dots, T_k$ are independent, then $\mathbb P(T \leq \tau_1 + \dots + \tau_k) \geq (1 -
+\varepsilon_1)\cdots(1 - \varepsilon_k)$, which is at least $1 - \varepsilon_1 - \dots - \varepsilon_k$.
+
+(d) For levels $q, q_1, \dots, q_k \in (0, 1)$ with $(1 - q_1) + \dots + (1 - q_k) \leq 1 - q$, the quantiles satisfy
+$t_q(T) \leq t_{q_1}(T_1) + \dots + t_{q_k}(T_k)$.
+:::
+
+::::
+
+*Proof.* (a) Expectation is linear.
+
+(b) If $T_i \leq \tau_i$ for every $i$, then $T \leq \sum_i\tau_i$. Taking complements, the event $\{T > \sum_i\tau_i\}$
+is contained in $\bigcup_i\{T_i > \tau_i\}$, whose probability is at most $\sum_i\mathbb P(T_i > \tau_i) \leq
+\sum_i\varepsilon_i$ by monotonicity and the union bound. No independence is used.
+
+(c) The event $\{T \leq \sum_i\tau_i\}$ contains $\bigcap_i\{T_i \leq \tau_i\}$, whose probability is $\prod_i\mathbb
+P(T_i \leq \tau_i) \geq \prod_i(1 - \varepsilon_i)$ by independence. The last inequality, $\prod_i(1 - \varepsilon_i)
+\geq 1 - \sum_i\varepsilon_i$ for $\varepsilon_i \in [0, 1]$, holds for $k = 1$, and if it holds for $k - 1$ factors then
+$\prod_{i \leq k}(1 - \varepsilon_i) \geq (1 - \sum_{i < k}\varepsilon_i)(1 - \varepsilon_k) \geq 1 - \sum_{i \leq
+k}\varepsilon_i$, because the dropped product $\varepsilon_k\sum_{i < k}\varepsilon_i$ is non-negative (when $1 -
+\sum_{i<k}\varepsilon_i < 0$ the claim is trivial).
+
+(d) Write $\tau_i = t_{q_i}(T_i) = \inf\{t : \mathbb P(T_i \leq t) \geq q_i\}$. A distribution function is
+right-continuous, so the infimum is attained: $\mathbb P(T_i \leq \tau_i) \geq q_i$, that is $\mathbb P(T_i > \tau_i)
+\leq 1 - q_i$. By (b), $\mathbb P(T > \sum_i\tau_i) \leq \sum_i(1 - q_i) \leq 1 - q$, so $\mathbb P(T \leq
+\sum_i\tau_i) \geq q$, and $t_q(T) \leq \sum_i\tau_i$ by the definition of $t_q(T)$ as an infimum. $\square$
+
+Part (d) is the rule a budget can rely on: to promise a $99$th percentile for the whole request, give each of $k$ stages
+a budget at the level $1 - 0.01/k$, for example the $99.75$th percentile for four stages. Parts (b) and (d) are what
+remains true when the stages share machines, networks or garbage-collection pauses, as Dean and Barroso stress they do
+[@dean2013tail, p. 75]; part (c) is sharper but needs independence.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The simplest use of part (a) adds fixed costs. Liu's table gives the cost of reading a megabyte from each kind of storage
+as the sum of a seek and a sequential read.
+
+::: {#exm-budget-read-one-mb}
+#### Reading a megabyte
+
+Liu adds a disk seek of $2\,\mathrm{ms}$ to a sequential read of $1\,\mathrm{ms}$ for a total of $3\,\mathrm{ms}$ from
+disk, an SSD random read of $15\,\mu\mathrm s$ to $200\,\mu\mathrm s$ for about $0.2\,\mathrm{ms}$, and a memory reference
+to $10\,\mu\mathrm s$ for $0.01\,\mathrm{ms}$ [@liuSystemDesignInterview2020, App. 3]. Fetching the megabyte from another
+machine in the same data centre adds a round trip of $0.5\,\mathrm{ms}$, so a remote memory read ($0.51\,\mathrm{ms}$) is
+faster than a local disk read ($3\,\mathrm{ms}$): the reason caches are separate machines.
+:::
+
+The request path of the running example has six stages with budgets that add up to its target. The diagram is the
+artefact a deep dive on latency produces.
+
+::: {#exm-budget-request-path}
+#### A budget for the feed
+
+@fig-request-path splits the feed's target of $200\,\mathrm{ms}$ at the $99$th percentile into six budgets: the network
+round trip, the load balancer, the application, the cache, the database on a miss and the serialisation of the response.
+The budgets sum to $200\,\mathrm{ms}$. By part (d) they guarantee the target only if each is set at a level $q_i$ with
+$\sum_i(1 - q_i) \leq 0.01$, for example the $99.83$th percentile of each of the six stages.
+
+![The stages of a feed request with a latency budget for each, summing to the target for the whole
+request.](figures/request_path.svg){#fig-request-path width=100%}
+:::
+
+Some budgets are set by geography before any software runs. A request that needs two round trips across an ocean cannot
+meet a budget smaller than both together.
+
+::: {#exm-budget-ocean}
+#### Two round trips across the Atlantic
+
+A client in California that opens a new encrypted connection to a server in the Netherlands needs at least one round
+trip to set up the connection and one for the request, $2 \times 150 = 300\,\mathrm{ms}$ by part (a) with Liu's figure
+[@liuSystemDesignInterview2020, App. 3]. A budget of $200\,\mathrm{ms}$ is impossible; reusing connections or serving
+from a nearby region are the only remedies.
+:::
+
+Part (b) is the tool when nothing is known about dependence. It turns per-stage percentiles into a guarantee for the
+whole path, at a loss that grows with the number of stages.
+
+::: {#exm-budget-union}
+#### Three stages at their 99th percentiles
+
+If each of three stages exceeds its $99$th percentile $\tau_i$ with probability $0.01$, part (b) gives $\mathbb P(T >
+\tau_1 + \tau_2 + \tau_3) \leq 0.03$. The sum of the three $99$th percentiles is therefore a $97$th-percentile bound for
+the request, not a $99$th.
+:::
+
+Part (c) improves the bound when the stages are independent. For small $\varepsilon_i$ the improvement is tiny, which
+is why the union bound costs so little in practice.
+
+::: {#exm-budget-independent}
+#### The same stages, independent
+
+With independence, $\mathbb P(T \leq \tau_1 + \tau_2 + \tau_3) \geq 0.99^3 = 0.970299$, against $0.97$ from part (b).
+The two bounds differ by the second-order terms $\sum_{i<j}\varepsilon_i\varepsilon_j = 3 \times 10^{-4}$ minus a
+third-order one.
+:::
+
+The sum of the percentiles is a bound, and for independent stages it is a generous one. Two exponential stages make the
+gap explicit.
+
+::: {#exm-budget-not-additive}
+#### Percentiles do not add
+
+Let $T_1$, $T_2$ be independent exponential with mean $1$. Each has $t_{0.99} = \ln 100 = 4.605$, so the sum of the
+percentiles is $9.21$. The sum $T$ has density $te^{-t}$ and $\mathbb P(T > t) = (1 + t)e^{-t}$, which equals $0.01$ at
+$t = 6.638$. The true percentile is $28\%$ below the sum of percentiles, because both stages are rarely slow together.
+:::
+
+Dependence between the stages can close that gap. If the stages are always slow together, their percentiles add exactly,
+and the sum of the percentiles is no longer generous.
+
+::: {#exm-budget-comonotone}
+#### Stages that are slow together
+
+If both stages are slowed by the same cause, say $T_1 = T_2 = X$ with $X$ exponential of mean $1$, then $T = 2X$ and
+$t_{0.99}(T) = 2\ln 100 = 9.21$, exactly the sum of the percentiles. The bound of part (d), with $q_1 = q_2 = 0.995$,
+gives $2\ln 200 = 10.6$, which is still valid, as it must be whatever the dependence.
+:::
+
+The union bound itself can be attained, so part (b) cannot be improved without assumptions. The extreme case is stages
+whose slow moments never overlap.
+
+::: {#exm-budget-disjoint}
+#### When the union bound is exact
+
+Suppose a background job pauses exactly one of three stages at a time, each for $1\%$ of requests, never two at once,
+and a paused stage exceeds its budget while an unpaused one stays within it. The events $\{T_i > \tau_i\}$ are disjoint,
+so $\mathbb P(\text{some stage exceeds its budget}) = 0.03$ exactly. If any one overrun is enough to exceed the total
+budget, the bound of part (b) is attained.
+:::
+
+Part (a) also explains a classic slow page. A page that issues many dependent queries one after another pays their
+latencies in sequence.
+
+::: {#exm-budget-sequential-queries}
+#### Twenty queries in a row
+
+A page that loads a list and then issues one database query per item, twenty in sequence, each taking $2\,\mathrm{ms}$
+on average, spends $40\,\mathrm{ms}$ in queries by part (a). One query that fetches all twenty items in a join takes
+about the time of one, a few milliseconds. Removing sequential stages is often cheaper than speeding each of them up.
+:::
+
+The last example compares two designs by their summed stages. Xu's conclusions from the latency numbers include
+"compress data before sending it over the internet if possible" [@SystemDesignInterview2021, Ch. 2]; part (a) says when.
+
+::: {#exm-budget-compress}
+#### Whether to compress
+
+Sending $1\,\mathrm{MB}$ over a $100\,\mathrm{Mb/s}$ link takes $8 \times 10^6/10^8 = 80\,\mathrm{ms}$. Compressing it
+to a third at $200\,\mathrm{MB/s}$ takes $5\,\mathrm{ms}$, sending the third takes $26.7\,\mathrm{ms}$, and decompressing
+it back to a megabyte at $500\,\mathrm{MB/s}$ takes $2\,\mathrm{ms}$ (assumed speeds). The compressed path has three
+stages totalling $33.7\,\mathrm{ms}$ against one of $80\,\mathrm{ms}$. Within a data centre, at $10\,\mathrm{Gb/s}$, the transfer takes
+$0.8\,\mathrm{ms}$ and compression no longer pays.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise practises the units of the section. It is the kind of conversion Liu's "common mistakes" are about.
+
+::: {#exr-budget-units}
+#### Converting units
+
+Express $1\,\mathrm{TB}$ in $\mathrm{TiB}$, $10\,\mathrm{Gb/s}$ in $\mathrm{GB/s}$, $2^{40}\,\mathrm B$ in
+$\mathrm{TB}$, and the number of seconds in a year of 365 days as a power of ten to two significant digits.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10^{12}/2^{40} = 0.909\,\mathrm{TiB}$; $10\,\mathrm{Gb/s} = 10/8 = 1.25\,\mathrm{GB/s}$; $2^{40}\,\mathrm B =
+1.0995\,\mathrm{TB}$; a year is $3.15 \times 10^7\,\mathrm s$, close to $\pi \times 10^7$.
+
+## Python
+
+The four conversions.
+
+```{.python .run}
+print(f"1 TB = {1e12 / 2**40:.3f} TiB")
+print(f"10 Gb/s = {10 / 8:.2f} GB/s")
+print(f"2^40 B = {2**40 / 1e12:.4f} TB")
+print(f"one year = {365 * 86400:.3g} s")
+```
+
+```{.text .run-output}
+1 TB = 0.909 TiB
+10 Gb/s = 1.25 GB/s
+2^40 B = 1.0995 TB
+one year = 3.15e+07 s
+```
+::::
+:::
+
+The second exercise applies part (a) to a page with several sequential stages. Only the means are needed, and the question
+is which stage is worth improving.
+
+::: {#exr-budget-mean}
+#### Mean latency of a page
+
+A page needs a round trip of $60\,\mathrm{ms}$ (California to Virginia), $3\,\mathrm{ms}$ at the load balancer, three
+sequential service calls of mean $12$, $8$ and $25\,\mathrm{ms}$, and $4\,\mathrm{ms}$ to render. What is its mean
+latency, and which change helps more: halving the slowest service call, or serving the page from California?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (a) the mean is $60 + 3 + 12 + 8 + 25 + 4 = 112\,\mathrm{ms}$. Halving the slowest call saves $12.5\,\mathrm{ms}$;
+serving from California replaces the $60\,\mathrm{ms}$ round trip by a local one of a few milliseconds and saves about
+$55\,\mathrm{ms}$. The network dominates.
+
+## Python
+
+The two alternatives, with a local round trip of $5\,\mathrm{ms}$.
+
+```{.python .run}
+stages = {"network": 60, "load balancer": 3, "call A": 12, "call B": 8, "call C": 25, "render": 4}
+base = sum(stages.values())
+print("mean:", base, "ms")
+print("halve call C:", base - stages["call C"] / 2, "ms")
+print("serve locally:", base - stages["network"] + 5, "ms")
+```
+
+```{.text .run-output}
+mean: 112 ms
+halve call C: 99.5 ms
+serve locally: 57 ms
+```
+::::
+:::
+
+The third exercise is the budgeting rule stated after the proof. It asks what each stage must promise for the whole to
+meet its target.
+
+::: {#exr-budget-allocate}
+#### Splitting a percentile target
+
+The feed must have $t_{0.99} \leq 200\,\mathrm{ms}$, and its four stages get budgets $\tau_i$ that sum to
+$200\,\mathrm{ms}$. At what percentile must each stage meet its budget for part (d) to guarantee the target, if all
+stages get the same level? And if the network, which is the least controllable, is allowed to exceed its budget for
+$0.4\%$ of requests while the others share the rest equally?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (d) needs $\sum_i(1 - q_i) \leq 0.01$. With equal levels, $1 - q_i = 0.0025$, so each stage must meet its budget at
+its $99.75$th percentile. If the network has $1 - q_1 = 0.004$, the other three share $0.006$, so $1 - q_i = 0.002$ and
+they must meet their budgets at the $99.8$th percentile.
+
+## Python
+
+The levels for the two splits.
+
+```{.python .run}
+total = 0.01
+print("equal split:", [round(1 - total / 4, 4)] * 4)
+rest = (total - 0.004) / 3
+print("network first:", [round(1 - 0.004, 4)] + [round(1 - rest, 4)] * 3)
+```
+
+```{.text .run-output}
+equal split: [0.9975, 0.9975, 0.9975, 0.9975]
+network first: [0.996, 0.998, 0.998, 0.998]
+```
+::::
+:::
+
+The fourth exercise asks for a proof of part (b) for two stages without the union bound. It uses inclusion-exclusion
+instead, and the check simulates dependent stages.
+
+::: {#exr-budget-two-stage-proof}
+#### Two stages by inclusion-exclusion
+
+Prove part (b) for $k = 2$ from the formula $\mathbb P(A \cup B) = \mathbb P(A) + \mathbb P(B) - \mathbb P(A \cap B)$,
+and identify the term the bound throws away.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $A = \{T_1 > \tau_1\}$ and $B = \{T_2 > \tau_2\}$. If $T_1 + T_2 > \tau_1 + \tau_2$ then $T_1 > \tau_1$ or $T_2 >
+\tau_2$, so $\{T > \tau_1 + \tau_2\} \subseteq A \cup B$ and $\mathbb P(T > \tau_1 + \tau_2) \leq \mathbb P(A) + \mathbb
+P(B) - \mathbb P(A \cap B) \leq \varepsilon_1 + \varepsilon_2$. The bound discards $\mathbb P(A \cap B)$, the probability
+that both stages overrun, and the inclusion $\{T > \tau_1 + \tau_2\} \subseteq A \cup B$, which is strict when one stage
+overruns by less than the other's slack.
+
+## Python
+
+Check on two dependent stages, $T_1 = X + Y_1$ and $T_2 = X + Y_2$ with a shared exponential part $X$: the empirical
+probability of exceeding the summed $99$th percentiles against the bound $0.02$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(5)
+X = rng.exponential(1.0, 10**6)
+T1, T2 = X + rng.exponential(2.0, 10**6), X + rng.exponential(0.5, 10**6)
+tau1, tau2 = np.quantile(T1, 0.99), np.quantile(T2, 0.99)
+A, B = T1 > tau1, T2 > tau2
+print(f"P(T > tau1 + tau2) = {np.mean(T1 + T2 > tau1 + tau2):.4f}")
+print(f"P(A) + P(B) - P(A and B) = {A.mean() + B.mean() - (A & B).mean():.4f}; bound 0.02")
+```
+
+```{.text .run-output}
+P(T > tau1 + tau2) = 0.0040
+P(A) + P(B) - P(A and B) = 0.0191; bound 0.02
+```
+::::
+:::
+
+The fifth exercise measures how loose part (d) is for independent, identical stages. It generalises
+@exm-budget-not-additive from two stages to many.
+
+::: {#exr-budget-erlang}
+#### Many exponential stages
+
+For $k$ independent exponential stages of mean $1$, compare $t_{0.99}(T)$ with $k\,t_{0.99}(T_1) = k\ln 100$ and with
+the bound of part (d) at $q_i = 1 - 0.01/k$, for $k = 1, 2, 5, 10$. The sum $T$ has $\mathbb P(T > t) =
+e^{-t}\sum_{j<k}t^j/j!$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (d) with $q_i = 1 - 0.01/k$ gives $k\ln(100k)$, and the sum of the plain percentiles is $k\ln 100$. The true
+percentile solves $e^{-t}\sum_{j<k}t^j/j! = 0.01$. The output shows that it grows much more slowly than either: for ten
+stages the true $t_{0.99}$ is less than half of $k\ln 100$. Budgets built from the sum of percentiles are safe, and for
+independent stages they are wasteful by a factor that grows with $k$.
+
+## Python
+
+The true percentile by bisection, against the two sums.
+
+```{.python .run}
+from math import exp, factorial, log
+def tail(t, k):
+    return exp(-t) * sum(t**j / factorial(j) for j in range(k))
+def quantile(k, q=0.99):
+    lo, hi = 0.0, 100.0
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if tail(mid, k) > 1 - q else (lo, mid)
+    return lo
+for k in (1, 2, 5, 10):
+    print(f"k = {k:2d}: true {quantile(k):6.2f}, k ln 100 = {k * log(100):6.2f}, bound (d) = {k * log(100 * k):6.2f}")
+```
+
+```{.text .run-output}
+k =  1: true   4.61, k ln 100 =   4.61, bound (d) =   4.61
+k =  2: true   6.64, k ln 100 =   9.21, bound (d) =  10.60
+k =  5: true  11.60, k ln 100 =  23.03, bound (d) =  31.07
+k = 10: true  18.78, k ln 100 =  46.05, bound (d) =  69.08
+```
+::::
+:::
+
+The sixth exercise checks part (d) on a request path with skewed stages. It uses lognormal latencies, whose long right
+tail is typical of measured services.
+
+::: {#exr-budget-simulate-path}
+#### A simulated request path
+
+Let four independent stages have lognormal latencies with medians $5$, $20$, $10$ and $40\,\mathrm{ms}$ and log-standard
+deviation $0.8$. Estimate $t_{0.99}$ of the request by simulation, and compare it with the sum of the stages' $99$th
+percentiles and with the guaranteed bound of part (d) at $q_i = 0.9975$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A lognormal stage with median $m$ and log-standard deviation $s$ has $t_q = m\,e^{s z_q}$ with $z_q$ the standard
+Gaussian quantile. The simulated request percentile lies below both sums: the sum of the $99$th percentiles is a valid
+bound here only because the stages are independent, and the bound of part (d) is valid always and larger still.
+
+## Python
+
+$10^6$ simulated requests; the stage percentiles are exact.
+
+```{.python .run}
+import numpy as np
+from statistics import NormalDist
+rng = np.random.default_rng(6)
+medians, s = np.array([5, 20, 10, 40]), 0.8
+T = (medians * np.exp(s * rng.standard_normal((10**6, 4)))).sum(axis=1)
+z = NormalDist().inv_cdf
+print(f"simulated t_0.99 of the request: {np.quantile(T, 0.99):.1f} ms")
+print(f"sum of stage t_0.99: {(medians * np.exp(s * z(0.99))).sum():.1f} ms")
+print(f"bound (d), stages at 0.9975: {(medians * np.exp(s * z(0.9975))).sum():.1f} ms")
+```
+
+```{.text .run-output}
+simulated t_0.99 of the request: 321.7 ms
+sum of stage t_0.99: 482.3 ms
+bound (d), stages at 0.9975: 708.5 ms
+```
+::::
+:::
+
+The seventh exercise returns to the lower bound set by distance. It asks how many sequential round trips a budget
+allows between two cities.
+
+::: {#exr-budget-round-trips}
+#### Round trips in a budget
+
+A request from Sydney is served in London ($17\,000\,\mathrm{km}$), in Singapore ($6300\,\mathrm{km}$) or in Sydney
+itself ($50\,\mathrm{km}$ to the data centre). At $2 \times 10^8\,\mathrm{m/s}$, how many sequential round trips fit in
+a budget of $100\,\mathrm{ms}$ in each case?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A round trip takes at least $2d/v$: $170\,\mathrm{ms}$ to London, $63\,\mathrm{ms}$ to Singapore and $0.5\,\mathrm{ms}$
+locally. By part (a) the number of round trips is at most $\lfloor 100/(2d/v)\rfloor$: none to London, one to Singapore
+and two hundred locally. A requirement of $100\,\mathrm{ms}$ for Australian users forces a presence in or near
+Australia.
+
+## Python
+
+The bound for each location.
+
+```{.python .run}
+from math import floor
+for city, km in [("London", 17000), ("Singapore", 6300), ("Sydney", 50)]:
+    rtt = 2 * km * 1e3 / 2e8 * 1e3
+    print(f"{city:9s}: round trip >= {rtt:6.1f} ms, at most {floor(100 / rtt)} in 100 ms")
+```
+
+```{.text .run-output}
+London   : round trip >=  170.0 ms, at most 0 in 100 ms
+Singapore: round trip >=   63.0 ms, at most 1 in 100 ms
+Sydney   : round trip >=    0.5 ms, at most 200 in 100 ms
+```
+::::
+:::
+
+The eighth exercise contrasts sequential stages with parallel ones. Two calls that do not depend on each other need not
+wait for each other.
+
+::: {#exr-budget-parallel}
+#### Two calls in sequence or in parallel
+
+A page makes two independent calls, each exponential with mean $30\,\mathrm{ms}$. Give the mean time spent on them when
+they run in sequence and when they run in parallel, the page waiting for both.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In sequence the mean is $60\,\mathrm{ms}$ by part (a). In parallel the page waits for $\max(T_1, T_2)$, and $\mathbb
+P(\max \leq t) = (1 - e^{-t/30})^2$; its mean is $\mathbb E[T_1] + \mathbb E[T_2] - \mathbb E[\min(T_1, T_2)] = 30 + 30 -
+15 = 45\,\mathrm{ms}$, since the minimum of two independent exponentials of rate $1/30$ is exponential of rate $2/30$.
+Parallel calls save a quarter here, not a half, because the page waits for the slower one.
+
+## Python
+
+The means, from $10^6$ simulated pairs.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(7)
+T1, T2 = rng.exponential(30, 10**6), rng.exponential(30, 10**6)
+print(f"sequence: {np.mean(T1 + T2):.2f} ms; parallel: {np.mean(np.maximum(T1, T2)):.2f} ms")
+```
+
+```{.text .run-output}
+sequence: 59.94 ms; parallel: 44.95 ms
+```
+::::
+:::
+
+The ninth exercise shows that the sum of the percentiles is not even an upper bound when stages are independent and
+their distributions have atoms. Part (d) needs the stricter levels for a reason.
+
+::: {#exr-budget-subadditivity-fails}
+#### When the sum of percentiles is too small
+
+Let $T_1$ and $T_2$ be independent, each equal to $1$ with probability $0.008$ and $0$ otherwise. Show that
+$t_{0.99}(T_1) = t_{0.99}(T_2) = 0$ but $t_{0.99}(T_1 + T_2) = 1$. What does part (d) give?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbb P(T_i \leq 0) = 0.992 \geq 0.99$, so $t_{0.99}(T_i) = 0$. The sum is $0$ only when both are $0$, with
+probability $0.992^2 = 0.984064 < 0.99$, so $t_{0.99}(T_1 + T_2) \geq 1$; and $\mathbb P(T_1 + T_2 \leq 1) = 1 -
+0.008^2 = 0.999936 \geq 0.99$, so it equals $1$. The sum of the percentiles, $0$, is smaller than the percentile of the
+sum. Part (d) with $q_1 = q_2 = 0.995$ uses $t_{0.995}(T_i) = 1$, since $\mathbb P(T_i \leq 0) = 0.992 < 0.995$, and gives
+the valid bound $2$.
+
+## Python
+
+The exact distribution of the sum, and the quantiles from their definition.
+
+```{.python .run}
+from itertools import product
+p = 0.008
+law = {}
+for a, b in product((0, 1), repeat=2):
+    law[a + b] = law.get(a + b, 0) + (p if a else 1 - p) * (p if b else 1 - p)
+def t(q, dist):
+    acc = 0
+    for value in sorted(dist):
+        acc += dist[value]
+        if acc >= q:
+            return value
+single = {0: 1 - p, 1: p}
+print("t_0.99 of one stage:", t(0.99, single), "; of the sum:", t(0.99, law))
+print("t_0.995 of one stage:", t(0.995, single))
+```
+
+```{.text .run-output}
+t_0.99 of one stage: 0 ; of the sum: 1
+t_0.995 of one stage: 1
+```
+::::
+:::
+
+The tenth exercise uses the proposition to make a design decision. A cache changes the distribution of one stage, and
+the question is whether the change lets the request meet its target with a guarantee.
+
+::: {#exr-budget-cache-decision}
+#### Does the cache meet the target?
+
+A feed request has three stages besides data access: network, lognormal with median $30\,\mathrm{ms}$; application,
+lognormal with median $15\,\mathrm{ms}$; serialisation, lognormal with median $5\,\mathrm{ms}$; all with log-standard
+deviation $0.5$. Data access is a database query (lognormal, median $40\,\mathrm{ms}$, log-standard deviation $0.7$), or,
+with a cache, a cache read (median $1\,\mathrm{ms}$, log-standard deviation $0.3$) on a hit and the cache read followed
+by the query on a miss, with hit ratio $0.9$. The target is $t_{0.99} \leq 200\,\mathrm{ms}$. Decide by simulation
+whether each design meets it, and whether part (d) guarantees it without assuming independence.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For the guarantee, part (d) at $q_i = 0.9975$ adds the four stage percentiles. Without a cache the database stage alone
+has $t_{0.9975} = 40e^{0.7 \times 2.807} = 286\,\mathrm{ms}$, so no guarantee is possible, and the simulation shows the
+request percentile itself above $200\,\mathrm{ms}$. With the cache, the data-access stage is slow only on the $10\%$ of
+misses, so its $99.75$th percentile is the $97.5$th percentile of a miss, about $40e^{0.7 \times 1.96} + 1 =
+158\,\mathrm{ms}$; the sum of the four stage bounds then decides whether the guarantee holds, and the simulation gives
+the actual percentile. The output shows that with the cache the simulated $t_{0.99}$, about $167\,\mathrm{ms}$, meets the
+target while the bound of part (d), about $363\,\mathrm{ms}$, does not: the design meets the requirement if its stages are
+close to independent, as simulated, but part (d) alone cannot promise it. Without the cache neither holds.
+
+## Python
+
+Simulation of $10^6$ requests per design, and the bound of part (d) from the empirical stage percentiles.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(8)
+n = 10**6
+lognormal = lambda median, s: median * np.exp(s * rng.standard_normal(n))
+other = [lognormal(30, 0.5), lognormal(15, 0.5), lognormal(5, 0.5)]
+db = lognormal(40, 0.7)
+hit = rng.random(n) < 0.9
+cached = lognormal(1, 0.3) + np.where(hit, 0.0, db)
+for name, data in [("no cache", db), ("cache", cached)]:
+    T = sum(other) + data
+    bound = sum(np.quantile(x, 0.9975) for x in other + [data])
+    print(f"{name:8s}: simulated t_0.99 = {np.quantile(T, 0.99):6.1f} ms, guaranteed bound (d) = {bound:6.1f} ms")
+```
+
+```{.text .run-output}
+no cache: simulated t_0.99 =  266.4 ms, guaranteed bound (d) =  487.1 ms
+cache   : simulated t_0.99 =  167.2 ms, guaranteed bound (d) =  363.3 ms
+```
+::::
+:::
+::::

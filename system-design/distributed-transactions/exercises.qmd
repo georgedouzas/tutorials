@@ -1,0 +1,118 @@
+---
+pagetitle: "Distributed transactions: exercises"
+---
+
+# Exercises {#sec-distributed-transactions-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections of the chapter. The first chooses how an upload keeps its blob, its row and its event together.
+
+::: {#exr-distributed-transactions-int-1}
+#### An upload across two stores
+
+An upload writes a $2\,\mathrm{MB}$ blob, a metadata row and an "uploaded" event. (a) Why is 2PC across the blob store and the database not available or not
+wanted (@def-atomic-commit, @thm-two-phase-commit)? (b) Order the writes so that every visible state is consistent, using the outbox for the event
+(@prp-outbox). (c) What reconciliation removes what remains?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Object stores do not take part in XA, and @thm-two-phase-commit (b) would block uploads whenever the coordinator is down. (b) Write the blob first; then, in one
+transaction, the row and its outbox row; the relay publishes the event at least once. A crash after the blob leaves only an orphan blob; nothing visible refers to a
+missing blob, and every committed row is announced (@prp-outbox (a)). (c) A periodic diff of blobs against rows deletes orphans older than a day, with
+@prp-outbox (d) bounding how long they linger.
+
+## Python
+
+Failures at each point, and what remains.
+
+```{.python .run}
+def upload(fail_after):
+    state = {"blob": False, "row": False, "outbox": False}
+    steps = ["blob", "row+outbox"]
+    for k, s in enumerate(steps):
+        if k == fail_after: break
+        if s == "blob": state["blob"] = True
+        else: state["row"] = state["outbox"] = True
+    visible_broken = state["row"] and not state["blob"]
+    orphan = state["blob"] and not state["row"]
+    return visible_broken, orphan
+for f in (0, 1, 2): print("fail after", f, "steps: broken visible state, orphan =", upload(f))
+```
+
+```{.text .run-output}
+fail after 0 steps: broken visible state, orphan = (False, False)
+fail after 1 steps: broken visible state, orphan = (False, True)
+fail after 2 steps: broken visible state, orphan = (False, False)
+```
+::::
+:::
+
+The second exercise builds the print order. It combines sagas, holds, unique slots and the outbox.
+
+::: {#exr-distributed-transactions-int-2}
+#### The print order end to end
+
+Design the print order with: a hold on a slot (@def-cross-service-concurrency), a unique slot table (@prp-reservation (b)), the charge as pivot (@prp-saga (d)),
+and events published through outboxes. (a) Which steps are compensable, and their compensations? (b) Which guarantee prevents two orders printing in one slot?
+(c) How many slots are idle under abandoned holds, at $2$ holds a second, $30\%$ confirmed, $h = 120\,\mathrm{s}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The hold and the slot booking are compensable, by release; the charge is the pivot; printing and shipping are retriable. (b) The uniqueness constraint, by
+@prp-reservation (b); the hold only reduces conflicts. (c) $2 \times 0.7 \times 120 = 168$ by @prp-reservation (c).
+
+## Python
+
+The idle slots.
+
+```{.python .run}
+print(2 * 0.7 * 120)
+```
+
+```{.text .run-output}
+168.0
+```
+::::
+:::
+
+The third exercise asks whether the photo feed needs Spanner's timestamps. It weighs external consistency against its cost.
+
+::: {#exr-distributed-transactions-int-3}
+#### Global order for the feed
+
+A user uploads a photo and tells a friend, whose feed must show it (@exm-tt-phone). (a) Which property of @def-truetime guarantees this, and what does it cost per
+upload with $\varepsilon = 4\,\mathrm{ms}$ and replication of $9\,\mathrm{ms}$ (@thm-commit-wait)? (b) What weaker mechanism suffices if the friend's request carries the
+uploader's timestamp? (c) Which would you choose for $694$ uploads a second?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) External consistency: the read starts after the upload commits, so it gets a larger timestamp and sees the photo; commit wait of $8\,\mathrm{ms}$ overlaps the
+$9\,\mathrm{ms}$ of replication and adds nothing. (b) Lamport's first remedy (@exr-tt-user-token): a token in the shared link, read at a timestamp at least as large.
+(c) The token is free but works only when the link is shared through the system; a phone call bypasses it. If the store already provides external consistency, use it;
+otherwise the token covers the shared-link case.
+
+## Python
+
+The added latency.
+
+```{.python .run}
+eps, paxos = 4, 9
+print("added by commit wait:", max(0, 2 * eps - paxos), "ms")
+```
+
+```{.text .run-output}
+added by commit wait: 0 ms
+```
+::::
+:::
+
+::::

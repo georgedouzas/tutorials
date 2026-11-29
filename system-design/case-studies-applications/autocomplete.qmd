@@ -1,0 +1,531 @@
+---
+pagetitle: "Search autocomplete"
+---
+
+# Search autocomplete {#sec-autocomplete}
+
+Autocomplete suggests completions while a user types. Xu: "For every character entered into the search box, a client sends a request to the backend", and the system must return the "top 5" suggestions quickly
+[@SystemDesignInterview2021, Ch. 13]. This section designs it from batch pipelines (@def-pipeline, @def-mapreduce), sampling (@def-approximate) and caches (@def-cache-patterns, @def-cdn).
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 13] and @tanAcingSystemDesign2024 [Ch. 11, pp. 245-265].
+
+## The design
+
+@fig-acp-arch shows the two paths: queries served from a trie, the trie rebuilt from logs.
+
+![Search autocomplete: each keystroke queries an autocomplete service that answers from a trie with the top completions cached at each node; search logs are aggregated by a batch job that rebuilds the trie and ships it to the servers.](figures/autocomplete.svg){#fig-acp-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-autocomplete}
+#### Search autocomplete
+
+1. Each keystroke sends the current **prefix** to an **autocomplete service**, which returns the $k$ most frequent completions; responses are cacheable by the browser and the CDN.
+2. Completions come from a **trie** of past queries with their frequencies; each node stores the **top $k$** completions of its prefix, and prefixes are limited to a maximum length.
+3. A **data-gathering** pipeline aggregates search logs, possibly sampled, into query frequencies over a window, rebuilds the trie periodically, and ships it to the service, which swaps it in.
+4. The trie may be **partitioned** by prefix ranges, and filters remove unwanted completions.
+:::
+
+::::
+
+Items 1 and 2 are Xu's: "For every character entered into the search box, a client sends a request", and "To avoid traversing the whole trie, we store top k most frequently used queries at each node", with "Limit the max length of a
+prefix" [@SystemDesignInterview2021, Ch. 13, "Back of the envelope estimation" and "Step 3 - Design deep dive"]. Item 3 is Tan's: "The rest of the system serves to collect users' search strings and periodically generate and deliver a weighted trie to our
+autocomplete service", with a "Sampling approach" [@tanAcingSystemDesign2024, Secs. 11.6 and 11.8, pp. 252 and 260]. Item 4 follows Xu's sharding of the trie and filter layer [@SystemDesignInterview2021, Ch. 13, "Scale the storage"
+and "Delete"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's numbers by @def-load-estimate. Keystrokes multiply queries.
+
+::: {#exm-acp-estimate}
+#### The estimate
+
+$10^7$ users, $10$ searches a day, $20$ characters each: "~24,000 query per second", "~48,000" at the peak, and $0.4\,\mathrm{GB}$ of new query data a day [@SystemDesignInterview2021, Ch. 13]; the exact average is $23\,148$.
+
+```{.python .run}
+q = 1e7 * 10 * 20 / 86400
+print(round(q), round(2 * q), 1e7 * 10 * 20 * 0.2 / 1e9, "GB/day")
+```
+
+```{.text .run-output}
+23148 46296 0.4 GB/day
+```
+:::
+
+The algorithmic core: a trie whose nodes store their top completions. A lookup walks the prefix and returns the cached list.
+
+::: {#exm-acp-trie}
+#### A trie with cached top $k$
+
+Xu's example frequencies [@SystemDesignInterview2021, Ch. 13, Fig. 13-8]:
+
+```{.python .run}
+import heapq
+class Node:
+    __slots__ = ("kids", "count", "top")
+    def __init__(self): self.kids, self.count, self.top = {}, 0, []
+class Trie:
+    def __init__(self, k=5): self.root, self.k = Node(), k
+    def build(self, counts):
+        for word, c in counts.items():
+            n = self.root
+            for ch in word: n = n.kids.setdefault(ch, Node())
+            n.count = c
+        self._fill(self.root, "")
+    def _fill(self, n, prefix):
+        cands = [(n.count, prefix)] if n.count else []
+        for ch, kid in n.kids.items(): cands += self._fill(kid, prefix + ch)
+        n.top = heapq.nlargest(self.k, cands)
+        return n.top
+    def suggest(self, prefix):
+        n = self.root
+        for ch in prefix[:50]:
+            n = n.kids.get(ch)
+            if n is None: return []
+        return [w for c, w in n.top]
+t = Trie(k=5)
+t.build({"tree": 10, "true": 35, "try": 29, "toy": 14, "best": 35, "bet": 29, "bee": 20, "be": 15, "beer": 10, "buy": 14, "win": 11})
+print(t.suggest("be"), t.suggest("tr"), t.suggest("x"))
+```
+
+```{.text .run-output}
+['best', 'bet', 'bee', 'be', 'beer'] ['true', 'try', 'tree'] []
+```
+:::
+
+Item 2's cache turns a subtree search into a lookup. Xu's complexities.
+
+::: {#exm-acp-complexity}
+#### Why cache at nodes
+
+Without caching, "O(p) + O(c) + O(clogc)" for prefix length $p$ and $c$ children; with a length limit and cached top $k$, "our algorithm takes only O(1) to fetch top k queries" [@SystemDesignInterview2021, Ch. 13], at the cost of
+storing $k$ entries per node.
+:::
+
+Item 2's storage. Nodes times cached entries.
+
+::: {#exm-acp-trie-size}
+#### The trie's size
+
+$10^8$ distinct queries of $20$ characters share prefixes; with about $5 \times 10^8$ nodes, each caching $5$ entries of $8$-byte pointers and counts, the trie needs about $40\,\mathrm{GB}$, so it is partitioned or kept to popular queries.
+
+```{.python .run}
+print(5e8 * 5 * 16 / 1e9, "GB")
+```
+
+```{.text .run-output}
+40.0 GB
+```
+:::
+
+Item 1's responses repeat. Browser and CDN caches absorb them.
+
+::: {#exm-acp-browser-cache}
+#### Caching responses
+
+Xu: "Browser caching. For many applications, autocomplete search suggestions may not change much within a short time" [@SystemDesignInterview2021, Ch. 13]; with a one-hour `max-age`, a user retyping a prefix sends nothing, and short
+prefixes such as "a" are served by the CDN for everyone.
+:::
+
+Item 3's pipeline as a DAG. Aggregate, build, ship.
+
+::: {#exm-acp-rebuild}
+#### Rebuilding the trie
+
+Logs to weekly counts by MapReduce (@def-mapreduce), counts to trie, trie to servers; the critical path (@prp-dag) is a few hours, so weekly rebuilds leave the service always answering from the last complete trie.
+
+```{.python .run}
+dur = {"aggregate": 120, "build": 60, "ship": 20}
+print(sum(dur.values()), "minutes")
+```
+
+```{.text .run-output}
+200 minutes
+```
+:::
+
+Item 3's sampling. Frequent queries survive sampling.
+
+::: {#exm-acp-sampling}
+#### Sampling the logs
+
+Sampling $1\%$ of searches leaves a query seen $10^5$ times a week with about $1000$ sampled occurrences, standard deviation $32$; a query seen $50$ times may vanish, which suits autocomplete, which shows only frequent completions.
+
+```{.python .run}
+import math
+for n in (1e5, 50): print(n, n * 0.01, round(math.sqrt(n * 0.01 * 0.99), 1))
+```
+
+```{.text .run-output}
+100000.0 1000.0 31.5
+50 0.5 0.7
+```
+:::
+
+Item 4's filter layer. Unwanted completions never reach users.
+
+::: {#exm-acp-filter}
+#### Filtering completions
+
+A filter between trie and response removes hateful, violent or dangerous suggestions; removal from the trie happens at the next rebuild [@SystemDesignInterview2021, Ch. 13, "Delete"].
+
+```{.python .run}
+blocked = {"bad word"}
+print([s for s in ["best", "bad word", "bet"] if s not in blocked])
+```
+
+```{.text .run-output}
+['best', 'bet']
+```
+:::
+
+Item 4's shards by first characters. Letters are not equally common.
+
+::: {#exm-acp-shard}
+#### Partitioning by prefix
+
+Splitting by first letter gives $26$ shards of very different sizes; Xu proposes a shard map built from historical data, so that, for example, "s" gets a shard of its own while "u" to "z" share one
+[@SystemDesignInterview2021, Ch. 13, "Scale the storage"].
+
+```{.python .run}
+freq = {"s": 0.11, "c": 0.09, "p": 0.08, "u": 0.01, "v": 0.01, "w": 0.04, "x": 0.001, "y": 0.005, "z": 0.003}
+print(round(sum(freq[c] for c in "uvwxyz"), 3), "for u-z against", freq["s"], "for s")
+```
+
+```{.text .run-output}
+0.069 for u-z against 0.11 for s
+```
+:::
+
+Item 1's API as illustrative code. A cacheable GET.
+
+::: {#exm-acp-api}
+#### The endpoint
+
+In outline:
+
+```{.python .illustrative}
+@app.get("/autocomplete")
+def autocomplete(q: str):
+    prefix = q.lower()[:50]                                   # item 2's length limit
+    suggestions = [s for s in trie.suggest(prefix) if s not in blocklist]
+    return JSONResponse(suggestions, headers={"Cache-Control": "public, max-age=3600"})
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise reduces item 1's load. Clients can wait for a pause.
+
+::: {#exr-acp-debounce}
+#### Fewer requests per keystroke
+
+If the client waits $100\,\mathrm{ms}$ after a keystroke before querying, and users type $5$ characters a second, how many requests per search remain?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keystrokes are $200\,\mathrm{ms}$ apart, so every keystroke still waits $100\,\mathrm{ms}$ and fires: $20$ requests. Waiting $250\,\mathrm{ms}$ fires only at pauses, perhaps $4$ per search, a fifth of the load, at the cost of
+$250\,\mathrm{ms}$ more latency per suggestion.
+
+## Python
+
+Loads for both waits.
+
+```{.python .run}
+print(23148, round(23148 * 4 / 20))
+```
+
+```{.text .run-output}
+23148 4630
+```
+::::
+:::
+
+The second exercise asks why item 3 rebuilds rather than updates. Updating on every query is slow.
+
+::: {#exr-acp-update}
+#### Real-time updates
+
+Why does Xu reject updating the trie on every query?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each update changes the cached top $k$ of every node on the path; "Updating the trie on every query significantly slows down the query service", and top suggestions change slowly [@SystemDesignInterview2021, Ch. 13].
+
+## Python
+
+Nodes touched by one update of a $20$-character query.
+
+```{.python .run}
+print(20)
+```
+
+```{.text .run-output}
+20
+```
+::::
+:::
+
+The third exercise handles queries that rise fast. A weekly rebuild misses them.
+
+::: {#exr-acp-trending}
+#### Trending queries
+
+A news event makes a new query frequent within an hour. How can it appear before the weekly rebuild?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keep a small streaming trie of the last hours' counts, merged with the weekly trie at query time, weighting recent counts more; trending detection by a z-score as in Liu's appendix [@liuSystemDesignInterview2020, App. 5, "Z-Score"].
+
+## Python
+
+Merging two top lists.
+
+```{.python .run}
+import heapq
+weekly, recent = [(35, "best"), (29, "bet")], [(50, "best match tonight")]
+print([w for c, w in heapq.nlargest(3, weekly + recent)])
+```
+
+```{.text .run-output}
+['best match tonight', 'best', 'bet']
+```
+::::
+:::
+
+The fourth exercise budgets item 1's latency. Suggestions must arrive before the next keystroke.
+
+::: {#exr-acp-latency}
+#### Latency per keystroke
+
+If users type a character every $200\,\mathrm{ms}$, what latency budget should suggestions meet, and what consumes it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Under $100\,\mathrm{ms}$: a round trip of $40$ to $80\,\mathrm{ms}$ to a nearby site and a trie lookup of microseconds; Xu targets "within 100 milliseconds" [@SystemDesignInterview2021, Ch. 13].
+
+## Python
+
+The margin.
+
+```{.python .run}
+print(200 - 100)
+```
+
+```{.text .run-output}
+100
+```
+::::
+:::
+
+The fifth exercise sizes $k$. Storage grows with it.
+
+::: {#exr-acp-k}
+#### How many suggestions
+
+Compare trie storage for $k = 5$ and $k = 10$ in @exm-acp-trie-size.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It doubles, from $40$ to $80\,\mathrm{GB}$, for suggestions most users never scroll to.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+for k in (5, 10): print(k, 5e8 * k * 16 / 1e9)
+```
+
+```{.text .run-output}
+5 40.0
+10 80.0
+```
+::::
+:::
+
+The sixth exercise extends the core. Rebuilding updates the caches.
+
+::: {#exr-acp-trie-core}
+#### Inserting into the core
+
+Add "tram" with count $40$ and check that "tr" now suggests it first.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+After the rebuild the node of "tr" caches the top completions of its subtree, now headed by "tram".
+
+## Python
+
+The rebuild.
+
+```{.python .run}
+import heapq
+class Node:
+    __slots__ = ("kids", "count", "top")
+    def __init__(self): self.kids, self.count, self.top = {}, 0, []
+class Trie:
+    def __init__(self, k=5): self.root, self.k = Node(), k
+    def build(self, counts):
+        for word, c in counts.items():
+            n = self.root
+            for ch in word: n = n.kids.setdefault(ch, Node())
+            n.count = c
+        self._fill(self.root, "")
+    def _fill(self, n, prefix):
+        cands = [(n.count, prefix)] if n.count else []
+        for ch, kid in n.kids.items(): cands += self._fill(kid, prefix + ch)
+        n.top = heapq.nlargest(self.k, cands)
+        return n.top
+    def suggest(self, prefix):
+        n = self.root
+        for ch in prefix[:50]:
+            n = n.kids.get(ch)
+            if n is None: return []
+        return [w for c, w in n.top]
+t = Trie(k=3); counts = {"tree": 10, "true": 35, "try": 29}
+t.build(counts); before = t.suggest("tr")
+counts["tram"] = 40; t = Trie(k=3); t.build(counts)
+print(before, t.suggest("tr"))
+```
+
+```{.text .run-output}
+['true', 'try', 'tree'] ['tram', 'true', 'try']
+```
+::::
+:::
+
+The seventh exercise chooses Tan's unit. Whole queries or single words.
+
+::: {#exr-acp-tan-phrases}
+#### Phrases or words
+
+Tan discusses "Handling phrases instead of single words" [@tanAcingSystemDesign2024, Sec. 11.10, p. 263]. What changes in the trie if completions are whole phrases?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keys become phrases with spaces, the trie deeper and larger, and completions more useful; counts are per phrase, so rare long phrases need sampling thresholds to keep the trie bounded.
+
+## Python
+
+Depth of a phrase key.
+
+```{.python .run}
+print(len("photos of lisbon in june"))
+```
+
+```{.text .run-output}
+24
+```
+::::
+:::
+
+The eighth exercise extends the trie to other scripts. Characters are Unicode.
+
+::: {#exr-acp-language}
+#### Many languages
+
+How should the trie handle Chinese, where a user types characters that are whole words?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Key the trie by Unicode characters; prefixes are then short and branching large, so per-language tries keep the top $k$ meaningful; Xu mentions "Unicode characters in trie nodes" for multiple languages
+[@SystemDesignInterview2021, Ch. 13, "Step 4 - Wrap up"].
+
+## Python
+
+Code points of a Chinese query.
+
+```{.python .run}
+print([hex(ord(c)) for c in "照片"])
+```
+
+```{.text .run-output}
+['0x7167', '0x7247']
+```
+::::
+:::
+
+The ninth exercise scales reads. The trie is read-only between rebuilds.
+
+::: {#exr-acp-replicas}
+#### Serving from replicas
+
+At $48\,000$ requests a second and $10^4$ per server, how many servers, and why is replication easy here?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$7$ at $70\%$; the trie is immutable between rebuilds, so every server holds a full copy or a shard's copy with no consistency protocol, and a rebuild is a blue-green swap (@def-safe-change (2)).
+
+## Python
+
+The count.
+
+```{.python .run}
+import math
+print(math.ceil(48000 / (0.7 * 1e4)))
+```
+
+```{.text .run-output}
+7
+```
+::::
+:::
+
+The tenth exercise summarises autocomplete. Estimate, trie, pipeline, caches.
+
+::: {#exr-acp-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2.3 \times 10^4$ requests a second, $4.6 \times 10^4$ at the peak, answered within $100\,\mathrm{ms}$; tries with top $5$ per node and prefixes up to $50$ characters, about $40\,\mathrm{GB}$, sharded by a historical shard map; weekly rebuilds
+from sampled logs by MapReduce, swapped in blue-green; browser and CDN caching; a filter layer.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"rps": 23148, "peak": 46296, "k": 5, "trie_GB": 40, "rebuild": "weekly", "servers": 7})
+```
+
+```{.text .run-output}
+{'rps': 23148, 'peak': 46296, 'k': 5, 'trie_GB': 40, 'rebuild': 'weekly', 'servers': 7}
+```
+::::
+:::
+
+::::

@@ -1,0 +1,1089 @@
+---
+pagetitle: "Ordering events"
+---
+
+# Ordering events {#sec-ordering-events}
+
+Replicas that accept writes independently must decide, when their versions meet, which came first, and physical clocks cannot decide it: Tan notes that "the
+clocks on different nodes cannot be perfectly synchronized" [@tanAcingSystemDesign2024, Sec. 4.3.3, p. 84]. Lamport's answer was to stop asking when events
+happened and ask which events could have influenced which. "The concept of time is fundamental to our way of thinking", he begins, but in a distributed
+system "it is sometimes impossible to say that one of two events occurred first" [@lamport1978time, p. 558]. This section defines the happens-before relation,
+the logical and vector clocks that track it, version vectors and the two common ways of resolving conflicts, last-write-wins and conflict-free replicated data
+types, and proves that Lamport clocks respect happens-before and that vector clocks characterise it.
+
+For more on this topic, see @lamport1978time [pp. 558-561], @mattern1988virtual [Secs. 7 and 8], @decandia2007dynamo [Sec. 4.4],
+@SystemDesignInterview2021 [Ch. 6, "Inconsistency resolution: versioning"] and @liuSystemDesignInterview2020 [Ch. 5, "Conflict Resolution"].
+
+## Happens-before, clocks and conflict resolution
+
+A system is a set of processes, each a sequence of events, and messages between them. The order of events within one process is known; across processes only
+messages carry order.
+
+:::: {.statement-box}
+::: {#def-happens-before}
+#### Happens-before, logical clocks and version vectors
+
+1. The **happens-before** relation $\to$ on the events of a system is the smallest relation such that: if $e$ and $e'$ are events of one process and $e$ comes
+   first, then $e \to e'$; if $e$ sends a message and $e'$ receives it, then $e \to e'$; and if $e \to e'$ and $e' \to e''$ then $e \to e''$. Events $e \neq e'$
+   are **concurrent**, $e \parallel e'$, if neither $e \to e'$ nor $e' \to e$. The **past** of $e$ is $\{f : f \to e \text{ or } f = e\}$.
+2. A **Lamport clock** gives each process $P_i$ a counter $C_i$: $P_i$ increments $C_i$ before each event; a message carries the sender's value $t$; on receipt the
+   receiver sets $C_i := \max(C_i, t) + 1$. The **timestamp** $C(e)$ of an event is the counter's value at it.
+3. A **vector clock** gives each of $n$ processes a vector $V_i \in \mathbb N^n$: before each event $P_i$ increments $V_i[i]$; a message carries the sender's vector
+   $t$; on receipt the receiver sets $V_i := \max(V_i, t)$ componentwise and then increments $V_i[i]$. Vectors are compared componentwise: $u \leq v$ if $u[j] \leq
+   v[j]$ for all $j$, $u < v$ if also $u \neq v$, and $u \parallel v$ if neither $u \leq v$ nor $v \leq u$.
+4. A **version vector** is a vector clock attached to versions of one data item, counting the updates made at each replica; a version with vector $u$ is an
+   **ancestor** of one with $v$ if $u \leq v$, and two versions **conflict** if $u \parallel v$.
+5. **Last-write-wins** (LWW) resolves a conflict by keeping the version with the largest timestamp. A **conflict-free replicated data type** (CRDT) instead has
+   states with a **merge** that is commutative, associative and idempotent; the **grow-only counter** (G-counter) keeps one count per replica, increments only its
+   own, merges by componentwise maximum and reads the sum.
+:::
+
+::::
+
+Items 1 and 2 are Lamport's definition and implementation rules IR1 and IR2 [@lamport1978time, pp. 559-560]; item 3 is Mattern's: "a process $P_i$ ticks by
+incrementing its own component of its clock", and on receipt "combines its own knowledge ... and the approximation it receives (t) simply by $C_i :=
+\sup(C_i, t)$" [@mattern1988virtual, Sec. 7].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A three-process trace shows item 1. The run computes happens-before by following edges.
+
+::: {#exm-hb-trace}
+#### A trace
+
+Processes $P$, $Q$, $R$ have events $p_1 p_2 p_3$, $q_1 q_2 q_3$, $r_1 r_2$, with messages $p_1 \to q_2$ and $q_3 \to r_2$. Then $p_1 \to r_2$ by transitivity,
+while $p_2 \parallel q_1$ and $p_3 \parallel r_2$.
+
+```{.python .run}
+procs = {"P": ["p1", "p2", "p3"], "Q": ["q1", "q2", "q3"], "R": ["r1", "r2"]}
+msgs = [("p1", "q2"), ("q3", "r2")]
+edges = {(e[i], e[i + 1]) for e in procs.values() for i in range(len(e) - 1)} | set(msgs)
+def hb(a, b):
+    frontier, seen = [a], set()
+    while frontier:
+        x = frontier.pop()
+        for u, v in edges:
+            if u == x and v not in seen:
+                seen.add(v); frontier.append(v)
+    return b in seen
+for a, b in (("p1", "r2"), ("p2", "q1"), ("p3", "r2")):
+    rel = "->" if hb(a, b) else ("<-" if hb(b, a) else "||")
+    print(a, rel, b)
+```
+
+```{.text .run-output}
+p1 -> r2
+p2 || q1
+p3 || r2
+```
+:::
+
+Lamport clocks on the same trace follow item 2. Each receive jumps past the sender's value.
+
+::: {#exm-hb-lamport-run}
+#### Lamport timestamps
+
+The run applies IR1 and IR2 to the trace; $q_2$ receives $t = 1$ and takes $\max(1, 1) + 1 = 2$, and $r_2$ receives $3$ and takes $4$.
+
+```{.python .run}
+order = [("P", "p1", ("send", "m1")), ("Q", "q1", None), ("P", "p2", None), ("Q", "q2", ("recv", "m1")),
+         ("Q", "q3", ("send", "m2")), ("R", "r1", None), ("P", "p3", None), ("R", "r2", ("recv", "m2"))]
+C, msg, stamp = {"P": 0, "Q": 0, "R": 0}, {}, {}
+for p, e, act in order:
+    if act and act[0] == "recv":
+        C[p] = max(C[p], msg[act[1]]) + 1
+    else:
+        C[p] += 1
+    if act and act[0] == "send":
+        msg[act[1]] = C[p]
+    stamp[e] = C[p]
+print(stamp)
+```
+
+```{.text .run-output}
+{'p1': 1, 'q1': 1, 'p2': 2, 'q2': 2, 'q3': 3, 'r1': 1, 'p3': 3, 'r2': 4}
+```
+:::
+
+The converse of the clock condition fails. Lamport explains why it must.
+
+::: {#exm-hb-converse}
+#### A smaller timestamp is not a cause
+
+In @exm-hb-lamport-run, $C(p_2) = 2 < C(q_3) = 3$ but $p_2 \parallel q_3$. Lamport: "we cannot expect the converse condition to hold as well, since that would imply
+that any two concurrent events must occur at the same time" [@lamport1978time, p. 560].
+:::
+
+Lamport timestamps with a tie-break give a total order. Lamport uses it for mutual exclusion.
+
+::: {#exm-hb-total}
+#### A total order
+
+Ordering events by $(C(e), \text{process})$ "defines a total ordering, and ... the Clock Condition implies that if $a \to b$ then $a \Rightarrow b$"; "the ordering
+$\Rightarrow$ depends upon the system of clocks $C_i$, and is not unique" [@lamport1978time, pp. 560-561]. In the trace, $p_2$ and $q_2$ both have timestamp $2$,
+and the tie is broken by putting $P$ before $Q$.
+:::
+
+Vector clocks on the trace distinguish what Lamport clocks cannot. The run applies item 3.
+
+::: {#exm-hb-vector-run}
+#### Vector timestamps
+
+With components ordered $(P, Q, R)$: $V(p_2) = (2, 0, 0)$ and $V(q_3) = (1, 3, 0)$ are incomparable, matching $p_2 \parallel q_3$; $V(p_1) = (1, 0, 0) < V(r_2) =
+(1, 3, 2)$, matching $p_1 \to r_2$.
+
+```{.python .run}
+order = [("P", "p1", ("send", "m1")), ("Q", "q1", None), ("P", "p2", None), ("Q", "q2", ("recv", "m1")),
+         ("Q", "q3", ("send", "m2")), ("R", "r1", None), ("P", "p3", None), ("R", "r2", ("recv", "m2"))]
+idx = {"P": 0, "Q": 1, "R": 2}
+V, msg, stamp = {p: [0, 0, 0] for p in idx}, {}, {}
+for p, e, act in order:
+    if act and act[0] == "recv":
+        V[p] = [max(a, b) for a, b in zip(V[p], msg[act[1]])]
+    V[p][idx[p]] += 1
+    if act and act[0] == "send":
+        msg[act[1]] = list(V[p])
+    stamp[e] = tuple(V[p])
+print(stamp)
+```
+
+```{.text .run-output}
+{'p1': (1, 0, 0), 'q1': (0, 1, 0), 'p2': (2, 0, 0), 'q2': (1, 2, 0), 'q3': (1, 3, 0), 'r1': (0, 0, 1), 'p3': (3, 0, 0), 'r2': (1, 3, 2)}
+```
+:::
+
+Dynamo's version history is a sequence of version vectors. The run follows its Figure 3.
+
+::: {#exm-hb-dynamo-d1-d5}
+#### Dynamo's D1 to D5
+
+"The system now has the object D1 and its associated clock [(Sx, 1)]"; then $D_2$ $[(S_x, 2)]$; $D_3$ $[(S_x, 2), (S_y, 1)]$ and $D_4$ $[(S_x, 2), (S_z, 1)]$, between
+which "there is no causal relation"; the reconciled $D_5$ has "[(Sx, 3), (Sy, 1), (Sz, 1)]" [@decandia2007dynamo, Sec. 4.4, p. 210].
+
+```{.python .run}
+D = {"D1": {"Sx": 1}, "D2": {"Sx": 2}, "D3": {"Sx": 2, "Sy": 1}, "D4": {"Sx": 2, "Sz": 1}, "D5": {"Sx": 3, "Sy": 1, "Sz": 1}}
+leq = lambda u, v: all(u.get(k, 0) <= v.get(k, 0) for k in set(u) | set(v))
+def rel(a, b):
+    return "ancestor of" if leq(D[a], D[b]) and D[a] != D[b] else ("descends from" if leq(D[b], D[a]) and D[a] != D[b] else "conflicts with")
+for a, b in (("D1", "D2"), ("D3", "D4"), ("D3", "D5"), ("D4", "D5")):
+    print(a, rel(a, b), b)
+```
+
+```{.text .run-output}
+D1 ancestor of D2
+D3 conflicts with D4
+D3 ancestor of D5
+D4 ancestor of D5
+```
+:::
+
+Version vectors are older than Dynamo. Mattern cites them for file replicas.
+
+::: {#exm-hb-parker}
+#### Version vectors for files
+
+"Each copy of a file has a so-called version vector whose $i$-th component counts the number of updates made to the file at site $i$. If $u \parallel v$ ... for two
+version vectors $u, v$ then a version conflict is signalled", and "the version vector of the reconciled file is $\sup(u, v)$" [@mattern1988virtual, Sec. 10].
+:::
+
+Last-write-wins discards one side of a conflict. Liu and Dynamo both use it.
+
+::: {#exm-hb-lww}
+#### Last write wins
+
+"In last write wins (LWW), you can attach a timestamp to the data to resolve a conflict. The data that has the latest timestamp wins. LWW can be lossy, and due to clock
+skew, a later timestamp doesn't always mean it's happened later" [@liuSystemDesignInterview2020, Ch. 5, "Last Write Wins"]. Dynamo's session store uses "timestamp based
+reconciliation logic of 'last write wins'" [@decandia2007dynamo, Sec. 6, p. 214]. For "johnSanFrancisco" and "johnNewYork", LWW keeps one and drops the other.
+:::
+
+Liu's counter is a G-counter. Each node owns one component.
+
+::: {#exm-hb-gcounter}
+#### A replicated counter
+
+"With CRDT, each node keeps track of its count along with other nodes' counts ... When writes go to node_1, node_1 increments its count. node_1 can replicate its count to
+node_2 and node_3 ... Each node just sums all the counts up to get the total count" [@liuSystemDesignInterview2020, Ch. 5, "Conflict-Free Replicated Data Type (CRDT)"].
+
+```{.python .run}
+nodes = [[0, 0, 0] for _ in range(3)]
+def incr(i, k=1): nodes[i][i] += k
+def merge(i, j): nodes[i] = [max(a, b) for a, b in zip(nodes[i], nodes[j])]
+incr(0, 3); incr(1, 2); incr(2, 5)
+merge(1, 0); merge(2, 1); merge(0, 2); merge(1, 0)
+print("states", nodes, "| values", [sum(n) for n in nodes])
+```
+
+```{.text .run-output}
+states [[3, 2, 5], [3, 2, 5], [3, 2, 5]] | values [10, 10, 10]
+```
+:::
+
+Dynamo's cart merges by union. Deleted items can come back.
+
+::: {#exm-hb-cart}
+#### Merging carts
+
+The cart reconciles divergent versions by "merging" them, so that "an 'add to cart' operation is never lost. However, deleted items can resurface"
+[@decandia2007dynamo, Sec. 4.4, p. 210]. If one version removed the book and a concurrent one added a pen, the union of the two sets contains the book again.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves that happens-before is a strict partial order. Lamport assumes it.
+
+::: {#exr-hb-partial-order}
+#### A strict partial order
+
+Lamport assumes "$a \not\to a$ for any event $a$", which "implies that $\to$ is an irreflexive partial ordering" [@lamport1978time, p. 559]. Prove that if messages are
+received after they are sent in real time, $e \to e$ never holds, and deduce that $e \to e'$ and $e' \to e$ cannot both hold.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each generating pair of item 1 goes forward in real time: an earlier event of a process, or a send before its receipt. A chain of them goes strictly forward, so it never
+returns to its start: $e \not\to e$. If $e \to e'$ and $e' \to e$, transitivity would give $e \to e$.
+
+## Python
+
+A search for cycles in the trace of @exm-hb-trace.
+
+```{.python .run}
+from graphlib import TopologicalSorter
+edges = [("p1", "p2"), ("p2", "p3"), ("q1", "q2"), ("q2", "q3"), ("r1", "r2"), ("p1", "q2"), ("q3", "r2")]
+ts = TopologicalSorter()
+for a, b in edges:
+    ts.add(b, a)
+print("acyclic, one consistent order:", list(ts.static_order()))
+```
+
+```{.text .run-output}
+acyclic, one consistent order: ['p1', 'q1', 'r1', 'p2', 'q2', 'p3', 'q3', 'r2']
+```
+::::
+:::
+
+The second exercise shows that concurrency is not transitive. Mattern notes it.
+
+::: {#exr-hb-not-transitive}
+#### Concurrency is not transitive
+
+Mattern writes that "the concurrency relation is not transitive" [@mattern1988virtual, Sec. 8]. Find three events of @exm-hb-trace with $a \parallel b$, $b \parallel c$
+and $a \to c$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$a = p_2$, $b = q_1$, $c = p_3$: no chain joins $q_1$ to $p_2$ or $p_3$ in either direction, so $p_2 \parallel q_1$ and $q_1 \parallel p_3$, while $p_2 \to p_3$ in
+process $P$. The run lists such triples by a search over the vector timestamps.
+
+## Python
+
+Search over all triples, using the vector timestamps of @exm-hb-vector-run.
+
+```{.python .run}
+V = {"p1": (1, 0, 0), "p2": (2, 0, 0), "p3": (3, 0, 0), "q1": (0, 1, 0), "q2": (1, 2, 0), "q3": (1, 3, 0), "r1": (0, 0, 1), "r2": (1, 3, 2)}
+lt = lambda u, v: all(a <= b for a, b in zip(u, v)) and u != v
+conc = lambda a, b: not lt(V[a], V[b]) and not lt(V[b], V[a]) and a != b
+hits = [(a, b, c) for a in V for b in V for c in V if conc(a, b) and conc(b, c) and lt(V[a], V[c])]
+print(hits[:3])
+```
+
+```{.text .run-output}
+[('p1', 'q1', 'p2'), ('p1', 'q1', 'p3'), ('p1', 'r1', 'p2')]
+```
+::::
+:::
+
+The third exercise computes Lamport timestamps by hand. The receive rule is the only subtle step.
+
+::: {#exr-hb-lamport-hand}
+#### Timestamps by hand
+
+Process $A$ has events $a_1$ (send $m$ to $B$), $a_2$, $a_3$; $B$ has $b_1$, $b_2$, $b_3$ (receive $m$), $b_4$ (send $m'$ to $A$); $A$ receives $m'$ at $a_4$. Compute all
+Lamport timestamps.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$a_1 = 1$, $a_2 = 2$, $a_3 = 3$; $b_1 = 1$, $b_2 = 2$, $b_3 = \max(2, 1) + 1 = 3$, $b_4 = 4$; $a_4 = \max(3, 4) + 1 = 5$.
+
+## Python
+
+The rules applied in an order consistent with the messages.
+
+```{.python .run}
+order = [("A", "a1", ("send", "m")), ("A", "a2", None), ("A", "a3", None), ("B", "b1", None), ("B", "b2", None),
+         ("B", "b3", ("recv", "m")), ("B", "b4", ("send", "m2")), ("A", "a4", ("recv", "m2"))]
+C, msg, stamp = {"A": 0, "B": 0}, {}, {}
+for p, e, act in order:
+    C[p] = max(C[p], msg[act[1]]) + 1 if act and act[0] == "recv" else C[p] + 1
+    if act and act[0] == "send":
+        msg[act[1]] = C[p]
+    stamp[e] = C[p]
+print(stamp)
+```
+
+```{.text .run-output}
+{'a1': 1, 'a2': 2, 'a3': 3, 'b1': 1, 'b2': 2, 'b3': 3, 'b4': 4, 'a4': 5}
+```
+::::
+:::
+
+The fourth exercise shows that vector clocks need the receiver's tick. Without it, a receive can look concurrent with its own past.
+
+::: {#exr-hb-tick}
+#### Why tick on receipt
+
+Show that if the receiver of item 3 only took the maximum without incrementing its own component, the receive event and the receiver's previous event would get equal
+vectors when the message brings nothing new.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If $t \leq V_i$, then $\max(V_i, t) = V_i$, so the receive event would carry the same vector as the previous event of $P_i$, although the previous event happens before it.
+The increment makes $V(e)[i]$ count the events of $P_i$ up to $e$, so that every event of a process gets a larger vector than the one before.
+
+## Python
+
+The two rules on one receipt.
+
+```{.python .run}
+Vi, t = [3, 1], [2, 1]
+without = [max(a, b) for a, b in zip(Vi, t)]
+with_tick = list(without); with_tick[0] += 1
+print("previous", Vi, "| receipt without tick", without, "| with tick", with_tick)
+```
+
+```{.text .run-output}
+previous [3, 1] | receipt without tick [3, 1] | with tick [4, 1]
+```
+::::
+:::
+
+The fifth exercise proves that the G-counter converges. Item 5's three properties are the whole proof.
+
+::: {#exr-hb-gcounter-converge}
+#### Convergence of the G-counter
+
+Prove that componentwise maximum is commutative, associative and idempotent, and deduce that two replicas that have merged the same set of states, in any order and any
+number of times, are equal. Check it on random merge orders.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\max$ on numbers is commutative, associative and idempotent, and componentwise maximum inherits the three properties component by component. A replica's state after a
+sequence of merges is then the maximum of the set of states merged, whatever the order and repetitions, so two replicas that merged the same set agree; their sums, the
+counter's value, agree too.
+
+## Python
+
+Random orders of the same merges.
+
+```{.python .run}
+import random
+random.seed(16)
+states = [[random.randrange(10) if j == i else 0 for j in range(4)] for i in range(4)]
+results = set()
+for _ in range(200):
+    seq = states * random.randint(1, 3); random.shuffle(seq)
+    acc = [0] * 4
+    for s in seq:
+        acc = [max(a, b) for a, b in zip(acc, s)]
+    results.add(tuple(acc))
+print("distinct final states over 200 orders:", results)
+```
+
+```{.text .run-output}
+distinct final states over 200 orders: {(5, 7, 7, 4)}
+```
+::::
+:::
+
+The sixth exercise builds a counter that can also decrease. Two G-counters suffice.
+
+::: {#exr-hb-pn-counter}
+#### Increments and decrements
+
+A PN-counter keeps two G-counters, one for increments and one for decrements, and reads the difference of their sums. Prove that it converges and that its value counts
+every increment and decrement exactly once once all states have merged.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each half converges by @exr-hb-gcounter-converge, so the pair does. Each replica's component in a half counts that replica's own operations and only grows, so the merged
+maximum is the replica's total; the sums count every operation once, and their difference is the net count.
+
+## Python
+
+Three replicas with likes and unlikes.
+
+```{.python .run}
+P = [[0] * 3 for _ in range(3)]; N = [[0] * 3 for _ in range(3)]
+ops = [(0, +1), (1, +1), (2, -1), (0, +1), (1, -1)]
+for i, d in ops:
+    (P if d > 0 else N)[i][i] += 1
+mergeall = lambda X: [max(col) for col in zip(*X)]
+print("value after merging:", sum(mergeall(P)) - sum(mergeall(N)), "| net of the operations:", sum(d for _, d in ops))
+```
+
+```{.text .run-output}
+value after merging: 1 | net of the operations: 1
+```
+::::
+:::
+
+The seventh exercise shows why Dynamo's truncation can invent conflicts. Dropping a component loses ancestry.
+
+::: {#exr-hb-truncation}
+#### Truncating vector clocks
+
+Dynamo removes the oldest (node, counter) pair when a clock exceeds a threshold, which "can lead to inefficiencies in reconciliation as the descendant relationships
+cannot be derived accurately" [@decandia2007dynamo, Sec. 4.4, p. 210]. Give two clocks with $u \leq v$ such that truncating $v$'s smallest component makes them look
+concurrent.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$u = [(S_x, 1), (S_y, 2)]$ and $v = [(S_x, 1), (S_y, 3), (S_z, 1)]$ have $u \leq v$. If $v$ drops $(S_x, 1)$, its missing component reads as $0 < 1 = u[S_x]$, so neither
+dominates and an ancestor is reported as a conflict: the client must reconcile versions that were in fact ordered. The error is safe in one direction, since it never
+hides a real conflict.
+
+## Python
+
+The comparison before and after truncation.
+
+```{.python .run}
+leq = lambda u, v: all(u.get(k, 0) <= v.get(k, 0) for k in set(u) | set(v))
+u = {"Sx": 1, "Sy": 2}; v = {"Sx": 1, "Sy": 3, "Sz": 1}; vt = {"Sy": 3, "Sz": 1}
+print("before:", "ancestor" if leq(u, v) else "conflict", "| after truncation:", "ancestor" if leq(u, vt) else "conflict")
+```
+
+```{.text .run-output}
+before: ancestor | after truncation: conflict
+```
+::::
+:::
+
+The eighth exercise measures what LWW loses under clock skew. A write that came later can lose.
+
+::: {#exr-hb-lww-skew}
+#### LWW and skew
+
+Two replicas take writes to one key; replica $B$'s clock runs $\delta = 5\,\mathrm{ms}$ behind $A$'s. Writes alternate between them at random real times with $2\,\mathrm{ms}$
+mean spacing. Estimate the fraction of consecutive pairs of writes, one at each replica, in which LWW keeps the earlier write.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A write at $B$ that follows a write at $A$ by less than $5\,\mathrm{ms}$ gets the smaller timestamp and loses although it came later. With exponential gaps of mean $2$, a gap
+is below $5$ with probability $1 - e^{-2.5} = 0.92$, and half the pairs have $B$ second: about $46\%$ of pairs end with the wrong winner.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(17)
+gap = rng.exponential(2, 10**6); b_second = rng.random(10**6) < 0.5
+wrong = b_second & (gap < 5)
+print(f"wrong winner in {wrong.mean():.3f} of pairs (formula {0.5 * (1 - np.exp(-2.5)):.3f})")
+```
+
+```{.text .run-output}
+wrong winner in 0.459 of pairs (formula 0.459)
+```
+::::
+:::
+
+The ninth exercise reproduces the resurfacing cart. A remove-wins set would avoid it.
+
+::: {#exr-hb-cart}
+#### The book comes back
+
+Start from the cart $\{\text{book}\}$, let version $D_a$ remove the book and a concurrent version $D_b$ add a pen, and merge by union as Dynamo's cart does. Then merge with a
+set that records removals with the version vectors that saw them, and compare.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Union gives $\{\text{book}, \text{pen}\}$: the removal is lost, as Dynamo says. If each element is stored with the set of version vectors of its additions, and a removal deletes
+the additions it has seen, the merge keeps an element only if some addition was not seen by a removal: the book's only addition was seen by $D_a$'s removal, so the merge
+gives $\{\text{pen}\}$.
+
+## Python
+
+Union, and the observed-remove merge: each element keeps the tags of its additions, and a removal deletes the tags it has seen.
+
+```{.python .run}
+Da = {"book": set()}                                                # removed the book's addition ("A", 1)
+Db = {"book": {("A", 1)}, "pen": {("B", 1)}}                        # concurrent: added a pen
+removed = {("A", 1)}                                                # tags observed by Da's removal
+union = sorted(e for e in set(Da) | set(Db) if e in Db or Da[e])
+orset = sorted(e for e in set(Da) | set(Db) if (Da.get(e, set()) | Db.get(e, set())) - removed)
+print("union merge:", union, "| observed-remove merge:", orset)
+```
+
+```{.text .run-output}
+union merge: ['book', 'pen'] | observed-remove merge: ['pen']
+```
+::::
+:::
+
+The tenth exercise checks Xu's conflict example with item 4. It is a direct comparison.
+
+::: {#exr-hb-xu-check}
+#### Xu's example
+
+Xu's rule is item 4: "a version X is an ancestor (i.e. no conflict) of version Y if the version counters for each participant in the vector clock of Y is greater
+than or equal to the ones in version X" [@SystemDesignInterview2021, Ch. 6]. Check that $D([s_0, 1], [s_1, 1])$ is an ancestor of $D([s_0, 1], [s_1, 2])$, and that $D([s_0, 1], [s_1, 2])$ and $D([s_0, 2], [s_1, 1])$ conflict, and give the version vector of
+their reconciliation written by $s_0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(1, 1) \leq (1, 2)$, so the first is an ancestor. $(1, 2)$ and $(2, 1)$ are incomparable: a conflict. The reconciled version takes the maximum $(2, 2)$, and $s_0$'s write
+increments its own entry: $(3, 2)$, as in Dynamo's $D_5$.
+
+## Python
+
+The comparisons.
+
+```{.python .run}
+leq = lambda u, v: all(a <= b for a, b in zip(u, v))
+print(leq((1, 1), (1, 2)), leq((1, 2), (2, 1)) or leq((2, 1), (1, 2)), tuple(m + (i == 0) for i, m in enumerate(map(max, (1, 2), (2, 1)))))
+```
+
+```{.text .run-output}
+True False (3, 2)
+```
+::::
+:::
+::::
+
+## The clock theorems
+
+Lamport clocks are cheap, one number per event, and respect causality in one direction. Vector clocks cost one number per process and capture causality exactly. The
+theorem proves both facts; Lamport states the first with a pictorial argument and Mattern states the second as "easy to see" [@mattern1988virtual, Sec. 8].
+
+:::: {.statement-box}
+::: {#thm-logical-clocks}
+#### Logical and vector clocks
+
+Let a system of $n$ processes run the clocks of @def-happens-before.
+
+(a) (**Clock condition**) If $e \to e'$ then $C(e) < C(e')$. The converse fails in general, and ordering events by $(C(e), i)$, where $i$ is the process of $e$, is a total
+order that extends $\to$.
+
+(b) For every event $e$ and process $j$, $V(e)[j]$ is the number of events of $P_j$ in the past of $e$.
+
+(c) For all events $e \neq e'$: $e \to e'$ if and only if $V(e) < V(e')$, and $e \parallel e'$ if and only if $V(e) \parallel V(e')$.
+:::
+
+::::
+
+*Proof.* (a) It suffices that each generating pair of item 1 increases $C$, since a chain of increases is an increase. For consecutive events of one process, the counter is
+incremented before the second. For a send $e$ with value $t = C(e)$ and its receipt $e'$, the receiver takes $\max(C_i, t) + 1 > t$. @exm-hb-converse shows that the converse
+fails. The order by pairs is the lexicographic order on $\mathbb N \times \{1, \dots, n\}$, a total order on events since an event is determined by its process and its
+counter value, which increases within the process; and $e \to e'$ gives $C(e) < C(e')$, so $e$ comes first.
+
+(b) Write $\pi_j(e)$ for the number of events of $P_j$ in the past of $e$. The past is closed downwards within each process: if $f$ is in the past of $e$ and $f'$ precedes $f$ in
+its process, then $f' \to f$ and $f'$ is in the past of $e$. So the past of $e$ meets $P_j$ in its first $\pi_j(e)$ events, and the union of two pasts meets $P_j$ in the first
+$\max$ of the two counts. Now induct over the events in an order consistent with $\to$. Let $e$ be an event of $P_i$ with previous event $e_0$ in $P_i$ (or none, with all counts
+$0$). If $e$ is not a receipt, its past is the past of $e_0$ plus $e$ itself, so $\pi(e)$ is $\pi(e_0)$ with the $i$-th entry increased by one, which is the clock rule. If $e$
+receives a message sent at $s$, its past is the union of the pasts of $e_0$ and $s$ plus $e$, so its count at $P_j$ is $\max(\pi_j(e_0), \pi_j(s))$ for $j \neq i$. At $P_i$, the events of
+$P_i$ in the past of $s$ all precede $e$ and so lie in the past of $e_0$, giving $\pi_i(s) \leq \pi_i(e_0)$, and $e$ adds one: $\pi(e)$ is $\max(\pi(e_0), \pi(s))$ with the
+$i$-th entry increased by one. This is the clock rule with $t = V(s)$. By induction $V = \pi$.
+
+(c) Let $e$ be the $k$-th event of $P_i$, so $V(e)[i] = k$ by (b). If $e \to e'$, the past of $e$ is contained in that of $e'$, so $V(e) \leq V(e')$ by (b); and if $e'$ is an event
+of $P_j$, the events of $P_j$ in the past of $e$ all precede $e'$ (none equals $e'$, since $e' \to e$ would contradict $e \to e'$), so $V(e)[j] < V(e')[j]$. Hence $V(e) < V(e')$.
+Conversely, if $V(e) \leq V(e')$ then $V(e')[i] \geq k$, so the past of $e'$ contains the first $k$ events of $P_i$, among them $e$; as $e \neq e'$, $e \to e'$. Applying this
+in both directions, $e \parallel e'$ holds exactly when neither $V(e) \leq V(e')$ nor $V(e') \leq V(e)$, that is $V(e) \parallel V(e')$. $\square$
+
+Part (c) is the criterion Dynamo and Xu apply to versions; Mattern's Theorem 11, that for $e$ at $P_i$, $e \to e'$ if and only if $V(e)[i] \leq V(e')[i]$, is the step "$V(e')[i]
+\geq k$" of the proof [@mattern1988virtual, Sec. 8].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) checked on the trace. Every happens-before pair has increasing timestamps.
+
+::: {#exm-lc-check-a}
+#### The clock condition on the trace
+
+The run compares the Lamport timestamps of @exm-hb-lamport-run with happens-before computed from the vector timestamps of @exm-hb-vector-run, which part (c) justifies.
+
+```{.python .run}
+C = {"p1": 1, "q1": 1, "p2": 2, "q2": 2, "q3": 3, "r1": 1, "p3": 3, "r2": 4}
+V = {"p1": (1, 0, 0), "p2": (2, 0, 0), "p3": (3, 0, 0), "q1": (0, 1, 0), "q2": (1, 2, 0), "q3": (1, 3, 0), "r1": (0, 0, 1), "r2": (1, 3, 2)}
+lt = lambda u, v: all(a <= b for a, b in zip(u, v)) and u != v
+pairs = [(a, b) for a in V for b in V if lt(V[a], V[b])]
+print(len(pairs), "pairs a -> b; all with C(a) < C(b):", all(C[a] < C[b] for a, b in pairs))
+```
+
+```{.text .run-output}
+13 pairs a -> b; all with C(a) < C(b): True
+```
+:::
+
+Part (b) reads a vector as a count. The past of $r_2$ is large.
+
+::: {#exm-lc-count}
+#### Reading a vector
+
+$V(r_2) = (1, 3, 2)$ says that the past of $r_2$ contains one event of $P$ ($p_1$), three of $Q$ and two of $R$, which is what following the messages backwards from $r_2$ finds.
+:::
+
+Part (c) decides concurrency by comparison. No search through the trace is needed.
+
+::: {#exm-lc-decide}
+#### Deciding by comparison
+
+$V(p_3) = (3, 0, 0)$ and $V(r_2) = (1, 3, 2)$ are incomparable, so $p_3 \parallel r_2$; $V(q_2) = (1, 2, 0) < (1, 3, 2)$, so $q_2 \to r_2$.
+:::
+
+The total order of part (a) can contradict real time. Concurrent events are ordered arbitrarily.
+
+::: {#exm-lc-real-time}
+#### Against real time
+
+If $p_2$ happened a second after $q_2$ in real time, the order by $(C, \text{process})$ still puts $p_2$ (timestamp $2$, process $P$) first: the order respects $\to$, not the
+clock on the wall. Lamport's "strong clock condition" with physical clocks addresses this [@lamport1978time, p. 562].
+:::
+
+Vector clocks cost one entry per process. Lamport clocks cost one number.
+
+::: {#exm-lc-size}
+#### The price of exactness
+
+For $n$ processes a vector timestamp is $n$ numbers; Dynamo keeps only the nodes that coordinated writes of an item, and truncates at a threshold "(say 10)"
+[@decandia2007dynamo, Sec. 4.4, p. 210]. Part (c) needs every component: by @exr-hb-truncation a truncated vector can misreport an ancestor as a conflict.
+:::
+
+Version vectors are vector clocks over replicas. Part (c) is their correctness.
+
+::: {#exm-lc-versions}
+#### Why version vectors work
+
+Treat each update at a replica as an event and each copy of a version from one replica to another as a message. A version's vector is then the vector timestamp of the update
+that produced it, and part (c) says that $u \leq v$ exactly when the update behind $u$ is in the past of the one behind $v$: an ancestor.
+:::
+
+Mattern's Theorem 11 saves work. One component decides.
+
+::: {#exm-lc-theorem11}
+#### One component
+
+For $e = q_2$ at $Q$ with $V(q_2)[Q] = 2$: $q_2 \to r_2$ because $V(r_2)[Q] = 3 \geq 2$, and $q_2 \not\to p_3$ because $V(p_3)[Q] = 0 < 2$.
+:::
+
+Lamport clocks order Dynamo's versions only partially well. Ties and concurrency are hidden.
+
+::: {#exm-lc-lamport-versions}
+#### Lamport timestamps on versions
+
+With Lamport counters instead of vectors, $D_3$ and $D_4$ of @exm-hb-dynamo-d1-d5 would get timestamps $3$ and $3$ (or $3$ and $4$), and a store using them would order the two
+concurrent carts and drop one, LWW in disguise; part (a) promises only that a cause has a smaller number.
+:::
+
+The trace's total order lists all events. It is one of many.
+
+::: {#exm-lc-total-run}
+#### The total order of the trace
+
+Sorting the events of @exm-hb-lamport-run by $(C, \text{process})$ gives $p_1, q_1, r_1, p_2, q_2, p_3, q_3, r_2$.
+
+```{.python .run}
+C = {"p1": 1, "q1": 1, "p2": 2, "q2": 2, "q3": 3, "r1": 1, "p3": 3, "r2": 4}
+print(sorted(C, key=lambda e: (C[e], e[0])))
+```
+
+```{.text .run-output}
+['p1', 'q1', 'r1', 'p2', 'q2', 'p3', 'q3', 'r2']
+```
+:::
+
+A message that carries a vector also carries its sender's knowledge. Mattern calls it the best approximation of global time.
+
+::: {#exm-lc-knowledge}
+#### What a process knows
+
+"Since only process $P_i$ can advance the $i$-th component of global time, it always has the most accurate knowledge of its own local time" [@mattern1988virtual, Sec. 7]: the
+other components of $V_i$ are the latest events of other processes that $P_i$ has heard of, by part (b).
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise tests part (c) on random traces. Happens-before is computed by search and compared with the vectors.
+
+::: {#exr-lc-random}
+#### Random traces
+
+Generate random traces of $4$ processes with $40$ events, where each event is local, a send to a random process, or the receipt of a pending message; compute vector timestamps
+and happens-before by search, and check part (c) on all pairs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (c) says the two relations coincide on every pair, in every trace.
+
+## Python
+
+$200$ traces.
+
+```{.python .run}
+import random
+random.seed(18)
+bad = 0
+for _ in range(200):
+    n = 4; V = [[0] * n for _ in range(n)]; pend = []; stamp = []; edges = []; last = [None] * n
+    for e in range(40):
+        p = random.randrange(n); kind = random.random()
+        mine = [m for m in pend if m[1] == p]
+        if mine and kind < 0.4:
+            m = mine[0]; pend.remove(m); V[p] = [max(a, b) for a, b in zip(V[p], m[2])]; edges.append((m[3], e))
+        V[p][p] += 1
+        if last[p] is not None: edges.append((last[p], e))
+        last[p] = e; stamp.append(tuple(V[p]))
+        if kind > 0.7:
+            pend.append((p, random.choice([q for q in range(n) if q != p]), tuple(V[p]), e))
+    succ = {i: [b for a, b in edges if a == i] for i in range(40)}
+    reach = {}
+    for i in reversed(range(40)):
+        reach[i] = set(succ[i]).union(*(reach[j] for j in succ[i]))
+    lt = lambda u, v: all(a <= b for a, b in zip(u, v)) and u != v
+    bad += sum((j in reach[i]) != lt(stamp[i], stamp[j]) for i in range(40) for j in range(40) if i != j)
+print("pairs where happens-before and vector order disagree:", bad)
+```
+
+```{.text .run-output}
+pairs where happens-before and vector order disagree: 0
+```
+::::
+:::
+
+The second exercise proves Mattern's Theorem 11 directly. It is the converse half of part (c) with one component.
+
+::: {#exr-lc-theorem11}
+#### Theorem 11
+
+Prove: if $e$ is an event of $P_i$ and $e' \neq e$, then $e \to e'$ if and only if $V(e)[i] \leq V(e')[i]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $e$ be the $k$-th event of $P_i$, so $V(e)[i] = k$. If $e \to e'$, the past of $e'$ contains $e$ and hence the first $k$ events of $P_i$, so $V(e')[i] \geq k$ by part (b).
+If $V(e')[i] \geq k$, the past of $e'$ contains the first $k$ events of $P_i$, including $e$, and $e \neq e'$ gives $e \to e'$.
+
+## Python
+
+The test on the trace.
+
+```{.python .run}
+V = {"p1": (1, 0, 0), "p2": (2, 0, 0), "p3": (3, 0, 0), "q1": (0, 1, 0), "q2": (1, 2, 0), "q3": (1, 3, 0), "r1": (0, 0, 1), "r2": (1, 3, 2)}
+proc = {e: "PQR".index(e[0].upper()) for e in V}
+lt = lambda u, v: all(a <= b for a, b in zip(u, v)) and u != v
+print("Theorem 11 agrees with part (c) on all pairs:",
+      all((V[e][proc[e]] <= V[f][proc[e]]) == lt(V[e], V[f]) for e in V for f in V if e != f))
+```
+
+```{.text .run-output}
+Theorem 11 agrees with part (c) on all pairs: True
+```
+::::
+:::
+
+The third exercise shows that no single number can capture concurrency. Vectors are needed.
+
+::: {#exr-lc-no-scalar}
+#### No scalar clock is exact
+
+Prove that there is no function $c$ from events to real numbers with $e \to e' \iff c(e) < c(e')$ for the trace of @exm-hb-trace.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Real numbers are totally ordered, so for $p_2 \parallel q_1$ either $c(p_2) < c(q_1)$, $c(q_1) < c(p_2)$, or they are equal. The first two would assert happens-before; so
+$c(p_2) = c(q_1)$. Likewise $p_1 \parallel q_1$ forces $c(p_1) = c(q_1)$. Then $c(p_1) = c(p_2)$, but $p_1 \to p_2$ requires $c(p_1) < c(p_2)$. Concurrency is not transitive and
+equality of numbers is, which is the obstacle.
+
+## Python
+
+The three relations used.
+
+```{.python .run}
+V = {"p1": (1, 0, 0), "p2": (2, 0, 0), "q1": (0, 1, 0)}
+lt = lambda u, v: all(a <= b for a, b in zip(u, v)) and u != v
+conc = lambda a, b: not lt(V[a], V[b]) and not lt(V[b], V[a])
+print("p2 || q1:", conc("p2", "q1"), "| p1 || q1:", conc("p1", "q1"), "| p1 -> p2:", lt(V["p1"], V["p2"]))
+```
+
+```{.text .run-output}
+p2 || q1: True | p1 || q1: True | p1 -> p2: True
+```
+::::
+:::
+
+The fourth exercise proves that the total order of part (a) is a total order. Ties need the process index.
+
+::: {#exr-lc-total}
+#### A total order
+
+Prove that two distinct events never have the same pair $(C(e), i)$, and deduce that the lexicographic order of pairs orders all events totally.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Events with the same $i$ belong to one process, whose counter strictly increases from event to event, so their $C$ values differ. Events of different processes have different
+$i$. So the pair is injective, and the lexicographic order on pairs, a total order, transfers to events.
+
+## Python
+
+Injectivity on the trace.
+
+```{.python .run}
+C = {"p1": 1, "q1": 1, "p2": 2, "q2": 2, "q3": 3, "r1": 1, "p3": 3, "r2": 4}
+pairs = [(C[e], e[0]) for e in C]
+print("all pairs distinct:", len(set(pairs)) == len(pairs))
+```
+
+```{.text .run-output}
+all pairs distinct: True
+```
+::::
+:::
+
+The fifth exercise measures how often Lamport timestamps misorder concurrent events. Half the time, by symmetry.
+
+::: {#exr-lc-misorder}
+#### How misleading is $C$?
+
+On the random traces of @exr-lc-random, among concurrent pairs, what fraction have different Lamport timestamps, so that the order of part (a) asserts an order that is not causal?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Most concurrent pairs get different timestamps, and the total order then places one first for no causal reason; a reader of the timestamps cannot tell these pairs from causal
+ones, which is the defect Mattern points to: "by looking at the timestamps of events it is not possible to assert that some event could not influence some other event"
+[@mattern1988virtual, Sec. 6].
+
+## Python
+
+The fraction over $100$ traces.
+
+```{.python .run}
+import random
+random.seed(19)
+diff = conc = 0
+for _ in range(100):
+    n = 4; V = [[0] * n for _ in range(n)]; L = [0] * n; pend = []; vs = []; ls = []
+    for e in range(40):
+        p = random.randrange(n); kind = random.random(); mine = [m for m in pend if m[1] == p]
+        if mine and kind < 0.4:
+            m = mine[0]; pend.remove(m)
+            V[p] = [max(a, b) for a, b in zip(V[p], m[2])]; L[p] = max(L[p], m[3])
+        V[p][p] += 1; L[p] += 1; vs.append(tuple(V[p])); ls.append(L[p])
+        if kind > 0.7:
+            pend.append((p, random.choice([q for q in range(n) if q != p]), tuple(V[p]), L[p]))
+    le = lambda u, v: all(a <= b for a, b in zip(u, v))
+    for i in range(40):
+        for j in range(i + 1, 40):
+            if not le(vs[i], vs[j]) and not le(vs[j], vs[i]):
+                conc += 1; diff += ls[i] != ls[j]
+print(f"concurrent pairs with different Lamport timestamps: {diff / conc:.3f}")
+```
+
+```{.text .run-output}
+concurrent pairs with different Lamport timestamps: 0.905
+```
+::::
+:::
+
+The sixth exercise uses part (c) to garbage-collect versions. Dominated versions can be dropped.
+
+::: {#exr-lc-gc}
+#### Which versions to keep
+
+A replica holds versions with vectors $(2, 0, 1)$, $(1, 0, 1)$, $(0, 3, 0)$ and $(2, 3, 1)$ over three replicas. Which can it forget, and what does a read return?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(2, 3, 1)$ dominates the other three, which are its ancestors by part (c) and item 4, so only it is kept and returned. Without it, $(2, 0, 1)$ and $(0, 3, 0)$ would conflict and
+both would be returned, and $(1, 0, 1)$ would be dropped.
+
+## Python
+
+The maximal elements.
+
+```{.python .run}
+vs = [(2, 0, 1), (1, 0, 1), (0, 3, 0), (2, 3, 1)]
+lt = lambda u, v: all(a <= b for a, b in zip(u, v)) and u != v
+maximal = lambda xs: [u for u in xs if not any(lt(u, v) for v in xs)]
+print("keep", maximal(vs), "| without the last:", maximal(vs[:3]))
+```
+
+```{.text .run-output}
+keep [(2, 3, 1)] | without the last: [(2, 0, 1), (0, 3, 0)]
+```
+::::
+:::
+
+The seventh exercise counts the bits a vector clock costs. Process count is the driver.
+
+::: {#exr-lc-size}
+#### The size of vectors
+
+A store keeps a version vector per item with $8$-byte counters. For $10^{10}$ items replicated on $3$ nodes, and for an item written by $50$ different coordinators, find the
+overhead.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With entries only for the replicas that wrote, three entries of $8$ bytes plus node names: about $24$ bytes per item, $240\,\mathrm{GB}$ for $10^{10}$ items. An item written
+by $50$ coordinators carries $400$ bytes of counters, which is why Dynamo bounds the length.
+
+## Python
+
+The two figures.
+
+```{.python .run}
+print(f"{3 * 8 * 1e10 / 1e9:.0f} GB for 1e10 items; {50 * 8} bytes for 50 writers")
+```
+
+```{.text .run-output}
+240 GB for 1e10 items; 400 bytes for 50 writers
+```
+::::
+:::
+
+The eighth exercise shows that part (b) fails if a process skips the receipt tick. The count is off by one.
+
+::: {#exr-lc-off-by-one}
+#### Counting with the wrong rule
+
+With the rule of @exr-hb-tick (no increment on receipt), compute $V(q_2)$ for the trace and compare its $Q$ entry with the number of events of $Q$ in the past of $q_2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$V(q_1) = (0, 1, 0)$; at $q_2$ the merge with $(1, 0, 0)$ gives $(1, 1, 0)$ and, without the tick, $V(q_2) = (1, 1, 0)$. The past of $q_2$ contains two events of $Q$, so part (b)
+fails, and $q_1$ and $q_2$ would look like the same point of time.
+
+## Python
+
+The two rules at $q_2$.
+
+```{.python .run}
+vq1, msg = [0, 1, 0], [1, 0, 0]
+merged = [max(a, b) for a, b in zip(vq1, msg)]
+print("without tick", merged, "| with tick", [merged[0], merged[1] + 1, merged[2]], "| events of Q in the past of q2: 2")
+```
+
+```{.text .run-output}
+without tick [1, 1, 0] | with tick [1, 2, 0] | events of Q in the past of q2: 2
+```
+::::
+:::
+
+The ninth exercise relates the G-counter to part (b). Its state is a vector clock of increments.
+
+::: {#exr-lc-gcounter-vector}
+#### The G-counter as a clock
+
+Show that if each increment at replica $i$ is an event and each state exchange a message, the G-counter's state at an event equals the vector clock of item 3 restricted to
+increments, and conclude from part (b) what each component means.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An increment adds one to the replica's own component and a merge takes the componentwise maximum, exactly the vector clock rules when only increments tick. By part (b), component
+$j$ is the number of increments at replica $j$ in the past of the current state: the increments this replica has heard of, which is why the sum is a correct count once all have
+been heard.
+
+## Python
+
+The two computations on one run.
+
+```{.python .run}
+state = [[0, 0], [0, 0]]
+state[0][0] += 1; state[0][0] += 1; state[1][1] += 1
+state[1] = [max(a, b) for a, b in zip(state[1], state[0])]
+print("replica 1 knows of increments per replica:", state[1], "| value", sum(state[1]))
+```
+
+```{.text .run-output}
+replica 1 knows of increments per replica: [2, 1] | value 3
+```
+::::
+:::
+
+The tenth exercise compares LWW with version vectors on concurrent writes. One loses data, the other surfaces a conflict.
+
+::: {#exr-lc-lww-vs-vv}
+#### Losing or keeping
+
+Two replicas each accept one write to an empty key without hearing of the other, at physical times $10.000$ and $10.003\,\mathrm{s}$. What does LWW return, what do version
+vectors return, and which writes survive in each case?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+LWW keeps the write with time $10.003$ and silently drops the other. The version vectors $(1, 0)$ and $(0, 1)$ are incomparable, so by part (c) the writes are concurrent and a
+read returns both for the application to merge. LWW is right only if the application accepts losing concurrent writes.
+
+## Python
+
+Both resolutions.
+
+```{.python .run}
+writes = [("A", (1, 0), 10.000, "x=1"), ("B", (0, 1), 10.003, "x=2")]
+lww = max(writes, key=lambda w: w[2])[3]
+lt = lambda u, v: all(a <= b for a, b in zip(u, v)) and u != v
+vv = [w[3] for w in writes if not any(lt(w[1], o[1]) for o in writes)]
+print("LWW:", lww, "| version vectors:", vv)
+```
+
+```{.text .run-output}
+LWW: x=2 | version vectors: ['x=1', 'x=2']
+```
+::::
+:::
+::::

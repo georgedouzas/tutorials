@@ -1,0 +1,250 @@
+---
+pagetitle: "Consistency and consensus: exercises"
+---
+
+# Exercises {#sec-consistency-and-consensus-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections of the chapter. The first designs the coordination of the photo service's metadata leader.
+
+::: {#exr-consistency-and-consensus-int-1}
+#### Coordinating the metadata leader
+
+The metadata log runs on a five-server consensus cluster (@def-raft) in zones $(2, 2, 1)$; the leader also holds a lock in a coordination cell (@def-coordination) and tags storage writes with its token. (a) Which failures leave the
+metadata writable (@prp-consensus-quorums)? (b) Bound the unavailability per leader crash with election timeouts of $150$-$300\,\mathrm{ms}$ and a lock lease of $12\,\mathrm{s}$, if the new leader must also acquire the lock. (c) Why is a
+stale leader's late write harmless (@prp-lease-fencing)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Any two servers, including a whole two-server zone. (b) The election takes about one timeout, but the lock is free only when the old leader's lease expires, up to $12\,\mathrm{s}$: the lease dominates, so a shorter lease, or
+using the consensus cluster's own leadership with tokens instead of a separate lock, shortens failover. (c) Its token is smaller than the new leader's, so storage refuses its writes once the new leader has written.
+
+## Python
+
+The bound in (b).
+
+```{.python .run}
+election = (0.15, 0.30); lease = 12.0
+print(f"election alone {election[0]}-{election[1]} s; with the lock, up to {max(election[1], lease):.1f} s")
+```
+
+```{.text .run-output}
+election alone 0.15-0.3 s; with the lock, up to 12.0 s
+```
+::::
+:::
+
+The second exercise checks two stores for linearisability. The checker of @exm-cmod-checker decides.
+
+::: {#exr-consistency-and-consensus-int-2}
+#### Checking two stores
+
+Simulate a register replicated on three servers under two read rules: (i) read one random replica; (ii) read from the leader, which applies writes before acknowledging them. Record histories of $6$ random operations from
+three clients with random delays and check each with the linearisability checker; report the fraction that is linearisable, and relate the results to @prp-linearisability and @thm-cap.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Rule (ii) is the single server of @exr-lin-single-server and is always linearisable. Rule (i) returns stale values from replicas that have not yet received a completed write, and many histories fail; it is the AP side of the theorem,
+available at every replica and not atomic.
+
+## Python
+
+The two stores.
+
+```{.python .run}
+import random
+from itertools import permutations
+random.seed(17)
+def legal(order):
+    reg = 0
+    for c, k, v, i, s in order:
+        if k == "w": reg = v
+        elif reg != v: return False
+    return True
+def lin(h):
+    return any(legal(p) for p in permutations(h) if all(not (b[4] < a[3]) for k, a in enumerate(p) for b in p[k + 1:]))
+def history(rule):
+    reps = [[(0, 0)] for _ in range(3)]                # per replica: list of (time applied, value)
+    ops = []
+    for k in range(6):
+        inv = random.uniform(0, 10); res = inv + random.uniform(0.2, 1.0); c = f"c{k % 3}"
+        if random.random() < 0.5:
+            v = k + 1
+            for j in range(3):
+                reps[j].append((inv + (0.1 if j == 0 else random.uniform(0.1, 5)), v))
+            ops.append((c, "w", v, inv, res))
+        else:
+            j = 0 if rule == "leader" else random.randrange(3)
+            at = res - 0.05
+            ops.append((c, "r", None, inv, res, j, at))
+    out = []
+    for o in ops:
+        if o[1] == "r":
+            c, _, _, inv, res, j, at = o
+            v = max((t, v) for t, v in reps[j] if t <= at)[1]
+            out.append((c, "r", v, inv, res))
+        else:
+            out.append(o)
+    return out
+for rule in ("random replica", "leader"):
+    print(f"{rule:15s}: linearisable {sum(lin(history(rule)) for _ in range(200)) / 2:.0f}% of histories")
+```
+
+```{.text .run-output}
+random replica : linearisable 54% of histories
+leader         : linearisable 100% of histories
+```
+::::
+:::
+
+The third exercise runs both consensus algorithms side by side. Same safety, different structure.
+
+::: {#exr-consistency-and-consensus-int-3}
+#### Paxos and Raft under the same faults
+
+For message loss of $0.1$ and $0.3$, run the single-decree Paxos simulation of @def-paxos ($300$ seeds) and the Raft simulation of @def-raft ($20$ seeds) and report safety violations and progress (a chosen value; committed entries),
+and explain the results with @thm-paxos-safety, @thm-raft-safety and @prp-consensus-quorums (d).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Neither reports a safety violation at any loss rate, as the two theorems prove. Progress falls with loss: Raft commits fewer entries, and a single Paxos decision, which needs only a few messages, is still reached within the step
+budget here but after more rounds. Termination depends on timely delivery, which FLP says no deterministic protocol can guarantee asynchronously.
+
+## Python
+
+Both simulations, defined compactly here.
+
+```{.python .run}
+import random
+def paxos_run(seed, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:                                  # a proposer starts a new round
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss:
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) > n_acc // 2:
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    chosen = {v for (n, v), acc in votes.items() if len(acc) > n_acc // 2}
+    return chosen
+import random
+def raft_run(seed, n=5, T=4000, loss=0.1, crash=0.0005, restrict=True, commit_rule=True, persist_vote=True):
+    rng = random.Random(seed)
+    S = [{"term": 0, "vote": None, "log": [], "commit": 0, "role": "F", "up": True,
+          "deadline": rng.randint(150, 300), "votes": set(), "next": {}, "match": {}} for _ in range(n)]
+    net, leaders, committed, bad, cmd = [], {}, {}, [], 0
+    def send(t, m):
+        if rng.random() > loss: net.append((t + rng.randint(1, 20), m))
+    def last(s): return (len(s["log"]), s["log"][-1][0] if s["log"] else 0)
+    def step_down(s, term, t):
+        s["term"], s["vote"], s["role"] = term, None, "F"; s["deadline"] = t + rng.randint(150, 300)
+    for t in range(T):
+        for i, s in enumerate(S):
+            if s["up"] and rng.random() < crash: s["up"] = False                      # crash, keeps term/vote/log
+            elif not s["up"] and rng.random() < 20 * crash:
+                s["up"] = True; s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                if not persist_vote: s["vote"] = None
+        due = [m for m in net if m[0] == t]; net[:] = [m for m in net if m[0] != t]
+        for _, (kind, to, frm, a) in due:
+            s = S[to]
+            if not s["up"]: continue
+            if a["term"] > s["term"]: step_down(s, a["term"], t)
+            if kind == "RV":
+                ok = a["term"] == s["term"] and s["vote"] in (None, frm) and (not restrict or (a["lt"], a["li"]) >= last(s)[::-1])
+                if ok: s["vote"] = frm; s["deadline"] = t + rng.randint(150, 300)
+                send(t, ("RVR", frm, to, {"term": s["term"], "ok": ok}))
+            elif kind == "RVR" and s["role"] == "C" and a["term"] == s["term"] and a["ok"]:
+                s["votes"].add(frm)
+                if len(s["votes"]) > n // 2:
+                    s["role"] = "L"; leaders.setdefault(s["term"], set()).add(to)
+                    if len(leaders[s["term"]]) > 1: bad.append("election safety")
+                    for k, e in committed.items():
+                        if len(s["log"]) < k or s["log"][k - 1] != e: bad.append("leader completeness")
+                    s["next"] = {j: len(s["log"]) + 1 for j in range(n)}; s["match"] = {j: 0 for j in range(n)}
+            elif kind == "AE" and a["term"] == s["term"]:
+                s["role"] = "F"; s["deadline"] = t + rng.randint(150, 300)
+                p = a["prev"]
+                ok = p == 0 or (len(s["log"]) >= p and s["log"][p - 1][0] == a["pt"])
+                if ok:
+                    for k, e in enumerate(a["ents"], start=p + 1):
+                        if len(s["log"]) >= k and s["log"][k - 1][0] != e[0]: del s["log"][k - 1:]
+                        if len(s["log"]) < k: s["log"].append(e)
+                    s["commit"] = max(s["commit"], min(a["lc"], p + len(a["ents"])))
+                send(t, ("AER", frm, to, {"term": s["term"], "ok": ok, "m": p + len(a["ents"]) if ok else 0}))
+            elif kind == "AER" and s["role"] == "L" and a["term"] == s["term"]:
+                if a["ok"]:
+                    s["match"][frm] = max(s["match"][frm], a["m"]); s["next"][frm] = s["match"][frm] + 1
+                else:
+                    s["next"][frm] = max(1, s["next"][frm] - 1)
+        for i, s in enumerate(S):
+            if not s["up"]: continue
+            if s["role"] != "L" and t >= s["deadline"]:
+                s["term"] += 1; s["role"] = "C"; s["vote"] = i; s["votes"] = {i}; s["deadline"] = t + rng.randint(150, 300)
+                li, lt = last(s)
+                for j in range(n):
+                    if j != i: send(t, ("RV", j, i, {"term": s["term"], "li": li, "lt": lt}))
+            if s["role"] == "L":
+                if rng.random() < 0.02: cmd += 1; s["log"].append((s["term"], f"c{cmd}"))
+                s["match"][i] = len(s["log"])
+                for k in range(len(s["log"]), s["commit"], -1):
+                    if sum(m >= k for m in s["match"].values()) > n // 2 and (not commit_rule or s["log"][k - 1][0] == s["term"]):
+                        s["commit"] = k; break
+                if t % 50 == 0:
+                    for j in range(n):
+                        if j == i: continue
+                        p = s["next"][j] - 1
+                        send(t, ("AE", j, i, {"term": s["term"], "prev": p, "pt": s["log"][p - 1][0] if p else 0,
+                                              "ents": s["log"][p:], "lc": s["commit"]}))
+        for s in S:
+            for k in range(1, s["commit"] + 1):
+                if k > len(s["log"]): bad.append("state machine safety"); break
+                e = s["log"][k - 1]
+                if committed.setdefault(k, e) != e: bad.append("state machine safety")
+    for a in S:
+        for b in S:
+            for k in range(1, min(len(a["log"]), len(b["log"])) + 1):
+                if a["log"][k - 1][0] == b["log"][k - 1][0] and a["log"][:k] != b["log"][:k]: bad.append("log matching")
+    return {"terms": max(s["term"] for s in S), "leaders": sum(len(v) for v in leaders.values()), "committed": len(committed), "violations": sorted(set(bad))}
+for loss in (0.1, 0.3):
+    p = [paxos_run(s, loss=loss) for s in range(300)]
+    r = [raft_run(s, loss=loss) for s in range(20)]
+    print(f"loss {loss}: Paxos chose in {sum(len(c) == 1 for c in p)}/300, two values in {sum(len(c) > 1 for c in p)}; "
+          f"Raft mean committed {sum(x['committed'] for x in r) / 20:.0f}, runs with violations {sum(bool(x['violations']) for x in r)}")
+```
+
+```{.text .run-output}
+loss 0.1: Paxos chose in 300/300, two values in 0; Raft mean committed 65, runs with violations 0
+loss 0.3: Paxos chose in 300/300, two values in 0; Raft mean committed 43, runs with violations 0
+```
+::::
+:::
+::::

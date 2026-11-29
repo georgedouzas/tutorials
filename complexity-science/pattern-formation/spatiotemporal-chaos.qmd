@@ -1,0 +1,1363 @@
+---
+pagetitle: "Spatiotemporal chaos"
+---
+
+# Spatiotemporal chaos {#sec-spatiotemporal-chaos}
+
+Extended systems can be chaotic in space as well as in time: structures appear, move, merge, split and disappear unpredictably, and the larger the domain, the richer the dynamics
+[@datserisNonlinearDynamicsConcise2022, Sec. 11.3]. The Kuramoto-Sivashinsky equation, introduced for flame fronts and chemical turbulence, is the standard example: one field on a line, with a destabilising
+second derivative, a stabilising fourth derivative and a nonlinearity that moves energy between scales. Its attractor has a dimension that grows in proportion to the size of the domain, the property called extensive
+chaos. This section defines the equation and its spectral form, measures its Lyapunov spectrum, and proves the elementary facts that every simulation of it should respect.
+
+For more on this topic, see @datserisNonlinearDynamicsConcise2022 [Secs. 11.3.1-11.3.3].
+
+## The Kuramoto-Sivashinsky equation
+
+Datseris and Parlitz write the equation as $\partial_tu = -\partial_x^2u - \partial_x^4u - u\partial_xu$ on $0 \leq x \leq b$ with periodic boundaries, and solve it in Fourier space, where the derivatives become
+multiplications and the nonlinear term $u\partial_xu = \frac12\partial_x(u^2)$ is computed by transforming back and forth [@datserisNonlinearDynamicsConcise2022, Sec. 11.3.2, eqs. (11.17)-(11.18)]. The Lyapunov exponents of
+the discretised system and their Kaplan-Yorke dimension, as in @def-lyapunov-spectrum, measure the chaos.
+
+:::: {.statement-box}
+::: {#def-kuramoto-sivashinsky}
+#### Kuramoto-Sivashinsky equation and extensive chaos
+
+The **Kuramoto-Sivashinsky equation** on a periodic interval of length $L$ is
+$$
+\partial_tu = -u\,\partial_xu - \partial_x^2u - \partial_x^4u , \qquad u(x + L, t) = u(x, t) .
+$$
+With $u(x, t) = \sum_m\hat u_m(t)e^{iq_mx}$, $q_m = 2\pi m/L$, it reads $\dot{\hat u}_m = (q_m^2 - q_m^4)\hat u_m - \frac{iq_m}2\widehat{(u^2)}_m$. A finite truncation of this system with $N$ modes is a flow in the
+sense of @def-flow-map. The dynamics is **spatiotemporally chaotic** if the largest Lyapunov exponent of the truncation is positive and stays so as $N$ grows, and the chaos is **extensive** if the Kaplan-Yorke
+dimension $D_{\mathrm{KY}}$ of its Lyapunov spectrum grows proportionally to $L$.
+:::
+
+::::
+
+`KuramotoSivashinskySystem` integrates the spectral form with exponential time differencing of fourth order, keeping the wavenumbers below two thirds of the largest one in the nonlinear term to avoid aliasing,
+from Kassam and Trefethen's initial condition $\cos(x/16)(1 + \sin(x/16))$ on the grid $x_j = jL/N$, $j = 1, \dots, N$; its defaults are $N = 128$ and $L = 32\pi$. The package's `lyapunov` does not run on this system
+(it raises an error for the spectral field), so the exponents below come from a NumPy implementation of the same scheme, checked against the package, with the Benettin method of re-orthonormalised perturbations.
+@fig-ks-spacetime shows a solution.
+
+![The Kuramoto-Sivashinsky field on the periodic domain of length $32\pi$ from Kassam and Trefethen's initial condition, with time running to the right. Cells of a characteristic size appear, drift, merge and
+split.](figures/ks_spacetime.svg){#fig-ks-spacetime width=85%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example runs the package's default. Two runs that start $10^{-8}$ apart soon become unrelated.
+
+::: {#exm-ks-package}
+#### Sensitive dependence
+
+On the package's domain $L = 32\pi$, two initial conditions differing by $10^{-8}\sin(2\pi x/L)$ separate roughly exponentially and differ by order one after about $150$ time units, while the field stays bounded. The
+run uses `KuramotoSivashinskySystem`.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+N, L = 128, 32 * np.pi
+x = (np.arange(N) + 1) * L / N
+u0 = np.cos(x / 16) * (1 + np.sin(x / 16))
+a = np.asarray(simulate(KuramotoSivashinskySystem(N, length=L), until=400, dt=50, initial_state={"line.u": u0}).get_values("line.u"))
+b = np.asarray(simulate(KuramotoSivashinskySystem(N, length=L), until=400, dt=50,
+                        initial_state={"line.u": u0 + 1e-8 * np.sin(2 * np.pi * x / L)}).get_values("line.u"))
+diffs = [f"{np.abs(a[n] - b[n]).max():.1e}" for n in range(1, 9)]
+print("largest difference every 50 time units:", diffs, "; largest |u|", round(float(np.abs(a[1:]).max()), 2))
+```
+
+```{.text .run-output}
+largest difference every 50 time units: ['1.1e-06', '4.0e-05', '1.8e-01', '4.4e+00', '4.3e+00', '4.3e+00', '4.8e+00', '4.0e+00'] ; largest |u| 2.78
+```
+:::
+
+The linear part of the equation has a band of unstable wavenumbers. Its growth rate $q^2 - q^4$ is largest at $q = 1/\sqrt2$, where it is $\frac14$.
+
+::: {#exm-ks-linear}
+#### The linear growth rate
+
+Long waves, $0 < q < 1$, grow: the term $-\partial_x^2u$ is anti-diffusion. Short waves, $q > 1$, decay through the fourth derivative. The nonlinearity transfers energy from the growing long waves to the decaying short ones.
+
+```{.python .run}
+import numpy as np
+q = np.linspace(0, 1.2, 120001)
+rate = q ** 2 - q ** 4
+print(f"largest rate {rate.max():.4f} at q = {q[rate.argmax()]:.4f}; 1/sqrt(2) = {1 / np.sqrt(2):.4f}; zero at q = {q[1:][np.argmax(rate[1:] < 0)]:.4f}")
+```
+
+```{.text .run-output}
+largest rate 0.2500 at q = 0.7071; 1/sqrt(2) = 0.7071; zero at q = 1.0000
+```
+:::
+
+The package's integrator can be reproduced in a few lines. The same scheme, written with NumPy's real Fourier transforms, agrees with it to round-off.
+
+::: {#exm-ks-solver}
+#### A spectral solver
+
+The function below builds one step of fourth-order exponential time differencing (Kassam and Trefethen's ETDRK4) with the two-thirds rule; from the package's initial condition it reproduces the package's field at
+$t = 20$ to within $10^{-13}$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+def ks_step(N, L, dt):
+    k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+    lin = k ** 2 - k ** 4
+    E, E2 = np.exp(dt * lin), np.exp(dt * lin / 2)
+    r = np.exp(1j * np.pi * (np.arange(1, 33) - 0.5) / 32)
+    LR = dt * lin[:, None] + r[None, :]
+    Q = dt * np.real(np.mean((np.exp(LR / 2) - 1) / LR, axis=1))
+    f1 = dt * np.real(np.mean((-4 - LR + np.exp(LR) * (4 - 3 * LR + LR ** 2)) / LR ** 3, axis=1))
+    f2 = dt * np.real(np.mean((2 + LR + np.exp(LR) * (-2 + LR)) / LR ** 3, axis=1))
+    f3 = dt * np.real(np.mean((-4 - 3 * LR - LR ** 2 + np.exp(LR) * (4 - LR)) / LR ** 3, axis=1))
+    g = -0.5j * k * (np.abs(k) < (2 / 3) * k.max())
+    nl = lambda v: g * np.fft.rfft(np.fft.irfft(v, N) ** 2)
+    def step(v):
+        Nv = nl(v)
+        a = E2 * v + Q * Nv
+        Na = nl(a)
+        b = E2 * v + Q * Na
+        Nb = nl(b)
+        c = E2 * a + Q * (2 * Nb - Nv)
+        return E * v + Nv * f1 + 2 * (Na + Nb) * f2 + nl(c) * f3
+    return step
+N, L = 128, 32 * np.pi
+x = (np.arange(N) + 1) * L / N
+v = np.fft.rfft(np.cos(x / 16) * (1 + np.sin(x / 16)))
+step = ks_step(N, L, 0.25)
+for _ in range(80):
+    v = step(v)
+package = np.asarray(simulate(KuramotoSivashinskySystem(), until=20, dt=20).get_values("line.u"))[-1]
+print(f"largest difference at t = 20: {np.abs(np.fft.irfft(v, N) - package).max():.1e}")
+```
+
+```{.text .run-output}
+largest difference at t = 20: 6.4e-14
+```
+:::
+
+A small domain has no unstable mode. The proposition below shows that for $L \leq 2\pi$ the uniform state is linearly stable, and a simulation decays to it.
+
+::: {#exm-ks-small}
+#### Too small for chaos
+
+On $L = 6$, random initial data of size $0.1$ decay to a uniform field: the spread of $u$ after $1000$ time units is $0$ to round-off.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+u0 = 0.1 * np.random.default_rng(1).standard_normal(64)
+u = np.asarray(simulate(KuramotoSivashinskySystem(64, length=6.0), until=1000, dt=500, initial_state={"line.u": u0}).get_values("line.u"))
+print("spread of u at t = 0, 500, 1000:", [f"{s:.2e}" for s in u.std(axis=1)], "; mean", round(float(u[-1].mean()), 6), "=", round(float(u0.mean()), 6))
+```
+
+```{.text .run-output}
+spread of u at t = 0, 500, 1000: ['8.55e-02', '4.36e-18', '4.36e-18'] ; mean -0.007335 = -0.007335
+```
+:::
+
+Moderately larger domains have steady cellular states. Their power spectrum does not change in time, although the pattern may drift.
+
+::: {#exm-ks-cellular}
+#### Steady cells
+
+For $L = 10$ the field settles into a nonuniform state whose Fourier amplitudes $\lvert\hat u_m\rvert$ are constant in time, a stationary cellular pattern; for $L = 18$ they keep changing.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+for L in (10.0, 18.0):
+    u0 = 0.1 * np.random.default_rng(1).standard_normal(64)
+    u = np.asarray(simulate(KuramotoSivashinskySystem(64, length=L), until=2100, dt=100, initial_state={"line.u": u0}).get_values("line.u"))
+    before, after = np.abs(np.fft.rfft(u[-2])), np.abs(np.fft.rfft(u[-1]))
+    print(f"L = {L}: spread {u[-1].std():.3f}; relative change of the amplitudes over the last 100 units {np.abs(after - before).max() / before.max():.3e}")
+```
+
+```{.text .run-output}
+L = 10.0: spread 1.215; relative change of the amplitudes over the last 100 units 2.846e-16
+L = 18.0: spread 1.356; relative change of the amplitudes over the last 100 units 3.571e-01
+```
+:::
+
+The equation is invariant under Galilean transformations. A uniform flow can be added and removed by moving with it.
+
+::: {#exm-ks-galilean}
+#### Galilean invariance
+
+If $u(x, t)$ is a solution, so is $u(x - ct, t) + c$: the term $u\partial_xu$ produces the extra drift $c\,\partial_xu$, which the moving frame cancels. Hence the mean of $u$ can be set to $0$ without loss, and a
+solution with mean $c$ is a solution with mean $0$ moving at speed $c$.
+:::
+
+The largest Lyapunov exponent is the first diagnostic of chaos. For $L = 22$ the literature value is about $0.043$ (a literature value).
+
+::: {#exm-ks-largest}
+#### The largest exponent for $L = 22$
+
+The Benettin method follows eight perturbations of a trajectory, re-orthonormalising them every time unit, over $1000$ time units after a transient of $200$. The largest exponent is about $0.041$, and the next ones are
+close to $0$: two of them belong to the conserved mean and to translations along the line.
+
+```{.python .run}
+import numpy as np
+# scikit-complexity #45: lyapunov fails on KuramotoSivashinskySystem, so the exponents come from the NumPy scheme
+def ks_step(N, L, dt):
+    k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+    lin = k ** 2 - k ** 4
+    E, E2 = np.exp(dt * lin), np.exp(dt * lin / 2)
+    r = np.exp(1j * np.pi * (np.arange(1, 33) - 0.5) / 32)
+    LR = dt * lin[:, None] + r[None, :]
+    Q = dt * np.real(np.mean((np.exp(LR / 2) - 1) / LR, axis=1))
+    f1 = dt * np.real(np.mean((-4 - LR + np.exp(LR) * (4 - 3 * LR + LR ** 2)) / LR ** 3, axis=1))
+    f2 = dt * np.real(np.mean((2 + LR + np.exp(LR) * (-2 + LR)) / LR ** 3, axis=1))
+    f3 = dt * np.real(np.mean((-4 - 3 * LR - LR ** 2 + np.exp(LR) * (4 - LR)) / LR ** 3, axis=1))
+    g = -0.5j * k * (np.abs(k) < (2 / 3) * k.max())
+    nl = lambda v: g * np.fft.rfft(np.fft.irfft(v, N) ** 2)
+    def step(v):
+        Nv = nl(v)
+        a = E2 * v + Q * Nv
+        Na = nl(a)
+        b = E2 * v + Q * Na
+        Nb = nl(b)
+        c = E2 * a + Q * (2 * Nb - Nv)
+        return E * v + Nv * f1 + 2 * (Na + Nb) * f2 + nl(c) * f3
+    return step
+def lyapunov_ks(L, N, k, T=1000.0, dt=0.25, eps=1e-7, transient=200.0, seed=0):
+    step, rng = ks_step(N, L, dt), np.random.default_rng(seed)
+    v = np.fft.rfft(0.1 * rng.standard_normal(N))
+    for _ in range(int(transient / dt)):
+        v = step(v)
+    Qm = np.linalg.qr(rng.standard_normal((N, k)))[0]
+    V = np.fft.rfft(np.fft.irfft(v, N)[None, :] + eps * Qm.T, axis=1)
+    sums, count = np.zeros(k), 0
+    for it in range(1, int(T / dt) + 1):
+        v, V = step(v), step(V)
+        if it % 4 == 0:
+            u = np.fft.irfft(v, N)
+            Qm, R = np.linalg.qr((np.fft.irfft(V, N, axis=1) - u).T)
+            d = np.diag(R)
+            sums, count = sums + np.log(np.abs(d) / eps), count + 1
+            V = np.fft.rfft(u[None, :] + eps * (Qm * np.sign(d)).T, axis=1)
+    return np.sort(sums / (count * 4 * dt))[::-1]
+print("exponents for L = 22:", np.round(lyapunov_ks(22.0, 64, 8), 4).tolist())
+```
+
+```{.text .run-output}
+exponents for L = 22: [0.041, 0.005, 0.0019, -0.0066, -0.0075, -0.1915, -0.2504, -0.285]
+```
+:::
+
+The Kaplan-Yorke dimension counts the effective degrees of freedom. It is the number of exponents whose cumulative sum stays positive, with a fractional correction.
+
+::: {#exm-ks-dimension}
+#### The dimension of the attractor for $L = 22$
+
+From the eight exponents of the previous example, the cumulative sums stay positive for five exponents, and the Kaplan-Yorke formula gives $D_{\mathrm{KY}} \approx 5.2$, a few dimensions out of the $64$ modes of the
+truncation.
+
+```{.python .run}
+import numpy as np
+lam = np.array([0.041, 0.005, 0.0019, -0.0066, -0.0075, -0.1915, -0.2504, -0.285])
+c = np.cumsum(lam)
+j = int(np.argmax(c < 0))
+print(f"cumulative sums {np.round(c, 4).tolist()}; D_KY = {j + c[j - 1] / abs(lam[j]):.3f}")
+```
+
+```{.text .run-output}
+cumulative sums [0.041, 0.046, 0.0479, 0.0413, 0.0338, -0.1577, -0.4081, -0.6931]; D_KY = 5.177
+```
+:::
+
+Doubling and tripling the domain shows extensivity. Datseris and Parlitz plot the cumulative sums for several domain sizes and find the dimension growing with $b$ [@datserisNonlinearDynamicsConcise2022, Sec. 11.3.1, Fig. 11.7b].
+
+::: {#exm-ks-extensive}
+#### Extensive chaos
+
+The number of positive exponents and the Kaplan-Yorke dimension grow roughly in proportion to $L$: about $5$, $10$ and $15$ dimensions for $L = 22$, $44$ and $66$, with $2$, $5$ and $6$ exponents above $0.005$; the
+shorter runs here give slightly different values from @exm-ks-largest for $L = 22$.
+
+```{.python .run}
+import numpy as np
+# scikit-complexity #45: lyapunov fails on KuramotoSivashinskySystem, so the exponents come from the NumPy scheme
+def ks_step(N, L, dt):
+    k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+    lin = k ** 2 - k ** 4
+    E, E2 = np.exp(dt * lin), np.exp(dt * lin / 2)
+    r = np.exp(1j * np.pi * (np.arange(1, 33) - 0.5) / 32)
+    LR = dt * lin[:, None] + r[None, :]
+    Q = dt * np.real(np.mean((np.exp(LR / 2) - 1) / LR, axis=1))
+    f1 = dt * np.real(np.mean((-4 - LR + np.exp(LR) * (4 - 3 * LR + LR ** 2)) / LR ** 3, axis=1))
+    f2 = dt * np.real(np.mean((2 + LR + np.exp(LR) * (-2 + LR)) / LR ** 3, axis=1))
+    f3 = dt * np.real(np.mean((-4 - 3 * LR - LR ** 2 + np.exp(LR) * (4 - LR)) / LR ** 3, axis=1))
+    g = -0.5j * k * (np.abs(k) < (2 / 3) * k.max())
+    nl = lambda v: g * np.fft.rfft(np.fft.irfft(v, N) ** 2)
+    def step(v):
+        Nv = nl(v)
+        a = E2 * v + Q * Nv
+        Na = nl(a)
+        b = E2 * v + Q * Na
+        Nb = nl(b)
+        c = E2 * a + Q * (2 * Nb - Nv)
+        return E * v + Nv * f1 + 2 * (Na + Nb) * f2 + nl(c) * f3
+    return step
+def lyapunov_ks(L, N, k, T=600.0, dt=0.25, eps=1e-7, transient=200.0, seed=0):
+    step, rng = ks_step(N, L, dt), np.random.default_rng(seed)
+    v = np.fft.rfft(0.1 * rng.standard_normal(N))
+    for _ in range(int(transient / dt)):
+        v = step(v)
+    Qm = np.linalg.qr(rng.standard_normal((N, k)))[0]
+    V = np.fft.rfft(np.fft.irfft(v, N)[None, :] + eps * Qm.T, axis=1)
+    sums, count = np.zeros(k), 0
+    for it in range(1, int(T / dt) + 1):
+        v, V = step(v), step(V)
+        if it % 4 == 0:
+            u = np.fft.irfft(v, N)
+            Qm, R = np.linalg.qr((np.fft.irfft(V, N, axis=1) - u).T)
+            d = np.diag(R)
+            sums, count = sums + np.log(np.abs(d) / eps), count + 1
+            V = np.fft.rfft(u[None, :] + eps * (Qm * np.sign(d)).T, axis=1)
+    return np.sort(sums / (count * 4 * dt))[::-1]
+for L, N, k in ((22.0, 64, 10), (44.0, 128, 18), (66.0, 192, 26)):
+    lam = lyapunov_ks(L, N, k)
+    c = np.cumsum(lam)
+    j = int(np.argmax(c < 0))
+    print(f"L = {L:.0f}: largest {lam[0]:.4f}; exponents above 0.005: {int((lam > 0.005).sum())}; D_KY = {j + c[j - 1] / abs(lam[j]):.2f}")
+```
+
+```{.text .run-output}
+L = 22: largest 0.0400; exponents above 0.005: 2; D_KY = 5.13
+L = 44: largest 0.0720; exponents above 0.005: 5; D_KY = 9.65
+L = 66: largest 0.0876; exponents above 0.005: 6; D_KY = 14.95
+```
+:::
+
+The structure factor of a chaotic field still shows a preferred scale. It sits near the fastest-growing wavenumber of the linear part.
+
+::: {#exm-ks-structure}
+#### A characteristic wavelength
+
+Averaged over frames, the structure factor of the package's chaotic field peaks near $q \approx 0.63$, somewhat below $1/\sqrt2 \approx 0.71$: the cells of the chaotic state, of wavelength about $10$, are a little longer
+than the fastest linear mode, of wavelength $2\pi\sqrt2 \approx 8.9$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+u = np.asarray(simulate(KuramotoSivashinskySystem(), until=600, dt=2).get_values("line.u"))[50:]
+factor = spectrum(u, kind="structure-factor", spacing=32 * np.pi / 128, frames=True)
+print(f"peak at q = {factor.wavenumbers[factor.power.argmax()]:.3f}; 1/sqrt(2) = {1 / np.sqrt(2):.3f}")
+```
+
+```{.text .run-output}
+peak at q = 0.625; 1/sqrt(2) = 0.707
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise derives the spectral form. It is the computation of Datseris and Parlitz's eq. (11.18).
+
+::: {#exr-ks-spectral}
+#### The spectral form
+
+Show that the Fourier coefficients of a periodic solution satisfy $\dot{\hat u}_m = (q_m^2 - q_m^4)\hat u_m - \frac{iq_m}2\widehat{(u^2)}_m$, and check the formula for the derivative term on a random smooth field.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Derivatives act on $e^{iq_mx}$ as multiplication by $iq_m$, so $-\partial_x^2 - \partial_x^4$ becomes $q_m^2 - q_m^4$. Writing $u\partial_xu = \frac12\partial_x(u^2)$, its coefficient is $\frac{iq_m}2\widehat{(u^2)}_m$
+[@datserisNonlinearDynamicsConcise2022, Sec. 11.3.2].
+
+## Python
+
+The spectral value of $u\partial_xu$ against a finite-difference evaluation for a band-limited field.
+
+```{.python .run}
+import numpy as np
+N, L = 256, 20.0
+x = np.arange(N) * L / N
+k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+u = np.cos(2 * np.pi * x / L) + 0.5 * np.sin(6 * np.pi * x / L)
+spectral = np.fft.irfft(0.5j * k * np.fft.rfft(u ** 2), N)
+direct = u * np.gradient(u, x, edge_order=2)
+print(f"largest difference {np.abs(spectral - direct)[2:-2].max():.2e}")
+```
+
+```{.text .run-output}
+largest difference 4.61e-04
+```
+::::
+:::
+
+The second exercise shows why the nonlinear term must be dealiased. On a grid of $N$ points, products create wavenumbers that the grid cannot represent.
+
+::: {#exr-ks-aliasing}
+#### Aliasing
+
+On a grid of $N = 16$ points, square $\cos(6x)$ and find where the mode $12$ of the product appears. Show that keeping only modes $\lvert m\rvert < N/3$ before multiplying removes this error, the two-thirds rule.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\cos^2(6x) = \frac12 + \frac12\cos(12x)$, but on $16$ points the mode $12$ is indistinguishable from $12 - 16 = -4$, so the discrete product shows a spurious mode $4$. If the factors contain only $\lvert m\rvert < N/3$,
+their product contains $\lvert m\rvert < 2N/3$, and its aliases $m \mp N$ land at $\lvert m\rvert > N/3$, outside the kept band.
+
+## Python
+
+The coefficients of the discrete square.
+
+```{.python .run}
+import numpy as np
+N = 16
+x = 2 * np.pi * np.arange(N) / N
+print("modes of cos(6x)^2 on 16 points:", {m: round(float(abs(c)) / N, 3) for m, c in enumerate(np.fft.rfft(np.cos(6 * x) ** 2)) if abs(c) > 1e-9})
+```
+
+```{.text .run-output}
+modes of cos(6x)^2 on 16 points: {0: 0.5, 4: 0.25}
+```
+::::
+:::
+
+The third exercise is Datseris and Parlitz's Exercise 11.7. Rescaling space turns the domain size into a parameter of the equation.
+
+::: {#exr-ks-rescaled}
+#### The domain size as a parameter
+
+Show that with $x = L\xi$, $\xi \in [0, 1]$, and a rescaling of $t$ and $u$, the equation becomes $\partial_\tau u = -r\partial_\xi^2u - \partial_\xi^4u - u\partial_\xi u$ with $r = L^2$, and that the uniform state is linearly unstable
+iff $r > 4\pi^2$ for periodic boundaries.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $x = L\xi$, $\partial_x = L^{-1}\partial_\xi$; put $t = L^4\tau$ and $u = L^{-3}w$. Then $L^{-7}\partial_\tau w = -L^{-5}\partial_\xi^2w - L^{-7}\partial_\xi^4w - L^{-7}w\partial_\xi w$, and multiplying by $L^7$ gives the form with $r = L^2$
+[@datserisNonlinearDynamicsConcise2022, Exercise 11.7]. The modes $e^{2\pi im\xi}$ grow at $r(2\pi m)^2 - (2\pi m)^4$, positive for $m = 1$ iff $r > 4\pi^2$, the condition $L > 2\pi$.
+
+## Python
+
+The growth rate of the first mode across the threshold.
+
+```{.python .run}
+import numpy as np
+for r in (30.0, 4 * np.pi ** 2, 50.0):
+    q = 2 * np.pi
+    print(f"r = {r:.3f}: rate of m = 1 {r * q ** 2 - q ** 4:+.2f}")
+```
+
+```{.text .run-output}
+r = 30.000: rate of m = 1 -374.19
+r = 39.478: rate of m = 1 +0.00
+r = 50.000: rate of m = 1 +415.38
+```
+::::
+:::
+
+The fourth exercise checks the accuracy of the time step. A fourth-order scheme should improve by a factor of about $16$ when the step is halved, for short times before chaos amplifies errors.
+
+::: {#exr-ks-convergence}
+#### Order of the scheme
+
+Using the solver of @exm-ks-solver, integrate the package's initial condition to $t = 10$ with $\Delta t = 0.5, 0.25, 0.125$ and estimate the order from the differences to a run with $\Delta t = 0.03125$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For a scheme of order $p$ the error scales like $\Delta t^p$, so halving the step divides it by $2^p$. The two ratios, $34$ and $7.7$, scatter around $16$ because the largest step is outside the asymptotic range and the
+smallest error is affected by the finite accuracy of the reference; over the two halvings together the error falls by a factor $2^{2p}$ with $p \approx 4$, fourth order.
+
+## Python
+
+The errors and their ratios.
+
+```{.python .run}
+import numpy as np
+def ks_step(N, L, dt):
+    k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+    lin = k ** 2 - k ** 4
+    E, E2 = np.exp(dt * lin), np.exp(dt * lin / 2)
+    r = np.exp(1j * np.pi * (np.arange(1, 33) - 0.5) / 32)
+    LR = dt * lin[:, None] + r[None, :]
+    Q = dt * np.real(np.mean((np.exp(LR / 2) - 1) / LR, axis=1))
+    f1 = dt * np.real(np.mean((-4 - LR + np.exp(LR) * (4 - 3 * LR + LR ** 2)) / LR ** 3, axis=1))
+    f2 = dt * np.real(np.mean((2 + LR + np.exp(LR) * (-2 + LR)) / LR ** 3, axis=1))
+    f3 = dt * np.real(np.mean((-4 - 3 * LR - LR ** 2 + np.exp(LR) * (4 - LR)) / LR ** 3, axis=1))
+    g = -0.5j * k * (np.abs(k) < (2 / 3) * k.max())
+    nl = lambda v: g * np.fft.rfft(np.fft.irfft(v, N) ** 2)
+    def step(v):
+        Nv = nl(v)
+        a = E2 * v + Q * Nv
+        Na = nl(a)
+        b = E2 * v + Q * Na
+        Nb = nl(b)
+        c = E2 * a + Q * (2 * Nb - Nv)
+        return E * v + Nv * f1 + 2 * (Na + Nb) * f2 + nl(c) * f3
+    return step
+N, L = 128, 32 * np.pi
+x = (np.arange(N) + 1) * L / N
+u0 = np.fft.rfft(np.cos(x / 16) * (1 + np.sin(x / 16)))
+def run(dt):
+    v, step = u0.copy(), ks_step(N, L, dt)
+    for _ in range(int(round(10 / dt))):
+        v = step(v)
+    return np.fft.irfft(v, N)
+ref = run(0.03125)
+errors = [np.abs(run(dt) - ref).max() for dt in (0.5, 0.25, 0.125)]
+print("errors", [f"{e:.2e}" for e in errors], "; ratios", [round(float(errors[i] / errors[i + 1]), 1) for i in range(2)], "; mean order", round(float(np.log2(errors[0] / errors[2]) / 2), 2))
+```
+
+```{.text .run-output}
+errors ['4.01e-04', '1.17e-05', '1.53e-06'] ; ratios [34.2, 7.7] ; mean order 4.02
+```
+::::
+:::
+
+The fifth exercise checks the conservation of the mean in the package. It is part (a) of the proposition below, and a test of any solver.
+
+::: {#exr-ks-mean-package}
+#### The package conserves the mean
+
+Run the package's default for $150$ time units and record the spatial mean of $u$ at every recorded time.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean is the coefficient $\hat u_0$, whose equation has the factor $q_0 = 0$ in both terms, so it does not change. The package's spectral scheme multiplies the zero mode by $E = e^0 = 1$ and adds nothing, so the mean is constant
+to round-off.
+
+## Python
+
+The spread of the means over time.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+means = np.asarray(simulate(KuramotoSivashinskySystem(), until=150, dt=10).get_values("line.u")).mean(axis=1)
+print(f"mean at t = 0: {means[0]:.6f}; largest deviation over the run {np.abs(means - means[0]).max():.1e}")
+```
+
+```{.text .run-output}
+mean at t = 0: -0.000000; largest deviation over the run 4.8e-16
+```
+::::
+:::
+
+The sixth exercise is Datseris and Parlitz's Exercise 11.8. It asks for the domain size at which the asymptotic pattern starts to change in time.
+
+::: {#exr-ks-onset}
+#### When patterns start to move
+
+For $L = 8, 10, \dots, 20$, run from small random data for $2000$ time units and decide whether the Fourier amplitudes $\lvert\hat u_m\rvert$ have become constant, which allows a steady pattern that drifts, or keep changing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The amplitudes are invariant under translations, so a steady or uniformly drifting pattern has constant amplitudes. In the runs below they are constant up to $L = 16$ and keep changing from $L = 18$ on; for $L = 14$ a
+small residual change remains after $2000$ time units, a slow approach or a slowly varying state. The onset found by this test lies between $16$ and $18$ for these initial data.
+
+## Python
+
+The relative change of the amplitudes over the last $100$ of $2100$ time units, with `KuramotoSivashinskySystem`.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+for L in (8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0):
+    u0 = 0.1 * np.random.default_rng(1).standard_normal(64)
+    u = np.asarray(simulate(KuramotoSivashinskySystem(64, length=L), until=2100, dt=100, initial_state={"line.u": u0}).get_values("line.u"))
+    before, after = np.abs(np.fft.rfft(u[-2])), np.abs(np.fft.rfft(u[-1]))
+    print(f"L = {L:.0f}: relative change {np.abs(after - before).max() / before.max():.3e}")
+```
+
+```{.text .run-output}
+L = 8: relative change 1.985e-16
+L = 10: relative change 2.846e-16
+L = 12: relative change 5.199e-16
+L = 14: relative change 1.397e-02
+L = 16: relative change 7.770e-16
+L = 18: relative change 3.571e-01
+L = 20: relative change 3.592e-02
+```
+::::
+:::
+
+The seventh exercise looks for the smallest domain with a positive exponent. Datseris and Parlitz ask for it in their Exercise 11.10.
+
+::: {#exr-ks-chaos-onset}
+#### The smallest chaotic domain
+
+Estimate the largest Lyapunov exponent for $L = 12, 16, 20, 22$ from the separation of two nearby trajectories, renormalised every time unit, and find the smallest of these $L$ with a clearly positive value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The two-trajectory method estimates only the largest exponent: the separation, rescaled to $\varepsilon$ after each unit of time, grows on average like $e^{\lambda_1}$ per unit. Steady and periodic states give $\lambda_1 \leq 0$
+up to the zero exponents of symmetries; the computation decides which domains are chaotic for these initial data. For $L = 12$ and $16$ the estimate is about $0.003$, the residual of the neutral drift along the
+translation, while $L = 20$ gives $0.023$ and $L = 22$ gives $0.045$: of these domains, $L = 20$ is the smallest clearly chaotic one.
+
+## Python
+
+The estimate over $1500$ time units after a transient of $300$.
+
+```{.python .run}
+import numpy as np
+# scikit-complexity #45: lyapunov fails on KuramotoSivashinskySystem, so the exponents come from the NumPy scheme
+def ks_step(N, L, dt):
+    k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+    lin = k ** 2 - k ** 4
+    E, E2 = np.exp(dt * lin), np.exp(dt * lin / 2)
+    r = np.exp(1j * np.pi * (np.arange(1, 33) - 0.5) / 32)
+    LR = dt * lin[:, None] + r[None, :]
+    Q = dt * np.real(np.mean((np.exp(LR / 2) - 1) / LR, axis=1))
+    f1 = dt * np.real(np.mean((-4 - LR + np.exp(LR) * (4 - 3 * LR + LR ** 2)) / LR ** 3, axis=1))
+    f2 = dt * np.real(np.mean((2 + LR + np.exp(LR) * (-2 + LR)) / LR ** 3, axis=1))
+    f3 = dt * np.real(np.mean((-4 - 3 * LR - LR ** 2 + np.exp(LR) * (4 - LR)) / LR ** 3, axis=1))
+    g = -0.5j * k * (np.abs(k) < (2 / 3) * k.max())
+    nl = lambda v: g * np.fft.rfft(np.fft.irfft(v, N) ** 2)
+    def step(v):
+        Nv = nl(v)
+        a = E2 * v + Q * Nv
+        Na = nl(a)
+        b = E2 * v + Q * Na
+        Nb = nl(b)
+        c = E2 * a + Q * (2 * Nb - Nv)
+        return E * v + Nv * f1 + 2 * (Na + Nb) * f2 + nl(c) * f3
+    return step
+for L in (12.0, 16.0, 20.0, 22.0):
+    step, rng, eps = ks_step(64, L, 0.25), np.random.default_rng(2), 1e-8
+    v = np.fft.rfft(0.1 * rng.standard_normal(64))
+    for _ in range(1200):
+        v = step(v)
+    d0 = rng.standard_normal(64)
+    w = v + np.fft.rfft(eps * d0 / np.linalg.norm(d0))
+    total = 0.0
+    for _ in range(1500):
+        for _ in range(4):
+            v, w = step(v), step(w)
+        diff = np.fft.irfft(w - v, 64)
+        dist = np.linalg.norm(diff)
+        total += np.log(dist / eps)
+        w = v + np.fft.rfft(eps * diff / dist)
+    print(f"L = {L:.0f}: largest exponent about {total / 1500:+.4f}")
+```
+
+```{.text .run-output}
+L = 12: largest exponent about +0.0028
+L = 16: largest exponent about +0.0031
+L = 20: largest exponent about +0.0226
+L = 22: largest exponent about +0.0453
+```
+::::
+:::
+
+The eighth exercise computes a Kaplan-Yorke dimension by hand. It is the formula of @def-lyapunov-spectrum applied to a given spectrum.
+
+::: {#exr-ks-kaplan-yorke}
+#### The Kaplan-Yorke formula
+
+For the spectrum $0.08, 0.05, 0.02, 0, -0.01, -0.06, -0.15$, compute the Kaplan-Yorke dimension $D_{\mathrm{KY}} = j + \sum_{i \leq j}\lambda_i/\lvert\lambda_{j + 1}\rvert$, where $j$ is the largest index with a non-negative cumulative sum.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The cumulative sums are $0.08, 0.13, 0.15, 0.15, 0.14, 0.08, -0.07$, so $j = 6$ and $D_{\mathrm{KY}} = 6 + 0.08/0.15 \approx 6.53$.
+
+## Python
+
+The same computation.
+
+```{.python .run}
+import numpy as np
+lam = np.array([0.08, 0.05, 0.02, 0.0, -0.01, -0.06, -0.15])
+c = np.cumsum(lam)
+j = int(np.flatnonzero(c >= 0)[-1]) + 1
+print(np.round(c, 3).tolist(), round(j + c[j - 1] / abs(lam[j]), 4))
+```
+
+```{.text .run-output}
+[0.08, 0.13, 0.15, 0.15, 0.14, 0.08, -0.07] 6.5333
+```
+::::
+:::
+
+The ninth exercise looks at the time series of a single point. Even though the field is chaotic, the dynamics at one point has a dominant time scale.
+
+::: {#exr-ks-time-series}
+#### One point in time
+
+From the package's default run, take $u(x_0, t)$ at one site for $t \in [100, 600]$, and compute its power spectrum with `spectrum`. Is there a peak?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Cells of size about $8.9$ drift and merge, so a fixed point sees them pass at irregular intervals; the power spectrum is broad, as for a chaotic signal, with most power at low frequencies, and the run reports where it peaks.
+
+## Python
+
+Welch's power spectrum of the series at the middle site.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import spectrum
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+u = np.asarray(simulate(KuramotoSivashinskySystem(), until=600, dt=0.5).get_values("line.u"))[200:, 64]
+s = spectrum(u, dt=0.5)
+f, p = np.asarray(s.frequencies), np.asarray(s.power)[0]
+print(f"peak frequency {f[p.argmax()]:.4f}; share of power below 0.05: {p[f < 0.05].sum() / p.sum():.2f}")
+```
+
+```{.text .run-output}
+peak frequency 0.0240; share of power below 0.05: 0.70
+```
+::::
+:::
+
+The last exercise compares chaos in time with chaos in space. The largest exponent and the dimension grow with $L$ in different ways.
+
+::: {#exr-ks-intensive}
+#### Intensive and extensive quantities
+
+Using the results of @exm-ks-extensive, compare the growth with $L$ of the Kaplan-Yorke dimension and of the largest exponent. Which one is extensive?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The dimension roughly doubles from $L = 22$ to $L = 44$ and triples by $L = 66$: extensive, like the number of weakly coupled compartments in Datseris and Parlitz's picture [@datserisNonlinearDynamicsConcise2022, Sec. 11.3.1]. The
+largest exponent grows more slowly and is expected to saturate for large $L$, an intensive quantity set by the fastest local instability.
+
+## Python
+
+The largest exponents and the dimension per unit length, from the values of the example.
+
+```{.python .run}
+for L, lam1, dky in ((22, 0.040, 5.13), (44, 0.072, 9.65), (66, 0.088, 14.95)):
+    print(f"L = {L}: lambda_1 = {lam1}, D_KY / L = {dky / L:.3f}")
+```
+
+```{.text .run-output}
+L = 22: lambda_1 = 0.04, D_KY / L = 0.233
+L = 44: lambda_1 = 0.072, D_KY / L = 0.219
+L = 66: lambda_1 = 0.088, D_KY / L = 0.227
+```
+::::
+:::
+::::
+
+## Mean, linear modes and energy
+
+Three elementary facts constrain every solution of the Kuramoto-Sivashinsky equation. The mean of $u$ is conserved, which is why the mode $q = 0$ carries a zero Lyapunov exponent. The uniform state is stable on short
+domains and has a computable number of unstable modes on longer ones, Datseris and Parlitz's observation that it becomes unstable for $b \geq 2\pi$ [@datserisNonlinearDynamicsConcise2022, Sec. 11.3.1]. And the nonlinear term
+does not change the energy $\frac12\int u^2$, so the energy can grow at most at the rate set by the most unstable linear mode. The proposition proves the three.
+
+:::: {.statement-box}
+::: {#prp-ks-properties}
+#### Conservation, linear stability and an energy bound
+
+Let $u$ be a smooth $L$-periodic solution of the Kuramoto-Sivashinsky equation on $[0, T]$, with mean $\bar u(t) = \frac1L\int_0^Lu\,dx$ and $w = u - \bar u$.
+
+(a) $\bar u$ is constant in time.
+
+(b) Linearised about a uniform state $u \equiv c$, the mode $e^{iq_mx}$, $q_m = 2\pi m/L$, evolves as $e^{(q_m^2 - q_m^4)t - icq_mt}$. The uniform state is linearly stable, with no growing mode, iff $L \leq 2\pi$, and the
+number of growing modes $m \geq 1$ is $\lceil L/(2\pi)\rceil - 1$.
+
+(c) $E(t) = \frac12\int_0^Lw^2\,dx$ satisfies $\dot E = \int_0^L(w_x^2 - w_{xx}^2)\,dx \leq \frac12E$, so $E(t) \leq E(0)e^{t/2}$.
+:::
+
+::::
+
+*Proof.* (a) $\frac d{dt}\int_0^Lu\,dx = -\int_0^L(\frac12(u^2)_x + u_{xx} + u_{xxxx})\,dx = 0$, each term being the integral of a derivative of a periodic function.
+
+(b) With $u = c + \epsilon e^{iq_mx}e^{\sigma t}$, the terms of order $\epsilon$ give $\sigma = -icq_m + q_m^2 - q_m^4$. The real part $q^2(1 - q^2)$ is positive iff $0 < q < 1$. The admissible wavenumbers are $q_m = 2\pi m/L$, $m \geq 1$,
+so some mode grows iff $2\pi/L < 1$; for $L \leq 2\pi$ every $q_m \geq 1$ and no mode grows. The growing modes are those with $1 \leq m < L/(2\pi)$, whose number is $\lceil L/(2\pi)\rceil - 1$.
+
+(c) By (a), $w_t = u_t$, and $u = \bar u + w$ gives $w_t = -(\bar u + w)w_x - w_{xx} - w_{xxxx}$. Multiplying by $w$ and integrating over a period, $\int\bar u\,ww_x = \frac{\bar u}2\int(w^2)_x = 0$ and $\int w^2w_x = \frac13\int(w^3)_x = 0$,
+while integration by parts gives $-\int ww_{xx} = \int w_x^2$ and $-\int ww_{xxxx} = -\int w_{xx}^2$. So $\dot E = \int(w_x^2 - w_{xx}^2)$. In Fourier modes, by Parseval, $\int w_x^2 - \int w_{xx}^2 = L\sum_m(q_m^2 - q_m^4)\lvert\hat w_m\rvert^2
+\leq \frac14L\sum_m\lvert\hat w_m\rvert^2 = \frac14\int w^2 = \frac12E$, since $q^2 - q^4 \leq \frac14$. Grönwall's inequality gives $E(t) \leq E(0)e^{t/2}$. $\square$
+
+The bound of (c) allows exponential growth, which the equation does not show: its solutions stay bounded, with an energy proportional to $L$, a theorem of the literature whose proof needs a careful choice of a reference
+function. What (c) proves is that the nonlinear term only moves energy between modes; all growth comes from the linear band $0 < q < 1$, all decay from $q > 1$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example counts unstable modes for a few domain sizes. Part (b) gives a step function of $L$.
+
+::: {#exm-ksp-modes}
+#### Unstable modes against $L$
+
+For $L = 6, 10, 22, 32\pi$ the counts are $0, 1, 3, 15$: one new unstable pair of modes for each added length $2\pi$.
+
+```{.python .run}
+import numpy as np
+for L in (6.0, 10.0, 22.0, 32 * np.pi):
+    m = np.arange(1, 200)
+    q = 2 * np.pi * m / L
+    print(f"L = {L:.2f}: growing modes {int((q ** 2 - q ** 4 > 0).sum())}, formula {int(np.ceil(L / (2 * np.pi))) - 1}")
+```
+
+```{.text .run-output}
+L = 6.00: growing modes 0, formula 0
+L = 10.00: growing modes 1, formula 1
+L = 22.00: growing modes 3, formula 3
+L = 100.53: growing modes 15, formula 15
+```
+:::
+
+The energy identity of part (c) can be checked numerically. The rate of change of $E$ equals $\int(w_x^2 - w_{xx}^2)$ along a computed solution.
+
+::: {#exm-ksp-energy-identity}
+#### The energy identity
+
+On the package's default run, the time derivative of $E$, by a centred difference between frames $0.5$ apart, matches $\int(w_x^2 - w_{xx}^2)$ computed spectrally at the middle frame to within the error of the difference quotient.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+N, L = 128, 32 * np.pi
+u = np.asarray(simulate(KuramotoSivashinskySystem(), until=101, dt=0.25).get_values("line.u"))
+k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+def energy_terms(row):
+    w = row - row.mean()
+    W = np.fft.rfft(w) / N
+    weights = np.where(np.arange(len(k)) == 0, 1, 2)
+    return 0.5 * L * (weights * abs(W) ** 2).sum(), L * (weights * (k ** 2 - k ** 4) * abs(W) ** 2).sum()
+for i in (200, 300, 400):
+    dE = (energy_terms(u[i + 1])[0] - energy_terms(u[i - 1])[0]) / 0.5
+    print(f"t = {i / 4:.0f}: dE/dt {dE:+.4f}, integral {energy_terms(u[i])[1]:+.4f}")
+```
+
+```{.text .run-output}
+t = 50: dE/dt +5.6935, integral +5.6905
+t = 75: dE/dt -1.2599, integral -1.2606
+t = 100: dE/dt -4.2567, integral -4.2937
+```
+:::
+
+The bound of part (c) is far from attained in practice. The energy of a chaotic solution fluctuates around a constant level.
+
+::: {#exm-ksp-energy-level}
+#### Energy stays bounded
+
+On the package's domain $L = 32\pi$, the energy $E$ after the initial transient fluctuates between fixed bounds, far below $E(0)e^{t/2}$, which exceeds $10^{100}$ by $t = 500$. The energy per unit length is of order one.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+L = 32 * np.pi
+u = np.asarray(simulate(KuramotoSivashinskySystem(), until=500, dt=50).get_values("line.u"))
+E = 0.5 * ((u - u.mean(axis=1, keepdims=True)) ** 2).mean(axis=1) * L
+print("E every 50 time units:", np.round(E, 2).tolist(), "; E/L at the end", round(float(E[-1] / L), 3))
+```
+
+```{.text .run-output}
+E every 50 time units: [31.42, 75.65, 69.26, 77.03, 63.58, 80.28, 94.8, 98.33, 82.0, 86.02, 75.43] ; E/L at the end 0.75
+```
+:::
+
+Part (a) gives one of the zero Lyapunov exponents. A perturbation that shifts the mean neither grows nor decays.
+
+::: {#exm-ksp-zero-mode}
+#### The mean mode is neutral
+
+Adding a constant $\delta$ to $u$ changes the solution by the Galilean transformation of @exm-ks-galilean: the perturbed solution is $u(x - \delta t, t) + \delta$, whose difference from $u$ does not tend to zero and does not grow
+exponentially, an exponent $0$. Translation along the line gives another. Together they explain two of the near-zero exponents of @exm-ks-largest.
+:::
+
+Part (b) with $c \neq 0$ shows the drift. A uniform flow advects the modes without changing their growth.
+
+::: {#exm-ksp-drift}
+#### Drift of the modes
+
+With $c = 0.5$ and $L = 10$, the mode $m = 1$ grows at $q_1^2 - q_1^4$ and turns with frequency $cq_1$: in the run of the linearised equation its phase advances by $cq_1t$.
+
+```{.python .run}
+import numpy as np
+L, c = 10.0, 0.5
+q = 2 * np.pi / L
+t = 20.0
+sigma = q * q - q ** 4 - 1j * c * q
+print(f"growth rate {sigma.real:.4f}, frequency {-sigma.imag:.4f} = c q = {c * q:.4f}; amplitude factor at t = 20: {abs(np.exp(sigma * t)):.3f}")
+```
+
+```{.text .run-output}
+growth rate 0.2389, frequency 0.3142 = c q = 0.3142; amplitude factor at t = 20: 118.937
+```
+:::
+
+Part (b) also counts the modes that the nonlinearity must handle. Their number grows linearly with $L$, like the dimension of @exm-ks-extensive.
+
+::: {#exm-ksp-modes-dimension}
+#### Unstable modes and dimension
+
+For $L = 22$, $44$, $66$ part (b) gives $3$, $7$ and $10$ unstable modes, each a pair of real degrees of freedom; the Kaplan-Yorke dimensions found earlier are about $5$, $10$ and $15$, of the same order and growing at the same rate.
+:::
+
+The energy bound is sharp for the linear equation. A pure mode at $q = 1/\sqrt2$ grows at exactly the rate of part (c).
+
+::: {#exm-ksp-sharp}
+#### Equality in the linear case
+
+For the linearised equation and $w = \cos(x/\sqrt2)$ on $L = 2\pi\sqrt2$, $\dot E = \frac12E$ exactly, because the only mode present has $q^2 - q^4 = \frac14$. The nonlinear equation cannot keep this rate, because energy is passed to
+other modes.
+
+```{.python .run}
+import numpy as np
+q = 1 / np.sqrt(2)
+print("q^2 - q^4 =", q ** 2 - q ** 4, "; growth of E = 2 (q^2 - q^4) =", 2 * (q ** 2 - q ** 4))
+```
+
+```{.text .run-output}
+q^2 - q^4 = 0.24999999999999997 ; growth of E = 2 (q^2 - q^4) = 0.49999999999999994
+```
+:::
+
+A domain just above $2\pi$ has one unstable mode. Its growth rate is small, and the instability is slow.
+
+::: {#exm-ksp-threshold}
+#### Just above the threshold
+
+For $L = 2\pi(1 + \epsilon)$, $q_1 = 1/(1 + \epsilon)$ and $q_1^2 - q_1^4 \approx 2\epsilon$: the growth rate vanishes linearly at the threshold, the normal behaviour at a bifurcation of @def-bifurcation.
+
+```{.python .run}
+import numpy as np
+for eps in (0.1, 0.01, 0.001):
+    q = 1 / (1 + eps)
+    print(f"eps = {eps}: rate {q * q - q ** 4:.6f}, 2 eps = {2 * eps}")
+```
+
+```{.text .run-output}
+eps = 0.1: rate 0.143433, 2 eps = 0.2
+eps = 0.01: rate 0.019316, 2 eps = 0.02
+eps = 0.001: rate 0.001993, 2 eps = 0.002
+```
+:::
+
+The conservation of part (a) is a discrete identity in the spectral scheme. The zero mode is multiplied by $1$ and receives no nonlinear contribution.
+
+::: {#exm-ksp-scheme}
+#### Exactness in the scheme
+
+In the ETDRK4 step of @exm-ks-solver, the linear factor of the zero mode is $e^0 = 1$ and the nonlinear term has the factor $q_0 = 0$, so $\hat u_0$ is copied unchanged at every step; the package's mean in @exr-ks-mean-package is
+constant to round-off for this reason.
+:::
+
+The energy identity explains why short waves are always smooth. Modes with $q > 1$ lose energy at the rate $q^4 - q^2$, so the spectrum of a solution decays fast.
+
+::: {#exm-ksp-spectrum-decay}
+#### Fast decay of the spectrum
+
+The time-averaged power $\lvert\hat u_m\rvert^2$ of the package's chaotic field drops by about four orders of magnitude between $q \approx 1$ and $q \approx 2.5$, near the dealiasing cutoff.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+N, L = 128, 32 * np.pi
+u = np.asarray(simulate(KuramotoSivashinskySystem(), until=400, dt=5).get_values("line.u"))[20:]
+power = (np.abs(np.fft.rfft(u, axis=1)) ** 2).mean(axis=0)
+q = 2 * np.pi * np.arange(len(power)) / L
+for target in (0.5, 1.0, 1.5, 2.0, 2.5):
+    i = int(np.argmin(np.abs(q - target)))
+    print(f"q = {q[i]:.2f}: power {power[i]:.2e}")
+```
+
+```{.text .run-output}
+q = 0.50: power 6.67e+02
+q = 1.00: power 5.92e+02
+q = 1.50: power 7.34e+01
+q = 2.00: power 3.81e+00
+q = 2.50: power 1.53e-01
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) on a different domain. The mean is conserved whatever $L$ and whatever the initial data.
+
+::: {#exr-ksp-mean}
+#### Conservation of the mean
+
+Run the package with $L = 22$ and $64$ modes from random initial data with mean $0.3$ for $200$ time units, and check that the mean stays $0.3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (a) the mean is an invariant; a nonzero mean is, by Galilean invariance, a drift of the pattern at speed $0.3$, not a different dynamics.
+
+## Python
+
+The means over the run.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+u0 = 0.1 * np.random.default_rng(3).standard_normal(64)
+u0 += 0.3 - u0.mean()
+means = np.asarray(simulate(KuramotoSivashinskySystem(64, length=22.0), until=200, dt=20, initial_state={"line.u": u0}).get_values("line.u")).mean(axis=1)
+print("means:", np.round(means, 10).tolist())
+```
+
+```{.text .run-output}
+means: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3]
+```
+::::
+:::
+
+The second exercise derives the count of part (b). It is an exercise in ceilings.
+
+::: {#exr-ksp-count}
+#### The number of unstable modes
+
+Show that the number of integers $m \geq 1$ with $2\pi m/L < 1$ is $\lceil L/(2\pi)\rceil - 1$, including the cases where $L/(2\pi)$ is an integer, and check the formula for $L$ from $1$ to $100$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The condition is $m < L/(2\pi) = \ell$. The integers $m \geq 1$ strictly below $\ell$ are $1, \dots, \lceil\ell\rceil - 1$: if $\ell$ is not an integer, $\lceil\ell\rceil - 1 = \lfloor\ell\rfloor$; if it is, the mode $m = \ell$ has $q = 1$ and
+rate $0$, neutral, and is excluded, leaving $\ell - 1 = \lceil\ell\rceil - 1$.
+
+## Python
+
+The count against the formula on a fine grid of $L$, including multiples of $2\pi$.
+
+```{.python .run}
+import numpy as np
+Ls = np.concatenate([np.linspace(1, 100, 9901), 2 * np.pi * np.arange(1, 16)])
+ok = all(int((2 * np.pi * np.arange(1, 100) / L < 1 - 1e-12).sum()) == int(np.ceil(L / (2 * np.pi) - 1e-12)) - 1 for L in Ls)
+print("formula holds:", ok)
+```
+
+```{.text .run-output}
+formula holds: True
+```
+::::
+:::
+
+The third exercise checks the inequality $q^2 - q^4 \leq \frac14$. It is the only estimate in part (c).
+
+::: {#exr-ksp-inequality}
+#### The largest linear rate
+
+Show that $q^2 - q^4 \leq \frac14$ for all real $q$, with equality iff $q^2 = \frac12$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\frac14 - q^2 + q^4 = (q^2 - \frac12)^2 \geq 0$, with equality iff $q^2 = \frac12$.
+
+## Python
+
+A symbolic factorisation.
+
+```{.python .run}
+import sympy as sp
+q = sp.symbols("q", real=True)
+print(sp.factor(sp.Rational(1, 4) - q ** 2 + q ** 4))
+```
+
+```{.text .run-output}
+(2*q**2 - 1)**2/4
+```
+::::
+:::
+
+The fourth exercise checks the energy bound on a run that starts small. Early on the solution is nearly linear, and the bound is close.
+
+::: {#exr-ksp-early-growth}
+#### Early energy growth
+
+Start the package's equation on $L = 32\pi$ from random data of size $10^{-3}$, record $E(t)$ every $5$ time units for $50$ units, and compare $\ln(E(t)/E(0))$ with $t/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+While the field is small the dynamics is linear, and the energy grows like $e^{2\sigma t}$ for the dominant modes, at most $e^{t/2}$ since $2\sigma \leq \frac12$; the modes near $q = 1/\sqrt2$ dominate after a while, so
+$\ln(E/E_0)$ grows at a rate approaching $\frac12$ from below, never above, as part (c) requires.
+
+## Python
+
+The energy ratio and the bound.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+L = 32 * np.pi
+u0 = 1e-3 * np.random.default_rng(4).standard_normal(128)
+u0 -= u0.mean()
+u = np.asarray(simulate(KuramotoSivashinskySystem(), until=50, dt=5, initial_state={"line.u": u0}).get_values("line.u"))
+E = 0.5 * (u ** 2).mean(axis=1) * L
+for t, e in zip(range(0, 51, 10), E[::2]):
+    print(f"t = {t}: ln(E/E0) = {np.log(e / E[0]):.3f}, bound t/2 = {t / 2}")
+```
+
+```{.text .run-output}
+t = 0: ln(E/E0) = 0.000, bound t/2 = 0.0
+t = 10: ln(E/E0) = 2.884, bound t/2 = 5.0
+t = 20: ln(E/E0) = 7.608, bound t/2 = 10.0
+t = 30: ln(E/E0) = 12.246, bound t/2 = 15.0
+t = 40: ln(E/E0) = 14.199, bound t/2 = 20.0
+t = 50: ln(E/E0) = 14.277, bound t/2 = 25.0
+```
+::::
+:::
+
+The fifth exercise asks why the nonlinear term conserves energy. The argument is the integration by parts of part (c).
+
+::: {#exr-ksp-nonlinear-energy}
+#### The nonlinear term moves energy
+
+Show that $\int_0^Lw\,(ww_x)\,dx = 0$ for periodic $w$, and check numerically that the spectral nonlinear term of the solver has zero inner product with $w$ for a random band-limited field.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$w^2w_x = \frac13(w^3)_x$, and the integral of a derivative of a periodic function is zero. The dealiased spectral term is not exactly $ww_x$, but for a field whose modes lie below a third of the cutoff it is, and the inner
+product vanishes to round-off.
+
+## Python
+
+The inner product for a field with modes below $N/3$.
+
+```{.python .run}
+import numpy as np
+N, L = 128, 22.0
+k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+W = np.zeros(N // 2 + 1, dtype=complex)
+W[1:N // 3] = np.random.default_rng(5).standard_normal(N // 3 - 1) + 1j * np.random.default_rng(6).standard_normal(N // 3 - 1)
+w = np.fft.irfft(W, N)
+nonlinear = np.fft.irfft(0.5j * k * np.fft.rfft(w ** 2), N)
+print(f"inner product {np.dot(w, nonlinear) * L / N:.2e}, scale {np.dot(w, w) * L / N:.2e}")
+```
+
+```{.text .run-output}
+inner product -2.39e-18, scale 1.98e-01
+```
+::::
+:::
+
+The sixth exercise studies the linear stability of a nonuniform steady state numerically. Part (b) concerns only uniform states, but the method extends.
+
+::: {#exr-ksp-cell-stability}
+#### Stability of a steady cell
+
+For $L = 10$, take the steady cellular state of @exm-ks-cellular, perturb it by $10^{-6}$, and follow the norm of the perturbation, modulo translation, for $200$ time units. Is the cell stable?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Because of translation invariance a perturbation can shift the cell, which is neutral; comparing Fourier amplitudes $\lvert\hat u_m\rvert$, which ignore shifts, removes that mode. If the amplitudes return to those of the cell, it
+is stable, consistent with the observation that the run converged to it.
+
+## Python
+
+The change of the amplitudes of the perturbed state relative to the cell.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+u0 = 0.1 * np.random.default_rng(1).standard_normal(64)
+cell = np.asarray(simulate(KuramotoSivashinskySystem(64, length=10.0), until=2000, dt=2000, initial_state={"line.u": u0}).get_values("line.u"))[-1]
+pert = cell + 1e-6 * np.random.default_rng(7).standard_normal(64)
+pert += cell.mean() - pert.mean()
+u = np.asarray(simulate(KuramotoSivashinskySystem(64, length=10.0), until=200, dt=50, initial_state={"line.u": pert}).get_values("line.u"))
+ref = np.abs(np.fft.rfft(cell))
+print("amplitude change every 50 time units:", [f"{np.abs(np.abs(np.fft.rfft(r)) - ref).max():.1e}" for r in u])
+```
+
+```{.text .run-output}
+amplitude change every 50 time units: ['1.3e-05', '1.8e-14', '2.8e-14', '3.2e-14', '1.9e-14']
+```
+::::
+:::
+
+The seventh exercise compares the count of unstable modes with Datseris and Parlitz's threshold. They state that the uniform state becomes unstable for $b \geq 2\pi$ [@datserisNonlinearDynamicsConcise2022, Sec. 11.3.1].
+
+::: {#exr-ksp-threshold-equality}
+#### The threshold itself
+
+What happens exactly at $L = 2\pi$? Show that the mode $m = 1$ is then neutral, and decide whether the uniform state is stable in the sense of part (b).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $L = 2\pi$, $q_1 = 1$ and $q_1^2 - q_1^4 = 0$: the mode is neutral, neither growing nor decaying in the linearisation. No mode grows, so the uniform state is linearly stable in the sense of part (b), marginally; the
+nonlinear term decides its fate. Datseris and Parlitz's "$b \geq 2\pi$" counts the threshold among the unstable cases, a matter of convention at a measure-zero point.
+
+## Python
+
+The linear rates of the first modes at $L = 2\pi$.
+
+```{.python .run}
+import numpy as np
+q = 2 * np.pi * np.arange(1, 4) / (2 * np.pi)
+print("rates:", (q ** 2 - q ** 4).tolist())
+```
+
+```{.text .run-output}
+rates: [0.0, -12.0, -72.0]
+```
+::::
+:::
+
+The eighth exercise uses part (c) to bound the growth of perturbations between two solutions. The difference does not satisfy an energy identity, because the nonlinear term does not cancel.
+
+::: {#exr-ksp-difference}
+#### Why chaos is possible
+
+For two solutions $u_1$, $u_2$ with the same mean, write the equation for $d = u_1 - u_2$ and show that $\frac12\frac d{dt}\int d^2$ contains the term $-\frac12\int d^2\,\partial_x(u_1 + u_2)$, which can be positive. Why does this allow
+a positive Lyapunov exponent although (c) bounds the growth of each solution's energy?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$u_1u_{1x} - u_2u_{2x} = \frac12\partial_x(u_1^2 - u_2^2) = \frac12\partial_x(d(u_1 + u_2))$, so $\frac12\frac d{dt}\int d^2 = \int(d_x^2 - d_{xx}^2) - \frac12\int d\,\partial_x(d\,s)$ with $s = u_1 + u_2$. Integrating by parts,
+$-\frac12\int d(ds)_x = \frac12\int d_xds = \frac14\int(d^2)_xs = -\frac14\int d^2s_x$. Where $s_x < 0$ this term amplifies the difference, by an amount set by the gradients of the solutions, not bounded by $\frac14$. Part (c)
+bounds the energy of each solution relative to its linear part, but nearby solutions can separate at a rate given by their gradients, which is what the positive exponent measures.
+
+## Python
+
+The sign of $-\frac14\int d^2s_x$ along two nearby solutions of the package's domain, sampled at several times.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+N, L = 128, 32 * np.pi
+x = (np.arange(N) + 1) * L / N
+u0 = np.cos(x / 16) * (1 + np.sin(x / 16))
+a = np.asarray(simulate(KuramotoSivashinskySystem(), until=200, dt=20).get_values("line.u"))
+b = np.asarray(simulate(KuramotoSivashinskySystem(), until=200, dt=20, initial_state={"line.u": u0 + 1e-3 * np.sin(2 * np.pi * 3 * x / L)}).get_values("line.u"))
+k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+values = []
+for ua, ub in zip(a[1:], b[1:]):
+    d, s_x = ua - ub, np.fft.irfft(1j * k * np.fft.rfft(ua + ub), N)
+    values.append(-0.25 * np.sum(d ** 2 * s_x) * L / N)
+print("signs of the nonlinear term:", ["+" if v > 0 else "-" for v in values])
+```
+
+```{.text .run-output}
+signs of the nonlinear term: ['+', '+', '+', '+', '+', '+', '-', '+', '+', '-']
+```
+::::
+:::
+
+The ninth exercise relates part (b) to the wavenumber of the chaotic state. The fastest linear mode is a natural guess for the size of the cells.
+
+::: {#exr-ksp-cell-size}
+#### The size of the cells
+
+Compare the wavelength of the fastest linear mode, $2\pi\sqrt2$, with the wavelength at the peak of the structure factor of @exm-ks-structure. Why need they not agree?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The fastest mode has wavelength $2\pi\sqrt2 \approx 8.89$. The structure factor of the chaotic state peaks at $q \approx 0.63$, wavelength about $10$: the nonlinear state is not a superposition of growing linear modes, and
+the nonlinear transfer of energy from long to short waves shifts the typical scale.
+
+## Python
+
+The two wavelengths.
+
+```{.python .run}
+import numpy as np
+print(round(2 * np.pi * np.sqrt(2), 3), round(2 * np.pi / 0.625, 3))
+```
+
+```{.text .run-output}
+8.886 10.053
+```
+::::
+:::
+
+The last exercise checks part (c) on the spectral scheme. The discrete energy obeys the discrete version of the identity.
+
+::: {#exr-ksp-discrete-identity}
+#### The identity in the truncation
+
+Show that for the truncated spectral system with dealiasing, the rate of change of $E = \frac L2\sum_m\lvert\hat w_m\rvert^2$ (counting each pair of modes once) is $L\sum_m(q_m^2 - q_m^4)\lvert\hat w_m\rvert^2$ plus the energy of the dealiased
+nonlinear term, and measure the size of that remainder along a run.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The linear part gives the first sum exactly. The nonlinear part contributes $-L\sum\operatorname{Re}(\overline{\hat w_m}\,\frac{iq_m}2\widehat{(w^2)}_m)$ over the kept modes, which would vanish for the full product but not for the
+truncated one; since the spectrum decays fast (@exm-ksp-spectrum-decay), the remainder is tiny compared with the linear sum.
+
+## Python
+
+The two contributions at several frames of the package's default run, with $w = u - \bar u$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.physics.fluids import KuramotoSivashinskySystem
+N, L = 128, 32 * np.pi
+u = np.asarray(simulate(KuramotoSivashinskySystem(), until=300, dt=50).get_values("line.u"))[1:]
+k = 2 * np.pi * np.fft.rfftfreq(N, d=L / N)
+weights = np.where(np.arange(len(k)) == 0, 1, 2)
+keep = np.abs(k) < (2 / 3) * k.max()
+for row in u:
+    w = row - row.mean()
+    W = np.fft.rfft(w) / N
+    linear = L * (weights * (k ** 2 - k ** 4) * abs(W) ** 2).sum()
+    NL = (-0.5j * k * keep * np.fft.rfft(w ** 2)) / N
+    nonlinear = L * (weights * np.real(np.conj(W) * NL)).sum()
+    print(f"linear {linear:+.4f}, nonlinear remainder {nonlinear:+.2e}")
+```
+
+```{.text .run-output}
+linear +5.6905, nonlinear remainder -1.40e-15
+linear -4.2937, nonlinear remainder +5.58e-15
+linear -3.8742, nonlinear remainder +2.09e-15
+linear +4.6263, nonlinear remainder +2.79e-15
+linear -6.2970, nonlinear remainder +3.66e-15
+linear +0.9177, nonlinear remainder +0.00e+00
+```
+::::
+:::
+::::

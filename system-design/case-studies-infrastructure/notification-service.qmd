@@ -1,0 +1,541 @@
+---
+pagetitle: "A notification service"
+---
+
+# A notification service {#sec-notification-service}
+
+A notification service turns events into messages on many channels. Xu's interviewer asks for "Push notification, SMS message, and email", "10 million mobile push notifications, 1 million SMS
+messages, and 5 million emails" a day [@SystemDesignInterview2021, Ch. 10]. This section designs it from queues and publish-subscribe (@def-message-queue, @def-pubsub), delivery semantics and idempotence
+(@def-delivery-semantics, @prp-idempotent-consumer) and retries with dead-letter queues (@def-failure-handling, @prp-retry-dlq).
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 10] and @tanAcingSystemDesign2024 [Ch. 9, pp. 196-222].
+
+## The design
+
+@fig-ntf-arch shows events flowing through per-channel queues to providers.
+
+![The notification service: senders call the API, which checks settings and templates and writes the notification to a log; per-channel queues feed workers that call push, SMS and email providers, with retries and dead-letter queues.](figures/notifications.svg){#fig-ntf-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-notification-service}
+#### Notification service
+
+1. **Senders** submit notifications (recipients, channel, template and parameters, an **event identifier**) through an API; the service checks the recipient's **settings** (opt-in per channel), renders the
+   **template**, and records the notification in a **notification log**.
+2. Notifications are placed on one queue per **channel** (push, SMS, email, in-app); **workers** take them and call the channel's third-party **provider**.
+3. Delivery is **at least once**: a failed call is retried with backoff, a notification that keeps failing is moved to a **dead-letter queue**, and a worker **deduplicates** by event identifier before sending.
+4. Notifications are **rate-limited** per recipient, and the service tracks events (sent, delivered, opened) and the queue lengths.
+:::
+
+::::
+
+Item 1 is Xu's: "Before any notification is sent to a user, we first check if a user is opted-in to receive this type of notification", with templates "to avoid building every notification from scratch", and
+Tan's senders, recipients and admins [@SystemDesignInterview2021, Ch. 10, "Notification setting" and "Notification template"; @tanAcingSystemDesign2024, Sec. 9.1.2, p. 197]. Item 2 is Xu's per-channel queues and
+workers [@SystemDesignInterview2021, Ch. 10, "High-level design (improved)"]. Item 3 is Xu's: "Notifications can usually be delayed or re-ordered, but never lost ... the notification system persists notification data
+in a database and implements a retry mechanism", and "When a notification event first arrives, we check if it is seen before by checking the event ID" [@SystemDesignInterview2021, Ch. 10, "How to prevent data
+loss?" and "Will recipients receive a notification exactly once?"], and Tan's dead letter queue: "If the retry fails three times, the channel service can log this" [@tanAcingSystemDesign2024, Sec. 9.9, p. 217].
+Item 4 is Xu's: "we can limit the number of notifications a user can receive", and "A key metric to monitor is the total number of queued notifications" [@SystemDesignInterview2021, Ch. 10, "Rate limiting"
+and "Monitor queued notifications"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+@def-load-estimate for Xu's volumes. Rates are modest; peaks are not.
+
+::: {#exm-ntf-estimate}
+#### The estimate
+
+$1.6 \times 10^7$ notifications a day are $185$ a second on average; a campaign sending $10^7$ pushes in $10$ minutes is $1.7 \times 10^4$ a second, ninety times the average, so queues absorb bursts and workers scale with
+backlog (@prp-backlog).
+
+```{.python .run}
+print(round(1.6e7 / 86400), round(1e7 / 600), round(1e7 / 600 / (1.6e7 / 86400)))
+```
+
+```{.text .run-output}
+185 16667 90
+```
+:::
+
+The algorithmic core: delivery with retries, redelivery after crashes, and a dedupe set. No user sees a notification twice.
+
+::: {#exm-ntf-core}
+#### Retries and deduplication
+
+$10^4$ events, providers failing $10\%$ of calls, three attempts, $5\%$ of successes redelivered:
+
+```{.python .run}
+import random
+def deliver(events, fail_p, attempts=3, seed=1404):
+    """Workers send each event with up to `attempts` tries; a crash after sending but before acking redelivers it.
+    A dedupe set keyed by event id keeps the user from seeing it twice."""
+    rnd, sent_to_user, dedupe, dlq = random.Random(seed), [], set(), []
+    queue = list(events)
+    while queue:
+        ev = queue.pop(0)
+        for a in range(attempts):
+            if rnd.random() < fail_p: continue                      # provider error: retry
+            if ev not in dedupe: dedupe.add(ev); sent_to_user.append(ev)
+            if rnd.random() < 0.05: queue.append(ev)                # worker crashed before ack: redelivered
+            break
+        else: dlq.append(ev)
+    return len(sent_to_user), len(set(sent_to_user)), len(dlq)
+print(deliver(range(10000), 0.10))
+```
+
+```{.text .run-output}
+(9992, 9992, 8)
+```
+:::
+
+Item 2's queues under a burst. @prp-backlog (a) gives the backlog.
+
+::: {#exm-ntf-burst}
+#### Draining a campaign
+
+A campaign of $10^7$ pushes arrives at $1.7 \times 10^4$ a second for $10$ minutes; $40$ workers at $200$ a second each serve $8000$: the backlog peaks at $5.2 \times 10^6$ and drains in $11$ further minutes at the baseline
+rate.
+
+```{.python .run}
+lam1, cmu, D, lam0 = 1e7 / 600, 8000, 600, 185
+peak = (lam1 - cmu) * D
+print(f"{peak:.2e}", round(peak / (cmu - lam0) / 60, 1), "min")
+```
+
+```{.text .run-output}
+5.20e+06 11.1 min
+```
+:::
+
+Item 2's providers have their own rate limits. Workers must respect them.
+
+::: {#exm-ntf-providers}
+#### Provider limits
+
+If the SMS provider accepts $100$ messages a second per account, $10^6$ SMS a day ($11.6$ a second on average) fit easily, but a burst of $10^5$ takes $17$ minutes: SMS workers need a token bucket at the provider's rate
+(@def-overload (2)).
+
+```{.python .run}
+print(round(1e6 / 86400, 1), round(1e5 / 100 / 60, 1))
+```
+
+```{.text .run-output}
+11.6 16.7
+```
+:::
+
+Item 3's event identifiers need a store. A time to live bounds it.
+
+::: {#exm-ntf-dedupe-store}
+#### The dedupe store
+
+Keeping event identifiers for $24$ hours at $1.6 \times 10^7$ a day and $32$ bytes each takes $512\,\mathrm{MB}$; redeliveries after a day would not be caught, so the TTL must exceed the longest retry chain.
+
+```{.python .run}
+print(1.6e7 * 32 / 1e6, "MB")
+```
+
+```{.text .run-output}
+512.0 MB
+```
+:::
+
+Item 1's opt-in check, in code. Disabled channels are skipped.
+
+::: {#exm-ntf-settings}
+#### Checking settings
+
+Settings as rows (user, channel, opt-in), as Xu's table:
+
+```{.python .run}
+settings = {("u1", "email"): True, ("u1", "sms"): False, ("u2", "push"): True}
+want = [("u1", "email"), ("u1", "sms"), ("u2", "push"), ("u3", "push")]
+print([w for w in want if settings.get(w, False)])
+```
+
+```{.text .run-output}
+[('u1', 'email'), ('u2', 'push')]
+```
+:::
+
+Item 1's templates. Parameters fill a fixed text.
+
+::: {#exm-ntf-template}
+#### Rendering a template
+
+Xu's example: "You dreamed of it. We dared it. [ITEM NAME] is back — only until [DATE]." [@SystemDesignInterview2021, Ch. 10]
+
+```{.python .run}
+tpl = "Your album {album} has {n} new photos from {who}."
+print(tpl.format(album="Lisbon 2025", n=12, who="Ana"))
+```
+
+```{.text .run-output}
+Your album Lisbon 2025 has 12 new photos from Ana.
+```
+:::
+
+Item 3's dead-letter queue by @prp-retry-dlq (a). Few transient failures reach it.
+
+::: {#exm-ntf-dlq}
+#### Dead letters
+
+With a transient failure probability of $0.1$ and three attempts, $0.1^3 = 10^{-3}$ of notifications reach the DLQ, $1.6 \times 10^4$ a day; a provider outage sends all of them there, so the DLQ needs its own resubmission
+path.
+
+```{.python .run}
+print(round(0.1 ** 3, 6), round(1.6e7 * 0.1 ** 3))
+```
+
+```{.text .run-output}
+0.001 16000
+```
+:::
+
+Tan excludes one use. A service cannot alert on its own outage.
+
+::: {#exm-ntf-uptime}
+#### Not for uptime alerts
+
+Tan: "An uptime monitoring service must run on infrastructure that is independent of the services that it monitors" [@tanAcingSystemDesign2024, Sec. 9.1.1, p. 197]; pages about the photo service's outages go
+through an external provider, not this service.
+:::
+
+Item 1's API as illustrative code. The event identifier makes retries safe.
+
+::: {#exm-ntf-api}
+#### The sender's call
+
+In outline:
+
+```{.python .illustrative}
+@app.post("/v1/notifications")
+def send(req: NotifyRequest):                       # event_id chosen by the sender
+    if log.exists(req.event_id): return {"status": "duplicate"}
+    for r in req.recipients:
+        if not settings.opted_in(r, req.channel): continue
+        body = templates.render(req.template, req.params)
+        log.append(req.event_id, r, req.channel, body)   # durable before queueing
+        queues[req.channel].put({"event_id": req.event_id, "to": r, "body": body})
+    return {"status": "accepted"}
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise explains item 3's choice. Providers are outside the transaction.
+
+::: {#exr-ntf-exactly-once}
+#### Why not exactly once
+
+Why can the service not guarantee exactly-once delivery to a phone, and what does deduplication guarantee instead?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The provider's acceptance and the service's acknowledgement cannot be committed together; a crash between them either loses or repeats the send (@def-delivery-semantics). Deduplication by event identifier makes
+repeated sends of one event idempotent where the service controls them (@prp-idempotent-consumer), and client-side deduplication covers the provider's own retries, Tan's Sec. 9.10.
+
+## Python
+
+The two interleavings.
+
+```{.python .run}
+print({"ack then send, crash between": "lost", "send then ack, crash between": "duplicate, removed by dedupe"})
+```
+
+```{.text .run-output}
+{'ack then send, crash between': 'lost', 'send then ack, crash between': 'duplicate, removed by dedupe'}
+```
+::::
+:::
+
+The second exercise sizes item 2's pools. Each channel has its own rate.
+
+::: {#exr-ntf-workers}
+#### Sizing workers
+
+Push calls take $20\,\mathrm{ms}$, email $50\,\mathrm{ms}$, SMS $100\,\mathrm{ms}$. For a peak of ten times the average of Xu's volumes, how many concurrent workers per channel (@thm-littles-law)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Push $10^7/86\,400 \times 10 \times 0.02 = 23$, email $5 \times 10^6/86\,400 \times 10 \times 0.05 = 29$, SMS $10^6/86\,400 \times 10 \times 0.1 = 12$ busy workers on average; with headroom, $35$, $40$ and $20$.
+
+## Python
+
+Little's law per channel.
+
+```{.python .run}
+for ch, n, t in (("push", 1e7, 0.02), ("email", 5e6, 0.05), ("sms", 1e6, 0.1)): print(ch, round(n / 86400 * 10 * t, 1))
+```
+
+```{.text .run-output}
+push 23.1
+email 28.9
+sms 11.6
+```
+::::
+:::
+
+The third exercise asks when order matters. Partitioning by recipient keeps it.
+
+::: {#exr-ntf-ordering}
+#### Ordering notifications
+
+Two notifications to one user, "order shipped" then "order delivered", must not arrive reversed. How?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Partition the channel queue by recipient, so one consumer handles a user's notifications in order (@prp-consumer-group); retries must then block later notifications for that user or carry sequence numbers the client
+can reorder by.
+
+## Python
+
+Order within a partition.
+
+```{.python .run}
+parts = {}
+for user, msg in [("u1", "shipped"), ("u2", "x"), ("u1", "delivered")]: parts.setdefault(hash(user) % 4, []).append((user, msg))
+print([m for p in parts.values() for u, m in p if u == "u1"])
+```
+
+```{.text .run-output}
+['shipped', 'delivered']
+```
+::::
+:::
+
+The fourth exercise applies item 4's limit. Users disable notifications if sent too many.
+
+::: {#exr-ntf-per-user-limit}
+#### Limiting per recipient
+
+Design a per-recipient limit of at most $5$ marketing pushes a day but no limit on security alerts.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A fixed-window counter per (user, category) with a day window and $L = 5$ for marketing (@thm-rate-limits (c)); security alerts bypass it. Excess marketing notifications are dropped or folded into a digest.
+
+## Python
+
+The counter.
+
+```{.python .run}
+count = {}
+def allow(user, cat):
+    if cat == "security": return True
+    count[(user, cat)] = count.get((user, cat), 0) + 1; return count[(user, cat)] <= 5
+print([allow("u1", "marketing") for _ in range(7)], allow("u1", "security"))
+```
+
+```{.text .run-output}
+[True, True, True, True, True, False, False] True
+```
+::::
+:::
+
+The fifth exercise reruns @exm-ntf-core with a failing provider. Dead letters grow.
+
+::: {#exr-ntf-core-failure-rate}
+#### The core under an outage
+
+Rerun the core with providers failing $60\%$ of calls. How many reach the DLQ, and what does @prp-retry-dlq (a) predict?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.6^3 = 21.6\%$ of events, about $2160$ of $10^4$; the run agrees within noise.
+
+## Python
+
+The run.
+
+```{.python .run}
+import random
+def deliver(events, fail_p, attempts=3, seed=1404):
+    """Workers send each event with up to `attempts` tries; a crash after sending but before acking redelivers it.
+    A dedupe set keyed by event id keeps the user from seeing it twice."""
+    rnd, sent_to_user, dedupe, dlq = random.Random(seed), [], set(), []
+    queue = list(events)
+    while queue:
+        ev = queue.pop(0)
+        for a in range(attempts):
+            if rnd.random() < fail_p: continue                      # provider error: retry
+            if ev not in dedupe: dedupe.add(ev); sent_to_user.append(ev)
+            if rnd.random() < 0.05: queue.append(ev)                # worker crashed before ack: redelivered
+            break
+        else: dlq.append(ev)
+    return len(sent_to_user), len(set(sent_to_user)), len(dlq)
+print(deliver(range(10000), 0.60), round(10000 * 0.6 ** 3))
+```
+
+```{.text .run-output}
+(7885, 7885, 2205) 2160
+```
+::::
+:::
+
+The sixth exercise adds scheduling. A delayed queue holds notifications until their time.
+
+::: {#exr-ntf-scheduled}
+#### Scheduled notifications
+
+How should "remind me tomorrow at 9" be implemented, and what fails if a scheduler is a single process?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Store the notification with its due time in a table indexed by time, partitioned by recipient; a scheduler per partition polls due rows and enqueues them, marking them sent in the same transaction as the outbox
+(@def-outbox). A single scheduler is a single point of failure; partitioned schedulers with leases (@prp-lease-fencing) avoid it.
+
+## Python
+
+Due rows selected by a poll.
+
+```{.python .run}
+rows = [("n1", 900), ("n2", 905), ("n3", 1200)]
+print([r for r, t in rows if t <= 930])
+```
+
+```{.text .run-output}
+['n1', 'n2']
+```
+::::
+:::
+
+The seventh exercise stores item 2's addresses. Push needs device tokens, which change.
+
+::: {#exr-ntf-contact-info}
+#### Device tokens
+
+Push requires a device token per app install. How are tokens kept current, and what happens to notifications for a stale token?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Apps register their token on start and on change; the provider reports invalid tokens, which the service deletes. Tan: when the app user uninstalled the app, "Our channel service can simply drop the request" and the
+address service is updated later [@tanAcingSystemDesign2024, Sec. 9.9, p. 216].
+
+## Python
+
+Removing invalid tokens.
+
+```{.python .run}
+tokens = {"u1": ["t1", "t2"], "u2": ["t3"]}; invalid = {"t2"}
+print({u: [t for t in ts if t not in invalid] for u, ts in tokens.items()})
+```
+
+```{.text .run-output}
+{'u1': ['t1'], 'u2': ['t3']}
+```
+::::
+:::
+
+The eighth exercise checks Tan's target. Third parties cap it.
+
+::: {#exr-ntf-availability}
+#### Five nines
+
+Tan asks for "Five 9s uptime" [@tanAcingSystemDesign2024, Sec. 9.2, p. 200]. If the push provider is available $99.95\%$ of the time, what can the service promise, and for what?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Five nines for accepting notifications, since acceptance depends only on the API and the log; delivery cannot exceed the provider's $99.95\%$ at any moment, but with durable queues and retries deliveries are delayed, not lost.
+
+## Python
+
+Monthly minutes of provider unavailability.
+
+```{.python .run}
+print(round(0.0005 * 43200), "minutes")
+```
+
+```{.text .run-output}
+22 minutes
+```
+::::
+:::
+
+The ninth exercise secures item 1. Recipients should verify the sender.
+
+::: {#exr-ntf-signature}
+#### Trusting a notification
+
+Tan: "a notification should contain a digital signature" [@tanAcingSystemDesign2024, Sec. 9.1.2, p. 198]. What does it protect against, and what must stay secret?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Impersonation: a forged notification with a malicious link fails verification. The signing key must be kept in a secrets manager with least-privileged access (@def-security-operations (2)); the public key may be
+distributed.
+
+## Python
+
+An HMAC as a stand-in for a signature.
+
+```{.python .run}
+import hmac, hashlib
+key = b"stand-in-secret"
+msg = b"Your album has 12 new photos"
+tag = hmac.new(key, msg, hashlib.sha256).hexdigest()[:16]
+print(tag, hmac.compare_digest(tag, hmac.new(key, b"forged", hashlib.sha256).hexdigest()[:16]))
+```
+
+```{.text .run-output}
+429065df86ac0e14 False
+```
+::::
+:::
+
+The tenth exercise summarises the service. API, log, queues, workers, retries, limits.
+
+::: {#exr-ntf-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$185$ notifications a second on average and bursts of $1.7 \times 10^4$; an API that checks settings, renders templates and writes a durable log; per-channel queues partitioned by recipient; $35$, $40$ and $20$ workers for
+push, email and SMS with provider-rate token buckets; three attempts with backoff and a DLQ; deduplication by event identifier for $24$ hours; per-recipient limits on marketing.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"avg/s": 185, "burst/s": 17000, "workers": {"push": 35, "email": 40, "sms": 20}, "attempts": 3, "dedupe_ttl_h": 24})
+```
+
+```{.text .run-output}
+{'avg/s': 185, 'burst/s': 17000, 'workers': {'push': 35, 'email': 40, 'sms': 20}, 'attempts': 3, 'dedupe_ttl_h': 24}
+```
+::::
+:::
+
+::::

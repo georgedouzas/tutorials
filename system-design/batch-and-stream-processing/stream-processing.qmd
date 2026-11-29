@@ -1,0 +1,1078 @@
+---
+pagetitle: "Stream processing"
+---
+
+# Stream processing {#sec-stream-processing}
+
+A stream processor computes over data as it arrives, so it must decide when it has seen enough of a period to report on it. Liu: "There are notions of event time and processing
+time in stream processing. Event time means when the event occurs, and processing time means when the system processes the event" [@liuSystemDesignInterview2020, Ch. 5,
+"Stream Processing"]. This section defines event time, windows, watermarks and checkpoints, and proves what a watermark guarantees about late events and about a window's final
+result.
+
+For more on this topic, see @liuSystemDesignInterview2020 [Ch. 5, "Stream Processing", "Watermark", "Checkpointing"], @reisFundamentalsDataEngineering2022 [Ch. 8, pp. 283-285],
+@gilbertSoftwareArchitecturePatterns2024 [Ch. 4, "Optimizing throughput"] and @tanAcingSystemDesign2024 [Secs. 3.3.6 and 4.5].
+
+## Event time, windows and watermarks
+
+Events arrive later than they happen, and not in order. @fig-strm-watermark shows a seeded stream, its watermark and the events it rejects as late.
+
+![Event time against arrival time for a stream with random delays. The line is the watermark, the largest event time seen minus a fixed delay; events below it on arrival are late.](figures/watermark.svg){#fig-strm-watermark width=80%}
+
+:::: {.statement-box}
+::: {#def-stream-processing}
+#### Event time, windows, watermarks and checkpoints
+
+1. Each event has an **event time** $e$, when it happened, and an **arrival** (processing) time, when the processor receives it; a stream is unbounded.
+2. A **tumbling** window of length $L$ is an interval $[jL, (j + 1)L)$ of event time; **sliding** windows of length $L$ and slide $S$ are the intervals $[jS, jS + L)$; a **session** window of
+   gap $g$ is a maximal set of one key's events in which consecutive event times are less than $g$ apart.
+3. A **watermark** with delay $\delta$ is $W = m - \delta$, where $m$ is the largest event time received so far. An event whose time is below the current watermark when it arrives is
+   **late**; a policy either drops late events or updates results already emitted.
+4. A window $[a, b)$ is **closed** and its result emitted when the watermark reaches $b$.
+5. A **checkpoint** saves the processor's state together with the input offsets up to which that state accounts for the input; after a failure the processor restores the latest checkpoint
+   and reprocesses the input from its offsets.
+:::
+
+::::
+
+Item 3 is Liu's: "Assume you have a watermark delay of 7. If you see a time_20 event, you have a watermark of time_13. If you see events before time_13, you will consider it past the
+watermark and treat it accordingly, such as dropping the event" [@liuSystemDesignInterview2020, Ch. 5, "Watermark"]; Reis: a watermark is "a threshold used by a window to determine
+whether data in a window is within the established time interval or whether it's considered late" [@reisFundamentalsDataEngineering2022, Ch. 8, p. 285]. Item 2's windows are
+Reis's session, fixed-time ("aka tumbling") and sliding windows [@reisFundamentalsDataEngineering2022, Ch. 8, pp. 283-285].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu's metric example asks which time to use. A count per period needs event time.
+
+::: {#exm-strm-event-time}
+#### Event time or processing time
+
+A metric "that occurs at 10:00 AM and the system gets it at 10:01 AM": "Most likely, you want the event time"; for a global counter "the event time is irrelevant", while counting
+"from one period to another" makes it "crucial" [@liuSystemDesignInterview2020, Ch. 5, "Stream Processing"]. Views per hour need event time; a running total does not.
+:::
+
+Liu names two causes. Offline phones and skewed clocks.
+
+::: {#exm-strm-late}
+#### Why events arrive late
+
+"Imagine you have a mobile phone that omits events, and the network is down. The mobile phone queues up the events, and when you reconnect to the internet, the events are late
+with respect to the processing time. On top of late events, since there's a clock skew ... you can't assume the events are ordered" [@liuSystemDesignInterview2020, Ch. 5,
+"Late and Out of Order Events"]; the clocks of @def-truetime.
+:::
+
+Item 2's tumbling windows on a seeded stream. Each event goes to the window of its event time.
+
+::: {#exm-strm-tumbling}
+#### Tumbling windows in code
+
+Views with random delays are counted in one-minute windows by event time, whatever their arrival order.
+
+```{.python .run}
+import random
+from collections import Counter
+random.seed(62)
+events = sorted((t + random.expovariate(1 / 5), t) for t in [random.uniform(0, 300) for _ in range(1000)])   # (arrival, event time)
+counts = Counter(int(e // 60) for _, e in events)
+print(sorted(counts.items()))
+```
+
+```{.text .run-output}
+[(0, 200), (1, 216), (2, 172), (3, 200), (4, 212)]
+```
+:::
+
+Reis's sliding windows overlap. Each event counts in several.
+
+::: {#exm-strm-sliding}
+#### Sliding windows
+
+Windows of $60\,\mathrm{s}$ every $30\,\mathrm{s}$, Reis's example (@def-stream-processing): each event falls in two windows.
+
+```{.python .run}
+L, S = 60, 30
+def windows(e): return [j for j in range(int(e // S) - L // S + 1, int(e // S) + 1) if j >= 0]
+print({e: [(j * S, j * S + L) for j in windows(e)] for e in (10, 45, 95)})
+```
+
+```{.text .run-output}
+{10: [(0, 60)], 45: [(0, 60), (30, 90)], 95: [(60, 120), (90, 150)]}
+```
+:::
+
+A session window ends after a gap. Reis's gap is five minutes.
+
+::: {#exm-strm-session}
+#### Session windows
+
+A user's events at minutes $0, 2, 3, 11, 12, 30$ with gap $g = 5$ form three sessions [@reisFundamentalsDataEngineering2022, Ch. 8, p. 283].
+
+```{.python .run}
+times, g = [0, 2, 3, 11, 12, 30], 5
+sessions, cur = [], [times[0]]
+for t in times[1:]:
+    if t - cur[-1] < g: cur.append(t)
+    else: sessions.append(cur); cur = [t]
+sessions.append(cur)
+print(sessions)
+```
+
+```{.text .run-output}
+[[0, 2, 3], [11, 12], [30]]
+```
+:::
+
+Item 3 on Liu's numbers. A delay of $7$ after seeing $20$.
+
+::: {#exm-strm-liu-watermark}
+#### Liu's watermark
+
+After an event of time $20$ the watermark is $13$; an event of time $12$ arriving then is late, one of time $15$ is not.
+
+```{.python .run}
+delta, m = 7, 0
+for e in (5, 20, 12, 15):
+    late = e < m - delta
+    m = max(m, e)
+    print(f"event {e}: watermark before {m - delta if not late else '-'}, late {late}")
+```
+
+```{.text .run-output}
+event 5: watermark before -2, late False
+event 20: watermark before 13, late False
+event 12: watermark before -, late True
+event 15: watermark before 13, late False
+```
+:::
+
+A larger delay drops fewer events and waits longer. Liu states it.
+
+::: {#exm-strm-tradeoff}
+#### The watermark's trade-off
+
+"The bigger the watermark, the more memory you have to hold to account for late data with the benefit of not dropping late events" [@liuSystemDesignInterview2020, Ch. 5,
+"Watermark"]; a window also closes $\delta$ later.
+:::
+
+Liu gives the two policies for a late event. Updating is harder.
+
+::: {#exm-strm-late-policy}
+#### Dropping or updating
+
+"Some common options are discarding it or updating the previous record ... Discarding is easy but may lead to an inaccuracy ... updating records isn't as simple as just append-only
+applications and may require a separate pipeline" [@liuSystemDesignInterview2020, Ch. 5, "Watermark"].
+:::
+
+Liu and Tan both checkpoint stream state. The checkpoint frequency trades speed for recovery time.
+
+::: {#exm-strm-checkpoint}
+#### Checkpoints
+
+"More frequent checkpointing means lower performance but faster failure recovery" [@liuSystemDesignInterview2020, Ch. 5, "Checkpointing"]; a machine writes "a checkpoint after
+each subset of data points are processed and the result is successfully written" [@tanAcingSystemDesign2024, Sec. 3.3.6, p. 62]. Saving the state with the input offsets is the snapshot
+with its offset of @prp-replay (a).
+:::
+
+Stream processors read in small batches. Gilbert starts at a hundred.
+
+::: {#exm-strm-gilbert}
+#### Batch size in a stream processor
+
+Batch size "controls how much work we feed to a processor on each invocation"; "I like to start with a single channel per subsystem and a default batch size of 100. Then, I analyze
+the iterator age metrics", the age of the oldest unprocessed event [@gilbertSoftwareArchitecturePatterns2024, Ch. 4, "Batch size function parameter"]: the lag of
+@def-partitioned-log, in time.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise counts views per hour two ways. Processing time shifts late views to later hours.
+
+::: {#exr-strm-hourly}
+#### Views per hour by event time
+
+Views arrive with exponential delays of mean $10$ minutes. Count a seeded stream per hour by event time and by arrival time, and compare the first hour.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By arrival, views near the end of an hour move to the next, and the first hour loses those with long delays; by event time each view counts in its own hour. The difference is the
+mass of the delay distribution crossing the boundary.
+
+## Python
+
+Both counts.
+
+```{.python .run}
+import random
+from collections import Counter
+random.seed(63)
+ev = [random.uniform(0, 180) for _ in range(6000)]
+arr = [e + random.expovariate(1 / 10) for e in ev]
+print("event time:", sorted(Counter(int(e // 60) for e in ev).items()), "| arrival:", sorted(Counter(int(a // 60) for a in arr).items()))
+```
+
+```{.text .run-output}
+event time: [(0, 1987), (1, 2002), (2, 2011)] | arrival: [(0, 1645), (1, 2012), (2, 2028), (3, 315)]
+```
+::::
+:::
+
+The second exercise sends a late event into a gap. It can merge two sessions.
+
+::: {#exr-strm-session-late}
+#### A late event joins two sessions
+
+Reis notes that "the system will open the window if a late-arriving event indicates activity less than five minutes after the last event" [@reisFundamentalsDataEngineering2022, Ch. 8,
+p. 283]. Events at $0, 2$ and $9, 10$ form two sessions with $g = 5$; a late event at $5$ arrives. What happens?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 - 2 < 5$ and $9 - 5 < 5$, so the late event connects them into one session $\{0, 2, 5, 9, 10\}$: two emitted results must be retracted and replaced by one. Session windows need the
+update policy, or a watermark that waits beyond the gap.
+
+## Python
+
+Sessions before and after.
+
+```{.python .run}
+def sessions(times, g=5):
+    times = sorted(times); out, cur = [], [times[0]]
+    for t in times[1:]:
+        if t - cur[-1] < g: cur.append(t)
+        else: out.append(cur); cur = [t]
+    return out + [cur]
+print(sessions([0, 2, 9, 10]), "->", sessions([0, 2, 9, 10, 5]))
+```
+
+```{.text .run-output}
+[[0, 2], [9, 10]] -> [[0, 2, 5, 9, 10]]
+```
+::::
+:::
+
+The third exercise sets $\delta$ from the delay distribution. A quantile of the disorder gives the drop rate.
+
+::: {#exr-strm-choose-delta}
+#### Choosing the delay
+
+Delays are exponential with mean $10\,\mathrm{s}$. Roughly what fraction of events does a watermark with $\delta = 30$ and with $\delta = 60\,\mathrm{s}$ drop, at a high event rate? Simulate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At a high rate the largest event time seen is close to the current time minus the smallest recent delay, about the arrival time, so an event is late when its own delay exceeds
+about $\delta$: $e^{-3} = 5\%$ and $e^{-6} = 0.25\%$. The simulation gives similar fractions.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import random
+random.seed(64)
+def drop_rate(delta, n=50000, rate=100):
+    ev = [i / rate for i in range(n)]
+    arr = sorted((e + random.expovariate(1 / 10), e) for e in ev)
+    m, late = float("-inf"), 0
+    for _, e in arr:
+        late += e < m - delta; m = max(m, e)
+    return late / n
+print({d: round(drop_rate(d), 4) for d in (30, 60)})
+```
+
+```{.text .run-output}
+{30: 0.0455, 60: 0.002}
+```
+::::
+:::
+
+The fourth exercise times item 4. A window waits for the watermark.
+
+::: {#exr-strm-window-latency}
+#### When a window's result appears
+
+One-minute tumbling windows with $\delta = 30\,\mathrm{s}$ and a steady stream: when, in arrival time, is the window $[0, 60)$ emitted?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When the watermark reaches $60$, that is, when an event of time $90$ has arrived, at about $90\,\mathrm{s}$ plus its delay: each result appears $\delta$ plus a typical delay after its window ends.
+
+## Python
+
+The emission time on a stream with $2\,\mathrm{s}$ delays.
+
+```{.python .run}
+delta, d = 30, 2
+events = [(e + d, e) for e in range(200)]
+for arr, e in events:
+    if e - delta >= 60: print("window [0, 60) emitted at arrival time", arr); break
+```
+
+```{.text .run-output}
+window [0, 60) emitted at arrival time 92
+```
+::::
+:::
+
+The fifth exercise counts open windows. They span the watermark's delay.
+
+::: {#exr-strm-memory}
+#### State held by open windows
+
+Per key, how many tumbling windows of length $L$ can be open (not yet closed) at once with delay $\delta$? Evaluate for $L = 60$, $\delta = 30$ and for $L = 60$, $\delta = 600$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Windows open are those ending after the watermark $m - \delta$ and starting at or before $m$: they cover $[m - \delta, m]$, so at most $\lceil\delta/L\rceil + 1$: $2$ and $11$. Memory grows with
+$\delta$, Liu's trade-off.
+
+## Python
+
+The count.
+
+```{.python .run}
+import math
+for L, d in ((60, 30), (60, 600)): print(L, d, math.ceil(d / L) + 1)
+```
+
+```{.text .run-output}
+60 30 2
+60 600 11
+```
+::::
+:::
+
+The sixth exercise feeds the watermark a clock that runs ahead. One bad clock advances the watermark for all.
+
+::: {#exr-strm-clock-skew}
+#### Event times from wrong clocks
+
+One device's clock is $10$ minutes ahead. What does its first event do to a watermark with $\delta = 30\,\mathrm{s}$, and how is this contained?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It raises $m$ by ten minutes, so the watermark jumps ahead and every correct event of the next ten minutes arrives late and is dropped. Containment: watermarks per partition or per
+source, combined by taking their minimum, and clamping event times that are ahead of the processor's clock.
+
+## Python
+
+The effect on drops.
+
+```{.python .run}
+delta, m, dropped = 30, 0, 0
+stream = [(t, t) for t in range(0, 100)]
+stream.insert(10, (10, 610))                    # a device ten minutes ahead
+for _, e in stream:
+    dropped += e < m - delta; m = max(m, e)
+print("dropped correct events:", dropped)
+```
+
+```{.text .run-output}
+dropped correct events: 90
+```
+::::
+:::
+
+The seventh exercise counts updates. Each event updates every window containing it.
+
+::: {#exr-strm-sliding-cost}
+#### The cost of sliding windows
+
+With windows of $L = 3600\,\mathrm{s}$ sliding every $S = 60\,\mathrm{s}$, how many window counters does each event update, and how can the cost be reduced?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$L/S = 60$. Keep counts per tumbling minute instead and form each hour-long window as the sum of $60$ consecutive minute counts when it closes: one update per event, $60$ additions per emitted
+window.
+
+## Python
+
+Both methods on a stream.
+
+```{.python .run}
+import random
+from collections import Counter
+random.seed(65)
+ev = [random.uniform(0, 7200) for _ in range(5000)]
+minute = Counter(int(e // 60) for e in ev)
+def window(j): return sum(minute[k] for k in range(j, j + 60))      # window [60j, 60j + 3600)
+direct = sum(1 for e in ev if 600 <= e < 4200)
+print("updates per event: 60 vs 1 | window [600, 4200):", window(10), direct)
+```
+
+```{.text .run-output}
+updates per event: 60 vs 1 | window [600, 4200): 2443 2443
+```
+::::
+:::
+
+The eighth exercise balances checkpoint cost and replay time. The total is smallest at a square root.
+
+::: {#exr-strm-checkpoint-interval}
+#### Choosing the checkpoint interval
+
+A checkpoint costs $c = 2\,\mathrm{s}$ of processing; failures occur once a day on average, and after one the processor replays on average half an interval. Find the interval $I$ that
+minimises the expected daily cost $c\,(86400/I) + I/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Setting the derivative to zero, $I = \sqrt{2c \cdot 86400} = 588\,\mathrm{s}$, about ten minutes, costing $588\,\mathrm{s}$ a day: Liu's "more frequent checkpointing means lower performance but
+faster failure recovery", made quantitative.
+
+## Python
+
+The optimum.
+
+```{.python .run}
+import math
+c = 2
+I = math.sqrt(2 * c * 86400)
+print(f"I = {I:.0f} s, daily cost {c * 86400 / I + I / 2:.0f} s")
+```
+
+```{.text .run-output}
+I = 588 s, daily cost 588 s
+```
+::::
+:::
+
+The ninth exercise applies the update policy. A late event revises its window's count.
+
+::: {#exr-strm-late-update}
+#### Updating an emitted result
+
+After the window $[0, 60)$ has been emitted with count $100$, a late event of time $30$ arrives. Implement the update policy so that consumers end with the right count.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Emit a revised result $(\text{window}, 101, \text{version } 2)$; consumers keep the highest version per window (@prp-idempotent-consumer (d)), so duplicates and reordering do not matter.
+
+## Python
+
+Versioned results.
+
+```{.python .run}
+results = [("w0", 100, 1), ("w0", 101, 2)]
+store = {}
+for w, c, v in reversed(results):                 # even out of order
+    if v > store.get(w, (0, 0))[1]: store[w] = (c, v)
+print(store)
+```
+
+```{.text .run-output}
+{'w0': (101, 2)}
+```
+::::
+:::
+
+The tenth exercise runs the same window code on a bounded stream. With a watermark at infinity it is a batch job.
+
+::: {#exr-strm-batch-special}
+#### Batch as a special case
+
+Reis: "Data batches are simply bounded event streams, and the boundaries provide a natural window" [@reisFundamentalsDataEngineering2022, Ch. 3, p. 106]. Show that the streaming
+window count on a day's events, followed by a final watermark of $+\infty$, equals the batch group-by.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With a final watermark beyond every event, every window closes after all events have arrived, and none is late; each window's count is the number of events with time in it, which is the
+batch result.
+
+## Python
+
+Both computations.
+
+```{.python .run}
+import random
+from collections import Counter
+random.seed(66)
+ev = [random.uniform(0, 600) for _ in range(2000)]
+arrivals = sorted(ev, key=lambda e: e + random.expovariate(1 / 20))
+stream = Counter(int(e // 60) for e in arrivals)            # nothing dropped: watermark at infinity
+print(stream == Counter(int(e // 60) for e in ev))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+::::
+
+## What windows and watermarks guarantee
+
+A watermark drops exactly the events more out of order than its delay, and if it drops none, every window's result is the batch result. The proposition proves both, and counts the
+windows an event belongs to.
+
+:::: {.statement-box}
+::: {#prp-windows}
+#### Windows, watermarks and checkpoints
+
+(a) Each event time $e \geq 0$ lies in exactly one tumbling window, $[jL, (j + 1)L)$ with $j = \lfloor e/L\rfloor$, and, if $S$ divides $L$ and $e \geq L$, in exactly $L/S$ sliding windows.
+
+(b) Call the **disorder** of an event the largest event time received before it minus its own event time (or $0$ if that is negative). Under a watermark with delay $\delta$, an event is late if
+and only if its disorder exceeds $\delta$.
+
+(c) If no event has disorder above $\delta$, then once a window $[a, b)$ is closed no event with time in $[a, b)$ arrives, so each window's emitted result is computed from exactly the events
+with times in it: the result of a batch computation over the same events.
+
+(d) If the processing is deterministic and each checkpoint saves the state with the input offsets atomically, restoring the latest checkpoint after a failure and reprocessing from its
+offsets produces the same state and results as a run without failure, with results after the checkpoint possibly emitted twice.
+:::
+
+::::
+
+*Proof.* (a) $jL \leq e < (j + 1)L$ holds for $j = \lfloor e/L\rfloor$ and no other integer. A sliding window $[jS, jS + L)$ contains $e$ if and only if $(e - L)/S < j \leq e/S$; this interval of length
+$L/S$, an integer, contains exactly $L/S$ integers, all non-negative when $e \geq L$.
+
+(b) When the event of time $e$ arrives, the watermark is $m - \delta$ with $m$ the largest event time received before it. It is late if and only if $e < m - \delta$, that is $m - e > \delta$;
+since $\delta \geq 0$ this is the disorder exceeding $\delta$.
+
+(c) The window closes when the watermark $m_c - \delta$ reaches $b$, where $m_c$ is the largest event time received by then. Any event arriving later has some time $e$, with disorder at most $\delta$
+relative to a largest time at least $m_c$, so $e \geq m_c - \delta \geq b$: it is not in the window. Since by (b) no event is dropped, every event with time in $[a, b)$ arrived before the window
+closed and was counted in it, once.
+
+(d) The checkpoint's state accounts for exactly the input before its offsets, as a run without failure would at that point. Reprocessing the input from the offsets with deterministic processing
+then reproduces, step by step, the states of a run without failure, as in @prp-replay (a); results emitted between the checkpoint and the failure are emitted again. $\square$
+
+Part (c) is the precise sense of Reis's "batch is a special case of streaming" [@reisFundamentalsDataEngineering2022, Ch. 8, p. 284]; part (d) is why emitted results should be idempotent
+or versioned, as in @exr-strm-late-update.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (b) on a seeded stream. The events dropped are exactly those with disorder above $\delta$.
+
+::: {#exm-win-disorder}
+#### Disorder of a stream
+
+For a stream with random delays and $\delta = 20$, the late events and the events of disorder above $20$ coincide.
+
+```{.python .run}
+import random
+random.seed(67)
+ev = [random.uniform(0, 1000) for _ in range(5000)]
+arr = sorted((e + random.expovariate(1 / 8), e) for e in ev)
+delta, m = 20, float("-inf")
+late, disordered = set(), set()
+for i, (_, e) in enumerate(arr):
+    if e < m - delta: late.add(i)
+    if m - e > delta: disordered.add(i)
+    m = max(m, e)
+print(len(late), "late |", len(disordered), "with disorder > delta | equal:", late == disordered)
+```
+
+```{.text .run-output}
+310 late | 310 with disorder > delta | equal: True
+```
+:::
+
+Part (c) on a stream with bounded disorder. Every closed window equals its batch count.
+
+::: {#exm-win-batch-equal}
+#### Streaming equals batch
+
+Delays are bounded by $15$ and $\delta = 15$, so no event has disorder above $\delta$: the streaming one-minute counts equal the batch counts.
+
+```{.python .run}
+import random
+from collections import Counter, defaultdict
+random.seed(68)
+ev = [random.uniform(0, 600) for _ in range(3000)]
+arr = sorted((e + random.uniform(0, 15), e) for e in ev)
+delta, L, m = 15, 60, float("-inf")
+open_w, emitted = defaultdict(int), {}
+for _, e in arr:
+    if e < m - delta: continue
+    open_w[int(e // L)] += 1; m = max(m, e)
+    for j in [j for j in open_w if (j + 1) * L <= m - delta]: emitted[j] = open_w.pop(j)
+emitted.update(open_w)                              # final watermark at infinity
+print(emitted == dict(Counter(int(e // L) for e in ev)))
+```
+
+```{.text .run-output}
+True
+```
+:::
+
+Part (b) with a delay too small. The streaming counts fall short of the batch counts.
+
+::: {#exm-win-drops}
+#### Drops when disorder exceeds the delay
+
+With exponential delays of mean $20$ and $\delta = 10$, the streaming counts miss more than half of the events: the delay is far below the disorder.
+
+```{.python .run}
+import random
+from collections import Counter
+random.seed(69)
+ev = [random.uniform(0, 600) for _ in range(3000)]
+arr = sorted((e + random.expovariate(1 / 20), e) for e in ev)
+m, kept = float("-inf"), []
+for _, e in arr:
+    if e >= m - 10: kept.append(e)
+    m = max(m, e)
+print(f"kept {len(kept)} of {len(ev)} ({1 - len(kept) / len(ev):.1%} dropped)")
+```
+
+```{.text .run-output}
+kept 1415 of 3000 (52.8% dropped)
+```
+:::
+
+Part (a) for hourly windows every five minutes. Each event is in twelve.
+
+::: {#exm-win-count}
+#### Windows per event
+
+$L = 3600$, $S = 300$: $L/S = 12$ windows contain each event after the first hour.
+
+```{.python .run}
+L, S, e = 3600, 300, 5000.0
+print(sum(1 for j in range(0, 100) if j * S <= e < j * S + L))
+```
+
+```{.text .run-output}
+12
+```
+:::
+
+Liu's event of time $12$ after one of $20$. Its disorder is $8 > 7$.
+
+::: {#exm-win-liu}
+#### Liu's watermark by part (b)
+
+Disorder $20 - 12 = 8$ exceeds $\delta = 7$, so the event is late, as @exm-strm-liu-watermark found; the event of time $15$ has disorder $5$.
+:::
+
+Part (d) on a counting processor. A failure after a checkpoint is invisible in the final state.
+
+::: {#exm-win-checkpoint}
+#### Restoring a checkpoint
+
+A processor counts per window, checkpoints every $100$ events with the offset, crashes at event $250$, restores the checkpoint at $200$ and reprocesses; the final counts equal a failure-free run.
+
+```{.python .run}
+import random
+from collections import Counter
+random.seed(70)
+stream = [random.randrange(5) for _ in range(500)]
+def run(crash_at=None):
+    state, ckpt = Counter(), (Counter(), 0)
+    i = 0
+    while i < len(stream):
+        if i == crash_at: state, i = Counter(ckpt[0]), ckpt[1]; crash_at = None; continue
+        state[stream[i]] += 1; i += 1
+        if i % 100 == 0: ckpt = (Counter(state), i)
+    return state
+print(run() == run(crash_at=250))
+```
+
+```{.text .run-output}
+True
+```
+:::
+
+Part (d)'s duplicates. Windows emitted between the checkpoint and the crash are emitted again.
+
+::: {#exm-win-reemit}
+#### Results emitted twice
+
+If the window $[0, 60)$ was emitted after the checkpoint and before the crash, the replay emits it again with the same count; a sink that overwrites by window key, or keeps versions, absorbs it.
+:::
+
+Part (a)'s condition $e \geq L$ excludes the start. Early events are in fewer windows.
+
+::: {#exm-win-negative}
+#### The first window of a sliding scheme
+
+With $L = 60$, $S = 30$ and windows starting at $0$, an event at $e = 10$ is only in $[0, 60)$; from $e = 60$ on, every event is in two.
+:::
+
+Part (c) is for fixed windows. A session can grow until the watermark passes its last event plus the gap.
+
+::: {#exm-win-session-bound}
+#### Disorder and sessions
+
+A session window can close only when the watermark passes its last event time plus $g$; with that rule, the argument of part (c) applies to sessions too, and @exr-strm-session-late's
+merge cannot happen after closing.
+:::
+
+Tan aggregates events in tiers to cut database writes. Windows bound how often each tier writes.
+
+::: {#exm-win-tan-agg}
+#### Aggregation stages
+
+Each aggregation host can "flush the counts to the database periodically (such as every five minutes) or when it is running out of memory" [@tanAcingSystemDesign2024, Sec. 4.5.1,
+p. 89]: tumbling windows of five minutes in processing time; with event-time windows the flush waits for the watermark instead.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the count of sliding windows. For many $L$, $S$ and $e$.
+
+::: {#exr-win-proof-a}
+#### Part (a) by enumeration
+
+For $S$ dividing $L$, check that every $e \geq L$ lies in exactly $L/S$ windows $[jS, jS + L)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The proof counts the integers in an interval of length $L/S$; the check enumerates windows for random parameters.
+
+## Python
+
+The check.
+
+```{.python .run}
+import random
+random.seed(71)
+ok = True
+for _ in range(2000):
+    S = random.randint(1, 20); L = S * random.randint(1, 10); e = random.uniform(L, 50 * L)
+    ok &= sum(1 for j in range(0, int(e // S) + 2) if j * S <= e < j * S + L) == L // S
+print(ok)
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The second exercise relates delay to disorder. Disorder is at most the spread of delays.
+
+::: {#exr-win-bounded-delay}
+#### Bounded delays
+
+Show that if every event's delay lies in $[d_0, d_1]$, every event's disorder is at most $d_1 - d_0$, so $\delta = d_1 - d_0$ drops nothing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If event $f$ arrived before $e$, then $f + d_f \leq e + d_e$, so $f - e \leq d_e - d_f \leq d_1 - d_0$; the largest such $f$ minus $e$ is the disorder. By part (b), $\delta = d_1 - d_0$
+drops nothing. The run checks it.
+
+## Python
+
+A stream with delays in $[3, 12]$.
+
+```{.python .run}
+import random
+random.seed(72)
+ev = [random.uniform(0, 1000) for _ in range(5000)]
+arr = sorted((e + random.uniform(3, 12), e) for e in ev)
+m, worst = float("-inf"), 0.0
+for _, e in arr:
+    worst = max(worst, m - e); m = max(m, e)
+print(f"largest disorder {worst:.2f} <= 9")
+```
+
+```{.text .run-output}
+largest disorder 8.83 <= 9
+```
+::::
+:::
+
+The third exercise checks part (c) with random bounded delays. No window may change after closing.
+
+::: {#exr-win-proof-c}
+#### Part (c) by simulation
+
+Simulate streams with delays in $[0, d]$ and $\delta = d$, record each window's count when it closes, and check that no later event falls into a closed window.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @exr-win-bounded-delay the disorder is at most $d = \delta$, so part (c) applies; the simulation finds no event in a closed window.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import random
+random.seed(73)
+ok = True
+for _ in range(200):
+    d = random.uniform(1, 30)
+    arr = sorted((e + random.uniform(0, d), e) for e in (random.uniform(0, 500) for _ in range(500)))
+    m, closed = float("-inf"), set()
+    for _, e in arr:
+        ok &= int(e // 60) not in closed
+        m = max(m, e)
+        closed |= {j for j in range(0, int((m - d) // 60) + 1) if (j + 1) * 60 <= m - d}
+print("no event reached a closed window:", ok)
+```
+
+```{.text .run-output}
+no event reached a closed window: True
+```
+::::
+:::
+
+The fourth exercise estimates the drop fraction from the delays. At high rates, late means a delay above $\delta$.
+
+::: {#exr-win-drop-fraction}
+#### How many events are late
+
+Argue that at a high event rate the disorder of an event is close to its own delay minus the smallest recent delay, and evaluate the drop fraction for exponential delays of mean $10$
+and $\delta = 30$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Just before an event arrives, events with almost zero delay have just arrived, with times near the arrival time $a$; the event's time is $a - d_e$, so its disorder is about $d_e$. With
+exponential delays, $\mathbb P(d_e > 30) = e^{-3} = 0.050$, as the simulation of @exr-strm-choose-delta found.
+
+## Python
+
+The value.
+
+```{.python .run}
+import math
+print(round(math.exp(-3), 4))
+```
+
+```{.text .run-output}
+0.0498
+```
+::::
+:::
+
+The fifth exercise saves the state and the offset at different times. The restored state is inconsistent.
+
+::: {#exr-win-checkpoint-atomic}
+#### A checkpoint without its offset
+
+A processor saves its state at event $200$ and its offset at event $210$. What does a restore give, and which part of the proposition fails?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The state accounts for $200$ events but replay starts at $210$: events $200$ to $209$ are lost. Part (d) assumes state and offsets are saved atomically, the same condition as
+@exr-rp-snapshot-atomic.
+
+## Python
+
+The counts.
+
+```{.python .run}
+stream = [1] * 500
+state_at, offset_at = 200, 210
+restored = sum(stream[:state_at]) + sum(stream[offset_at:])
+print("restored total", restored, "| correct", sum(stream))
+```
+
+```{.text .run-output}
+restored total 490 | correct 500
+```
+::::
+:::
+
+The sixth exercise combines watermarks from several partitions. The minimum is safe.
+
+::: {#exr-win-per-partition}
+#### Watermarks per partition
+
+A processor reads three partitions, each in order of event time with bounded disorder within it. Why is the overall watermark the minimum of the partitions' watermarks, and what does a
+partition with no events do?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An event from a slow partition can be far behind the others' event times; the minimum waits for the slowest partition, so part (c)'s guarantee holds per partition and overall. An idle
+partition holds the minimum back indefinitely, so windows never close unless idle partitions are excluded after a timeout.
+
+## Python
+
+Three partitions, one slow.
+
+```{.python .run}
+wm = {"p0": 1000, "p1": 1003, "p2": 940}
+print("overall watermark", min(wm.values()))
+```
+
+```{.text .run-output}
+overall watermark 940
+```
+::::
+:::
+
+The seventh exercise counts sessions from feed views. Gaps decide.
+
+::: {#exr-win-sessions-count}
+#### Sessions of the photo service
+
+A user's views arrive as a Poisson process of rate $1$ per minute during $10$-minute visits separated by hours. With $g = 5$, how often is a visit split into two sessions?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A visit is split if some gap between its views is $5$ minutes or more. A gap exceeds $5$ with probability $e^{-5} = 0.0067$, and a visit has about $10$ gaps, which suggests about $6.7\%$;
+but a long gap leaves less of the ten minutes for further views, and the simulation gives $2.7\%$.
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import random
+random.seed(74)
+split = 0
+for _ in range(20000):
+    t, gaps = 0.0, []
+    while True:
+        dt = random.expovariate(1.0); t += dt
+        if t > 10: break
+        gaps.append(dt)
+    split += any(g >= 5 for g in gaps[1:])
+print(f"{split / 20000:.3f}")
+```
+
+```{.text .run-output}
+0.027
+```
+::::
+:::
+
+The eighth exercise counts part (d)'s re-emitted results. They are the results emitted since the checkpoint.
+
+::: {#exr-win-replay-duplicates}
+#### Duplicates after a restore
+
+Windows of one minute close every minute; checkpoints are taken every $5$ minutes; a crash happens at a uniformly random time. How many windows are emitted twice on average?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The windows closed since the last checkpoint, uniformly $0$ to $4$: $2$ on average. An idempotent sink, keyed by window, absorbs them.
+
+## Python
+
+The mean.
+
+```{.python .run}
+print(sum(range(5)) / 5)
+```
+
+```{.text .run-output}
+2.0
+```
+::::
+:::
+
+The ninth exercise compares two delays. Gilbert's iterator age is the processor's own lag.
+
+::: {#exr-win-gilbert-iterator-age}
+#### Iterator age and the watermark
+
+Gilbert monitors the "iterator age". If the processor falls $2$ minutes behind its input, what happens to windows' emission times with $\delta = 30\,\mathrm{s}$, and to late events?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Events are read $2$ minutes later but in the same order, so disorder and lateness are unchanged; the watermark advances by event time, so results appear $2$ minutes later in wall-clock time. Lag
+delays results without dropping more events.
+
+## Python
+
+Wall-clock emission times with and without lag.
+
+```{.python .run}
+end, delta, lag = 60, 30, 120
+print("emitted at about", end + delta, "s without lag,", end + delta + lag, "s with a 2-minute lag")
+```
+
+```{.text .run-output}
+emitted at about 90 s without lag, 210 s with a 2-minute lag
+```
+::::
+:::
+
+The tenth exercise reads Reis's comparison of tumbling windows with batch jobs. A daily window is a daily batch.
+
+::: {#exr-win-tumbling-vs-batch}
+#### A tumbling window as a batch
+
+Reis: the tumbling window "is similar to traditional batch ETL processing, where we might run a data update job every day or every hour" [@reisFundamentalsDataEngineering2022, Ch. 8,
+p. 284]. Under what condition does a daily tumbling window give the same counts as the daily batch of @exm-pipe-idempotent?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (c): when the watermark's delay covers the disorder of all the day's events, or when late events update the result. The batch job has the same problem in another form: it must
+run after its late data has arrived (@exr-pipe-late-data).
+
+## Python
+
+Counts with sufficient and insufficient delay.
+
+```{.python .run}
+import random
+random.seed(75)
+ev = [random.uniform(0, 86400) for _ in range(20000)]
+arr = sorted((e + random.uniform(0, 3600), e) for e in ev)
+def stream(delta):
+    m, kept = float("-inf"), 0
+    for _, e in arr:
+        kept += e >= m - delta; m = max(m, e)
+    return kept
+print("batch", len(ev), "| delta 3600:", stream(3600), "| delta 600:", stream(600))
+```
+
+```{.text .run-output}
+batch 20000 | delta 3600: 20000 | delta 600: 4432
+```
+::::
+:::
+
+::::

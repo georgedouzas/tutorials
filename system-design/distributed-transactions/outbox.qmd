@@ -1,0 +1,1095 @@
+---
+pagetitle: "The transactional outbox, CDC and dual writes"
+---
+
+# The transactional outbox, CDC and dual writes {#sec-outbox}
+
+The messaging chapter introduced the transactional outbox in one sentence: the change and an outbox row are written "in one database transaction, and a relay
+publishes the outbox rows and marks them as sent" (@def-event-sourcing, item 4, and @fig-es-outbox). This section makes the relay precise, adds
+reconciliation for what a dual write loses, and proves what a relay publishes, in what order, and how long a reconciled difference can last.
+
+For more on this topic, see @tanAcingSystemDesign2024 [Secs. 3.3.8, 5.3 and 5.5, pp. 63 and 112-114], @pachecoPrinciplesSoftwareArchitecture2024
+[Ch. 10, "Table diff", "Change Data Capture" and "Dual writing"], @gilbertSoftwareArchitecturePatterns2024 [Ch. 5, "Database-first event sourcing"] and
+@liuSystemDesignInterview2020 [Ch. 5, "Database and Queue"].
+
+## Relays and reconciliation
+
+The outbox turns two writes into one local transaction and a publication that can be repeated. What it cannot repair, reconciliation finds later.
+
+:::: {.statement-box}
+::: {#def-outbox}
+#### Outbox relays, log tailing and reconciliation
+
+1. An **outbox** is a table in a service's own database with one row per event to publish: an identifier, the payload and a mark that it has been sent. A change
+   and the outbox row describing it are written in one local transaction.
+2. A **polling relay** repeatedly selects the unsent outbox rows, publishes each to the broker, waits for the broker's acknowledgement and marks the row sent. A
+   **log-tailing relay** reads the database's transaction log instead, and publishes each committed change.
+3. A **dual write** (@def-event-sourcing, item 4) leaves the target missing changes when its second write fails. **Reconciliation** is a periodic process that
+   compares a source with a target, by a **table diff** of their rows or by counts, and repairs the differences it finds.
+:::
+
+::::
+
+Item 2's log tailing is Tan's "transaction log tailing pattern", where "a process called the transaction log miner tails a database's transaction log and produces
+each update as an event" [@tanAcingSystemDesign2024, Sec. 5.3, p. 113], and Pacheco's CDC, in which "you read the source database's log of all database changes,
+and use that log to apply changes to a new target database" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 10, "Change Data Capture"]. Item 3's table diff is
+Pacheco's: "you compare all the data in the source table with the data in a destination table, identifying the deltas" [@pachecoPrinciplesSoftwareArchitecture2024,
+Ch. 10, "Table diff"]. The name "polling relay" is this chapter's.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The relay copies the outbox of one database into another, standing for the broker. Both are `sqlite3` files.
+
+::: {#exm-ox-files}
+#### An outbox relay over two database files
+
+Three uploads commit with their outbox rows in `service.db`; the relay publishes them into `broker.db` and marks them sent.
+
+```{.python .run}
+import os, sqlite3
+for f in ("service.db", "broker.db"):
+    if os.path.exists(f): os.remove(f)
+svc, brk = sqlite3.connect("service.db"), sqlite3.connect("broker.db")
+svc.executescript("CREATE TABLE photos (id TEXT PRIMARY KEY); CREATE TABLE outbox (id INTEGER PRIMARY KEY, payload TEXT, sent INT DEFAULT 0);")
+brk.execute("CREATE TABLE topic (outbox_id INT, payload TEXT)")
+for p in ("p1", "p2", "p3"):
+    with svc:                                   # one local transaction
+        svc.execute("INSERT INTO photos VALUES (?)", (p,))
+        svc.execute("INSERT INTO outbox (payload) VALUES (?)", (f"uploaded {p}",))
+def relay():
+    for oid, payload in svc.execute("SELECT id, payload FROM outbox WHERE sent = 0 ORDER BY id").fetchall():
+        with brk: brk.execute("INSERT INTO topic VALUES (?, ?)", (oid, payload))      # publish, acknowledged
+        with svc: svc.execute("UPDATE outbox SET sent = 1 WHERE id = ?", (oid,))      # then mark
+relay()
+print(brk.execute("SELECT * FROM topic").fetchall(), svc.execute("SELECT COUNT(*) FROM outbox WHERE sent = 0").fetchone())
+```
+
+```{.text .run-output}
+[(1, 'uploaded p1'), (2, 'uploaded p2'), (3, 'uploaded p3')] (0,)
+```
+:::
+
+An aborted transaction takes its outbox row with it. Nothing is published for it.
+
+::: {#exm-ox-rollback}
+#### A transaction that aborts
+
+The second insert of a transaction violates a constraint, so the whole transaction rolls back, outbox row included.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.executescript("CREATE TABLE photos (id TEXT PRIMARY KEY); CREATE TABLE outbox (id INTEGER PRIMARY KEY, payload TEXT);")
+db.execute("INSERT INTO photos VALUES ('p1')"); db.commit()
+try:
+    with db:
+        db.execute("INSERT INTO outbox (payload) VALUES ('uploaded p1 again')")
+        db.execute("INSERT INTO photos VALUES ('p1')")       # duplicate key: the transaction aborts
+except sqlite3.IntegrityError:
+    pass
+print("outbox rows:", db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
+```
+
+```{.text .run-output}
+outbox rows: 0
+```
+:::
+
+Liu's first solution to the database-and-queue problem is the outbox's idea. The database does the enqueue in the same transaction.
+
+::: {#exm-ox-liu}
+#### Liu's database queue
+
+"Some databases support a post-processing queue where the query to save the record and insert it into the queue is transactional. Sometimes this isn't an
+option if the database doesn't come with queue support" [@liuSystemDesignInterview2020, Ch. 5, "Database and Queue"]. An outbox table makes any transactional
+database such a queue.
+:::
+
+Tan lists tools that tail a database log. They are log-tailing relays.
+
+::: {#exm-ox-tan-tailing}
+#### Log miners
+
+Debezium, Databus, DynamoDB Streams and Eventuate CDC Service "can be used as transaction log miners" [@tanAcingSystemDesign2024, Sec. 5.3, p. 113]; they need no
+outbox table, at the price of publishing row changes rather than chosen events (@exr-es-granularity).
+:::
+
+Pacheco uses dual writes on purpose, during data migrations. Their failure mode needs a remedy.
+
+::: {#exm-ox-pacheco-dual}
+#### Dual writes for migrations
+
+In a dual write "teams write to two different databases at the same time"; among its drawbacks, "Failure: What happens if the write fails in one of the DBs? How
+do you recover?", for which Pacheco's answer is to retry, or to "ignore it and let the table diff component take care of that"
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 10, "Dual writing"].
+:::
+
+Item 3 in code. A diff finds the rows the target lacks or has wrong.
+
+::: {#exm-ox-diff}
+#### A table diff
+
+The source has four photos; the target missed one and has a stale caption for another.
+
+```{.python .run}
+source = {"p1": "sea", "p2": "cat", "p3": "dog", "p4": "sky"}
+target = {"p1": "sea", "p2": "kitten", "p4": "sky"}
+missing = sorted(set(source) - set(target))
+wrong = sorted(k for k in source if k in target and source[k] != target[k])
+target.update({k: source[k] for k in missing + wrong})
+print("missing", missing, "| wrong", wrong, "| repaired:", target == source)
+```
+
+```{.text .run-output}
+missing ['p3'] | wrong ['p2'] | repaired: True
+```
+:::
+
+Table diffs read everything. Pacheco notes the limit.
+
+::: {#exm-ox-pacheco-cost}
+#### The cost of a diff
+
+"Table diffs have limitations with large tables or datasets because you need to read the source table from time to time. You can reduce some of the impacts of
+this technique by reading from a read replica instead" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 10, "Table diff"]. Diffing $10^9$ rows at $10^6$ rows a
+second takes $17$ minutes.
+
+```{.python .run}
+print(f"{1e9 / 1e6 / 60:.0f} min")
+```
+
+```{.text .run-output}
+17 min
+```
+:::
+
+Tan's periodic audit is reconciliation for writes that fail silently. It compares what was written with what was meant.
+
+::: {#exm-ox-tan-audit}
+#### Logging and auditing
+
+"One method to handle silent errors is to log our write requests and perform periodic auditing. An auditing job can process the logs and verify that the data on
+the service we write to matches the expected values" [@tanAcingSystemDesign2024, Sec. 3.3.8, p. 63].
+:::
+
+Counts are a cheap diff. Kafka's pipeline audits itself this way.
+
+::: {#exm-ox-kafka-counts}
+#### Reconciling by counts
+
+Each producer "periodically generates a monitoring event, which records the number of messages published by that producer for each topic within a fixed time
+window"; consumers "count the number of messages that they have received from a given topic and validate those counts with the monitoring events"
+[@kreps2011kafka, Sec. 4]. Counts detect a loss but not which message was lost.
+:::
+
+Gilbert publishes domain events from the database's own change stream. It is a log-tailing relay.
+
+::: {#exm-ox-gilbert}
+#### Publishing from the change stream
+
+In database-first event sourcing a trigger function consumes the table's CDC stream and "produces a domain event to the event hub", relying "on the at-least-once
+semantics of stream processing to help guarantee that we eventually publish the domain events" [@gilbertSoftwareArchitecturePatterns2024, Ch. 5,
+"Database-first event sourcing"].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise crashes the relay of @exm-ox-files between publish and mark. It republishes on restart.
+
+::: {#exr-ox-relay-crash}
+#### A relay that crashes
+
+Crash the relay after publishing row $2$ and before marking it, restart it, and count the copies of each event in the broker.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Row $2$ is unsent on restart and is published again: two copies; the others one each. Consumers deduplicate by the outbox identifier
+(@prp-idempotent-consumer (b)).
+
+## Python
+
+The crash and restart.
+
+```{.python .run}
+outbox = [{"id": i, "sent": False} for i in (1, 2, 3)]
+topic = []
+def relay(crash_after=None):
+    for r in outbox:
+        if r["sent"]: continue
+        topic.append(r["id"])
+        if r["id"] == crash_after: return
+        r["sent"] = True
+relay(crash_after=2); relay()
+print({i: topic.count(i) for i in (1, 2, 3)})
+```
+
+```{.text .run-output}
+{1: 1, 2: 2, 3: 1}
+```
+::::
+:::
+
+The second exercise reverses the relay's two steps. Duplicates become losses.
+
+::: {#exr-ox-mark-first}
+#### Marking before publishing
+
+A relay marks a row sent and then publishes it. What does a crash between the two do?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The row is marked but never published, and the relay will not select it again: the event is lost. It is the acknowledgement-first order of
+@prp-idempotent-consumer (a), at most once.
+
+## Python
+
+The crash.
+
+```{.python .run}
+outbox = [{"id": 1, "sent": False}]
+topic = []
+outbox[0]["sent"] = True       # mark
+# crash before publishing
+print("published:", topic, "| still selected later:", [r["id"] for r in outbox if not r["sent"]])
+```
+
+```{.text .run-output}
+published: [] | still selected later: []
+```
+::::
+:::
+
+The third exercise sets the relay's polling interval. It adds to every event's delay.
+
+::: {#exr-ox-polling}
+#### How often to poll
+
+The relay polls every $\Delta_p$ seconds. Find the mean and largest extra delay of an event, and the queries a day for $\Delta_p = 0.1$ and $1\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An event committed at a uniform time waits for the next poll: mean $\Delta_p/2$, at most $\Delta_p$. Polling costs $86400/\Delta_p$ queries a day: $8.6 \times 10^5$ and
+$8.6 \times 10^4$. A log-tailing relay avoids the trade-off by being notified of new log entries.
+
+## Python
+
+Both intervals.
+
+```{.python .run}
+for dp in (0.1, 1.0): print(dp, "s: mean delay", dp / 2, "max", dp, "| queries/day", int(86400 / dp))
+```
+
+```{.text .run-output}
+0.1 s: mean delay 0.05 max 0.1 | queries/day 864000
+1.0 s: mean delay 0.5 max 1.0 | queries/day 86400
+```
+::::
+:::
+
+The fourth exercise keeps the outbox small. Sent rows can go after a while.
+
+::: {#exr-ox-cleanup}
+#### Deleting sent rows
+
+At $694$ events a second, how large is the outbox after a day if sent rows are never deleted, with $1\,\mathrm{kB}$ rows? When may a sent row be deleted?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$6.0 \times 10^7$ rows, $60\,\mathrm{GB}$ a day. A sent row may be deleted once the broker retains its event durably; keeping it for a few days helps reconciliation
+and replay to the broker if the broker loses data.
+
+## Python
+
+The size.
+
+```{.python .run}
+rate = 3 * 2e7 / 86400
+print(f"{rate * 86400:.2g} rows, {rate * 86400 * 1e3 / 1e9:.0f} GB per day")
+```
+
+```{.text .run-output}
+6e+07 rows, 60 GB per day
+```
+::::
+:::
+
+The fifth exercise simulates a dual write to a search index. One write in a thousand fails.
+
+::: {#exr-ox-dual-loss}
+#### What a dual write loses
+
+Each upload writes the metadata store and then the search index, whose write fails with probability $10^{-3}$ and is not retried. Simulate $10^5$ uploads and
+count the photos missing from search; then reconcile.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The run misses $119$, against $100$ expected, all found by a diff of identifiers and repaired, as item 3 says; between failure and repair, search silently lacks them.
+
+## Python
+
+The simulation and the repair.
+
+```{.python .run}
+import random
+random.seed(40)
+store, index = set(), set()
+for i in range(100000):
+    store.add(i)
+    if random.random() > 1e-3: index.add(i)
+missing = store - index
+index |= missing
+print("missing before reconciliation:", len(missing), "| after:", len(store - index))
+```
+
+```{.text .run-output}
+missing before reconciliation: 119 | after: 0
+```
+::::
+:::
+
+The sixth exercise defeats a reconciliation by counts. A loss and a duplicate cancel.
+
+::: {#exr-ox-counts}
+#### Counts are not enough
+
+A target has the same number of rows as the source, but one row is duplicated and another missing. Show that counts miss it and a diff by key finds it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Counts agree, $3 = 3$; a diff of the key sets finds the missing key and the duplicate. Counts are a cheap first check (@exm-ox-kafka-counts), not a proof of
+equality.
+
+## Python
+
+Both checks.
+
+```{.python .run}
+source = ["p1", "p2", "p3"]
+target = ["p1", "p1", "p3"]
+print("counts equal:", len(source) == len(target), "| missing:", sorted(set(source) - set(target)),
+      "| duplicated:", sorted({k for k in target if target.count(k) > 1}))
+```
+
+```{.text .run-output}
+counts equal: True | missing: ['p2'] | duplicated: ['p1']
+```
+::::
+:::
+
+The seventh exercise compares the two relays of item 2. They differ in what they publish and what they need.
+
+::: {#exr-ox-tailing-vs-polling}
+#### Log tailing or polling
+
+List what each relay of item 2 needs from the database and what it publishes, and choose one for the upload events.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Polling needs only an outbox table and a query, and publishes the events the service chose to write. Log tailing needs access to the transaction log and a
+tool to read it, and publishes every row change, with no extra table and no polling delay. For the upload events, whose payload the consumers rely on, the outbox
+gives a stable contract (@exr-es-contract); log tailing suits copying tables to a search index.
+
+## Python
+
+The comparison as a table.
+
+```{.python .run}
+rows = [("needs", "an outbox table", "the transaction log and a reader"),
+        ("publishes", "chosen events", "every row change"),
+        ("delay", "polling interval", "log reading lag")]
+for r in rows: print(f"{r[0]:10s} polling: {r[1]:18s} tailing: {r[2]}")
+```
+
+```{.text .run-output}
+needs      polling: an outbox table    tailing: the transaction log and a reader
+publishes  polling: chosen events      tailing: every row change
+delay      polling: polling interval   tailing: log reading lag
+```
+::::
+:::
+
+The eighth exercise makes Tan's transaction supervisor a reconciliation. It compares the saga's records with the services'.
+
+::: {#exr-ox-supervisor}
+#### Reconciliation for sagas
+
+Tan's supervisor "periodically syncs the various destinations in case any writes fail" [@tanAcingSystemDesign2024, Sec. 5.5, p. 114]. For the print order of
+@sec-sagas, what does it compare, and what does it do on a difference?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It compares charges with print jobs: a charged order without a job is a stuck saga, a job without a charge an error. It proposes the missing step or a
+compensation, and, following Tan, logs every compensation and lets an operator approve it.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+charges, jobs = {"o1", "o2", "o3"}, {"o1", "o3", "o4"}
+print("charged without job:", sorted(charges - jobs), "| job without charge:", sorted(jobs - charges))
+```
+
+```{.text .run-output}
+charged without job: ['o2'] | job without charge: ['o4']
+```
+::::
+:::
+
+The ninth exercise reads Pacheco's first drawback. Only rows that are written get dual-written.
+
+::: {#exr-ox-cold-data}
+#### Dual writes miss cold data
+
+During a migration by dual writes, $2\%$ of the $10^8$ photo rows are updated per day. What fraction has reached the new store after a week, and what completes it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each row is untouched with probability $0.98^7 = 0.87$, so only $13\%$ has been copied: "dual writes only happen for data the service actively processes"
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 10, "Dual writing"]. A backfill driven by a table diff copies the rest.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+print(f"copied after a week: {1 - 0.98 ** 7:.3f}")
+```
+
+```{.text .run-output}
+copied after a week: 0.132
+```
+::::
+:::
+
+The tenth exercise orders the outbox by identifier. Identifiers are assigned when rows are inserted.
+
+::: {#exr-ox-order-insert}
+#### Identifiers and commit order
+
+Transactions $A$ and $B$ insert outbox rows $5$ and $6$; $B$ commits first. In what order does a polling relay publish them if it polls between the two commits, and
+after both?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Between the commits it sees only row $6$ and publishes it; then row $5$: order $6, 5$, which is commit order. After both, it publishes $5, 6$, which is not. The
+relay's order follows identifiers among the rows it sees, not commits.
+
+## Python
+
+Both polls.
+
+```{.python .run}
+committed_between = [6]
+committed_after = [5, 6]
+print("poll between:", committed_between, "then", [5], "| poll after both:", sorted(committed_after))
+```
+
+```{.text .run-output}
+poll between: [6] then [5] | poll after both: [5, 6]
+```
+::::
+:::
+
+::::
+
+## What a relay publishes
+
+A relay publishes every committed change, possibly twice, and only those. How it remembers its progress decides whether it can skip one.
+
+:::: {.statement-box}
+::: {#prp-outbox}
+#### Guarantees of the outbox and of reconciliation
+
+Let changes and their outbox rows be written in single local transactions, as in @def-outbox.
+
+(a) If, from some time on, a polling relay runs without crashing and each publication is eventually acknowledged, every committed change is published at least
+once; no change of an aborted transaction is ever published.
+
+(b) A relay that marks a row after its publication is acknowledged publishes a row more than once only if it crashes, or loses the acknowledgement, between the
+publication and the mark.
+
+(c) A relay that remembers only the largest identifier it has published, and selects rows with larger identifiers, can skip a committed row for ever when
+identifiers are assigned on insertion and transactions commit out of identifier order. A relay that selects rows by their unsent mark never skips one.
+
+(d) If the second write of a dual write fails independently with probability $f$ and is not retried, the expected number of changes missing from the target after
+$N$ writes is $fN$. If reconciliation starts at least every $P$ and repairs, within time $R$, every difference present when it starts, a change missing from the
+target stays missing for at most $P + R$.
+:::
+
+::::
+
+*Proof.* (a) A committed change's outbox row is committed with it, unmarked. From the time the relay stops crashing, each of its polls selects every unmarked
+committed row; a selected row is published and, once acknowledged, marked. So every committed row is eventually published and acknowledged. An aborted transaction's
+row was never committed, so no poll selects it.
+
+(b) A row is published by a poll that selects it, which happens only while it is unmarked. After a publication is acknowledged and the row marked, no later poll
+selects it. So a second publication requires a poll that selected the row after a publication but before the mark: a crash or a lost acknowledgement in between.
+
+(c) Let row $5$ be inserted before row $6$ but committed after it, and let the relay poll between the two commits: it sees row $6$, publishes it and remembers $6$.
+Every later poll selects identifiers above $6$, so row $5$ is never published. A relay selecting unmarked rows selects row $5$ at its next poll after the commit, as in
+(a).
+
+(d) Each of the $N$ second writes fails with probability $f$, so the expected number of failures, by linearity of expectation, is $fN$. A change missing from time
+$t$ is still missing when the next reconciliation starts, at most $P$ later, unless repaired before; that reconciliation repairs it within $R$, so by $t + P + R$.
+$\square$
+
+Part (a) is why the outbox is the remedy of @exr-es-dual-write; part (c) is a failure that the "sent" mark of @def-event-sourcing avoids; part (d) prices Pacheco's
+choice to "let the table diff component take care of" failed dual writes.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) with a broker that refuses one publication in ten. The relay keeps trying unmarked rows.
+
+::: {#exm-oxp-retry-publish}
+#### Publications that fail
+
+A thousand committed rows are published by a relay whose publications fail with probability $0.1$; after enough polls all are published, some after several
+tries.
+
+```{.python .run}
+import random
+random.seed(41)
+unsent, polls, published = set(range(1000)), 0, set()
+while unsent:
+    polls += 1
+    for r in sorted(unsent):
+        if random.random() > 0.1: published.add(r); unsent.discard(r)
+print("polls", polls, "| published", len(published))
+```
+
+```{.text .run-output}
+polls 3 | published 1000
+```
+:::
+
+Part (c)'s skip in a run. Two transactions commit out of identifier order.
+
+::: {#exm-oxp-hwm}
+#### Skipping with a high-water mark
+
+Rows $5$ and $6$ commit in the order $6, 5$, with a poll in between; the high-water-mark relay never publishes $5$, the mark-based relay does.
+
+```{.python .run}
+committed = []
+hwm, by_hwm, by_mark, sent = 0, [], [], set()
+def poll():
+    global hwm
+    for r in sorted(committed):
+        if r > hwm: by_hwm.append(r)
+        if r not in sent: by_mark.append(r); sent.add(r)
+    hwm = max([hwm] + committed)
+committed.append(6); poll(); committed.append(5); poll(); poll()
+print("high-water mark published", by_hwm, "| mark-based published", by_mark)
+```
+
+```{.text .run-output}
+high-water mark published [6] | mark-based published [6, 5]
+```
+:::
+
+Part (b)'s duplicates are harmless to a deduplicating consumer. The outbox identifier is the key.
+
+::: {#exm-oxp-dedupe}
+#### Duplicates at the consumer
+
+A topic holds outbox events $1, 2, 2, 3$ after a relay crash; the feed consumer applies each identifier once.
+
+```{.python .run}
+topic = [1, 2, 2, 3]
+seen, applied = set(), []
+for oid in topic:
+    if oid in seen: continue
+    seen.add(oid); applied.append(oid)
+print(applied)
+```
+
+```{.text .run-output}
+[1, 2, 3]
+```
+:::
+
+Part (d) for the search index. A thousandth of a day's uploads is twenty thousand photos.
+
+::: {#exm-oxp-loss}
+#### Expected losses of a dual write
+
+With $f = 10^{-3}$ and $2 \times 10^7$ uploads a day, $2 \times 10^4$ photos a day are missing from search until reconciliation, against none with an outbox.
+
+```{.python .run}
+print(f"{1e-3 * 2e7:.0f}")
+```
+
+```{.text .run-output}
+20000
+```
+:::
+
+Part (d)'s bound with an hourly diff. A photo can be missing for up to an hour and the diff's duration.
+
+::: {#exm-oxp-window}
+#### How long a photo is missing
+
+With reconciliation every hour taking $10$ minutes, a missing photo is repaired within $70$ minutes; with a diff every $5$ minutes taking $1$, within $6$.
+
+```{.python .run}
+for P, R in ((60, 10), (5, 1)): print(f"P={P} min, R={R} min: missing at most {P + R} min")
+```
+
+```{.text .run-output}
+P=60 min, R=10 min: missing at most 70 min
+P=5 min, R=1 min: missing at most 6 min
+```
+:::
+
+Part (a)'s second claim is what a dual write lacks. A dual write can publish an event and then fail to commit.
+
+::: {#exm-oxp-abort}
+#### Nothing from aborted transactions
+
+Publishing first and committing second, a failed commit leaves an event for a change that never happened; the outbox cannot do this, since the event is a row
+of the same transaction (@exm-ox-rollback).
+:::
+
+A relay that publishes rows one at a time in identifier order keeps that order in the topic. Commit order is a different matter.
+
+::: {#exm-oxp-order}
+#### Order of publication
+
+Waiting for each acknowledgement before the next publication keeps the topic in the relay's order, as in @prp-consumer-group (b); by part (c)'s example, that
+order follows identifiers, and two transactions that commit close together can appear in either order. Consumers that need order per entity rely on per-key
+versions (@prp-idempotent-consumer (d)).
+:::
+
+A transaction log is written in commit order. A log-tailing relay publishes in that order.
+
+::: {#exm-oxp-tailing}
+#### Log tailing and commit order
+
+Since the log records commits in the order they happen, part (c)'s skip and reordering cannot occur for a log-tailing relay that remembers its log position:
+positions are assigned at commit, not at insert.
+:::
+
+Pacheco's alternative to the diff is to retry. Retries cap the loss but not to zero.
+
+::: {#exm-oxp-pacheco-retry}
+#### Retrying a dual write
+
+Retrying a failed second write three times with independent failures of $10^{-3}$ leaves $10^{-12}$ of writes missing, but a crash of the writer between the two
+writes still loses the second: Pacheco's "you also cannot retry forever, so after 3 attempts, what do you do?" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 10,
+"Dual writing"].
+
+```{.python .run}
+print(f"{1e-3 ** 4:.0e}")
+```
+
+```{.text .run-output}
+1e-12
+```
+:::
+
+The relay of @exm-ox-files with failures. Every committed row reaches the broker database.
+
+::: {#exm-oxp-two-files}
+#### Part (a) across two files
+
+Commits of $100$ uploads, a relay that crashes after random publications and restarts; the broker file ends with every row at least once.
+
+```{.python .run}
+import os, random, sqlite3
+random.seed(42)
+for f in ("svc2.db", "brk2.db"):
+    if os.path.exists(f): os.remove(f)
+svc, brk = sqlite3.connect("svc2.db"), sqlite3.connect("brk2.db")
+svc.execute("CREATE TABLE outbox (id INTEGER PRIMARY KEY, sent INT DEFAULT 0)"); brk.execute("CREATE TABLE topic (id INT)")
+with svc: svc.executemany("INSERT INTO outbox (id) VALUES (?)", [(i,) for i in range(100)])
+while True:
+    rows = svc.execute("SELECT id FROM outbox WHERE sent = 0 ORDER BY id").fetchall()
+    if not rows: break
+    for (i,) in rows:
+        with brk: brk.execute("INSERT INTO topic VALUES (?)", (i,))
+        if random.random() < 0.05: break                      # crash before marking
+        with svc: svc.execute("UPDATE outbox SET sent = 1 WHERE id = ?", (i,))
+n, d = brk.execute("SELECT COUNT(DISTINCT id), COUNT(*) FROM topic").fetchone()
+print("distinct published", n, "| total publications", d)
+```
+
+```{.text .run-output}
+distinct published 100 | total publications 108
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) with random crashes and aborts. Every committed row and no aborted one must be published.
+
+::: {#exr-oxp-proof-a}
+#### Part (a) by machine
+
+Simulate transactions that commit or abort at random, and a relay that crashes at random, and check part (a)'s two claims.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The proof's two arguments are the loop's invariants: committed unmarked rows are always selected, aborted rows never exist; the simulation confirms both.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import random
+random.seed(43)
+ok = True
+for _ in range(500):
+    committed = [i for i in range(50) if random.random() > 0.2]
+    marked, published = set(), []
+    while len(marked) < len(committed):
+        for r in committed:
+            if r in marked: continue
+            published.append(r)
+            if random.random() < 0.1: break            # crash before marking
+            marked.add(r)
+    ok &= set(published) == set(committed)
+print("exactly the committed rows published:", ok)
+```
+
+```{.text .run-output}
+exactly the committed rows published: True
+```
+::::
+:::
+
+The second exercise repairs part (c)'s relay. It must not trust identifiers below the mark to be final.
+
+::: {#exr-oxp-hwm-fix}
+#### Fixing the high-water mark
+
+Propose two ways to keep a high-water-mark relay while avoiding part (c)'s skip.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Assign identifiers at commit, as a log position is, so commit order and identifier order agree; or keep a safety margin, re-reading identifiers above the mark minus a
+window and deduplicating, which works if no transaction stays open longer than the window. The unsent mark of part (c) needs neither assumption.
+
+## Python
+
+The window method on the example.
+
+```{.python .run}
+committed, published, hwm, window = [], set(), 0, 5
+def poll():
+    global hwm
+    for r in sorted(committed):
+        if r > hwm - window and r not in published: published.add(r)
+    hwm = max([hwm] + committed)
+committed.append(6); poll(); committed.append(5); poll()
+print(sorted(published))
+```
+
+```{.text .run-output}
+[5, 6]
+```
+::::
+:::
+
+The third exercise counts part (b)'s duplicates. They are as frequent as crashes in a short window.
+
+::: {#exr-oxp-dup-rate}
+#### How many duplicates
+
+The relay crashes once a day, at a uniform time, and the window between publication and mark is $2\,\mathrm{ms}$ out of every $5\,\mathrm{ms}$ of work. How many
+duplicates a day?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A crash falls in a window with probability $0.4$ and then duplicates one row: $0.4$ duplicates a day on average. Lost acknowledgements add more, one per lost
+acknowledgement.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+print("expected duplicates per day:", 2 / 5)
+```
+
+```{.text .run-output}
+expected duplicates per day: 0.4
+```
+::::
+:::
+
+The fourth exercise chooses $P$ from a freshness target. Part (d) gives the bound.
+
+::: {#exr-oxp-diff-period}
+#### Choosing the diff period
+
+Search must not miss a photo for more than $15$ minutes, and a diff of recent rows takes $2$ minutes. What period $P$ is needed, and how many photos are missing at a
+time on average with $f = 10^{-3}$ at $231$ uploads a second?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$P + R \leq 15$ gives $P \leq 13$ minutes. A missing photo waits on average about $P/2 + R = 8.5$ minutes, so by Little's law about $231 \times 10^{-3} \times 510 = 118$
+are missing at a time (@thm-littles-law).
+
+## Python
+
+The numbers.
+
+```{.python .run}
+P, R, lam, f = 13 * 60, 2 * 60, 2e7 / 86400, 1e-3
+print("P =", P / 60, "min | missing at a time:", round(lam * f * (P / 2 + R)))
+```
+
+```{.text .run-output}
+P = 13.0 min | missing at a time: 118
+```
+::::
+:::
+
+The fifth exercise loses the broker's acknowledgement. The relay cannot tell it from a failed publication.
+
+::: {#exr-oxp-ack-lost}
+#### A lost acknowledgement
+
+The broker stores an event and its acknowledgement is lost. What does the relay do, and which part of the proposition covers it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It does not mark the row, so the next poll publishes it again: a duplicate, covered by part (b). Telling the two cases apart would need the broker to deduplicate by
+outbox identifier, which moves the end-to-end check, but not the need for it, to the broker.
+
+## Python
+
+Publication with a lost acknowledgement.
+
+```{.python .run}
+topic, marked = [], False
+for attempt in range(2):
+    topic.append(7)                       # stored by the broker
+    ack = attempt == 1                    # the first acknowledgement is lost
+    if ack: marked = True; break
+print("copies:", topic.count(7), "| marked:", marked)
+```
+
+```{.text .run-output}
+copies: 2 | marked: True
+```
+::::
+:::
+
+The sixth exercise asks what part (d)'s first claim needs. Linearity of expectation needs no independence.
+
+::: {#exr-oxp-linearity}
+#### Expected losses without independence
+
+Show that $\mathbb E[\text{missing}] = fN$ holds even if failures are correlated, as in an outage, and what correlation does change.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The number missing is a sum of indicators with expectations $f$, and the expectation of a sum is the sum of expectations, whatever the dependence. Correlation changes
+the spread: an outage loses many writes at once, so the missing count can be far above $fN$ on a bad day.
+
+## Python
+
+Independent and correlated failures with the same $f$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(44)
+N, f, days = 1000, 1e-2, 20000
+indep = rng.binomial(N, f, days)
+corr = np.where(rng.random(days) < f, N, 0)          # all writes of a day fail with probability f
+print(f"means {indep.mean():.1f} and {corr.mean():.1f} (fN = {f * N:.0f}); largest day {indep.max()} vs {corr.max()}")
+```
+
+```{.text .run-output}
+means 10.0 and 9.1 (fN = 10); largest day 27 vs 1000
+```
+::::
+:::
+
+The seventh exercise combines parts (a) and (b) with deduplication. The consumer applies each change exactly once.
+
+::: {#exr-oxp-consumer-view}
+#### What the consumer sees
+
+Show that a deduplicating consumer of a mark-based relay's topic applies every committed change once and no aborted change, if it keeps all identifiers.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (a) every committed change appears at least once and no aborted one appears; by @prp-idempotent-consumer (b), deduplication by the outbox identifier applies
+each once: effectively once end to end (@def-delivery-semantics).
+
+## Python
+
+A topic with duplicates and the consumer.
+
+```{.python .run}
+committed = {1, 2, 3, 4}
+topic = [1, 2, 2, 3, 4, 4, 4]
+applied = []
+for oid in topic:
+    if oid not in applied: applied.append(oid)
+print(set(applied) == committed, applied)
+```
+
+```{.text .run-output}
+True [1, 2, 3, 4]
+```
+::::
+:::
+
+The eighth exercise stretches part (c)'s example. The window method fails for a long transaction.
+
+::: {#exr-oxp-long-tx}
+#### A long transaction
+
+With the window method of @exr-oxp-hwm-fix and a window of $5$ identifiers, a transaction holds row $5$ open while rows $6$ to $20$ commit. What happens?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By the time row $5$ commits the mark is $20$ and the relay reads only above $15$: row $5$ is skipped, as in part (c). The window must cover the longest transaction,
+which is rarely bounded; the unsent mark has no such assumption.
+
+## Python
+
+The run.
+
+```{.python .run}
+committed, published, hwm, window = [], set(), 0, 5
+def poll():
+    global hwm
+    for r in sorted(committed):
+        if r > hwm - window and r not in published: published.add(r)
+    hwm = max([hwm] + committed)
+for r in range(6, 21): committed.append(r); poll()
+committed.append(5); poll()
+print("row 5 published:", 5 in published)
+```
+
+```{.text .run-output}
+row 5 published: False
+```
+::::
+:::
+
+The ninth exercise lets reconciliation race with new writes. A repair can overwrite a newer value.
+
+::: {#exr-oxp-repair-race}
+#### Repairing while writing
+
+A diff reads the source caption "sea", then the user changes it to "sky" and both stores are updated; then the diff writes "sea" to the target. What guards against
+this?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Repair with a version check: write only if the source's version is newer than the target's (@prp-idempotent-consumer (d)), or re-read the source at repair time. Part
+(d) assumes repairs are correct; this makes them so.
+
+## Python
+
+The race with and without versions.
+
+```{.python .run}
+source = {"v": 2, "caption": "sky"}; target = {"v": 2, "caption": "sky"}
+stale_read = {"v": 1, "caption": "sea"}
+plain = dict(stale_read)
+guarded = stale_read if stale_read["v"] > target["v"] else target
+print("plain repair:", plain["caption"], "| versioned repair:", guarded["caption"])
+```
+
+```{.text .run-output}
+plain repair: sea | versioned repair: sky
+```
+::::
+:::
+
+The tenth exercise compares the costs of preventing and of repairing. Both have a price.
+
+::: {#exr-oxp-cost-compare}
+#### Outbox or reconciliation
+
+An outbox adds one row write per change, $1\,\mathrm{kB}$, and a relay; reconciliation by hourly diff of $10^8$ rows at $10^6$ rows a second costs $100\,\mathrm{s}$ of
+reads per hour. Which costs more for $231$ changes a second, and which gives a better guarantee?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The outbox writes $231$ extra rows a second, $0.23\,\mathrm{MB/s}$; the diff reads $10^8$ rows an hour, $2.8 \times 10^4$ a second on average. The outbox is cheaper here
+and guarantees publication by part (a); the diff only bounds the time a loss lasts, by part (d). Both together catch what the outbox cannot, such as bugs in consumers.
+
+## Python
+
+The two rates.
+
+```{.python .run}
+print(f"outbox rows/s {2e7 / 86400:.0f} ({2e7 / 86400 * 1e3 / 1e6:.2f} MB/s) | diff rows read/s {1e8 / 3600:.3g}")
+```
+
+```{.text .run-output}
+outbox rows/s 231 (0.23 MB/s) | diff rows read/s 2.78e+04
+```
+::::
+:::
+
+::::

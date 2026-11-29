@@ -1,0 +1,1095 @@
+---
+pagetitle: "Estimating load: requests, storage, bandwidth and servers"
+---
+
+# Estimating load: requests, storage, bandwidth and servers {#sec-estimating-load}
+
+Xu quotes Dean's definition of the subject of this section: "back-of-the-envelope calculations are estimates you create
+using a combination of thought experiments and common performance numbers to get a good feel for which designs will
+meet your requirements" [@SystemDesignInterview2021, Ch. 2]. The commonly asked estimates, in Xu's list, are "QPS, peak
+QPS, storage, cache, number of servers", and Liu writes down the formulas for the first ones
+[@liuSystemDesignInterview2020, Ch. 5, "Types of Back-of-the-Envelope Calculations"]. Liu also says what the estimate is
+for: "One of the purposes of back-of-the-envelope math is to justify a design", and an estimate with which nothing is
+done is a "common mistake" (same chapter, "What is the Purpose?" and "Common Mistakes"). This section collects the
+formulas into one definition and then proves how the errors of the assumptions propagate into the result, which says
+how far an estimate can be trusted.
+
+For more on this topic, see @SystemDesignInterview2021 [Chs. 2, 8 and 14], @liuSystemDesignInterview2020 [Ch. 5 and
+Apps. 1-4] and @tanAcingSystemDesign2024 [Secs. 2.1 and 3.1].
+
+## The load estimate
+
+The definition below takes the workload assumptions of a requirements specification and returns the numbers that the
+high-level design must accommodate. Each formula is a product of assumptions, divided by a constant that converts days
+into seconds; the number of servers is the only one with a rounding, and the only one that needs a measured capacity.
+
+:::: {.statement-box}
+::: {#def-load-estimate}
+#### Load estimate
+
+Let the workload assumptions (@def-requirements-specification) give $U$ daily active users and, for each operation $o$,
+the mean number $\nu_o$ of requests per active user per day and the mean payload $s_o$ in bytes. Let $\kappa \geq 1$ be
+the peak factor, $N$ the replication factor and $\Delta$ the retention period in days of the stored data, and, for a
+tier of identical servers, $\mu$ the rate one server can serve within its latency budget and $\rho_{\max} \in (0, 1]$ the
+utilisation at which it is planned to run. The **load estimate** consists of:
+
+1. the mean request rate of each operation, $\lambda_o = U\nu_o/86\,400\,\mathrm{s}$, and its peak rate $\kappa\lambda_o$;
+2. the mean bandwidth of each operation, $\beta_o = \lambda_os_o$ in bytes per second, and its peak $\kappa\beta_o$;
+3. the stored volume after the retention period, $D = N\Delta\sum_oU\nu_os_o$, the sum running over the operations
+   that store their payload;
+4. the number of servers of a tier that receives the operations $O$, $c = \lceil\kappa\sum_{o \in O}\lambda_o/(\rho_{\max}
+   \mu)\rceil$.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's worked example is the template for the definition. Its numbers are worth recomputing, because the rounding is part
+of the method.
+
+::: {#exm-load-xu-twitter}
+#### Xu's microblogging estimate
+
+With $U = 1.5 \times 10^8$ and $\nu_{\text{post}} = 2$, item 1 gives $\lambda = 3 \times 10^8/86\,400 = 3472$ posts per
+second, which Xu rounds to "~3500", and a "Peek QPS = 2 * QPS = ~7000", so $\kappa = 2$. Media storage is "150 million *
+2 * 10% * 1 MB = 30 TB per day" and "~55 PB" over five years [@SystemDesignInterview2021, Ch. 2]: item 3 with $N = 1$,
+$s = 1\,\mathrm{MB}$ for the tenth of posts that carry media, and $\Delta = 1825$ days.
+:::
+
+Tan's search example of @exr-req-derive-rate stops at the request rate. Completing it with a payload gives the
+bandwidth, which shows that a high request rate does not by itself mean a high bandwidth.
+
+::: {#exm-load-tan-search}
+#### Search traffic
+
+$10^{10}$ searches a day are $\lambda = 1.16 \times 10^5$ per second. If a result page is $50\,\mathrm{kB}$, item 2 gives
+$\beta = 5.8 \times 10^9\,\mathrm{B/s}$, about $46\,\mathrm{Gb/s}$ on average: a large rate of small responses.
+:::
+
+Liu's worked example multiplies the factors in scientific notation and includes the replication factor. Its result is a
+daily volume, the input of item 3.
+
+::: {#exm-load-liu-photos}
+#### Liu's photo volume
+
+Liu takes $2 \times 10^8$ daily active users, $10\%$ of whom post, $10$ photos each of $10\,\mathrm{MB}$, and a
+replication factor of $3$, and groups the powers of ten: $10^8 \times 10^7 \times 10^1 = 10^{16}$ times $0.1 \times 3
+\times 2 = 0.6$, so $6 \times 10^{15}\,\mathrm B$, "6 Petabytes" a day [@liuSystemDesignInterview2020, Ch. 5,
+"Back-of-the-Envelope Calculation Techniques"].
+:::
+
+The running example now gets its request rates. Its two operations differ by a factor of $250$, which decides the
+shape of its design.
+
+::: {#exm-load-photoshare-rates}
+#### Request rates of the photo-sharing service
+
+With the assumptions of @exm-req-workload-assumptions, uploads arrive at $\lambda_{\text{up}} = 10^8 \times
+0.2/86\,400 = 231$ per second, $694$ at peak, and feed requests at $\lambda_{\text{feed}} = 5 \times 10^9/86\,400 =
+57\,870$ per second, $1.74 \times 10^5$ at peak. The service is read-heavy, $250$ reads per write, which is why
+@fig-three-tier has a cache and replicas but a single write path.
+:::
+
+Item 3 gives the storage of the running example. The photos dominate, and the metadata is a rounding error, a point
+made precise in the next unit.
+
+::: {#exm-load-photoshare-storage}
+#### Storage of the photo-sharing service
+
+Each day stores $2 \times 10^7$ photos of $2\,\mathrm{MB} + 1\,\mathrm{kB}$, so $4.0 \times 10^{13}\,\mathrm B =
+40\,\mathrm{TB}$, and $120\,\mathrm{TB}$ with $N = 3$. Over $\Delta = 1825$ days, $D = 2.19 \times 10^{17}\,\mathrm
+B$, about $219\,\mathrm{PB}$. The metadata alone is $2 \times 10^{10}\,\mathrm B$ a day, $0.05\%$ of the total.
+:::
+
+Item 2 gives the bandwidths. Liu warns that "bandwidth is usually measured in bits per second not bytes per second"
+[@liuSystemDesignInterview2020, App. 2], so both are given.
+
+::: {#exm-load-photoshare-bandwidth}
+#### Bandwidth of the photo-sharing service
+
+Uploads bring in $231 \times 2\,\mathrm{MB} = 463\,\mathrm{MB/s}$, $3.7\,\mathrm{Gb/s}$ on average and $11\,\mathrm{Gb/s}$
+at peak. Feed pages of ten $30\,\mathrm{kB}$ thumbnails send out $57\,870 \times 300\,\mathrm{kB} = 17.4\,\mathrm{GB/s}$,
+$139\,\mathrm{Gb/s}$ on average and $417\,\mathrm{Gb/s}$ at peak. Liu's machines have network cards of $10$ to
+$25\,\mathrm{Gb/s}$ [@liuSystemDesignInterview2020, App. 2], so the outgoing traffic needs many machines' worth of
+network, which the content delivery network of @fig-three-tier provides.
+:::
+
+Item 4 needs a measured capacity and a planned utilisation. Running servers well below full load leaves room for bursts
+and for the latency that grows as a server fills.
+
+::: {#exm-load-servers}
+#### Application servers
+
+The application tier receives $694 + 1.74 \times 10^5 \approx 1.74 \times 10^5$ requests per second at peak. With $\mu
+= 2000$ requests per second per server and $\rho_{\max} = 0.6$, item 4 gives $c = \lceil 1.74 \times 10^5/1200\rceil
+= 146$ servers. At $\rho_{\max} = 0.9$ the same load needs $97$; the difference buys headroom.
+:::
+
+The cache is the estimate Xu's list adds after storage. Its size is the size of the data that is read often, which is
+a fraction of what is stored.
+
+::: {#exm-load-cache-size}
+#### Cache size
+
+If almost all feed reads concern photos from the last seven days, the cache needs their metadata: $7 \times 2 \times
+10^7 \times 1\,\mathrm{kB} = 140\,\mathrm{GB}$. Liu's table gives $64$ to $1024\,\mathrm{GB}$ of memory per machine
+[@liuSystemDesignInterview2020, App. 2], so the hot metadata fits on one or two machines, replicated for availability;
+the photos themselves stay in the content delivery network.
+:::
+
+The capacity $\mu$ is the one input of the definition that cannot be assumed: Liu's table is only "a rough guideline"
+[@liuSystemDesignInterview2020, App. 2]. It is measured with a load generator against one server, and the code below is
+illustrative: it needs a running server and is not run.
+
+::: {#exm-load-measure-capacity}
+#### Measuring the capacity of one server
+
+A load test raises the offered rate step by step and records the rate at which the server's $99$th-percentile latency
+crosses its budget; that rate is $\mu$. A sketch with the `locust` load generator, whose results would depend on the
+machine and are therefore not recorded:
+
+```{.python .illustrative}
+# Illustrative: needs a running feed server at FEED_URL and the locust package; not run, no recorded output.
+from locust import HttpUser, constant_throughput, task
+
+class FeedReader(HttpUser):
+    wait_time = constant_throughput(10)  # each simulated user sends 10 requests per second
+
+    @task
+    def read_feed(self):
+        self.client.get("/feed?page=1", name="feed")
+
+# locust -f this_file.py --host $FEED_URL --users 200 --spawn-rate 20 --run-time 5m
+# Repeat with more users until the 99th percentile of "feed" exceeds its budget; mu is the rate just below.
+```
+:::
+
+The last example adds the headroom for failures. A tier spread over three zones must still carry the peak when a whole
+zone is lost.
+
+::: {#exm-load-zone-headroom}
+#### Surviving the loss of a zone
+
+If the $146$ servers of @exm-load-servers are spread over three zones and one zone fails, the remaining two must carry
+the peak alone: each zone needs $\lceil 1.74 \times 10^5/(2 \times 1200)\rceil = 73$ servers, $219$ in all, $50\%$ more
+than without the failure requirement. With $z$ zones the factor is $z/(z - 1)$, so more, smaller zones cost less
+headroom.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct use of item 1. Its numbers are small enough to do without a calculator.
+
+::: {#exr-load-rates}
+#### Rates of a small service
+
+A service has $10^7$ daily active users who post $5$ times a day, with a peak factor of $2$. Give the mean and peak post
+rates per second, using $86\,400$ and Liu's shortcut of $10^5$ seconds a day.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 \times 10^7$ posts a day are $579$ per second, $1157$ at peak. With $10^5$ seconds, $500$ and $1000$: about $14\%$ lower,
+the error of the shortcut.
+
+## Python
+
+Both conversions.
+
+```{.python .run}
+daily = 1e7 * 5
+for seconds in (86400, 1e5):
+    print(f"{seconds:.0f} s/day: mean {daily / seconds:.0f}/s, peak {2 * daily / seconds:.0f}/s")
+```
+
+```{.text .run-output}
+86400 s/day: mean 579/s, peak 1157/s
+100000 s/day: mean 500/s, peak 1000/s
+```
+::::
+:::
+
+The second exercise checks a published estimate. Item 3 makes the retention period appear exactly once, and the
+published figure counts it twice.
+
+::: {#exr-load-xu-url}
+#### Checking an estimate
+
+Xu's URL shortener assumes $10^8$ new URLs a day for ten years, so "365 billion records" of $100$ bytes, and concludes
+"365 billion * 100 bytes * 10 years = 365 TB" [@SystemDesignInterview2021, Ch. 8]. Recompute the storage with item 3
+($N = 1$) and find the slip.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Item 3 gives $D = 3650 \times 10^8 \times 100\,\mathrm B = 3.65 \times 10^{13}\,\mathrm B = 36.5\,\mathrm{TB}$. The
+"365 billion" records already include the ten years, so multiplying by "10 years" again counts them twice; the correct
+figure is $36.5\,\mathrm{TB}$. The slip does not change Xu's design, which is the point of estimating to an order of
+magnitude, but it changes the number of disks by ten.
+
+## Python
+
+The volume with the retention counted once and twice.
+
+```{.python .run}
+records = 1e8 * 365 * 10
+print(f"records: {records:.3g}")
+print(f"storage: {records * 100 / 1e12:.1f} TB; with the years counted twice: {records * 100 * 10 / 1e12:.0f} TB")
+```
+
+```{.text .run-output}
+records: 3.65e+11
+storage: 36.5 TB; with the years counted twice: 365 TB
+```
+::::
+:::
+
+The third exercise estimates the storage that Xu leaves out of his microblogging example. The text of the posts turns out
+to matter much less than the media.
+
+::: {#exr-load-tweet-text}
+#### The text of the posts
+
+Xu sizes a post as "tweet_id 64 bytes", "text 140 bytes" and "media 1 MB" [@SystemDesignInterview2021, Ch. 2]. Estimate
+the storage of identifiers and text for $3 \times 10^8$ posts a day over five years, without replication, and compare it
+with the $55\,\mathrm{PB}$ of media.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each post has $64 + 140 = 204$ bytes of identifier and text, so a day stores $6.1 \times 10^{10}\,\mathrm B =
+61\,\mathrm{GB}$ and five years $112\,\mathrm{TB}$, about $0.2\%$ of the media. That is why Xu estimates "only ...
+media storage".
+
+## Python
+
+The text volume and its share.
+
+```{.python .run}
+text = 3e8 * 204 * 1825
+media = 30e12 * 1825
+print(f"text: {text / 1e12:.0f} TB over five years; media: {media / 1e15:.1f} PB; share {text / media:.2%}")
+```
+
+```{.text .run-output}
+text: 112 TB over five years; media: 54.8 PB; share 0.20%
+```
+::::
+:::
+
+The fourth exercise converts the egress of @exm-load-photoshare-bandwidth into network cards. It is the estimate that
+justifies a content delivery network.
+
+::: {#exr-load-nics}
+#### How many network cards?
+
+The feed sends $417\,\mathrm{Gb/s}$ at peak. How many $25\,\mathrm{Gb/s}$ cards would carry it at $60\%$ utilisation?
+If a content delivery network serves $95\%$ of the thumbnail bytes, how many are needed at the origin?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Item 4 with bandwidth in place of requests: $\lceil 417/(0.6 \times 25)\rceil = 28$ cards. With $95\%$ served at the
+edge, the origin sends $20.8\,\mathrm{Gb/s}$, which needs $\lceil 20.8/15\rceil = 2$ cards.
+
+## Python
+
+Both counts.
+
+```{.python .run}
+from math import ceil
+peak = 3 * 57870 * 300e3 * 8 / 1e9
+print(f"peak egress {peak:.0f} Gb/s; cards {ceil(peak / (0.6 * 25))}; at the origin {ceil(0.05 * peak / (0.6 * 25))}")
+```
+
+```{.text .run-output}
+peak egress 417 Gb/s; cards 28; at the origin 2
+```
+::::
+:::
+
+The fifth exercise varies the planned utilisation of item 4. It shows how quickly the number of servers grows as the
+planned utilisation is lowered.
+
+::: {#exr-load-utilisation}
+#### Servers against utilisation
+
+For the peak of @exm-load-servers and $\mu = 2000$, give $c$ for $\rho_{\max} = 0.5, 0.6, 0.7, 0.8, 0.9$. By what factor
+does halving the idle capacity (from $0.5$ to $0.75$) reduce the number of servers?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$c = \lceil 87.15/\rho_{\max}\rceil$: $175$, $146$, $125$, $109$ and $97$. Going from $0.5$ to $0.75$ divides $c$
+by $1.5$, to $117$. The saving is real, but a server at $75\%$ has less room for bursts, which queueing theory
+quantifies.
+
+## Python
+
+The counts for each utilisation.
+
+```{.python .run}
+from math import ceil
+peak = 3 * (57870 + 231.5)
+for rho in (0.5, 0.6, 0.7, 0.75, 0.8, 0.9):
+    print(f"rho_max = {rho:.2f}: {ceil(peak / (rho * 2000))} servers")
+```
+
+```{.text .run-output}
+rho_max = 0.50: 175 servers
+rho_max = 0.60: 146 servers
+rho_max = 0.70: 125 servers
+rho_max = 0.75: 117 servers
+rho_max = 0.80: 109 servers
+rho_max = 0.90: 97 servers
+```
+::::
+:::
+
+The sixth exercise sizes the metadata database. A store larger than one machine must be split, and the number of parts
+follows from item 3.
+
+::: {#exr-load-shards}
+#### Partitions of the metadata
+
+Over five years the photo-sharing service stores $2 \times 10^7$ metadata rows of $1\,\mathrm{kB}$ a day. How many
+partitions of at most $8\,\mathrm{TB}$ (Liu's medium database [@liuSystemDesignInterview2020, App. 2]) does it need,
+and how many machines with $N = 3$ replicas of each?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One copy is $2 \times 10^{10}\,\mathrm B \times 1825 = 36.5\,\mathrm{TB}$, so $\lceil 36.5/8\rceil = 5$ partitions and
+$15$ machines. The metadata needs a partitioned database even though it is a negligible share of the bytes.
+
+## Python
+
+The partitions and machines.
+
+```{.python .run}
+from math import ceil
+one_copy = 2e7 * 1e3 * 1825 / 1e12
+parts = ceil(one_copy / 8)
+print(f"{one_copy:.1f} TB, {parts} partitions, {3 * parts} machines")
+```
+
+```{.text .run-output}
+36.5 TB, 5 partitions, 15 machines
+```
+::::
+:::
+
+The seventh exercise is Xu's video service. Its storage and its outgoing bandwidth come from the same assumptions and
+differ by a large factor.
+
+::: {#exr-load-video}
+#### A video service
+
+Xu assumes $5 \times 10^6$ daily active users who watch $5$ videos a day, $10\%$ of whom upload one video a day, of
+$300\,\mathrm{MB}$ on average [@SystemDesignInterview2021, Ch. 14]. Give the daily storage of uploads, the mean
+outgoing bandwidth in $\mathrm{Gb/s}$, and the ratio of bytes sent to bytes stored.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Uploads store $5 \times 10^5 \times 300\,\mathrm{MB} = 150\,\mathrm{TB}$ a day, Xu's figure. Viewers fetch $2.5 \times
+10^7 \times 300\,\mathrm{MB} = 7.5\,\mathrm{PB}$ a day, $8.7 \times 10^{10}\,\mathrm{B/s}$, or $694\,\mathrm{Gb/s}$.
+Fifty bytes are sent for every byte stored, which is why Xu's cost estimate is about the content delivery network.
+
+## Python
+
+Storage, bandwidth and the ratio.
+
+```{.python .run}
+stored = 5e6 * 0.1 * 300e6
+sent = 5e6 * 5 * 300e6
+print(f"stored {stored / 1e12:.0f} TB/day; sent {sent / 1e15:.1f} PB/day = {sent * 8 / 86400 / 1e9:.0f} Gb/s; "
+      f"ratio {sent / stored:.0f}")
+```
+
+```{.text .run-output}
+stored 150 TB/day; sent 7.5 PB/day = 694 Gb/s; ratio 50
+```
+::::
+:::
+
+The eighth exercise estimates a peak factor from data rather than assuming it. Liu suggests $5$ to $10$ times the mean
+for weekend nights of a ride-sharing service [@liuSystemDesignInterview2020, Ch. 5]; a daily cycle is the common case.
+
+::: {#exr-load-peak-factor}
+#### A peak factor from hourly counts
+
+Requests per hour follow a daily cycle $\lambda(h) = \bar\lambda(1 + 0.6\cos(2\pi(h - 20)/24))$ with Poisson noise, for
+$\bar\lambda = 3.6 \times 10^5$ requests per hour. Simulate a week of hourly counts and estimate $\kappa$ as the busiest
+hour over the mean hour.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without noise the busiest hour is $h = 20$ with $1.6\bar\lambda$, so $\kappa = 1.6$. The noise of a Poisson count of
+mean $5.8 \times 10^5$ is about $760$, a relative $0.13\%$, so the estimate from a week is $1.60$ to within a few
+thousandths. Peaks within the hour are higher than the hourly peak, so a design should use the peak of the finest
+interval that matters to it.
+
+## Python
+
+A week of hourly counts with a fixed seed.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(9)
+h = np.arange(7 * 24)
+counts = rng.poisson(3.6e5 * (1 + 0.6 * np.cos(2 * np.pi * (h - 20) / 24)))
+print(f"kappa estimated from a week: {counts.max() / counts.mean():.4f}")
+```
+
+```{.text .run-output}
+kappa estimated from a week: 1.6038
+```
+::::
+:::
+
+The ninth exercise measures a payload size $s_o$ instead of assuming it. SQLite reports the number and size of the pages
+it uses, so the bytes per row of a table, indexes included, can be read off.
+
+::: {#exr-load-sqlite-row-size}
+#### Bytes per row, measured
+
+Insert $10^4$ rows into the `photos` table of @exr-process-sqlite-feed, with $100$-character captions and $40$-character
+keys, first without and then with the index on `(user_id, created_at)`. Compare the bytes per row with the $160$ bytes
+of @exr-process-row-sizes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The measured size per row is larger than the sum of the fields, because each row carries a header and each page has
+free space, and the index adds its own copy of the indexed columns and the row identifier. The output shows the
+overhead; an estimate should round the field sum up rather than down, as Liu's advice to round $68$ bytes to $100$ does
+[@liuSystemDesignInterview2020, Ch. 5].
+
+## Python
+
+An in-memory database, measured with `PRAGMA page_count` and `PRAGMA page_size`.
+
+```{.python .run}
+import sqlite3
+def bytes_per_row(with_index):
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, user_id INTEGER, caption TEXT, "
+               "object_key TEXT, created_at INTEGER)")
+    if with_index:
+        db.execute("CREATE INDEX photos_by_user ON photos(user_id, created_at)")
+    rows = [(i, 1 + i % 997, "c" * 100, f"{i:040d}", 1_700_000_000 + i) for i in range(10**4)]
+    db.executemany("INSERT INTO photos VALUES (?, ?, ?, ?, ?)", rows)
+    pages, size = db.execute("PRAGMA page_count").fetchone()[0], db.execute("PRAGMA page_size").fetchone()[0]
+    return pages * size / len(rows)
+print(f"without index: {bytes_per_row(False):.0f} B/row; with index: {bytes_per_row(True):.0f} B/row")
+```
+
+```{.text .run-output}
+without index: 165 B/row; with index: 181 B/row
+```
+::::
+:::
+
+The tenth exercise is a complete estimate of a new service, with every item of the definition. It is the kind of
+estimate a design starts from.
+
+::: {#exr-load-chat}
+#### A chat service
+
+A chat service has $5 \times 10^7$ daily active users who send $40$ messages a day of $100$ bytes; each message is
+delivered to one recipient, who is connected while active. The peak factor is $4$, messages are kept for one year in
+$3$ replicas, a chat server handles $5000$ messages per second at $\rho_{\max} = 0.7$, and a connection server holds
+$10^6$ open connections [@liuSystemDesignInterview2020, App. 2]. Give the peak message rate, the bandwidth of sends,
+the storage after a year, the chat servers, and the connection servers if a third of the daily users are connected at
+the peak.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\lambda = 2 \times 10^9/86\,400 = 23\,148$ messages per second, $92\,593$ at peak. Sends carry $2.3\,\mathrm{MB/s}$
+on average, $9.3\,\mathrm{MB/s}$ at peak: bandwidth is not a concern. A year stores $3 \times 365 \times 2 \times 10^{11}
+\,\mathrm B = 219\,\mathrm{TB}$. Chat servers: $\lceil 92\,593/3500\rceil = 27$. Connections: $1.67 \times 10^7$ at
+the peak, so $17$ connection servers. The estimate points the design at storage and connections, not at bandwidth.
+
+## Python
+
+All five items.
+
+```{.python .run}
+from math import ceil
+U, nu, s, kappa = 5e7, 40, 100, 4
+lam = U * nu / 86400
+print(f"mean {lam:.0f}/s, peak {kappa * lam:.0f}/s")
+print(f"send bandwidth: mean {lam * s / 1e6:.1f} MB/s, peak {kappa * lam * s / 1e6:.1f} MB/s")
+print(f"storage after a year: {3 * 365 * U * nu * s / 1e12:.0f} TB")
+print(f"chat servers: {ceil(kappa * lam / (0.7 * 5000))}")
+print(f"connection servers: {ceil(U / 3 / 1e6)}")
+```
+
+```{.text .run-output}
+mean 23148/s, peak 92593/s
+send bandwidth: mean 2.3 MB/s, peak 9.3 MB/s
+storage after a year: 219 TB
+chat servers: 27
+connection servers: 17
+```
+::::
+:::
+::::
+
+## How far an estimate can be trusted
+
+Every factor of a load estimate is an assumption, and some are guesses: the share of users who post, the size of a
+photo, the peak factor. Xu's advice is to use "round numbers and approximation to your advantage", because "precision
+is not expected" [@SystemDesignInterview2021, Ch. 2]. The proposition below says how much precision is lost. Products
+multiply the error factors of their terms, sums inherit the worst error factor of their terms, and independent errors
+grow much more slowly than the worst case. Part (c) uses the variance of a sum of independent random variables, from
+[Probability and statistics](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-variance).
+
+:::: {.statement-box}
+::: {#prp-estimate-error}
+#### Propagation of estimation errors
+
+Let $x_1, \dots, x_k > 0$ be true values and $\hat x_1, \dots, \hat x_k > 0$ estimates of them with $x_i/\phi_i \leq
+\hat x_i \leq \phi_ix_i$, for error factors $\phi_i \geq 1$.
+
+(a) For a product of powers $x = x_1^{e_1}\cdots x_k^{e_k}$ with exponents $e_i \in \{1, -1\}$, the estimate $\hat x =
+\hat x_1^{e_1}\cdots\hat x_k^{e_k}$ satisfies $x/\Phi \leq \hat x \leq \Phi x$ with $\Phi = \phi_1\cdots\phi_k$, and both
+bounds are attained.
+
+(b) For a sum $x = x_1 + \dots + x_k$, the estimate $\hat x = \hat x_1 + \dots + \hat x_k$ satisfies $x/\phi \leq \hat x
+\leq \phi x$ with $\phi = \max_i\phi_i$.
+
+(c) If the log-errors $L_i = \ln(\hat x_i/x_i)$ are independent random variables with mean $0$ and standard deviations
+$\sigma_i$, the log-error $L = \ln(\hat x/x)$ of the product $x = x_1\cdots x_k$ has mean $0$ and standard deviation
+$\sqrt{\sigma_1^2 + \dots + \sigma_k^2}$.
+:::
+
+::::
+
+*Proof.* (a) Taking logarithms, $\ln\hat x - \ln x = \sum_ie_i\ln(\hat x_i/x_i)$, and each term lies in $[-\ln\phi_i,
+\ln\phi_i]$ because $|e_i| = 1$. The sum lies in $[-\ln\Phi, \ln\Phi]$, which is the claim. Choosing $\hat x_i =
+\phi_i^{e_i}x_i$ for every $i$ makes every term equal to $\ln\phi_i$ and $\hat x = \Phi x$; choosing $\hat x_i =
+\phi_i^{-e_i}x_i$ gives $\hat x = x/\Phi$.
+
+(b) $\hat x = \sum_i\hat x_i \leq \sum_i\phi_ix_i \leq \phi\sum_ix_i = \phi x$, and likewise $\hat x \geq
+\sum_ix_i/\phi_i \geq x/\phi$.
+
+(c) $L = \sum_iL_i$, so $\mathbb E[L] = 0$ by linearity. Independent variables with finite variances are uncorrelated,
+so $\operatorname{Var}(L) = \sum_i\operatorname{Var}(L_i) + \sum_{i \neq j}\operatorname{Cov}(L_i, L_j) =
+\sum_i\sigma_i^2$. $\square$
+
+Part (a) is the worst case, reached when every guess errs in the same direction; part (c) is the typical case of
+unrelated guesses, in which the logarithmic errors add in quadrature. Part (b) explains why the small terms of a sum can
+be guessed carelessly. The three parts together say which assumption to refine first: the factor with the largest
+$\phi_i$ in a product, and the largest term in a sum.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is the conversion of days into seconds, which every estimate contains. Liu replaces it by a round
+number, and part (a) says what that costs.
+
+::: {#exm-error-seconds}
+#### Rounding the seconds of a day
+
+Liu divides by $10^5$ instead of $86\,400$ [@liuSystemDesignInterview2020, Ch. 5]. This is one factor with $\phi =
+10^5/86\,400 = 1.157$, so every rate computed this way is $14\%$ low, always in the same direction; it is a bias, not a
+random error, and can be corrected at the end by multiplying by $1.157$.
+:::
+
+Binary and decimal prefixes give a second systematic factor. It is small, but it compounds with the size of the prefix.
+
+::: {#exm-error-prefixes}
+#### Confusing TB and TiB
+
+Reading a capacity of $100\,\mathrm{TiB}$ as $100\,\mathrm{TB}$ underestimates it by $\phi = 2^{40}/10^{12} = 1.0995$.
+In a product with factors of $2$ elsewhere this is negligible; in a sum of a few such terms, by part (b), it is the whole
+error.
+:::
+
+Xu's tip on rounding replaces a division by an easier one. Part (a) applies to quotients as well as products.
+
+::: {#exm-error-xu-rounding}
+#### Xu's rounded division
+
+Xu suggests simplifying "99987 / 9.1" to "100,000 / 10" [@SystemDesignInterview2021, Ch. 2]. The numerator is rounded up by
+$\phi_1 = 1.00013$ and the denominator up by $\phi_2 = 1.0989$; the denominator enters with $e_2 = -1$, so the two
+errors pull in opposite directions, and the result $10^4$ is below the true $10\,987.6$ by a factor of $1.0988$, inside
+the bound $\Phi = 1.0990$.
+:::
+
+Xu's microblogging estimate has four guessed factors. If each is right to within a factor of two, part (a) gives the
+worst case.
+
+::: {#exm-error-twitter-worst}
+#### The worst case of four guesses
+
+The media storage of @exm-load-xu-twitter is $U \times \nu \times 0.1 \times 1\,\mathrm{MB}$. If each of the four factors
+is known within a factor of $2$, the $30\,\mathrm{TB}$ a day is known within $\Phi = 2^4 = 16$: anywhere from $1.9$ to
+$480\,\mathrm{TB}$.
+:::
+
+Part (c) replaces the worst case by the typical one. For four unrelated guesses the typical error factor is the square
+root of the worst.
+
+::: {#exm-error-twitter-typical}
+#### The typical case of four guesses
+
+If each log-error has standard deviation $\ln 2$, part (c) gives $\sigma = \sqrt 4\ln 2 = 2\ln 2$ for the product, so a
+one-standard-deviation error factor of $e^{2\ln 2} = 4$, not $16$. For $k$ guesses of equal quality the typical factor is
+$\phi^{\sqrt k}$ against the worst $\phi^k$.
+:::
+
+Part (b) is why the metadata of a photo can be guessed carelessly. The storage of the running example is a sum
+dominated by one term.
+
+::: {#exm-error-sum-dominated}
+#### A careless guess that does not matter
+
+The daily storage of @exm-load-photoshare-storage is $40\,\mathrm{TB}$ of photos plus $0.02\,\mathrm{TB}$ of metadata. If
+the metadata guess is off by a factor of $5$ and the photo size by $1.2$, part (b) bounds the error by $5$, but the
+actual error is at most $\frac{1.2 \times 40 + 5 \times 0.02}{40.02} = 1.202$: the bound of part (b) is attained only
+when the worst term is also the largest.
+:::
+
+The bounds of part (a) are attained, and the example makes the extreme case concrete. It is the case of an analyst who is
+optimistic about every factor.
+
+::: {#exm-error-attained}
+#### Every guess too high
+
+An estimate of upload traffic as $U \times \nu_{\text{up}} \times s_{\text{up}}$ with $U$ guessed $1.5$ times too high,
+$\nu_{\text{up}}$ $2$ times and $s_{\text{up}}$ $1.3$ times is too high by $1.5 \times 2 \times 1.3 = 3.9$, which is
+$\Phi$. Errors of one sign are common when the same optimism drives every guess, which is what part (c) assumes away.
+:::
+
+Liu's advice on sizes is a deliberate error. Part (a) says it is harmless when the other factors are less certain.
+
+::: {#exm-error-liu-rounding}
+#### Rounding a row size
+
+"If the sum is 68 bytes, round it to 100 or 50 bytes, no one cares" [@liuSystemDesignInterview2020, Ch. 5]. Rounding to
+$100$ is a factor $1.47$, to $50$ a factor $1.36$. Against a guessed user count good to a factor of $2$ it adds little
+to the worst case, $2.94$ instead of $2$, and less to the typical one, $\exp\sqrt{\ln^22 + \ln^21.47} = 2.21$.
+:::
+
+Order-of-magnitude estimates round every factor to a power of ten. Their error is fixed by part (c) once the rounding
+error is modelled.
+
+::: {#exm-error-powers-of-ten}
+#### Rounding to powers of ten
+
+Rounding a factor to the nearest power of ten makes its $\log_{10}$-error uniform on $[-\frac12, \frac12]$ when the
+factor's leading digits are spread evenly, with standard deviation $1/\sqrt{12} = 0.289$ decades. Five such factors have,
+by part (c), $\sqrt 5 \times 0.289 = 0.645$ decades, a typical factor of $4.4$, against the worst case of $10^{2.5} =
+316$.
+:::
+
+The last example applies the proposition to a decision, which Liu says is what an estimate is for. A decision is safe
+when it is the same at both ends of the interval of part (a).
+
+::: {#exm-error-decision}
+#### A robust decision
+
+The peak upload rate of $694$ per second is a product of $U$, $\nu_{\text{up}}$ and $\kappa$. If $U$ is known within
+$1.2$, $\nu_{\text{up}}$ within $3$ and $\kappa$ within $1.5$, then $\Phi = 5.4$ and the rate lies between $129$ and
+$3750$ per second. A primary database taking $10^4$ writes a second handles every value in the interval, so "one write
+primary suffices" is a robust decision; "one machine of $2000$ writes a second suffices" is not.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes an interval from part (a) for a rate estimated from two guessed factors. It is the
+computation behind @exm-error-decision.
+
+::: {#exr-error-interval}
+#### An interval for a rate
+
+A rate is estimated as $U\nu/86\,400$ with $U = 2 \times 10^7$ known within $1.5$ and $\nu = 3$ known within $2$.
+Give the estimate and its interval.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\hat\lambda = 6 \times 10^7/86\,400 = 694$ per second, and $\Phi = 3$, so the true rate lies in $[231, 2083]$ per second.
+The constant $86\,400$ is exact and contributes no factor.
+
+## Python
+
+The estimate and the interval.
+
+```{.python .run}
+lam = 2e7 * 3 / 86400
+Phi = 1.5 * 2
+print(f"estimate {lam:.0f}/s, interval [{lam / Phi:.0f}, {lam * Phi:.0f}]/s")
+```
+
+```{.text .run-output}
+estimate 694/s, interval [231, 2083]/s
+```
+::::
+:::
+
+The second exercise looks at the shortcut of @exm-error-seconds in Liu's own text. Liu prints the number of seconds in a
+day as "84,600 (24 x 60 x 60)" [@liuSystemDesignInterview2020, Ch. 5].
+
+::: {#exr-error-seconds}
+#### Liu's seconds
+
+Compute $24 \times 60 \times 60$, the relative error of the printed $84\,600$, and the error factor of $10^5$ against the
+correct and against the printed value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$24 \times 60 \times 60 = 86\,400$; the printed value transposes two digits and is $2.1\%$ low. Against $86\,400$, $10^5$
+is a factor $1.157$; against $84\,600$ it would be $1.182$. Either way the shortcut's error dwarfs the typo, and both are
+far below the errors of the guessed factors.
+
+## Python
+
+The three numbers.
+
+```{.python .run}
+s = 24 * 60 * 60
+print(s, f"printed value off by {1 - 84600 / s:.2%}; 1e5/86400 = {1e5 / s:.3f}; 1e5/84600 = {1e5 / 84600:.3f}")
+```
+
+```{.text .run-output}
+86400 printed value off by 2.08%; 1e5/86400 = 1.157; 1e5/84600 = 1.182
+```
+::::
+:::
+
+The third exercise asks for the proof that the bound of part (a) cannot be improved for any choice of factors. The
+check computes the extremes by brute force.
+
+::: {#exr-error-attained-proof}
+#### The bound is sharp
+
+Show that for every choice of $\phi_1, \dots, \phi_k \geq 1$ and exponents $e_i$, there are estimates within the
+allowed intervals with $\hat x = \Phi x$, and that no smaller factor than $\Phi$ bounds $\hat x/x$ for all allowed
+estimates.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Take $\hat x_i = \phi_i x_i$ when $e_i = 1$ and $\hat x_i = x_i/\phi_i$ when $e_i = -1$; each is in its interval. Then
+$\hat x_i^{e_i} = \phi_ix_i^{e_i}$ in both cases, so $\hat x = \prod_i\phi_ix_i^{e_i} = \Phi x$. If some $\Phi' < \Phi$
+bounded $\hat x/x$ for all allowed estimates, it would bound it for this choice, giving $\Phi \leq \Phi'$, a
+contradiction.
+
+## Python
+
+Check on three factors with $\phi = (1.5, 2, 1.3)$ and exponents $(1, -1, 1)$: the largest ratio over all corners of the
+box of estimates is $\Phi = 3.9$.
+
+```{.python .run}
+from itertools import product
+phi, e = (1.5, 2.0, 1.3), (1, -1, 1)
+x = (7.0, 3.0, 11.0)
+ratio = lambda xh: __import__("math").prod((a / b) ** k for a, b, k in zip(xh, x, e))
+corners = [tuple(xi * f**s for xi, f, s in zip(x, phi, signs)) for signs in product((-1, 1), repeat=3)]
+print(f"largest ratio {max(map(ratio, corners)):.4f}, smallest {min(map(ratio, corners)):.4f}, "
+      f"Phi = {1.5 * 2 * 1.3:.4f}")
+```
+
+```{.text .run-output}
+largest ratio 3.9000, smallest 0.2564, Phi = 3.9000
+```
+::::
+:::
+
+The fourth exercise asks for the proof of part (b) and the case of equality. It shows that a sum is never less accurate
+than its least accurate term.
+
+::: {#exr-error-sum-equality}
+#### Equality in the sum bound
+
+Prove that in part (b) the upper bound $\hat x = \phi x$ is attained only if every term with $x_i > 0$ has $\phi_i =
+\phi$ and $\hat x_i = \phi x_i$, and give an example.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+In the chain $\hat x = \sum_i\hat x_i \leq \sum_i\phi_ix_i \leq \phi\sum_ix_i$, equality in the first step needs $\hat
+x_i = \phi_ix_i$ for each $i$, and in the second $\phi_ix_i = \phi x_i$, that is $\phi_i = \phi$ since $x_i > 0$. So
+$\hat x = \phi x$ forces every term to be overestimated by the maximal factor. Example: two terms $x_1 = x_2 = 1$ with
+$\phi_1 = \phi_2 = 2$ and $\hat x_1 = \hat x_2 = 2$ give $\hat x = 4 = 2x$. If instead $\phi_2 = 1.1$, the best possible
+is $\hat x = 3.1 < 4$.
+
+## Python
+
+Check on the example: the largest $\hat x/x$ over the corners of the box, for $\phi = (2, 2)$ and $(2, 1.1)$.
+
+```{.python .run}
+from itertools import product
+for phi in ((2, 2), (2, 1.1)):
+    x = (1.0, 1.0)
+    best = max(sum(xi * f**s for xi, f, s in zip(x, phi, signs)) / sum(x) for signs in product((-1, 1), repeat=2))
+    print(f"phi = {phi}: largest ratio {best:.3f}, bound {max(phi)}")
+```
+
+```{.text .run-output}
+phi = (2, 2): largest ratio 2.000, bound 2
+phi = (2, 1.1): largest ratio 1.550, bound 2
+```
+::::
+:::
+
+The fifth exercise checks part (c) by simulation. It also asks for a probability, which part (c) alone does not give.
+
+::: {#exr-error-quadrature}
+#### Independent errors, simulated
+
+Let four factors have independent log-errors, Gaussian with mean $0$ and standard deviation $\ln 2$. Simulate the error
+of the product, compare its standard deviation with $2\ln 2$, and give the probability that the product is off by more
+than a factor of $4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (c) the log-error of the product has standard deviation $2\ln 2 = 1.386$; a sum of independent Gaussians is
+Gaussian, so the product is off by more than $4 = e^{2\ln 2}$ exactly when $|L|$ exceeds one standard deviation, with
+probability $2(1 - \Phi(1)) = 0.317$. Even unrelated guesses of quality "factor of two" give an estimate that is off by
+a factor of four a third of the time.
+
+## Python
+
+$10^6$ simulated products.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(10)
+L = rng.normal(0, np.log(2), (10**6, 4)).sum(axis=1)
+print(f"sd {L.std():.4f} (predicted {2 * np.log(2):.4f}); P(off by > 4) = {np.mean(np.abs(L) > np.log(4)):.4f}")
+```
+
+```{.text .run-output}
+sd 1.3849 (predicted 1.3863); P(off by > 4) = 0.3165
+```
+::::
+:::
+
+The sixth exercise asks where to spend the effort of refining an estimate. Part (c) gives the answer as a reduction of the
+variance of the log-error.
+
+::: {#exr-error-refine}
+#### Which assumption to refine
+
+An estimate is a product of three factors with log-error standard deviations $\ln 3$, $\ln 1.5$ and $\ln 1.2$. Which
+factor, if measured exactly, reduces the typical error factor most, and to what?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The variances are $(\ln 3)^2 = 1.207$, $0.164$ and $0.033$; the total is $1.404$, a typical factor of $e^{1.185} =
+3.27$. Removing the first leaves $0.198$, a factor of $1.56$; removing the second leaves $1.240$, a factor of $3.05$;
+removing the third leaves $1.371$, a factor of $3.23$. Refine the worst guess first: the others barely matter.
+
+## Python
+
+The typical factor after removing each term in turn.
+
+```{.python .run}
+import numpy as np
+var = np.log([3, 1.5, 1.2]) ** 2
+print(f"all three: factor {np.exp(np.sqrt(var.sum())):.2f}")
+for i in range(3):
+    print(f"factor {i + 1} measured exactly: {np.exp(np.sqrt(var.sum() - var[i])):.2f}")
+```
+
+```{.text .run-output}
+all three: factor 3.27
+factor 1 measured exactly: 1.56
+factor 2 measured exactly: 3.05
+factor 3 measured exactly: 3.23
+```
+::::
+:::
+
+The seventh exercise applies part (a) to a quotient: the number of servers is a load divided by a capacity, and both are
+estimated.
+
+::: {#exr-error-quotient}
+#### Errors in a quotient
+
+The peak load of @exm-load-servers is known within a factor of $2$ and the capacity $\mu$ within $1.5$. Give the
+interval for the number of servers before rounding, and explain why measuring $\mu$ is worth more than refining the load
+when the load is known within $1.2$ instead.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$c$ before rounding is $145$, and by part (a) with $e = (1, -1)$ it lies within $\Phi = 3$: between $48$ and $435$. If the
+load is known within $1.2$, then $\Phi = 1.8$, and the capacity contributes $\ln 1.5 = 0.405$ of the $\ln 1.8 = 0.588$:
+most of the remaining error, which a load test removes.
+
+## Python
+
+The two intervals.
+
+```{.python .run}
+c = 1.74e5 / 1200
+for phi_load in (2, 1.2):
+    Phi = phi_load * 1.5
+    print(f"load within {phi_load}: servers in [{c / Phi:.0f}, {c * Phi:.0f}]")
+```
+
+```{.text .run-output}
+load within 2: servers in [48, 435]
+load within 1.2: servers in [81, 261]
+```
+::::
+:::
+
+The eighth exercise computes the distribution behind @exm-error-powers-of-ten exactly enough to answer a question about
+it. It asks how often an order-of-magnitude estimate is within one order of magnitude.
+
+::: {#exr-error-decades}
+#### Within an order of magnitude
+
+If each of $k$ factors is rounded to the nearest power of ten with a $\log_{10}$-error uniform on $[-\frac12, \frac12]$,
+independently, what is the probability that the product is within a factor of $10$ of the truth, for $k = 2, 4, 8$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $\log_{10}$-error of the product is a sum of $k$ independent uniforms on $[-\frac12, \frac12]$, with standard
+deviation $\sqrt{k/12}$. For $k = 2$ it lies in $[-1, 1]$ always, so the probability is $1$. For larger $k$ the sum
+spreads, and its distribution (the Irwin-Hall distribution, shifted) gives the probabilities in the output: about $92\%$
+for four factors and $77\%$ for eight, against worst cases of two and four orders of magnitude.
+
+## Python
+
+$10^6$ simulated sums for each $k$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(11)
+for k in (2, 4, 8):
+    S = rng.uniform(-0.5, 0.5, (10**6, k)).sum(axis=1)
+    print(f"k = {k}: P(within a factor of 10) = {np.mean(np.abs(S) <= 1):.4f}, sd {np.sqrt(k / 12):.3f} decades")
+```
+
+```{.text .run-output}
+k = 2: P(within a factor of 10) = 1.0000, sd 0.408 decades
+k = 4: P(within a factor of 10) = 0.9167, sd 0.577 decades
+k = 8: P(within a factor of 10) = 0.7743, sd 0.816 decades
+```
+::::
+:::
+
+The ninth exercise turns @exm-error-decision into a rule. It asks for the largest error factor at which a decision stays
+the same.
+
+::: {#exr-error-decision-threshold}
+#### How wrong may the estimate be?
+
+A design with one write primary is adequate when the peak write rate is at most $10^4$ per second. The estimate is
+$\hat\lambda = 694$ per second. What is the largest $\Phi$ for which the decision is robust? With three factors of equal
+error, what may each factor's error be?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The decision is robust when $\Phi\hat\lambda \leq 10^4$, so $\Phi \leq 14.4$. With three equal factors, $\phi^3 \leq 14.4$,
+so $\phi \leq 2.43$: each assumption may be off by a factor of two and the decision still stands.
+
+## Python
+
+The two thresholds.
+
+```{.python .run}
+Phi = 1e4 / 694
+print(f"largest Phi {Phi:.1f}; per factor {Phi ** (1 / 3):.2f}")
+```
+
+```{.text .run-output}
+largest Phi 14.4; per factor 2.43
+```
+::::
+:::
+
+The tenth exercise drops the independence of part (c). When one optimist makes every guess, the errors are correlated,
+and the typical case moves towards the worst.
+
+::: {#exr-error-correlated}
+#### Correlated errors
+
+Let the log-errors $L_1, \dots, L_k$ have mean $0$, standard deviation $\sigma$ each, and correlation $r$ between every
+two of them. Show that $L = \sum_iL_i$ has standard deviation $\sigma\sqrt{k + k(k - 1)r}$, and compare $k = 4$,
+$\sigma = \ln 2$ for $r = 0, 0.5, 1$ with the worst case of part (a) when each factor is within $2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\operatorname{Var}(L) = \sum_i\operatorname{Var}(L_i) + \sum_{i \neq j}\operatorname{Cov}(L_i, L_j) = k\sigma^2 + k(k -
+1)r\sigma^2$, since $\operatorname{Cov}(L_i, L_j) = r\sigma^2$. For $k = 4$, $\sigma = \ln 2$, the typical factor $e^{\sigma
+\sqrt{4 + 12r}}$ is $4$ for $r = 0$, $8.95$ for $r = 0.5$ and $16$ for $r = 1$. With perfect correlation the typical case
+is the worst case of part (a), $2^4 = 16$: correlated guesses lose the benefit of part (c) entirely.
+
+## Python
+
+Check on $k = 4$ by simulation, with correlated Gaussian log-errors built from a shared component.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(12)
+k, sigma = 4, np.log(2)
+for r in (0.0, 0.5, 1.0):
+    shared = rng.standard_normal(10**6)[:, None]
+    own = rng.standard_normal((10**6, k))
+    L = (sigma * (np.sqrt(r) * shared + np.sqrt(1 - r) * own)).sum(axis=1)
+    print(f"r = {r}: typical factor {np.exp(L.std()):.2f}, formula {np.exp(sigma * np.sqrt(k + k * (k - 1) * r)):.2f}")
+```
+
+```{.text .run-output}
+r = 0.0: typical factor 4.00, formula 4.00
+r = 0.5: typical factor 8.95, formula 8.95
+r = 1.0: typical factor 16.00, formula 16.00
+```
+::::
+:::
+::::

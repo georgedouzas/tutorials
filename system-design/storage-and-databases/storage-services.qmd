@@ -1,0 +1,571 @@
+---
+pagetitle: "File, block and object storage"
+---
+
+# File, block and object storage {#sec-storage-services}
+
+Beneath every database lies a storage service, and the photo service's photos, which are too large for its database, go to one directly. Reis and
+Housley distinguish three abstractions: files in a directory tree, raw blocks addressed by number, and immutable objects addressed by key
+[@reisFundamentalsDataEngineering2022, Ch. 6, pp. 199-208]. When the data outgrows one machine, a distributed file system spreads files over
+many; the Google File System, whose design starts from the observation that "component failures are the norm rather than the exception"
+[@ghemawat2003google, Sec. 1], is the classic design and the model of HDFS. This section defines the three kinds of storage and the distributed
+file system.
+
+For more on this topic, see @reisFundamentalsDataEngineering2022 [Ch. 6, "File Storage", "Block Storage" and "Object Storage"],
+@ghemawat2003google [Secs. 2 and 3], @tanAcingSystemDesign2024 [Sec. 4.3.5] and @liuSystemDesignInterview2020 [Ch. 5, "Cold Storage"].
+
+## Block, file and object storage and distributed file systems
+
+The three kinds differ in what they name and what they let a client change. Block storage names fixed-size blocks and lets any of them be rewritten;
+file storage names files in a tree and lets bytes be appended or rewritten; object storage names whole objects and lets them only be replaced.
+
+:::: {.statement-box}
+::: {#def-storage-kinds}
+#### Block, file and object storage and the distributed file system
+
+1. **Block storage** presents a device as an array of fixed-size **blocks**, typically of $4096\,\mathrm{B}$, each read or written by its number. It
+   has no names or metadata; a file system or a database lays out its own structures on it.
+2. **File storage** presents named **files** in a directory tree. A file is a finite sequence of bytes that can be appended to and read or written
+   at any offset; each directory stores the names, permissions and locations of its entries. **Network-attached storage** serves a file system to
+   other machines over the network.
+3. **Object storage** presents a flat map from **keys**, grouped in **buckets**, to immutable **objects**: an object is written once as a whole,
+   read whole or by byte ranges, and changed only by writing a new object under its key. Listing the keys with a given prefix replaces listing a
+   directory.
+4. A **distributed file system** stores files on many machines: each file is split into large fixed-size **chunks**, each chunk is replicated on
+   several **chunkservers**, and a **master** keeps the namespace and the map from files to chunks and from chunks to their locations. Clients ask
+   the master for metadata and exchange data directly with the chunkservers.
+:::
+
+::::
+
+Item 4 is the architecture of GFS: "A GFS cluster consists of a single master and multiple chunkservers", files are "divided into fixed-size
+chunks", each "replicated on multiple chunkservers", and "clients interact with the master for metadata operations, but all data-bearing
+communication goes directly to the chunkservers" [@ghemawat2003google, Sec. 2.3]. @fig-st-gfs draws it.
+
+![The architecture of a distributed file system: the client asks the master for chunk locations, then reads and writes chunk data directly on
+the chunkservers.](figures/gfs_architecture.svg){#fig-st-gfs width=85%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Reis and Housley define a file by three properties. Objects keep only the first.
+
+::: {#exm-st-reis-file}
+#### What a file is
+
+A file has "finite length", supports "append operations" and "random access": "we can read from any location in the file or write updates to
+any location"; "objects in object storage support only the first characteristic, finite length, but are still extremely useful"
+[@reisFundamentalsDataEngineering2022, Ch. 6, pp. 199-200].
+:::
+
+A path is resolved one directory at a time. Each step reads a directory's metadata.
+
+::: {#exm-st-path-lookup}
+#### Resolving a path
+
+For `/Users/matthewhousley/output.txt`, the operating system "starts at the root directory /, finds Users, matthewhousley, and finally
+output.txt", looking "at the metadata at each hierarchy level" and following "the pointer to the next subdirectory"
+[@reisFundamentalsDataEngineering2022, Ch. 6, p. 200]. The run resolves a path one component at a time in a temporary directory.
+
+```{.python .run}
+import os, tempfile
+root = tempfile.mkdtemp()
+os.makedirs(os.path.join(root, "Users", "matthewhousley"))
+open(os.path.join(root, "Users", "matthewhousley", "output.txt"), "w").write("hello")
+node = root
+for part in ["Users", "matthewhousley", "output.txt"]:
+    assert part in os.listdir(node)                     # read the directory's entries
+    node = os.path.join(node, part); print("found", part)
+print(open(node).read())
+```
+
+```{.text .run-output}
+found Users
+found matthewhousley
+found output.txt
+hello
+```
+:::
+
+A block is the smallest unit a disk writes. Changing one byte rewrites a block.
+
+::: {#exm-st-block}
+#### Blocks
+
+"A block is the smallest addressable unit of data supported by a disk. This was often 512 bytes ... but it has now grown to 4,096 bytes for most
+current disks" [@reisFundamentalsDataEngineering2022, Ch. 6, p. 202]. A database page is one or a few blocks, and "transactional databases still
+rely on the high random access performance offered by direct access to a block storage device" (same page): updating one row rewrites at least
+its block.
+:::
+
+An object can only be replaced. A few lines of Python model the interface of item 3.
+
+::: {#exm-st-object-store}
+#### An object store
+
+"Objects don't support random writes or append operations; instead, they are written once as a stream of bytes ... To change data in an object or
+append data to it, we must rewrite the full object" [@reisFundamentalsDataEngineering2022, Ch. 6, p. 206].
+
+```{.python .run}
+class ObjectStore:
+    def __init__(self):
+        self.objects = {}
+    def put(self, bucket, key, data: bytes):
+        self.objects[(bucket, key)] = bytes(data)           # replaces the whole object
+    def get(self, bucket, key, start=0, end=None):
+        return self.objects[(bucket, key)][start:end]        # whole object or a byte range
+    def list(self, bucket, prefix):
+        return sorted(k for b, k in self.objects if b == bucket and k.startswith(prefix))
+s = ObjectStore()
+s.put("photos", "u42/2025/p1.jpg", b"\xff\xd8 jpeg bytes"); s.put("photos", "u42/2025/p2.jpg", b"\xff\xd8 more")
+s.put("photos", "u42/2025/p1.jpg", s.get("photos", "u42/2025/p1.jpg") + b" appended")   # an append is a rewrite
+print(s.list("photos", "u42/"), s.get("photos", "u42/2025/p1.jpg", 3, 7))
+```
+
+```{.text .run-output}
+['u42/2025/p1.jpg', 'u42/2025/p2.jpg'] b'jpeg'
+```
+:::
+
+Object stores have no directories. A listing filters keys.
+
+::: {#exm-st-prefix-listing}
+#### Listing a "directory"
+
+For the key `project-data/11/23/2021/data.txt`, "the object system does not traverse a directory tree"; listing `project-data/11/` means that "the
+object store must filter keys on the key prefix", and "if the bucket contains millions of objects, this operation might take some time, even if
+the 'subdirectory' houses only a few objects" [@reisFundamentalsDataEngineering2022, Ch. 6, p. 208].
+:::
+
+The photo service stores photos and metadata separately. Each goes where its access pattern fits.
+
+::: {#exm-st-photoshare}
+#### Photos in an object store
+
+Photos of $2\,\mathrm{MB}$ (@exm-req-workload-assumptions) are written once and never changed, read whole or by range, and are far too many for one
+machine: object storage. Their $1\,\mathrm{kB}$ of metadata is queried, joined and updated: a database on block storage, with the object key in
+the `photos` row.
+:::
+
+The GFS master keeps all metadata in memory. The arithmetic shows why that is possible.
+
+::: {#exm-st-gfs-metadata}
+#### Metadata in memory
+
+"The master maintains less than 64 bytes of metadata for each 64 MB chunk" [@ghemawat2003google, Sec. 2.6.1]. A petabyte is
+$10^{15}/(6.4 \times 10^7) \approx 1.6 \times 10^7$ chunks, under $1\,\mathrm{GB}$ of metadata; with three replicas, the chunkservers hold
+$3\,\mathrm{PB}$.
+
+```{.python .run}
+chunks = 1e15 / 64e6
+print(f"{chunks:.2e} chunks, at most {chunks * 64 / 1e9:.2f} GB of chunk metadata")
+```
+
+```{.text .run-output}
+1.56e+07 chunks, at most 1.00 GB of chunk metadata
+```
+:::
+
+HDFS follows the same design. Tan summarises it.
+
+::: {#exm-st-hdfs}
+#### HDFS
+
+"An HDFS cluster has an active NameNode, a passive (backup) NameNode, and multiple DataNode nodes"; the NameNode "determines the mapping of blocks to
+DataNodes", "user data never flows through the NameNode", files are "divided into blocks, which are sharded across DataNode nodes", the default
+block size is $64\,\mathrm{MB}$, and "HDFS is append-only, and does not support UPDATE or DELETE operations" [@tanAcingSystemDesign2024,
+Sec. 4.3.5, pp. 85-86]. NameNode, DataNode and HDFS block are GFS's master, chunkserver and chunk.
+:::
+
+GFS guarantees less than a local file system. Its consistency model names the outcomes.
+
+::: {#exm-st-gfs-consistency}
+#### Defined and undefined regions
+
+"A file region is consistent if all clients will always see the same data, regardless of which replicas they read from. A region is defined after
+a file data mutation if it is consistent and clients will see what the mutation writes in its entirety"; concurrent successful writes leave a region
+"undefined but consistent", and "a failed mutation makes the region inconsistent" [@ghemawat2003google, Sec. 2.7.1]. A local file system, by
+contrast, gives "full read after write consistency" [@reisFundamentalsDataEngineering2022, Ch. 6, p. 201].
+:::
+
+Storage can be tiered by temperature. Liu calls the slow tier cold storage.
+
+::: {#exm-st-cold}
+#### Cold storage
+
+"Recent data is usually accessed more frequently than past data. You can take advantage of that fact by moving data from hot storage to cold
+storage", which is "usually cheaper to maintain", provided that "after you move the data, the performance constraints are still satisfied"
+[@liuSystemDesignInterview2020, Ch. 5, "Cold Storage"]. Photos older than a year are rarely viewed and are candidates for a cheaper storage class of
+the object store.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise matches data to storage. Each answer follows from the operations the data needs.
+
+::: {#exr-st-choose}
+#### Which storage?
+
+Choose block, file or object storage for: the data files of the photo service's database; the photos; a configuration directory shared by a few
+servers; the boot disk of a virtual machine; nightly database backups.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Database files: block storage, for random rewrites of pages. Photos: object storage, written once and read whole. Shared configuration: network-
+attached file storage, small files edited in place by name. Boot disk: block storage, which Reis and Housley note "remains the default option for
+operating system boot disks on cloud VMs" [@reisFundamentalsDataEngineering2022, Ch. 6, p. 202]. Backups: object storage, written once, rarely read.
+
+## Python
+
+The choice as a rule on the operations needed.
+
+```{.python .run}
+needs = {"database files": {"random write"}, "photos": {"write once", "whole read"}, "shared config": {"names", "in-place edit", "shared"},
+         "boot disk": {"random write", "boot"}, "backups": {"write once"}}
+def choose(n):
+    if "random write" in n: return "block"
+    if "in-place edit" in n: return "file (NAS)"
+    return "object"
+for k, n in needs.items():
+    print(f"{k:15s} -> {choose(n)}")
+```
+
+```{.text .run-output}
+database files  -> block
+photos          -> object
+shared config   -> file (NAS)
+boot disk       -> block
+backups         -> object
+```
+::::
+:::
+
+The second exercise prices appends on an object store. Each append rewrites the object.
+
+::: {#exr-st-append-cost}
+#### Appending to an object
+
+A service appends $1000$ log lines of $100\,\mathrm{B}$ to a log that starts at $100\,\mathrm{MB}$. Compare the bytes written when the log is a file
+and when it is one object; what key scheme avoids the cost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The file is appended: $10^5\,\mathrm{B}$. The object is rewritten each time: about $1000 \times 100\,\mathrm{MB} = 100\,\mathrm{GB}$. Writing each
+batch as a new object under a key such as `logs/2025-06-01/part-0001` makes every write a new object, and readers list the prefix.
+
+## Python
+
+The two totals.
+
+```{.python .run}
+start, line, n = 100e6, 100, 1000
+file_bytes = n * line
+object_bytes = sum(start + (i + 1) * line for i in range(n))
+print(f"file {file_bytes:.0e} B, object {object_bytes:.3e} B, ratio {object_bytes / file_bytes:.0e}")
+```
+
+```{.text .run-output}
+file 1e+05 B, object 1.001e+11 B, ratio 1e+06
+```
+::::
+:::
+
+The third exercise sizes the GFS master for the photo service. The answer decides whether one master suffices.
+
+::: {#exr-st-master-memory}
+#### A master for the photos
+
+Five years of photos at $2 \times 10^7$ a day, $2\,\mathrm{MB}$ each, are stored in a GFS-like file system with $64\,\mathrm{MB}$ chunks, packed into
+large files. Estimate the master's chunk metadata, and the namespace if each photo were its own file at $64$ bytes per file.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The data is $3.65 \times 10^{10}$ photos, $7.3 \times 10^{16}\,\mathrm{B}$, or $1.1 \times 10^9$ chunks: about $73\,\mathrm{GB}$ of chunk metadata,
+large but possible in memory. One file per photo adds $3.65 \times 10^{10} \times 64\,\mathrm{B} = 2.3\,\mathrm{TB}$ of namespace, which no single
+master holds, and a chunk per photo would multiply the chunk count by $32$. Small objects need a different design, which is one reason object stores
+exist.
+
+## Python
+
+The estimates.
+
+```{.python .run}
+photos = 2e7 * 365 * 5
+data = photos * 2e6
+chunks = data / 64e6
+print(f"photos {photos:.2e}, data {data:.2e} B, chunks {chunks:.2e}, chunk metadata {chunks * 64 / 1e9:.0f} GB, "
+      f"namespace one file per photo {photos * 64 / 1e12:.1f} TB")
+```
+
+```{.text .run-output}
+photos 3.65e+10, data 7.30e+16 B, chunks 1.14e+09, chunk metadata 73 GB, namespace one file per photo 2.3 TB
+```
+::::
+:::
+
+The fourth exercise weighs GFS's chunk size. Large chunks help the master and hurt small files.
+
+::: {#exr-st-chunk-size}
+#### The size of a chunk
+
+GFS lists three advantages of $64\,\mathrm{MB}$ chunks and one disadvantage [@ghemawat2003google, Sec. 2.5]. For a client reading a $10\,\mathrm{GB}$
+file sequentially, count the metadata requests with $64\,\mathrm{MB}$ and with $4\,\mathrm{MB}$ chunks, and explain the hot spot that a single-chunk
+executable caused.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At most one request per chunk: $157$ with $64\,\mathrm{MB}$ chunks, $2500$ with $4\,\mathrm{MB}$ (fewer, since the master returns locations for several
+chunks at once). The advantages are fewer master interactions, persistent connections to a chunkserver, and less metadata; the disadvantage is that a
+small file is one chunk on three chunkservers, which "were overloaded by hundreds of simultaneous requests" when hundreds of machines started the same
+executable. GFS fixed it with a higher replication factor and staggered starts.
+
+## Python
+
+The request counts.
+
+```{.python .run}
+import math
+for chunk in (64e6, 4e6):
+    print(f"chunk {chunk / 1e6:.0f} MB: {math.ceil(10e9 / chunk)} chunk-location lookups")
+```
+
+```{.text .run-output}
+chunk 64 MB: 157 chunk-location lookups
+chunk 4 MB: 2500 chunk-location lookups
+```
+::::
+:::
+
+The fifth exercise reconciles two statements about small files. Tan and GFS disagree on the space a small file takes.
+
+::: {#exr-st-small-file-space}
+#### Does a one-row file take a block?
+
+Tan warns that "an INSERT query creates a new file with a single row, which will occupy an entire 64 MB block and is wasteful"
+[@tanAcingSystemDesign2024, Sec. 4.3.5, p. 86], while GFS stores each chunk "as a plain Linux file" that "is extended only as needed", so that "lazy
+space allocation avoids wasting space" [@ghemawat2003google, Sec. 2.5]. Which cost is real?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With lazy allocation a one-row file takes its own size on disk (times the replicas), not $64\,\mathrm{MB}$. The real cost is in the metadata: one file
+name and one chunk entry at the master (or NameNode) per row, and Tan's following sentence, that such inserts contribute "to the number of names" and
+exhaust the name quota, is the accurate part. Many small files load the master; few large files do not.
+
+## Python
+
+Disk and metadata for $10^6$ one-row files of $200\,\mathrm{B}$ against one file holding the same rows.
+
+```{.python .run}
+rows, size, meta = 10**6, 200, 64 + 64          # bytes per row; namespace plus chunk metadata per file
+print(f"many files: disk {rows * size * 3 / 1e6:.0f} MB, master metadata {rows * meta / 1e6:.0f} MB")
+print(f"one file:   disk {rows * size * 3 / 1e6:.0f} MB, master metadata {meta * 1} B")
+```
+
+```{.text .run-output}
+many files: disk 600 MB, master metadata 128 MB
+one file:   disk 600 MB, master metadata 128 B
+```
+::::
+:::
+
+The sixth exercise computes the time to replicate a write. GFS pipelines the data along a chain.
+
+::: {#exr-st-pipeline}
+#### Pushing data to replicas
+
+GFS states that "the ideal elapsed time for transferring B bytes to R replicas is B/T + RL" with $T = 100\,\mathrm{Mbps}$ and $L$ "far below 1 ms", so
+"1 MB can ideally be distributed in about 80 ms" [@ghemawat2003google, Sec. 3.2]. Check the figure for $R = 3$ and compare with a client that sends the
+data to each replica in turn from its one link.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$B/T = 8 \times 10^6\,\mathrm{b}/10^8\,\mathrm{b/s} = 80\,\mathrm{ms}$, plus $3L < 3\,\mathrm{ms}$. Sending to each replica from the client's link takes
+$RB/T = 240\,\mathrm{ms}$: the chain uses each machine's full outbound link once instead of dividing the client's link among the recipients.
+
+## Python
+
+Both times with $L = 0.5\,\mathrm{ms}$.
+
+```{.python .run}
+B, T, L, R = 8e6, 1e8, 0.5e-3, 3
+print(f"pipelined chain {1e3 * (B / T + R * L):.1f} ms; one after another {1e3 * R * B / T:.0f} ms")
+```
+
+```{.text .run-output}
+pipelined chain 81.5 ms; one after another 240 ms
+```
+::::
+:::
+
+The seventh exercise handles the duplicates of record append. At least once means readers must deduplicate.
+
+::: {#exr-st-record-append}
+#### At least once
+
+GFS's record append writes a record "at least once as an atomic unit", and a retried append can leave "duplicates of the same record"
+[@ghemawat2003google, Sec. 3.3]. Simulate appends that fail after writing with probability $0.1$ and are retried, and show that a reader that skips
+repeated record identifiers recovers each record exactly once.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A failed attempt may have written the record on some replicas, so the file can contain it more than once; the expected number of copies is
+$1/(1 - 0.1) \approx 1.11$ when every failed attempt leaves a copy. A reader that cannot tolerate duplicates "can filter them out using unique
+identifiers in the records" [@ghemawat2003google, Sec. 2.7.2], which the run does.
+
+## Python
+
+The appends and the deduplicating reader.
+
+```{.python .run}
+import random
+random.seed(16)
+log = []
+for rid in range(10_000):
+    while True:
+        log.append((rid, f"event {rid}"))            # the attempt writes the record
+        if random.random() >= 0.1:                    # and reports success
+            break
+seen, out = set(), []
+for rid, body in log:
+    if rid not in seen:
+        seen.add(rid); out.append(body)
+print(f"records in file {len(log)}, copies per record {len(log) / 10_000:.3f}, after dedup {len(out)}")
+```
+
+```{.text .run-output}
+records in file 11104, copies per record 1.110, after dedup 10000
+```
+::::
+:::
+
+The eighth exercise estimates the durability of three replicas. Independence is the assumption to question.
+
+::: {#exr-st-replica-loss}
+#### Losing all replicas
+
+Each chunkserver disk fails independently with probability $q = 10^{-4}$ per day, and a lost replica is re-created within a day. Bound the probability
+that a given chunk loses all three replicas on one day, and the expected number of chunks lost per year among $10^9$. Why is the true risk higher?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By [independence](../../fundamentals-of-mathematics-for-physicists/probability/probability-spaces.qmd#def-independence), all three fail on the same day with
+probability $q^3 = 10^{-12}$; over $365$ days and $10^9$ chunks the expected loss is $0.37$ chunks a year. Failures are not independent: replicas on one
+rack share "a shared resource like a network switch or power circuit", which is why GFS must "spread chunk replicas across racks"
+[@ghemawat2003google, Sec. 4.2], and a bad batch of disks fails together.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+q, chunks = 1e-4, 1e9
+print(f"per chunk-day {q**3:.0e}; expected chunks lost per year {q**3 * 365 * chunks:.2f}")
+```
+
+```{.text .run-output}
+per chunk-day 1e-12; expected chunks lost per year 0.37
+```
+::::
+:::
+
+The ninth exercise applies GFS's consistency model to scenarios. Table 1 of the paper is the key.
+
+::: {#exr-st-regions}
+#### Classifying regions
+
+Using @exm-st-gfs-consistency, classify the region after: (i) one client's write succeeds with no concurrent writer; (ii) two clients write the same
+region concurrently and both succeed; (iii) a write fails at one secondary; (iv) a record append succeeds after one retry.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) Defined. (ii) Consistent but undefined: every replica holds the same bytes, mingled from both writes. (iii) Inconsistent: the replicas differ. (iv)
+The region returned to the client is defined; the failed attempt may leave an inconsistent region or a duplicate elsewhere, "defined interspersed with
+inconsistent" in the paper's table [@ghemawat2003google, Sec. 2.7.1].
+
+## Python
+
+Two concurrent writes applied in the same order on every replica, interleaved by chunk-sized pieces.
+
+```{.python .run}
+region = [None] * 8
+writes = {"A": ["a"] * 8, "B": ["b"] * 8}
+order = [("A", range(0, 4)), ("B", range(0, 8)), ("A", range(4, 8))]        # the primary's serial order of the pieces
+replicas = []
+for _ in range(3):
+    r = list(region)
+    for who, idx in order:
+        for i in idx:
+            r[i] = writes[who][i]
+    replicas.append("".join(r))
+print("replicas:", replicas, "| consistent:", len(set(replicas)) == 1, "| defined (one writer's data):", replicas[0] in ("a" * 8, "b" * 8))
+```
+
+```{.text .run-output}
+replicas: ['bbbbaaaa', 'bbbbaaaa', 'bbbbaaaa'] | consistent: True | defined (one writer's data): False
+```
+::::
+:::
+
+The tenth exercise designs object keys for the photo service. The key decides which listings are cheap.
+
+::: {#exr-st-keys}
+#### Keys for photos
+
+Propose object keys for photos so that one user's photos can be listed by prefix, and say why `date/user/photo` is a worse choice for the profile page.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+`photos/u{user_id}/{photo_id}.jpg` puts a user's photos under one prefix, so the profile page lists `photos/u42/`. With `date/user/photo` a user's photos
+are spread over every date prefix, and listing them filters all keys, the costly operation of @exm-st-prefix-listing. In practice the metadata database
+answers "the photos of user 42" and the key is only stored, which removes the question.
+
+## Python
+
+The two layouts and the keys a listing must filter.
+
+```{.python .run}
+import random
+random.seed(17)
+photos = [(random.randrange(1000), d, p) for p, d in enumerate(random.choices(range(365), k=50_000))]
+by_user = sorted(f"photos/u{u}/{p}.jpg" for u, d, p in photos)
+by_date = sorted(f"{d:03d}/u{u}/{p}.jpg" for u, d, p in photos)
+mine_user = [k for k in by_user if k.startswith("photos/u42/")]
+mine_date = [k for k in by_date if f"/u42/" in k]
+print(f"user layout: {len(mine_user)} keys under one prefix; date layout: {len(mine_date)} keys spread over "
+      f"{len({k[:3] for k in mine_date})} prefixes, found by scanning {len(by_date)} keys")
+```
+
+```{.text .run-output}
+user layout: 56 keys under one prefix; date layout: 56 keys spread over 50 prefixes, found by scanning 50000 keys
+```
+::::
+:::
+::::

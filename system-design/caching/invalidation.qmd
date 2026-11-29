@@ -1,0 +1,890 @@
+---
+pagetitle: "Invalidation and stampedes"
+---
+
+# Invalidation and stampedes {#sec-invalidation}
+
+A cache entry is a promise that the store has not changed. Keeping the promise is "cache invalidation", of which Liu quotes Phil Karlton: "there are only two hard things in Computer Science: cache invalidation and
+naming things" [@liuSystemDesignInterview2020, Ch. 5, "Cache Invalidation"]. Invalidation has a second danger: when a popular entry disappears, every request for it misses at once and the store is hit by a
+thundering herd. This section defines the ways to invalidate and to protect the store, and proves how many store requests one expiry causes with and without request coalescing.
+
+For more on this topic, see @liuSystemDesignInterview2020 [Ch. 5, "Cache Invalidation" and "Thundering Herd"], @tanAcingSystemDesign2024 [Secs. 4.9 and 4.11] and @burrows2006chubby [Sec. 2.7].
+
+## Invalidation, coalescing and jitter
+
+Entries go stale through time or through writes. The mechanisms below remove them, and the last two keep their removal from overloading the store.
+
+:::: {.statement-box}
+::: {#def-invalidation}
+#### Invalidation and stampede protection
+
+1. **Expiry** removes an entry after its TTL. **Explicit invalidation** removes it when the store changes: the writer, or a listener on the store's change log, deletes the key (**write-invalidate**) or replaces its value
+   (**write-update**). **Versioned keys** include a version in the key, so that a change makes the old entry unreachable rather than removing it.
+2. A cache is **strictly consistent** if a read never returns a value older than the latest completed write: every write waits until all cached copies are invalidated.
+3. A **stampede** (thundering herd) is the burst of misses for one key while its value is being regenerated after expiry or invalidation. **Request coalescing** (cache blocking) lets one miss per key fetch from the store while
+   concurrent misses for the key wait for its result, with a timeout after which another request may fetch.
+4. **TTL jitter** draws each entry's TTL at random from an interval, so that entries loaded together do not expire together.
+:::
+
+::::
+
+Item 3's coalescing is Liu's "cache blocking, where only one request is responsible for fetching from the main data source while all the other requests wait", with the caveat "what happens when that one request fails to
+come back to warm up the cache?", answered by "having a timeout and allowing the next request to fetch" [@liuSystemDesignInterview2020, Ch. 5, "Thundering Herd"]; Tan calls it "request coalescing"
+[@tanAcingSystemDesign2024, Sec. 4.9, p. 103]. Item 2 is Chubby's cache, described below.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu's materialised sum has dependencies. Each invalidation option trades freshness for cost.
+
+::: {#exm-inv-liu-options}
+#### Liu's three options
+
+For a cached sum of four values, Liu weighs "a listener on the values" that deletes the cached sum when any changes, "a periodic job to calculate the cache value", and caching "a lower layer" and computing the sum on read
+[@liuSystemDesignInterview2020, Ch. 5, "Cache Invalidation"]: item 1's explicit invalidation, a recomputation with bounded staleness, and a smaller cache with more work per read.
+:::
+
+Chubby's clients cache files and are never stale. Writes wait for invalidations.
+
+::: {#exm-inv-chubby}
+#### A strictly consistent cache
+
+"When file data or meta-data is to be changed, the modification is blocked while the master sends invalidations for the data to every client that may have cached it", and "the modification proceeds only after the server
+knows that each client has invalidated its cache, either because the client acknowledged the invalidation, or because the client allowed its cache lease to expire" [@burrows2006chubby, Sec. 2.7]. This is item 2.
+:::
+
+Chubby explains why it never pushes new values. Updates can be unbounded.
+
+::: {#exm-inv-chubby-update}
+#### Invalidate, do not update
+
+"It would be just as simple to update rather than to invalidate, but update-only protocols can be arbitrarily inefficient; a client that accessed a file might receive updates indefinitely" [@burrows2006chubby, Sec. 2.7].
+:::
+
+Tan's browser caches use versioned names. Item 1's versioned keys.
+
+::: {#exm-inv-fingerprint}
+#### Fingerprinted files
+
+"A file named 'style.css' can instead be named 'style.b3d716.css,' and the hash in the file name can be replaced during a new deployment", which also allows "the immutable cache-control option"
+[@tanAcingSystemDesign2024, Sec. 4.11.1, p. 105].
+:::
+
+A popular key expires. Every request in the next regeneration time misses.
+
+::: {#exm-inv-herd}
+#### A stampede in numbers
+
+At $2000$ requests per second for one key and a regeneration of $50\,\mathrm{ms}$, about $100$ requests miss together and each queries the store.
+
+```{.python .run}
+import numpy as np
+arrivals = np.cumsum(np.random.default_rng(1).exponential(1 / 2000, 10_000))
+print("requests in the first 50 ms after expiry:", int(np.sum(arrivals < 0.05)))
+```
+
+```{.text .run-output}
+requests in the first 50 ms after expiry: 96
+```
+:::
+
+One fetch per key. The others wait.
+
+::: {#exm-inv-coalesce}
+#### Coalescing in code
+
+The run serves $100$ concurrent misses with one store read by keeping a per-key "in flight" marker.
+
+```{.python .run}
+in_flight, store_reads, waiters = {}, 0, 0
+for req in range(100):
+    if "feed:42" in in_flight: waiters += 1
+    else: in_flight["feed:42"] = True; store_reads += 1
+print(f"store reads {store_reads}, requests waiting {waiters}")
+```
+
+```{.text .run-output}
+store reads 1, requests waiting 99
+```
+:::
+
+Entries loaded together expire together. A random TTL spreads them.
+
+::: {#exm-inv-jitter}
+#### Jitter
+
+$10^4$ entries loaded at one instant with TTL $60\,\mathrm{s}$ all expire at $60\,\mathrm{s}$; with TTLs uniform on $[60, 90]\,\mathrm{s}$ about $333$ expire per second.
+
+```{.python .run}
+import numpy as np
+ttl = np.random.default_rng(2).uniform(60, 90, 10_000)
+print("max expiries in one second:", np.histogram(ttl, bins=np.arange(60, 91))[0].max())
+```
+
+```{.text .run-output}
+max expiries in one second: 367
+```
+:::
+
+Xu notes that cache and store writes are separate. No transaction joins them.
+
+::: {#exm-inv-xu-consistency}
+#### Xu on consistency
+
+"Inconsistency can happen because data-modifying operations on the data store and cache are not in a single transaction" [@SystemDesignInterview2021, Ch. 1, "Considerations for using cache"]: hence the race of @exr-cp-race.
+:::
+
+Invalidations can come from the store's log. Writers need not know the cache.
+
+::: {#exm-inv-listener}
+#### A change-log listener
+
+A process that tails the store's replication log (@def-leader-follower) and deletes each changed key invalidates the cache in log order, after each write commits; stale entries last at most the listener's lag.
+:::
+
+Tan's list and detail pages. Invalidating one but not the other misleads.
+
+::: {#exm-inv-tan-dependent}
+#### Dependent responses
+
+"Caching the first request may cause requests for details of a product that no longer exists" [@tanAcingSystemDesign2024, Sec. 4.11.1, p. 105]: dependent entries must be invalidated together or given short TTLs.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise prices Chubby's rule. Writes wait for the slowest cache.
+
+::: {#exr-inv-strict-cost}
+#### The cost of strict consistency
+
+A key is cached by $50$ clients whose invalidation acknowledgements take exponential times of mean $5\,\mathrm{ms}$. Estimate the mean write delay, and the delay with one client unreachable whose lease is $12\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The write waits for the maximum of $50$ acknowledgements, mean $5 H_{50} \approx 22\,\mathrm{ms}$; an unreachable client delays it until its lease expires, up to $12\,\mathrm{s}$.
+
+## Python
+
+The mean maximum.
+
+```{.python .run}
+import numpy as np
+m = np.random.default_rng(3).exponential(5, (10**5, 50)).max(axis=1).mean()
+print(f"mean write delay {m:.1f} ms (5 H_50 = {5 * sum(1 / k for k in range(1, 51)):.1f})")
+```
+
+```{.text .run-output}
+mean write delay 22.5 ms (5 H_50 = 22.5)
+```
+::::
+:::
+
+The second exercise counts what versioned keys leave behind. Old versions remain until evicted.
+
+::: {#exr-inv-version-keys}
+#### Versioned keys and memory
+
+Each update of a key creates a new versioned entry. With $10$ updates per key per day, a TTL of one day and $10^6$ keys of $3\,\mathrm{kB}$, how much memory can unreachable versions occupy?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Up to $9$ unreachable versions per key live at once: at most $27\,\mathrm{GB}$, unless LRU evicts them first, which it will since they are never read.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(f"{9 * 1e6 * 3e3 / 1e9:.0f} GB at most")
+```
+
+```{.text .run-output}
+27 GB at most
+```
+::::
+:::
+
+The third exercise models Liu's failed fetcher. A timeout bounds the wait.
+
+::: {#exr-inv-timeout}
+#### Coalescing with a timeout
+
+The coalescing fetcher fails with probability $0.01$ and never answers; waiters time out after $\theta$ and one of them refetches. With fetches of $50\,\mathrm{ms}$, give the mean wait for $\theta = 100$ and $500\,\mathrm{ms}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Mean wait $\approx 0.99 \times 50 + 0.01(\theta + 50)$: $51.0$ and $55.0\,\mathrm{ms}$. A longer timeout costs the rare failures more; a shorter one risks duplicate fetches when a fetch is merely slow, Liu's trade-off.
+
+## Python
+
+The two means.
+
+```{.python .run}
+for theta in (100, 500):
+    print(theta, f"{0.99 * 50 + 0.01 * (theta + 50):.1f} ms")
+```
+
+```{.text .run-output}
+100 51.0 ms
+500 55.0 ms
+```
+::::
+:::
+
+The fourth exercise bounds staleness for change-log invalidation.
+
+::: {#exr-inv-listener-lag}
+#### Staleness from a listener
+
+With a listener that lags the log by an exponential time of mean $100\,\mathrm{ms}$, what fraction of reads in the first $50\,\mathrm{ms}$ after a write see the old value?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A read at time $u$ after the write sees the old value while the deletion has not happened, probability $e^{-u/0.1}$; averaged over $u \in [0, 50\,\mathrm{ms}]$ that is $0.79$. Staleness is bounded by the listener's lag.
+
+## Python
+
+The average.
+
+```{.python .run}
+import numpy as np
+u = np.linspace(0, 0.05, 10_001)
+print(f"{np.mean(np.exp(-u / 0.1)):.3f}")
+```
+
+```{.text .run-output}
+0.787
+```
+::::
+:::
+
+The fifth exercise counts Chubby's argument. Updates go to clients that never read again.
+
+::: {#exr-inv-update-unbounded}
+#### Unbounded updates
+
+A file changes $10$ times per second and is cached by $1000$ clients, of which $10$ read it again. Compare the messages over one minute under write-update and write-invalidate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Write-update sends $10^4$ updates per second, $6 \times 10^5$ a minute; write-invalidate sends one invalidation to each client, after which only the $10$ re-readers cache the file again: about $1000$ messages plus those of the re-readers.
+
+## Python
+
+The two counts.
+
+```{.python .run}
+changes, clients = 10 * 60, 1000
+print(f"update: {changes * clients} messages; invalidate: about {clients} plus the re-readers'")
+```
+
+```{.text .run-output}
+update: 600000 messages; invalidate: about 1000 plus the re-readers'
+```
+::::
+:::
+
+The sixth exercise closes @exr-cp-race. A version check on put.
+
+::: {#exr-inv-race-fix}
+#### Fixing the race
+
+Store a version with each value and let `put` succeed only if no newer version has been written since the read. Show that the race no longer leaves a stale entry.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+R read version $1$; W wrote version $2$ and recorded it in the cache's version table when deleting; R's put of version $1$ is refused because $1 < 2$. This is a fencing token (@def-coordination) applied to the cache.
+
+## Python
+
+The guarded put.
+
+```{.python .run}
+store = {"x": (1, "a")}; cache, latest = {}, {}
+v_read = store["x"]                           # R reads version 1
+store["x"] = (2, "b"); latest["x"] = 2; cache.pop("x", None)
+if v_read[0] >= latest.get("x", 0): cache["x"] = v_read
+print("cache:", cache, "| store:", store)
+```
+
+```{.text .run-output}
+cache: {} | store: {'x': (2, 'b')}
+```
+::::
+:::
+
+The seventh exercise sizes the jitter. Peak expiries per second.
+
+::: {#exr-inv-jitter-width}
+#### How much jitter
+
+$10^5$ entries loaded together, TTLs uniform on $[\Delta, \Delta + J]$. Give the mean expiries per second, and $J$ for at most about $1000$ per second.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10^5/J$ per second on average; $J \geq 100\,\mathrm{s}$, a little more to allow for fluctuations.
+
+## Python
+
+Simulated peaks.
+
+```{.python .run}
+import numpy as np
+for J in (50, 100, 150):
+    t = np.random.default_rng(4).uniform(0, J, 10**5)
+    print(J, "peak per second", np.histogram(t, bins=np.arange(0, J + 1))[0].max())
+```
+
+```{.text .run-output}
+50 peak per second 2089
+100 peak per second 1077
+150 peak per second 721
+```
+::::
+:::
+
+The eighth exercise refreshes before expiry. One request regenerates early.
+
+::: {#exr-inv-probabilistic}
+#### Early refresh
+
+Each request in the last $10\%$ of an entry's TTL refreshes it with probability $q$. For $1000$ requests per second and a TTL of $10\,\mathrm{s}$, choose $q$ so that a refresh happens before expiry with probability $0.999$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+There are about $1000$ requests in the last second; the probability that none refreshes is $(1 - q)^{1000} \leq 0.001$ for $q \geq 0.0069$. The entry is refreshed by one request instead of a stampede at expiry.
+
+## Python
+
+The threshold.
+
+```{.python .run}
+import math
+print(f"q >= {1 - 0.001**(1 / 1000):.4f}")
+```
+
+```{.text .run-output}
+q >= 0.0069
+```
+::::
+:::
+
+The ninth exercise keeps dependent entries consistent. Tan's list and detail pages.
+
+::: {#exr-inv-dependent}
+#### Invalidating together
+
+A list page and detail pages are cached separately. Design an invalidation rule that never shows a list entry whose detail page is gone, and simulate a deletion.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+On deleting an item, invalidate its detail page and every list page containing it before acknowledging; or version the list and details together so that the list refers to detail keys of its own version.
+
+## Python
+
+Joint invalidation.
+
+```{.python .run}
+cache = {"list": [1, 2, 3], "item:2": "detail 2"}
+def delete(item):
+    cache.pop(f"item:{item}", None); cache.pop("list", None)
+delete(2)
+print(cache)
+```
+
+```{.text .run-output}
+{}
+```
+::::
+:::
+
+The tenth exercise designs the feed's invalidation. Upload events are the trigger.
+
+::: {#exr-inv-photo}
+#### Invalidating the feed
+
+When a user uploads a photo, which cache entries must change, and how many deletions does one upload cause if the uploader has $200$ followers whose feeds are cached?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The uploader's profile page and the first feed page of each follower: $201$ deletions per upload, $4 \times 10^9$ a day at $2 \times 10^7$ uploads. Caching photo entries and assembling feeds from them instead needs one invalidation per upload.
+
+## Python
+
+The counts.
+
+```{.python .run}
+uploads, followers = 2e7, 200
+print(f"per-feed invalidation: {uploads * (followers + 1):.1e} deletions a day; per-photo: {uploads:.1e}")
+```
+
+```{.text .run-output}
+per-feed invalidation: 4.0e+09 deletions a day; per-photo: 2.0e+07
+```
+::::
+:::
+
+::::
+
+## How many requests an expiry sends to the store
+
+A stampede is a counting problem: how many requests arrive while the value is being regenerated, and how many of them reach the store. Coalescing turns a random number into one.
+
+:::: {.statement-box}
+::: {#prp-stampede}
+#### Store requests at expiry, with and without coalescing
+
+Let requests for a key arrive as a [Poisson process](../performance-and-queueing/mm1.qmd#def-poisson-process) of rate $\lambda$, and let regenerating its value take time $r$ after the first miss.
+
+(a) Without coalescing, the number of store requests caused by one expiry is $1 + M$ with $M \sim \operatorname{Poisson}(\lambda r)$, of mean $1 + \lambda r$.
+
+(b) With coalescing (and a fetch that succeeds), it is exactly $1$, and the requests that wait do so for a mean time of $r/2$ each.
+
+(c) If $K$ entries are loaded at the same instant with TTLs independent and uniform on $[\Delta, \Delta + J]$, the expected number of them expiring in any interval of length $w \leq J$ is at most $Kw/J$.
+:::
+
+::::
+
+*Proof.* (a) The first request after expiry misses at some time $t_0$ and starts regeneration, finished at $t_0 + r$. Every request in $(t_0, t_0 + r)$ also misses and, without coalescing, queries the store. By the
+independent increments of the Poisson process, their number is Poisson with mean $\lambda r$, independent of $t_0$.
+
+(b) With coalescing those requests wait for the first fetch, so only it reaches the store. Given $M = m$, the arrival times in $(t_0, t_0 + r)$ are independent and uniform (the conditional property of Poisson arrivals),
+so each waits $t_0 + r - t$ with $t$ uniform, of mean $r/2$.
+
+(c) Each entry expires in a given interval of length $w$ with probability at most $w/J$, the uniform density $1/J$ times the length of the overlap with $[\Delta, \Delta + J]$; by linearity of expectation the expected count is at
+most $Kw/J$. $\square$
+
+Part (a) grows with the product $\lambda r$, so the keys that stampede are the hottest and the slowest to regenerate, exactly those a cache exists for. @fig-inv-stampede shows the store requests per expiry from a
+simulation.
+
+![Store requests caused by one expiry against the request rate, for a regeneration time of $50\,\mathrm{ms}$: without coalescing, the formula $1 + \lambda r$ (line) and simulation (points); with coalescing, always one.](figures/stampede.svg){#fig-inv-stampede width=65%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) with the feed's numbers. One hundred store reads per expiry.
+
+::: {#exm-stp-feed}
+#### The feed's hottest key
+
+A celebrity's feed entry read $2000$ times per second with $r = 50\,\mathrm{ms}$ causes $1 + 100 = 101$ store reads per expiry on average, one with coalescing.
+:::
+
+Poisson arrivals during regeneration. The mean matches.
+
+::: {#exm-stp-sim}
+#### Simulating part (a)
+
+$10^4$ simulated expiries at $\lambda = 2000$, $r = 0.05$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(5)
+print(f"mean store requests {1 + rng.poisson(2000 * 0.05, 10**4).mean():.2f} (formula 101)")
+```
+
+```{.text .run-output}
+mean store requests 101.05 (formula 101)
+```
+:::
+
+Part (b)'s waits average half the regeneration. Users see it.
+
+::: {#exm-stp-wait}
+#### The waiting cost
+
+With $r = 50\,\mathrm{ms}$, each coalesced request waits $25\,\mathrm{ms}$ on average, against a hit's $0.5\,\mathrm{ms}$: coalescing protects the store at the price of latency for those requests.
+:::
+
+Every key stampedes at once. Part (a) summed over keys.
+
+::: {#exm-stp-cold}
+#### A cold cache
+
+After a cache restart, every key's first misses stampede: the store receives $\sum_k(1 + \lambda_k r)$ requests in the first regeneration window, the whole request rate times $r$ plus one per requested key.
+:::
+
+Jitter turns a spike into a plateau. One hundred thousand entries.
+
+::: {#exm-stp-jitter}
+#### Part (c) with numbers
+
+$10^5$ entries with $J = 100\,\mathrm{s}$: at most $1000$ expiries per second on average, against all $10^5$ in the same instant without jitter.
+:::
+
+Tan places coalescing in the cache service. Part (b) is the effect.
+
+::: {#exm-stp-tan}
+#### Tan's deduplication
+
+"If many clients simultaneously send the same request that is a cache miss, our database service will execute the same query many times. Caches can deduplicate requests and send a single request to our service"
+[@tanAcingSystemDesign2024, Sec. 4.9, p. 103].
+:::
+
+Part (b) assumes success. Liu's timeout handles failure.
+
+::: {#exm-stp-timeout}
+#### When the fetch fails
+
+If the fetch fails, waiters time out after $\theta$ and one refetches, adding $\theta$ to every waiter's latency and one more store request (@exr-inv-timeout).
+:::
+
+Expensive values stampede worse. Part (a) scales with $r$.
+
+::: {#exm-stp-regeneration}
+#### Slow regeneration
+
+A feed assembled from $200$ followees in $400\,\mathrm{ms}$ instead of $50$ multiplies the stampede by eight: $801$ store queries per expiry at $2000$ requests per second.
+:::
+
+Refreshing before expiry leaves no gap. Part (a)'s window disappears.
+
+::: {#exm-stp-early}
+#### Early refresh avoids the window
+
+If one request refreshes the value before it expires (@exr-inv-probabilistic), no request ever misses, and part (a)'s window never opens.
+:::
+
+Per-key expiries add up. A rate of expiries times part (a).
+
+::: {#exm-stp-total}
+#### Load from stampedes
+
+Each key expires once per TTL $\Delta$ while popular, so its store load is $(1 + \lambda r)/\Delta$ per second without coalescing; for $\lambda = 2000$, $r = 0.05$, $\Delta = 10\,\mathrm{s}$ that is $10$ queries per second for one key.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise verifies part (a)'s distribution, not only its mean.
+
+::: {#exr-stp-poisson}
+#### The Poisson count
+
+Simulate arrivals at $\lambda = 500$ over windows of $r = 20\,\mathrm{ms}$ and compare the frequencies of $M = 5, 10, 15$ with the Poisson probabilities.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By independent increments the count is Poisson with mean $10$; the frequencies agree.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+import numpy as np, math
+rng = np.random.default_rng(6)
+arr = np.cumsum(rng.exponential(1 / 500, 10**6)); counts = np.histogram(arr, bins=np.arange(0, arr[-1], 0.02))[0]
+for m in (5, 10, 15):
+    print(m, f"{np.mean(counts == m):.4f} vs {math.exp(-10) * 10**m / math.factorial(m):.4f}")
+```
+
+```{.text .run-output}
+5 0.0371 vs 0.0378
+10 0.1244 vs 0.1251
+15 0.0358 vs 0.0347
+```
+::::
+:::
+
+The second exercise proves part (b)'s mean wait directly.
+
+::: {#exr-stp-wait-uniform}
+#### The uniform waits
+
+Prove that if an arrival time $t$ is uniform on $(0, r)$, the wait $r - t$ has mean $r/2$, and simulate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbb E(r - t) = r - r/2 = r/2$, and the mean of several such waits has the same expectation.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+t = np.random.default_rng(7).uniform(0, 0.05, 10**6)
+print(f"mean wait {np.mean(0.05 - t) * 1e3:.2f} ms")
+```
+
+```{.text .run-output}
+mean wait 25.01 ms
+```
+::::
+:::
+
+The third exercise compares a stampede with capacity.
+
+::: {#exr-stp-capacity}
+#### Can the store take it
+
+The store serves $2 \times 10^4$ reads per second. Which request rates $\lambda$ for one key, with $r = 50\,\mathrm{ms}$, produce a stampede larger than the store can absorb in time $r$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The store absorbs $2 \times 10^4 \times 0.05 = 1000$ requests in $r$, so $1 + \lambda r > 1000$ needs $\lambda > 2 \times 10^4$. One key alone rarely overloads the store; a cold cache (@exm-stp-cold) does.
+
+## Python
+
+The threshold.
+
+```{.python .run}
+print(f"lambda > {(2e4 * 0.05 - 1) / 0.05:.0f} per second")
+```
+
+```{.text .run-output}
+lambda > 19980 per second
+```
+::::
+:::
+
+The fourth exercise simulates both rules.
+
+::: {#exr-stp-coalesce-sim}
+#### Coalescing by simulation
+
+Simulate $1000$ expiries of a key at $\lambda = 2000$, $r = 0.05$ with and without coalescing, and report mean store requests and the mean wait of coalesced requests.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without: about $101$ store requests; with: one, and a mean wait near $25\,\mathrm{ms}$ for the coalesced requests.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(8)
+without, waits = [], []
+for _ in range(1000):
+    m = rng.poisson(2000 * 0.05); t = rng.uniform(0, 0.05, m)
+    without.append(1 + m); waits.extend(0.05 - t)
+print(f"without {np.mean(without):.1f}, with 1, mean wait {1e3 * np.mean(waits):.1f} ms")
+```
+
+```{.text .run-output}
+without 101.6, with 1, mean wait 25.0 ms
+```
+::::
+:::
+
+The fifth exercise checks part (c)'s bound on random TTLs.
+
+::: {#exr-stp-jitter-bound}
+#### Part (c) by simulation
+
+For $K = 10^4$, $J = 50$ and windows of $w = 1$, compare the mean number of expiries per window with $Kw/J$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean is $200$ per window inside the jitter interval, as the bound says (with equality there).
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+t = np.random.default_rng(9).uniform(0, 50, 10**4)
+print(np.histogram(t, bins=np.arange(0, 51))[0].mean(), "vs", 10**4 / 50)
+```
+
+```{.text .run-output}
+200.0 vs 200.0
+```
+::::
+:::
+
+The sixth exercise sums part (a) over keys. Zipf rates.
+
+::: {#exr-stp-many-keys}
+#### Many hot keys
+
+Keys with Zipf rates ($s = 1$, $10^4$ keys, total $10^5$ requests per second) expire every $\Delta = 10\,\mathrm{s}$ with $r = 50\,\mathrm{ms}$. Compare the store load from expiries with and without coalescing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without coalescing each key contributes $(1 + \lambda_k r)/\Delta$; the sum is $(K + r\sum_k\lambda_k)/\Delta = (10^4 + 5000)/10 = 1500$ per second. With coalescing, $K/\Delta = 1000$ per second, if every key is requested at least once per TTL.
+
+## Python
+
+The sums.
+
+```{.python .run}
+import numpy as np
+lam = 1 / np.arange(1, 10_001); lam = lam / lam.sum() * 1e5
+print(f"without {np.sum(1 + lam * 0.05) / 10:.0f}/s, with {10_000 / 10:.0f}/s")
+```
+
+```{.text .run-output}
+without 1500/s, with 1000/s
+```
+::::
+:::
+
+The seventh exercise counts store reads from early refresh.
+
+::: {#exr-stp-early-cost}
+#### The cost of early refresh
+
+With @exr-inv-probabilistic's rule ($q = 0.007$, $1000$ requests in the last second of each TTL), how many refresh attempts per TTL are there, and how many store reads if refreshes are coalesced?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+On average $1000q = 7$ attempts per TTL; coalescing them makes one store read, and no request ever misses.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(1000 * 0.007, "refresh attempts per TTL; one store read with coalescing")
+```
+
+```{.text .run-output}
+7.0 refresh attempts per TTL; one store read with coalescing
+```
+::::
+:::
+
+The eighth exercise compares halving $r$ with coalescing.
+
+::: {#exr-stp-r-matters}
+#### Reducing $r$
+
+For $\lambda = 2000$, compare the store requests per expiry at $r = 50$ and $25\,\mathrm{ms}$ without coalescing, and with coalescing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$101$ against $51$ without; $1$ with, whatever $r$. Faster regeneration helps linearly, coalescing removes the dependence.
+
+## Python
+
+The values.
+
+```{.python .run}
+for r in (0.05, 0.025):
+    print(f"r = {r}: without {1 + 2000 * r:.0f}, with 1")
+```
+
+```{.text .run-output}
+r = 0.05: without 101, with 1
+r = 0.025: without 51, with 1
+```
+::::
+:::
+
+The ninth exercise drops the Poisson assumption. Bursts make stampedes worse.
+
+::: {#exr-stp-not-poisson}
+#### Bursty arrivals
+
+If requests arrive in bursts of $10$ at Poisson times of rate $200$ (the same mean rate $2000$), how many store requests does an expiry cause without coalescing, for $r = 50\,\mathrm{ms}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first burst brings nine more misses at once, and the window then holds ten requests per burst arrival: about $110$ on average, with a much larger spread than in part (a); coalescing still gives one.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(10)
+counts = 10 * rng.poisson(200 * 0.05, 10**5) + 9
+print(f"mean {1 + counts.mean():.0f}, 99th percentile {1 + np.percentile(counts, 99):.0f}")
+```
+
+```{.text .run-output}
+mean 110, 99th percentile 190
+```
+::::
+:::
+
+The tenth exercise sets the feed's protections. All three parts.
+
+::: {#exr-stp-photo}
+#### Protecting the feed store
+
+For the feed's hottest $10^3$ keys at up to $2000$ requests per second each, with $r = 50\,\mathrm{ms}$ and TTL $10\,\mathrm{s}$, choose protections from the proposition and estimate the store load they leave.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Coalescing makes each expiry one store request: $10^3$ keys give $100$ requests per second on average, and jitter of $J = 5\,\mathrm{s}$ keeps any second near $200$, against $10^4$ per second without coalescing.
+
+## Python
+
+The loads.
+
+```{.python .run}
+K, lam, r, D, J = 1000, 2000, 0.05, 10, 5
+print(f"without coalescing {K * (1 + lam * r) / D:.0f}/s, with {K / D:.0f}/s, peak with jitter about {K / J:.0f}/s")
+```
+
+```{.text .run-output}
+without coalescing 10100/s, with 100/s, peak with jitter about 200/s
+```
+::::
+:::
+
+::::

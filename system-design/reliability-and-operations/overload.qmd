@@ -1,0 +1,2255 @@
+---
+pagetitle: "Overload control"
+---
+
+# Overload control {#sec-overload}
+
+Every server has a capacity, and demand does not ask permission. The SRE book: "no matter how efficient your load balancing policy, eventually some part of your system
+will become overloaded. Gracefully handling overload conditions is fundamental to running a reliable serving system" [@beyer2016site, Ch. 21]. This section defines rate
+limiters, quotas, client-side throttling, load shedding and the choice to fail open or closed, building on the backpressure of @def-failure-handling (4), and proves how many
+requests each limiter admits and what throttling and queue limits achieve.
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 4], @tanAcingSystemDesign2024 [Ch. 8, Sec. 8.9, pp. 187-193], @beyer2016site [Ch. 21; Ch. 22, "Preventing
+Server Overload"] and @liuSystemDesignInterview2020 [Ch. 6, "Rate Limiter Failure Scenario"].
+
+## Rate limiters, quotas, throttling and shedding
+
+A limiter decides, request by request, whether to admit. @fig-ovl-bucket shows a token bucket admitting a bursty stream.
+
+![Cumulative requests offered and admitted by a token bucket with capacity 20 and refill rate 5 per second, against the bound of a full bucket plus the refill. Admissions follow the bound through each burst and the refill rate between them.](figures/token_bucket.svg){#fig-ovl-bucket width=80%}
+
+:::: {.statement-box}
+::: {#def-overload}
+#### Rate limiters, quotas, client-side throttling, load shedding and failure modes
+
+1. A **rate limiter** admits or rejects each request of a client, identified by a key such as a user, an IP address or an API key, so as to bound the client's requests over
+   time; a rejected HTTP request receives status $429$ (Too Many Requests).
+2. A **token bucket** of **capacity** $b$ and **refill rate** $r$ holds at most $b$ tokens, gains tokens at rate $r$ up to $b$, and admits a request if it holds at least one
+   token, removing it. A **leaky bucket** is a first-in, first-out queue of bounded size from which requests are taken for processing at a fixed **outflow rate**; a request
+   arriving at a full queue is rejected.
+3. A **fixed window counter** with limit $L$ and window $W$ counts the requests admitted in each interval $[jW, (j + 1)W)$ and admits a request if that count is below $L$. A
+   **sliding window log** keeps the times of past requests and admits a request if fewer than $L$ admitted requests lie in $(t - W, t]$. A **sliding window counter** at time
+   $t$, a fraction $f$ into window $j$, estimates the requests in the last $W$ as $c_j + c_{j - 1}(1 - f)$, from the admitted counts $c_j$ of the current and $c_{j - 1}$ of
+   the previous window, and admits a request if the estimate plus one is at most $L$.
+4. A **quota** is a per-customer limit on the resources or requests a shared service grants, set by agreement. **Client-side throttling** has a client reject requests
+   locally before sending them; in **adaptive throttling** a client counts over a recent window the requests its application attempted, $R$, and those the backend
+   accepted, $A$, and rejects each new request locally with probability $\max\bigl(0, (R - KA)/(R + 1)\bigr)$ for a multiplier $K \geq 1$.
+5. **Load shedding** is a server's dropping of part of its load as it approaches overload, for example by bounding its queue or the requests in flight; **criticality**
+   ranks requests so that the least important are shed first.
+6. When a limiter itself fails, it **fails open** if requests are then admitted without limit, or under a default local limit, and **fails closed** if they are rejected.
+:::
+
+::::
+
+Item 1 is Xu's: "a rate limiter limits the number of client requests allowed to be sent over a specified period. If the API request count exceeds the threshold defined by the
+rate limiter, all the excess calls are blocked", answered with "HTTP status code 429" [@SystemDesignInterview2021, Ch. 4]. Items 2 and 3 follow Xu's and Tan's algorithms: a
+token bucket "is a container that has pre-defined capacity. Tokens are put in the bucket at preset rates periodically. Once the bucket is full, no more tokens are added"; the
+leaking bucket is "usually implemented with a first-in-first-out (FIFO) queue"; the sliding window counter computes "Requests in current window + requests in the previous
+window * overlap percentage of the rolling window and previous window" [@SystemDesignInterview2021, Ch. 4, "Algorithms for rate limiting"; @tanAcingSystemDesign2024,
+Sec. 8.9, pp. 187-193]. Item 4's quotas and adaptive throttling are the SRE book's, including its formula for the "Client request rejection probability", with "requests" and
+"accepts" counted over "the last two minutes of its history" [@beyer2016site, Ch. 21, "Per-Customer Limits" and "Client-Side Throttling"]. Item 5 is the SRE book's: "Load
+shedding drops some proportion of load by dropping traffic as the server approaches overload conditions" [@beyer2016site, Ch. 22, "Load Shedding and Graceful Degradation"].
+Item 6 follows Liu's "Fail to Close" and "Fail to Open" [@liuSystemDesignInterview2020, Ch. 6, "Rate Limiter Failure Scenario"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 2 with Xu's numbers. Four tokens, refilled four a minute.
+
+::: {#exm-ovl-xu-bucket}
+#### Xu's token bucket
+
+A bucket of size $4$ refilled at $4$ per minute admits a burst of $4$ requests, then one every $15\,\mathrm{s}$ [@SystemDesignInterview2021, Ch. 4, "Token bucket algorithm"].
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+tb = TokenBucket(4, 4 / 60)
+print([t for t in [0, 0, 0, 0, 0, 5, 15, 20, 30, 31, 45] if tb.allow(t)])
+```
+
+```{.text .run-output}
+[0, 0, 0, 0, 15, 30, 45]
+```
+:::
+
+A limiter keeps one bucket per key and rule. Xu's example needs three per user.
+
+::: {#exm-ovl-buckets-per-endpoint}
+#### How many buckets
+
+If "a user is allowed to make 1 post per second, add 150 friends per day, and like 5 posts per second, 3 buckets are required for each user"
+[@SystemDesignInterview2021, Ch. 4]. For the photo service's $10^7$ active users, that is $3 \times 10^7$ buckets of two numbers each, about $480\,\mathrm{MB}$ at $8$ bytes a
+number.
+
+```{.python .run}
+print(3e7 * 2 * 8 / 1e6, "MB")
+```
+
+```{.text .run-output}
+480.0 MB
+```
+:::
+
+Item 3's fixed window can admit a double burst. Xu's example shows it.
+
+::: {#exm-ovl-fixed-edge}
+#### The fixed window's edge
+
+With "a maximum of 5 requests per minute", five requests at the end of one minute and five at the start of the next put "10 requests" in "the one-minute window between
+2:00:30 and 2:01:30" [@SystemDesignInterview2021, Ch. 4, "Fixed window counter algorithm"].
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+fw = FixedWindow(5, 60)
+times = [55, 56, 57, 58, 59, 60, 61, 62, 63, 64]
+ok = [t for t in times if fw.allow(t)]
+print(len(ok), max_in_window(ok, 60))
+```
+
+```{.text .run-output}
+10 10
+```
+:::
+
+Item 3's estimate with Xu's numbers. The previous window counts in proportion to its overlap.
+
+::: {#exm-ovl-sliding-xu}
+#### Xu's sliding window counter
+
+Limit $7$ per minute, $5$ requests in the previous minute and $3$ in the current, a request $30\%$ into the minute: "3 + 5 * 0.7% = 6.5 request", which Xu rounds down to $6$,
+so the request is admitted [@SystemDesignInterview2021, Ch. 4, "Sliding window counter algorithm"]. (The "0.7%" means $0.7$.) Item 3's rule, without rounding, rejects it: $6.5 + 1 > 7$; rounding the estimate down to $6$ admits it.
+
+```{.python .run}
+import math
+est = 3 + 5 * (1 - 0.3)
+print(est, "unrounded admits:", est + 1 <= 7, "| rounded down admits:", math.floor(est) + 1 <= 7)
+```
+
+```{.text .run-output}
+6.5 unrounded admits: False | rounded down admits: True
+```
+:::
+
+The sliding log is exact and stores every timestamp. Memory grows with the limit.
+
+::: {#exm-ovl-log-memory}
+#### The cost of a sliding log
+
+Xu: the log "consumes a lot of memory because even if a request is rejected, its timestamp might still be stored in memory" [@SystemDesignInterview2021, Ch. 4]. A limit of
+$1000$ per hour for $10^7$ users stores up to $10^{10}$ timestamps, $80\,\mathrm{GB}$; a fixed window stores one counter per user.
+
+```{.python .run}
+print(1000 * 1e7 * 8 / 1e9, "GB")
+```
+
+```{.text .run-output}
+80.0 GB
+```
+:::
+
+Item 2's leaky bucket turns bursts into a steady flow. Excess beyond its queue is rejected.
+
+::: {#exm-ovl-leaky}
+#### A leaky bucket smooths output
+
+A queue of size $10$ drained at $2$ a second receives $15$ requests at once: $10$ are queued and leave over $5\,\mathrm{s}$, $5$ are rejected. Xu's caution: "A burst of traffic fills up
+the queue with old requests, and if they are not processed in time, recent requests will be rate limited" [@SystemDesignInterview2021, Ch. 4].
+
+```{.python .run}
+queue, rejected = min(15, 10), max(0, 15 - 10)
+print(queue, rejected, [round(i / 2, 1) for i in range(1, queue + 1)])
+```
+
+```{.text .run-output}
+10 5 [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]
+```
+:::
+
+The SRE book's per-customer limits add up to more than the capacity. The provider bets on non-coincidence.
+
+::: {#exm-ovl-quotas}
+#### Oversubscribed quotas
+
+A backend with $10\,000$ CPUs grants Gmail and Calendar $4000$ CPU-seconds per second each, Android $3000$, Google+ $2000$ and every other user $500$; "these numbers may add up to more
+than the 10,000 CPUs ... it's unlikely for all of their customers to hit their resource limits simultaneously" [@beyer2016site, Ch. 21, "Per-Customer Limits"].
+
+```{.python .run}
+q = [4000, 4000, 3000, 2000, 500]
+print(sum(q), sum(q) / 10000)
+```
+
+```{.text .run-output}
+13500 1.35
+```
+:::
+
+Item 4's formula for a client whose backend accepts half its requests. With $K = 2$ the client starts rejecting.
+
+::: {#exm-ovl-adaptive}
+#### Adaptive throttling's probability
+
+Over two minutes the application attempted $R = 1000$ requests and the backend accepted $A = 400$; with $K = 2$ the client rejects new requests locally with probability
+$(1000 - 800)/1001 = 0.20$.
+
+```{.python .run}
+R, A, K = 1000, 400, 2
+print(round(max(0, (R - K * A) / (R + 1)), 4))
+```
+
+```{.text .run-output}
+0.1998
+```
+:::
+
+Item 5's simplest form. A server rejects beyond a count of concurrent requests.
+
+::: {#exm-ovl-shed-503}
+#### Shedding by requests in flight
+
+The SRE book: "return an HTTP 503 (service unavailable) to any incoming request when there are more than a given number of client requests in flight"
+[@beyer2016site, Ch. 22, "Load Shedding and Graceful Degradation"]. A feed server with $64$ threads and $100\,\mathrm{ms}$ requests serves $640$ a second; capping in-flight requests
+at $96$ keeps the queue at most $32$, half a pool.
+:::
+
+Item 6 chooses per limiter. Abuse protection and cost protection differ.
+
+::: {#exm-ovl-fail-mode}
+#### Failing open or closed
+
+A limiter protecting the login endpoint against password guessing should fail closed; one smoothing feed traffic should fail open with a local default, as Liu's option 2,
+"a default rate limiter constant in each job processor machine such that we continue to drain" [@liuSystemDesignInterview2020, Ch. 6, "Rate Limiter Failure Scenario"].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise chooses $b$ and $r$. The rate sets the average, the capacity the burst.
+
+::: {#exr-ovl-size-bucket}
+#### Sizing a token bucket
+
+The upload API should allow a user $100$ uploads an hour on average and a burst of $20$ when a phone syncs an album. Choose $b$ and $r$ and check on a trace.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$r = 100/3600$ a second and $b = 20$: a full bucket absorbs the burst of $20$, then admits one upload every $36\,\mathrm{s}$.
+
+## Python
+
+A trace with a burst of $30$.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+tb = TokenBucket(20, 100 / 3600)
+times = [0.1 * i for i in range(30)] + [60 * i for i in range(1, 6)]
+print(sum(tb.allow(t) for t in sorted(times)))
+```
+
+```{.text .run-output}
+25
+```
+::::
+:::
+
+The second exercise runs item 3's limiters side by side. They differ at the window edges.
+
+::: {#exr-ovl-compare-algorithms}
+#### Four limiters on one trace
+
+On a seeded trace of bursty requests, run a fixed window, a sliding log and a sliding counter with $L = 10$, $W = 10\,\mathrm{s}$, and a token bucket with $b = 10$, $r = 1$; report each
+one's admissions and the most admitted in any $10\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The sliding log never exceeds $10$ in a window; the fixed window and the counter can, the counter less often; the token bucket allows up to $b + rW = 20$ in a window.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+import random
+random.seed(1215)
+times = sorted(random.uniform(0, 300) for _ in range(300)) + [99.5 + 0.05 * i for i in range(20)]
+times.sort()
+for name, lim in (("fixed", FixedWindow(10, 10)), ("log", SlidingLog(10, 10)), ("counter", SlidingCounter(10, 10)), ("bucket", TokenBucket(10, 1))):
+    ok = [t for t in times if lim.allow(t)]; print(name, len(ok), max_in_window(ok, 10))
+```
+
+```{.text .run-output}
+fixed 278 20
+log 240 10
+counter 246 12
+bucket 297 17
+```
+::::
+:::
+
+The third exercise places a limiter. Xu lists the options.
+
+::: {#exr-ovl-where}
+#### Where to put the limiter
+
+The photo service already has an API gateway that does authentication. Where should the per-user upload limiter go, and why not in the phone app?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In the gateway: "If you have already used microservice architecture and included an API gateway in the design to perform authentication ... you may add a rate limiter to the
+API gateway"; not in the client, which "is an unreliable place to enforce rate limiting because client requests can easily be forged" [@SystemDesignInterview2021, Ch. 4].
+Client-side throttling of item 4 complements it as a courtesy, not as enforcement.
+
+## Python
+
+The decision as a rule.
+
+```{.python .run}
+print({"enforce": "gateway", "courtesy": "client-side throttling", "never trust": "client counts"})
+```
+
+```{.text .run-output}
+{'enforce': 'gateway', 'courtesy': 'client-side throttling', 'never trust': 'client counts'}
+```
+::::
+:::
+
+The fourth exercise distributes a bucket. Unsynchronised hosts admit too much.
+
+::: {#exr-ovl-distributed-bucket}
+#### A token bucket on several hosts
+
+Four gateway hosts each keep their own bucket with $b = 10$, $r = 1$ for the same user, synchronising every few seconds. How many requests can the user make in $10\,\mathrm{s}$ at
+worst, and what does Tan say about it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each host admits up to $b + 10r = 20$, so $80$ in all before synchronisation, four times the intent. Tan: "If a host makes a rate-limiting decision using its bucket before
+synchronizing this bucket with other hosts, a user may be able to make requests at a higher rate than the set rate limit" [@tanAcingSystemDesign2024, Sec. 8.9.1, p. 189]. This trace admits $76$. Dividing
+$b$ and $r$ by the number of hosts, or routing each user to one host, restores the bound.
+
+## Python
+
+Four buckets on one user's spread requests.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+hosts = [TokenBucket(10, 1) for _ in range(4)]
+times = [0.01 * i for i in range(1000)]
+print(sum(hosts[i % 4].allow(t) for i, t in enumerate(times)))
+```
+
+```{.text .run-output}
+76
+```
+::::
+:::
+
+The fifth exercise runs item 4's rule. Rejections at the backend settle near one per acceptance.
+
+::: {#exr-ovl-throttle-sim}
+#### Adaptive throttling simulated
+
+A client's application issues $1000$ requests a second for $10$ minutes; the backend accepts at most $300$ a second. Simulate item 4 with $K = 2$ and a two-minute window, and report the
+backend's accepts and rejects per second at the end.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The client lets through about $600$ a second; the backend accepts $300$ and rejects $300$: one rejection per acceptance, the SRE book's "backends end up rejecting one request for each
+request they actually process" [@beyer2016site, Ch. 21, "Client-Side Throttling"].
+
+## Python
+
+The simulation, by seconds.
+
+```{.python .run}
+import numpy as np
+from collections import deque
+rng = np.random.default_rng(1216)
+hist = deque(maxlen=120)                      # (requests, accepts) per second, two minutes
+for sec in range(600):
+    R = sum(h[0] for h in hist) + 1000; A = sum(h[1] for h in hist)
+    p = max(0.0, (R - 2 * A) / (R + 1)) if hist else 0.0
+    sent = rng.binomial(1000, 1 - p); acc = min(sent, 300)
+    hist.append((1000, acc))
+print(sent, acc, sent - acc)
+```
+
+```{.text .run-output}
+601 300 301
+```
+::::
+:::
+
+The sixth exercise sheds the least important requests first. Interactive feed reads outrank background prefetch.
+
+::: {#exr-ovl-criticality}
+#### Shedding by criticality
+
+The feed's servers can serve $10\,000$ a second; demand is $6000$ interactive, $3000$ prefetch and $3000$ batch exports. With shedding by criticality, what is served?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+All $6000$ interactive and $3000$ prefetch, and $1000$ of the exports; the SRE book suggests dropping "requests for low-priority operations like background synchronization, but
+keep serving interactive user sessions" [@beyer2016site, Ch. 22, "Preventing Server Overload"].
+
+## Python
+
+Serving by priority.
+
+```{.python .run}
+cap, served = 10000, {}
+for name, demand in (("interactive", 6000), ("prefetch", 3000), ("export", 3000)):
+    served[name] = min(demand, cap); cap -= served[name]
+print(served)
+```
+
+```{.text .run-output}
+{'interactive': 6000, 'prefetch': 3000, 'export': 1000}
+```
+::::
+:::
+
+The seventh exercise compares queue orders. Under overload, the oldest requests are the least useful.
+
+::: {#exr-ovl-lifo}
+#### LIFO under overload
+
+A queue holds requests up to $10\,\mathrm{s}$ old; clients give up after $2\,\mathrm{s}$. Under overload, compare serving first-in-first-out with last-in-first-out.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+FIFO serves the oldest, which have mostly been abandoned; LIFO serves the newest, whose clients still wait. The SRE book: "Changing the queuing method from the standard first-in,
+first-out (FIFO) to last-in, first-out (LIFO) ... can reduce load by removing requests that are unlikely to be worth processing" [@beyer2016site, Ch. 22].
+
+## Python
+
+Useful completions in a simulated minute.
+
+```{.python .run}
+import random
+random.seed(1217)
+def run(lifo):
+    q, useful = [], 0
+    for t in range(6000):                       # ticks of 10 ms; arrivals 1.5 per tick, service 1 per tick
+        q += [t] * (2 if random.random() < 0.5 else 1)
+        q = [a for a in q if t - a <= 1000]      # drop requests over 10 s old
+        if q: a = q.pop() if lifo else q.pop(0); useful += (t - a) <= 200
+    return useful
+print("FIFO", run(False), "LIFO", run(True))
+```
+
+```{.text .run-output}
+FIFO 567 LIFO 6000
+```
+::::
+:::
+
+The eighth exercise layers limiters. A global bucket protects the service; per-user buckets protect fairness.
+
+::: {#exr-ovl-limit-scope}
+#### Global and per-user limits together
+
+Xu suggests "a global bucket shared by all requests" for a cap of $10\,000$ a second, alongside per-user buckets. If $100$ users each send $150$ a second with per-user limits of $100$,
+what is admitted?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Per-user limits admit $100 \times 100 = 10\,000$ a second, exactly the global cap; a further user would be limited by the global bucket even within its own limit
+[@SystemDesignInterview2021, Ch. 4].
+
+## Python
+
+The arithmetic.
+
+```{.python .run}
+print(min(100 * min(150, 100), 10000))
+```
+
+```{.text .run-output}
+10000
+```
+::::
+:::
+
+The ninth exercise chooses item 6's mode. The cost of each error decides.
+
+::: {#exr-ovl-fail-mode-choice}
+#### Failing open or closed for three limiters
+
+Choose fail open or closed for (i) a limiter on a paid third-party credit-check API, (ii) the feed's per-user limiter, (iii) a limiter on password reset emails.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) closed, or open with a low local default: an unlimited bill is the risk, as Xu notes for paid APIs [@SystemDesignInterview2021, Ch. 4]; (ii) open with a local default, since
+blocking all feed reads is an outage; (iii) closed, since abuse is the risk.
+
+## Python
+
+The table.
+
+```{.python .run}
+print({"credit check": "closed / low default", "feed": "open / local default", "password reset": "closed"})
+```
+
+```{.text .run-output}
+{'credit check': 'closed / low default', 'feed': 'open / local default', 'password reset': 'closed'}
+```
+::::
+:::
+
+The tenth exercise contrasts a per-client limiter with shedding. A limiter does not see the server's health.
+
+::: {#exr-ovl-shed-vs-limit}
+#### Rate limiting does not stop a cascade
+
+Every client is within its limit, yet the feed servers are overloaded because a zone failed. Which mechanism helps, and why does the SRE book warn about rate limiting here?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Load shedding, which reacts to the server's own state. The SRE book: "because rate limiting often doesn't take overall service health into account, it may not be able to stop a
+failure that has already begun" [@beyer2016site, Ch. 22, "Preventing Server Overload"].
+
+## Python
+
+Admitted versus capacity after losing a zone of three.
+
+```{.python .run}
+demand, cap = 9000, 10000 * 2 / 3
+print(demand, round(cap), "shed:", round(demand - cap))
+```
+
+```{.text .run-output}
+9000 6667 shed: 2333
+```
+::::
+:::
+
+::::
+
+## What limiters admit
+
+Each limiter promises a bound on what it admits. The theorem states the bound of each algorithm of items 2 and 3 and shows which are tight.
+
+:::: {.statement-box}
+::: {#thm-rate-limits}
+#### Admission bounds of rate limiters
+
+Let requests arrive at arbitrary times.
+
+(a) A token bucket of capacity $b$ and refill rate $r$, holding at most $b$ tokens at every time, admits at most $b + rt$ requests in any interval of length $t$. The bound is attained up to
+rounding: a full bucket offered $b$ requests at once and then one every $1/r$ admits $b + \lfloor rt\rfloor$ in $[0, t]$.
+
+(b) A sliding window log with limit $L$ and window $W$ admits at most $L$ requests in any interval $(s - W, s]$, whether its log keeps only admitted requests or also rejected ones.
+
+(c) A fixed window counter with limit $L$ and window $W$ admits at most $L$ in each interval $[jW, (j + 1)W)$ and at most $2L$ in any interval of length $W$, and $2L$ is attained.
+
+(d) A sliding window counter with limit $L$ and window $W$ admits at most $L$ in each interval $[jW, (j + 1)W)$ and hence at most $2L$ in any interval of length $W$. If, whenever it
+admits a request at a fraction $f$ into window $j$, the previous window's admissions in its last $(1 - f)W$ number exactly $(1 - f)c_{j - 1}$, then it admits at most $L$ in every
+interval $(s - W, s]$.
+:::
+
+::::
+
+*Proof.* (a) Let $\tau(u)$ be the tokens at time $u$ and $[s, s + t]$ the interval. Tokens are added at rate at most $r$, so at most $rt$ during the interval; each admission removes one,
+and $\tau \geq 0$; hence the admissions number at most $\tau(s) + rt \leq b + rt$. In the example the $b$ requests at time $0$ empty the bucket, and each later request at $k/r$ finds the
+one token added since the previous: $b + \lfloor rt\rfloor$ admissions by time $t$.
+
+(b) Suppose $L + 1$ admitted requests lie in some $(s - W, s]$, at times $a_1 \leq \dots \leq a_{L + 1}$. When the last was admitted, the other $L$ lay in $(a_{L + 1} - W, a_{L + 1}]$, since
+$a_1 > s - W \geq a_{L + 1} - W$; so the log held at least $L$ admitted requests in the window, and the request would have been rejected. A log that also keeps rejected requests holds at
+least as many, and rejects at least as often.
+
+(c) The counter of window $j$ admits while its count is below $L$, so at most $L$. An interval of length $W$ meets at most two windows $[jW, (j + 1)W)$, so it holds at most $2L$. The value
+$2L$ is reached by $L$ requests just before $(j + 1)W$ and $L$ just after.
+
+(d) The estimate is at least $c_j$, and a request is admitted only if the estimate plus one is at most $L$, so $c_j \leq L$ after every admission; the bound $2L$ follows as in (c). Under the
+uniformity hypothesis, the admitted requests in $(t - W, t]$ at an admission time $t$ are the $c_j$ of window $j$ so far plus the $(1 - f)c_{j - 1}$ of the previous window's last $(1 - f)W$:
+exactly the estimate. Admission requires the estimate plus one to be at most $L$, so after it the window holds at most $L$; between admissions the count in a sliding window can only fall.
+$\square$
+
+Part (a) is the bound behind the token bucket's appeal: Xu's "allows a burst of traffic for short periods" [@SystemDesignInterview2021, Ch. 4] is the $b$, the long-run rate the $rt$.
+Part (c) is the double burst Xu and Tan both point out; part (d) explains why Cloudflare measured the sliding counter wrong on only "0.003% of requests" [@SystemDesignInterview2021,
+Ch. 4]: real traffic is close to uniform within a window.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The token bucket of @fig-ovl-bucket, checked against its bound. No interval exceeds it.
+
+::: {#exm-rlm-check-bucket}
+#### Part (a) on a seeded trace
+
+Bursts of $40$ requests every $30\,\mathrm{s}$ against $b = 20$, $r = 5$: for every admitted request, the admissions in the following $t$ seconds are at most $20 + 5t$.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+import random
+random.seed(1218)
+times = sorted(t0 + random.uniform(0, 2) for t0 in range(0, 300, 30) for _ in range(40))
+tb = TokenBucket(20, 5); ok = [t for t in times if tb.allow(t)]
+worst = max(sum(1 for u in ok if s <= u <= s + T) - (20 + 5 * T) for s in ok for T in (0.5, 1, 2, 5, 10))
+print(len(ok), "max excess over the bound:", worst)
+```
+
+```{.text .run-output}
+290 max excess over the bound: -1
+```
+:::
+
+A full bucket and requests at the refill rate. Admissions equal the bound.
+
+::: {#exm-rlm-tight}
+#### Part (a)'s tight example
+
+$b = 5$, $r = 2$: five requests at $0$ and one every $0.5\,\mathrm{s}$ give $5 + \lfloor 2t\rfloor$ admissions by time $t$.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+tb = TokenBucket(5, 2)
+times = [0] * 5 + [0.5 * k for k in range(1, 11)]
+print(sum(tb.allow(t) for t in times), 5 + int(2 * 5))
+```
+
+```{.text .run-output}
+15 15
+```
+:::
+
+The sliding log never exceeds its limit. Random arrivals at three times the limit test it.
+
+::: {#exm-rlm-log}
+#### Part (b) on a seeded trace
+
+With $L = 10$, $W = 10\,\mathrm{s}$ and $3$ requests a second for five minutes, the most admitted in any window is $10$.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+import random
+random.seed(1219)
+times = sorted(random.uniform(0, 300) for _ in range(900))
+sl = SlidingLog(10, 10); ok = [t for t in times if sl.allow(t)]
+print(len(ok), max_in_window(ok, 10))
+```
+
+```{.text .run-output}
+291 10
+```
+:::
+
+The double burst of part (c), on the fixed window counter. Twenty requests in ten seconds.
+
+::: {#exm-rlm-fixed}
+#### Part (c) attained
+
+$L = 10$, $W = 10$: ten requests in $[9, 10)$ and ten in $[10, 11)$ are all admitted, and $(1, 11]$ contains $20$.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+fw = FixedWindow(10, 10)
+times = [9 + 0.09 * i for i in range(10)] + [10 + 0.09 * i for i in range(10)]
+ok = [t for t in times if fw.allow(t)]
+print(len(ok), max_in_window(ok, 10))
+```
+
+```{.text .run-output}
+20 20
+```
+:::
+
+The sliding counter's bound of $2L$ is approached by a burst at a window's end. The estimate discounts it.
+
+::: {#exm-rlm-counter-worst}
+#### Part (d) without uniformity
+
+Ten requests at the very end of window $0$ (at $9.9\,\mathrm{s}$, $W = 10$, $L = 10$) and then requests half-way through window $1$: at $f = 0.5$ the estimate discounts the burst to $5$ and
+admits $5$ more, so the $10\,\mathrm{s}$ ending just after $15\,\mathrm{s}$ hold $15$, above $L$ and below $2L$.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+sc = SlidingCounter(10, 10)
+times = [9.9 + 0.001 * i for i in range(10)] + [15 + 0.01 * i for i in range(10)]
+ok = [t for t in times if sc.allow(t)]
+print(len(ok), max_in_window(ok, 10))
+```
+
+```{.text .run-output}
+15 15
+```
+:::
+
+When traffic is steady the counter behaves like the log. Its error is small.
+
+::: {#exm-rlm-counter-uniform}
+#### Part (d) with uniform traffic
+
+Poisson arrivals at $3$ a second, $L = 10$, $W = 10\,\mathrm{s}$: the counter's worst window holds $12$, a little above $L$, because Poisson traffic is only roughly uniform.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+import random
+random.seed(1220)
+times, t = [], 0.0
+while t < 600: t += random.expovariate(3); times.append(t)
+sc = SlidingCounter(10, 10); ok = [u for u in times if sc.allow(u)]
+print(len(ok), max_in_window(ok, 10))
+```
+
+```{.text .run-output}
+536 12
+```
+:::
+
+Tan's running limit, under each part. The bounds differ by algorithm.
+
+::: {#exm-rlm-tan-limit}
+#### Tan's ten requests in ten seconds
+
+For "10 requests in 10 seconds" [@tanAcingSystemDesign2024, Sec. 8.9, p. 187]: a sliding log admits at most $10$ in any $10\,\mathrm{s}$ (part (b)); a fixed window up to $20$ (part (c));
+a token bucket with $b = 10$, $r = 1$ up to $10 + 10 = 20$ (part (a)); with $b = 1$, $r = 1$, at most $11$, but no burst.
+
+```{.python .run}
+print({"log": 10, "fixed": 20, "bucket b=10": 10 + 10, "bucket b=1": 1 + 10})
+```
+
+```{.text .run-output}
+{'log': 10, 'fixed': 20, 'bucket b=10': 20, 'bucket b=1': 11}
+```
+:::
+
+Over long intervals the capacity term vanishes. The bucket's rate is $r$.
+
+::: {#exm-rlm-long-run}
+#### Part (a) over a day
+
+For $b = 20$ and $r = 100/3600$ (@exr-ovl-size-bucket), a day admits at most $20 + 2400 = 2420$ uploads, $2400$ of them from the refill.
+
+```{.python .run}
+print(20 + 100 / 3600 * 86400)
+```
+
+```{.text .run-output}
+2420.0
+```
+:::
+
+The leaky bucket of item 2 bounds both output and delay. Its output never exceeds the outflow rate.
+
+::: {#exm-rlm-leaky-bound}
+#### A leaky bucket's bounds
+
+With queue size $Q$ and outflow rate $r_o$, requests leave at most $r_o$ per unit time, and an admitted request waits at most $Q/r_o$: it has at most $Q - 1$ ahead of it. For $Q = 10$
+and $r_o = 2$, at most $5\,\mathrm{s}$.
+
+```{.python .run}
+Q, ro = 10, 2
+print(Q / ro)
+```
+
+```{.text .run-output}
+5.0
+```
+:::
+
+Part (c)'s limiter needs one counter per key and window. Xu stores it with an expiry.
+
+::: {#exm-rlm-redis}
+#### A fixed window in a key-value store
+
+Xu: "INCR: It increases the stored counter by 1. EXPIRE: It sets a timeout for the counter" [@SystemDesignInterview2021, Ch. 4, "High-level architecture"]. The key
+`user:42:2026-11-28T10:15` is incremented on each request and expires after the window; the request is admitted if the result is at most $L$.
+
+```{.code .illustrative}
+count = INCR user:42:202611281015
+if count == 1: EXPIRE user:42:202611281015 60
+admit = count <= L
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise tightens part (a). An empty start removes the capacity term from the first interval.
+
+::: {#exr-rlm-proof-a-start}
+#### Part (a) for a bucket that starts empty
+
+Show that a bucket starting empty at time $0$ admits at most $rt$ requests in $[0, t]$, and at most $\min(b, rs) + rt$ in $[s, s + t]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+As in part (a), admissions in $[s, s + t]$ are at most $\tau(s) + rt$. Starting empty, $\tau(s) \leq rs$ (at most $rs$ tokens added by $s$) and $\tau(s) \leq b$; with $s = 0$ the bound is
+$rt$.
+
+## Python
+
+A bucket started empty, offered requests continuously.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+tb = TokenBucket(20, 5); tb.tokens = 0
+print(sum(tb.allow(0.01 * i) for i in range(1, 1001)), 5 * 10)
+```
+
+```{.text .run-output}
+49 50
+```
+::::
+:::
+
+The second exercise extends part (c). An interval of length $kW$ meets at most $k + 1$ windows.
+
+::: {#exr-rlm-proof-c-three}
+#### Intervals longer than a window
+
+Show that a fixed window counter admits at most $(k + 1)L$ in any interval of length $kW$, and that a sliding window log admits at most $kL$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+An interval of length $kW$ meets at most $k + 1$ windows $[jW, (j + 1)W)$, each with at most $L$. For the log, split the interval into $k$ consecutive half-open intervals of length $W$,
+each with at most $L$ by part (b).
+
+## Python
+
+Checking both on a dense trace.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+times = [0.01 * i for i in range(1, 6001)]
+for name, lim in (("fixed", FixedWindow(10, 10)), ("log", SlidingLog(10, 10))):
+    ok = [t for t in times if lim.allow(t)]; print(name, max_in_window(ok, 30))
+```
+
+```{.text .run-output}
+fixed 32
+log 30
+```
+::::
+:::
+
+The third exercise picks a limiter for three needs. Each part of the theorem fits one.
+
+::: {#exr-rlm-choose}
+#### Choosing an algorithm
+
+Choose a limiter for (i) a partner API contract of "at most $100$ calls in any minute", (ii) the upload API of @exr-ovl-size-bucket, (iii) a high-volume read API where memory is
+tight.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(i) a sliding log, the only one with an exact bound in every window (part (b)); (ii) a token bucket, which allows bursts and bounds the rate (part (a)); (iii) a sliding window
+counter, two counters per key and within $2L$ at worst, near $L$ for steady traffic (part (d)).
+
+## Python
+
+Memory per key, in numbers stored.
+
+```{.python .run}
+print({"log": "up to L timestamps", "bucket": 2, "fixed": 1, "counter": 2})
+```
+
+```{.text .run-output}
+{'log': 'up to L timestamps', 'bucket': 2, 'fixed': 1, 'counter': 2}
+```
+::::
+:::
+
+The fourth exercise reads part (a) for an idle client. Idleness refills the bucket, but only to $b$.
+
+::: {#exr-rlm-burst-bound}
+#### Burst size after idleness
+
+A client idle for an hour sends $1000$ requests at once to a bucket with $b = 50$, $r = 1$. How many are admitted at once, and in the first minute?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$50$ at once, and at most $50 + 60 = 110$ in the first minute (part (a)); the idle hour does not add more than $b$.
+
+## Python
+
+The trace.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+tb = TokenBucket(50, 1); tb.t = -3600; tb.tokens = 0
+burst = [0.0] * 1000 + [1.0 * k for k in range(1, 61)]
+ok = [t for t in burst if tb.allow(t)]
+print(sum(1 for t in ok if t == 0), len(ok))
+```
+
+```{.text .run-output}
+50 110
+```
+::::
+:::
+
+The fifth exercise checks part (b)'s window convention. A closed window of length $W$ can hold $L + 1$.
+
+::: {#exr-rlm-proof-b-closed}
+#### Closed or half-open windows
+
+Show that a sliding log admitting on $(t - W, t]$ can admit $L + 1$ requests in a closed interval $[s, s + W]$, and that this cannot happen for $[s, s + W)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Admit $L$ requests at time $0$; at time $W$ they are no longer in $(0, W]$, so $L$ more are admitted: $2L \geq L + 1$ requests lie in $[0, W]$. A half-open $[s, s + W)$ is of the form $(s' -
+W, s']$ up to the endpoints, and part (b)'s argument applies with strict inequality $a_{L + 1} - a_1 < W$.
+
+## Python
+
+The example.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+sl = SlidingLog(3, 10)
+times = [0, 0, 0, 10, 10, 10]
+ok = [t for t in times if sl.allow(t)]
+print(ok, "in [0, 10]:", len(ok))
+```
+
+```{.text .run-output}
+[0, 0, 0, 10, 10, 10] in [0, 10]: 6
+```
+::::
+:::
+
+The sixth exercise measures part (d)'s gap on traffic with a daily cycle. Uneven traffic within a window raises the error.
+
+::: {#exr-rlm-counter-err}
+#### Error of the sliding counter
+
+For Poisson traffic at $2$ a second, and for traffic in $5\,\mathrm{s}$ bursts every $10\,\mathrm{s}$, compare the worst window count of a sliding counter ($L = 10$, $W = 10$) with $L$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both exceed $L$ a little, here reaching $13$ and $12$, and stay well below $2L$; how far depends on how unevenly the previous window's admissions fall within it, which is what part (d)'s
+uniformity hypothesis controls.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+import random
+random.seed(1221)
+steady, t = [], 0.0
+while t < 600: t += random.expovariate(2); steady.append(t)
+bursty = sorted(10 * k + random.uniform(4.5, 5) for k in range(60) for _ in range(20))
+for name, tr in (("steady", steady), ("bursty", bursty)):
+    sc = SlidingCounter(10, 10); ok = [u for u in tr if sc.allow(u)]; print(name, max_in_window(ok, 10))
+```
+
+```{.text .run-output}
+steady 13
+bursty 12
+```
+::::
+:::
+
+The seventh exercise combines limits. A request must pass both.
+
+::: {#exr-rlm-two-buckets}
+#### Two buckets in series
+
+A user's requests pass a bucket with $b = 100$, $r = 1$ and one with $b = 5$, $r = 10$. What is the most admitted in an interval of length $t$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Admitted requests pass both, so they satisfy both bounds of part (a): at most $\min(100 + t, 5 + 10t)$. For $t < 10.6$ the second binds, after that the first.
+
+## Python
+
+The bound at several $t$ and a check.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+a, b = TokenBucket(100, 1), TokenBucket(5, 10)
+def both(t):                                  # admit only if both have a token, then take one from each
+    for x in (a, b): x.tokens = min(x.b, x.tokens + x.r * (t - x.t)); x.t = t
+    if a.tokens >= 1 and b.tokens >= 1: a.tokens -= 1; b.tokens -= 1; return True
+    return False
+times = [0.001 * i for i in range(20000)]
+ok = [t for t in times if both(t)]
+for T in (1, 5, 20): print(T, min(100 + T, 5 + 10 * T), sum(1 for u in ok if u <= T))
+```
+
+```{.text .run-output}
+1 15 14
+5 55 54
+20 120 119
+```
+::::
+:::
+
+The eighth exercise shrinks part (c)'s excess. Smaller windows with a proportionally smaller limit help.
+
+::: {#exr-rlm-fixed-mitigation}
+#### Halving the fixed window's burst
+
+Replace one window of $W$ with limit $L$ by windows of $W/k$ with limit $L/k$. What is the most admitted in an interval of length $W$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+An interval of length $W$ meets at most $k + 1$ windows of length $W/k$, each with at most $L/k$: $(k + 1)L/k = L + L/k$. Tan's sliding window counter of sixty one-minute windows for an
+hourly limit [@tanAcingSystemDesign2024, Sec. 8.9.5, p. 193] has this flavour.
+
+## Python
+
+A worst case for $k = 2$.
+
+```{.python .run}
+from collections import deque
+class TokenBucket:
+    def __init__(self, b, r): self.b, self.r, self.tokens, self.t = b, r, b, 0.0
+    def allow(self, t):
+        self.tokens = min(self.b, self.tokens + self.r * (t - self.t)); self.t = t
+        if self.tokens >= 1: self.tokens -= 1; return True
+        return False
+class SlidingLog:                                   # counts accepted requests in (t - W, t]
+    def __init__(self, L, W): self.L, self.W, self.log = L, W, deque()
+    def allow(self, t):
+        while self.log and self.log[0] <= t - self.W: self.log.popleft()
+        if len(self.log) < self.L: self.log.append(t); return True
+        return False
+class FixedWindow:
+    def __init__(self, L, W): self.L, self.W, self.win, self.c = L, W, None, 0
+    def allow(self, t):
+        w = int(t // self.W)
+        if w != self.win: self.win, self.c = w, 0
+        if self.c < self.L: self.c += 1; return True
+        return False
+class SlidingCounter:                               # Xu's estimate: current + previous * overlap
+    def __init__(self, L, W): self.L, self.W, self.counts = L, W, {}
+    def allow(self, t):
+        w, f = int(t // self.W), (t % self.W) / self.W
+        est = self.counts.get(w, 0) + self.counts.get(w - 1, 0) * (1 - f)
+        if est + 1 <= self.L: self.counts[w] = self.counts.get(w, 0) + 1; return True
+        return False
+def max_in_window(times, W):                        # most accepted times in any half-open window of length W
+    best, j = 0, 0
+    for i, t in enumerate(times):
+        while times[j] <= t - W: j += 1
+        best = max(best, i - j + 1)
+    return best
+fw = FixedWindow(10 // 2, 5)            # k = 2: windows of 5 s, limit 5
+times = [4.99] * 5 + [5.0 + 0.001 * i for i in range(5)] + [10.0 + 0.001 * i for i in range(5)]
+ok = [t for t in times if fw.allow(t)]
+print(len(ok), max_in_window(ok, 10), 10 + 10 // 2)
+```
+
+```{.text .run-output}
+15 15 15
+```
+::::
+:::
+
+The ninth exercise charges requests by cost. Part (a) then bounds cost instead of count.
+
+::: {#exr-rlm-tokens-cost}
+#### Admitting expensive requests
+
+If a request of cost $w$ needs $w$ tokens, show that the total cost admitted in an interval of length $t$ is at most $b + rt$, and use it to limit search queries by the CPU they use.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Part (a)'s argument counts tokens removed, which is now the total cost: at most $\tau(s) + rt \leq b + rt$. Charging each query its CPU milliseconds makes the bucket a CPU quota, closer to
+the SRE book's view that "it works much better to use those numbers directly to model a datacenter's capacity" than counts of requests [@beyer2016site, Ch. 21, "The Pitfalls of 'Queries
+per Second'"].
+
+## Python
+
+A weighted bucket.
+
+```{.python .run}
+b, r, tokens, t0, admitted = 100.0, 10.0, 100.0, 0.0, 0
+for t, w in [(0, 60), (0, 30), (0, 30), (1, 15), (2, 25), (3, 5)]:
+    tokens = min(b, tokens + r * (t - t0)); t0 = t
+    if tokens >= w: tokens -= w; admitted += w
+print(admitted, "<=", b + r * 3)
+```
+
+```{.text .run-output}
+110 <= 130.0
+```
+::::
+:::
+
+The tenth exercise prices Tan's synchronisation error. Hosts that count separately overshoot.
+
+::: {#exr-rlm-sync-error}
+#### The cost of approximate counts
+
+In Tan's example two hosts each admit a request from the same bucket state and both synchronise to $9$ tokens. If $h$ hosts each start a synchronisation interval of length $t$ with the
+bucket's $b$ tokens, how many requests can they admit before the next synchronisation, against part (a)'s $b + rt$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each host applies part (a) to its own copy, so up to $h(b + rt)$, an excess of $(h - 1)(b + rt)$ per interval. Tan: "Even though there were two
+requests, all hosts will synchronize to nine tokens" [@tanAcingSystemDesign2024, Sec. 8.9.1, p. 189].
+
+## Python
+
+The worst case for $h = 4$, $b = 10$.
+
+```{.python .run}
+h, b, r, t = 4, 10, 1, 2
+print("admitted:", h * (b + r * t), "bound:", b + r * t, "excess:", (h - 1) * (b + r * t))
+```
+
+```{.text .run-output}
+admitted: 48 bound: 12 excess: 36
+```
+::::
+:::
+
+::::
+
+## Throttling and queue limits
+
+Rejecting work keeps a server doing useful work. The proposition bounds what adaptive throttling sends, the latency a bounded queue allows, and the useful throughput of a server under
+overload with and without shedding.
+
+:::: {.statement-box}
+::: {#prp-overload}
+#### Adaptive throttling, bounded queues and goodput
+
+(a) Let a client's window counts be $R$ requests attempted and $A$ accepted, and let it reject each of the next $R$ requests locally, independently, with probability $p = \max\bigl(0, (R
+- KA)/(R + 1)\bigr)$. Then the expected number it sends is less than $KA + 1$, and the expected number the backend rejects is less than $(K - 1)A + 1$ if it accepts $A$.
+
+(b) Let a server have $c$ threads, each taking a time $s$ per request, a first-in, first-out queue that holds at most $Q$ waiting requests, and reject arrivals when the queue is full.
+Then an admitted request completes within $(\lceil Q/c\rceil + 1)s$ of its arrival.
+
+(c) In the fluid model of @prp-backlog, let requests arrive at rate $\lambda > \mu$ at a server of capacity $\mu$, empty at time $0$, and let a request be useful only if it completes
+within $D$ of its arrival. With an unbounded queue, the requests arriving after $t^* = \mu D/(\lambda - \mu)$ are all useless, and from time $t^* + D$ on the server completes no useful
+request. If instead arrivals are rejected while the backlog is at least $\mu D$, every admitted request is useful and the server completes useful work at rate $\mu$ from the time the
+backlog reaches $\mu D$.
+:::
+
+::::
+
+*Proof.* (a) If $R \leq KA$, then $p = 0$ and the client sends $R \leq KA$. Otherwise it sends $R(1 - p)$ on average, and
+$$
+R(1 - p) = R\,\frac{R + 1 - R + KA}{R + 1} = \frac{R}{R + 1}(KA + 1) < KA + 1 .
+$$
+The backend rejects what it receives beyond the $A$ it accepts, less than $KA + 1 - A$.
+
+(b) A request admitted when the queue holds $i - 1 < Q$ others is $i$-th in line, $i \leq Q$. In every interval of length $s$ each thread finishes its current request and, the queue being
+first-in, first-out, starts the next in line; so within $ks$ at least $\min(kc, i)$ of those ahead of and including it have started, and it starts within $\lceil i/c\rceil s \leq \lceil
+Q/c\rceil s$ and finishes within $s$ more.
+
+(c) By @prp-backlog (a) and (c) with $c\mu$ replaced by $\mu$, the backlog at $t$ is $(\lambda - \mu)t$ and a request arriving at $t$ waits $(\lambda - \mu)t/\mu$, more than $D$ exactly when
+$t > t^*$; such requests are useless. Requests are served in order of arrival, and those arriving by $t^*$ have all been served by time $t^* + (\lambda - \mu)t^*/\mu \leq t^* + D$;
+afterwards the server completes only later arrivals. With admission stopped while the backlog is at least $\mu D$, the backlog never exceeds $\mu D$ in the fluid model, so every admitted
+request waits at most $\mu D/\mu = D$; once the backlog reaches $\mu D$ it stays there and the server works at its capacity $\mu$, all of it useful. $\square$
+
+Part (a) is the SRE book's "rejecting one request for each request they actually process" for $K = 2$, and its "only one request will be rejected by the backend for every 10 requests
+accepted" for $K = 1.1$ [@beyer2016site, Ch. 21, "Client-Side Throttling"]. Part (b) is its arithmetic "if the queue size is 10x the number of threads ... a request will take 1.1 seconds"
+[@beyer2016site, Ch. 22, "Queue Management"]. Part (c) is why an overloaded server without shedding can do no useful work at all while running flat out.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The SRE book's two multipliers. The backend's rejections per acceptance fall from one to a tenth.
+
+::: {#exm-shd-k2}
+#### Part (a) for $K = 2$ and $K = 1.1$
+
+With $A = 300$ accepted per window: $K = 2$ sends under $601$, rejected under $301$; $K = 1.1$ sends under $331$, rejected under $31$.
+
+```{.python .run}
+A = 300
+for K in (2, 1.1): print(K, round(K * A + 1), round((K - 1) * A + 1))
+```
+
+```{.text .run-output}
+2 601 301
+1.1 331 31
+```
+:::
+
+A queue ten times the threads. The worst latency is eleven service times.
+
+::: {#exm-shd-queue}
+#### Part (b) with the SRE book's numbers
+
+$c = 10$, $Q = 100$, $s = 100\,\mathrm{ms}$: $(\lceil 100/10\rceil + 1) \times 0.1 = 1.1\,\mathrm{s}$.
+
+```{.python .run}
+import math
+c, Q, s = 10, 100, 0.1
+print((math.ceil(Q / c) + 1) * s)
+```
+
+```{.text .run-output}
+1.1
+```
+:::
+
+The SRE book recommends small queues for steady traffic. Part (b) shows the latency they guarantee.
+
+::: {#exm-shd-small-queue}
+#### A short queue
+
+With "small queue lengths relative to the thread pool size (e.g., 50% or less)" [@beyer2016site, Ch. 22, "Queue Management"], $Q = 5$ for $c = 10$, $s = 100\,\mathrm{ms}$ bounds latency by
+$0.2\,\mathrm{s}$; Gmail's "queueless servers" ($Q = 0$) by $0.1\,\mathrm{s}$.
+
+```{.python .run}
+import math
+for Q in (5, 0): print(Q, (math.ceil(Q / 10) + 1) * 0.1)
+```
+
+```{.text .run-output}
+5 0.2
+0 0.1
+```
+:::
+
+A feed server overloaded by a fifth. Without shedding, useful work stops within a minute.
+
+::: {#exm-shd-goodput}
+#### Part (c) for the feed
+
+$\mu = 1000$, $\lambda = 1200$, $D = 2\,\mathrm{s}$: $t^* = 1000 \times 2/200 = 10\,\mathrm{s}$; from $12\,\mathrm{s}$ on every completion is too late. With admission stopped at a backlog of
+$2000$, the server does $1000$ useful requests a second.
+
+```{.python .run}
+mu, lam, D = 1000, 1200, 2
+ts = mu * D / (lam - mu); print(ts, ts + D)
+```
+
+```{.text .run-output}
+10.0 12.0
+```
+:::
+
+A discrete simulation of the overloaded server. Goodput collapses without a queue limit.
+
+::: {#exm-shd-sim}
+#### Part (c) simulated
+
+Arrivals at $1.2$ per tick, service at $1$ per tick, deadline $200$ ticks, over $3000$ ticks:
+
+```{.python .run}
+from collections import deque
+import random
+random.seed(1222)
+def run(limit):
+    q, useful = deque(), []
+    for t in range(3000):
+        n = 2 if random.random() < 0.2 else 1
+        for _ in range(n):
+            if limit is None or len(q) < limit: q.append(t)
+        if q: useful.append(t - q.popleft() <= 200)
+    return sum(useful[-1000:])
+print("unbounded:", run(None), "| limit 200:", run(200))
+```
+
+```{.text .run-output}
+unbounded: 0 | limit 200: 1000
+```
+:::
+
+Part (a)'s rule adapts both ways. When the backend accepts more, the client sends more.
+
+::: {#exm-shd-throttle-state}
+#### Throttling recovers when the backend does
+
+As the backend's accepts rise from $300$ to $1000$ a second, the window's $A$ rises, $KA$ exceeds $R$, and $p$ returns to $0$ within about one window; the SRE book prefers $K = 2$ because it
+speeds "the propagation of state from the backend to the clients" [@beyer2016site, Ch. 21].
+
+```{.python .run}
+R = 1000 * 120
+for A in (300 * 120, 600 * 120, 1000 * 120): print(A // 120, round(max(0, (R - 2 * A) / (R + 1)), 3))
+```
+
+```{.text .run-output}
+300 0.4
+600 0
+1000 0
+```
+:::
+
+Part (a) needs counts. A client that rarely calls has none.
+
+::: {#exm-shd-sporadic}
+#### Sporadic clients
+
+A client sending $3$ requests in two minutes has $R = 3$, $A \leq 3$; one rejection changes $p$ by a third. The SRE book: "client-side throttling may not work well with clients that only
+very sporadically send requests to their backends" [@beyer2016site, Ch. 21].
+
+```{.python .run}
+for A in (3, 2, 1, 0): print(A, round(max(0, (3 - 2 * A) / 4), 3))
+```
+
+```{.text .run-output}
+3 0
+2 0
+1 0.25
+0 0.75
+```
+:::
+
+Part (c)'s useless requests can be dropped at the head of the queue. A request past its deadline is not worth serving.
+
+::: {#exm-shd-codel}
+#### Dropping stale requests
+
+A server that checks each request's propagated deadline (@def-fault-tolerance (1)) before starting it drops the requests of part (c) arriving after $t^*$ instead of serving them late,
+freeing capacity for requests that can still meet theirs: "you don't get credit for late assignments with RPCs" [@beyer2016site, Ch. 22, "Missing deadlines"].
+:::
+
+Part (a) bounds rejections because each costs the backend. Cheap requests make that cost matter.
+
+::: {#exm-shd-cost-reject}
+#### Rejections are not free
+
+If a rejection costs the backend a third of serving, $K = 2$ spends $300/3 = 100$ of every $400$ units on rejections at $A = 300$; $K = 1.1$ spends $10$ of $310$.
+
+```{.python .run}
+for K in (2, 1.1):
+    rej = (K - 1) * 300; print(K, round(rej / 3), round(300 + rej / 3))
+```
+
+```{.text .run-output}
+2 100 400
+1.1 10 310
+```
+:::
+
+Shedding complements capacity. The SRE book plans clusters at N + 2.
+
+::: {#exm-shd-n-plus-2}
+#### Capacity planning and shedding
+
+"If every cluster's breaking point is 5,000 QPS, the load is evenly spread across clusters, and the service's peak load is 19,000 QPS, then approximately six clusters are needed to run
+the service at N + 2" [@beyer2016site, Ch. 22, "Preventing Server Overload"]: $\lceil 19\,000/5000\rceil + 2 = 6$. Shedding handles what planning misses.
+
+```{.python .run}
+import math
+print(math.ceil(19000 / 5000) + 2)
+```
+
+```{.text .run-output}
+6
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a)'s inequality. The gap is $(KA + 1)/(R + 1)$.
+
+::: {#exr-shd-proof-a-equal}
+#### When part (a)'s bound is nearly reached
+
+Show that $KA + 1 - R(1 - p) = (KA + 1)/(R + 1)$ when $p > 0$, and conclude that the bound is approached when $R$ is large.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+From the proof, $R(1 - p) = R(KA + 1)/(R + 1)$, so the difference is $(KA + 1)(1 - R/(R + 1)) = (KA + 1)/(R + 1)$, which tends to $0$ relative to $KA + 1$ as $R \to \infty$.
+
+## Python
+
+The gap for several $R$.
+
+```{.python .run}
+K, A = 2, 300
+for R in (700, 10**4, 10**6):
+    sent = R * (1 - max(0, (R - K * A) / (R + 1))); print(R, round(K * A + 1 - sent, 4), round((K * A + 1) / (R + 1), 4))
+```
+
+```{.text .run-output}
+700 0.8573 0.8573
+10000 0.0601 0.0601
+1000000 0.0006 0.0006
+```
+::::
+:::
+
+The second exercise picks the multiplier. Rejection cost and recovery speed pull opposite ways.
+
+::: {#exr-shd-choose-k}
+#### Choosing $K$
+
+Rejecting a request costs the backend $90\%$ of serving it. What fraction of the backend's work goes to rejections with $K = 2$ and $K = 1.1$, and which should it use?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $K = 2$ rejections are about $A$, costing $0.9A$ against $A$ of service: $47\%$ of the work. With $K = 1.1$, $0.09A$ against $A$: $8\%$. The SRE book's advice for such services
+is the smaller multiplier: "allowing roughly half of the backend resources to be consumed by rejected requests can be unacceptable" [@beyer2016site, Ch. 21].
+
+## Python
+
+The fractions.
+
+```{.python .run}
+for K in (2, 1.1):
+    rej = 0.9 * (K - 1); print(K, round(rej / (1 + rej), 3))
+```
+
+```{.text .run-output}
+2 0.474
+1.1 0.083
+```
+::::
+:::
+
+The third exercise inverts part (b). A deadline gives the largest queue.
+
+::: {#exr-shd-queue-size}
+#### Sizing a queue from a deadline
+
+Feed servers have $c = 64$ threads, $s = 50\,\mathrm{ms}$, and requests are useless after $300\,\mathrm{ms}$. What is the largest $Q$ for which every admitted request is still useful?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(\lceil Q/64\rceil + 1) \times 50 \leq 300$ gives $\lceil Q/64\rceil \leq 5$, so $Q \leq 320$.
+
+## Python
+
+The search.
+
+```{.python .run}
+import math
+print(max(Q for Q in range(2000) if (math.ceil(Q / 64) + 1) * 50 <= 300))
+```
+
+```{.text .run-output}
+320
+```
+::::
+:::
+
+The fourth exercise checks part (b) with random arrivals. No admitted request exceeds the bound.
+
+::: {#exr-shd-proof-b-sim}
+#### Part (b) by simulation
+
+Simulate $c = 4$ threads, $s = 1$, $Q = 10$ and Poisson arrivals at rate $6$ (overload), and compare the largest response time with $(\lceil 10/4\rceil + 1) = 4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The worst admitted request takes just under $4$, as the bound allows; about a third of arrivals are rejected.
+
+## Python
+
+The simulation in SimPy.
+
+```{.python .run}
+import random, simpy
+random.seed(1223)
+env = simpy.Environment(); srv = simpy.Resource(env, capacity=4)
+worst, rejected = [0.0], [0]
+def req(env):
+    t0 = env.now
+    with srv.request() as r:
+        yield r; yield env.timeout(1.0)
+    worst[0] = max(worst[0], env.now - t0)
+def source(env):
+    while True:
+        yield env.timeout(random.expovariate(6))
+        if len(srv.queue) >= 10: rejected[0] += 1
+        else: env.process(req(env))
+env.process(source(env)); env.run(until=2000)
+print(round(worst[0], 3), rejected[0])
+```
+
+```{.text .run-output}
+3.757 4000
+```
+::::
+:::
+
+The fifth exercise checks why the threshold is $\\mu D$. A larger one admits useless requests.
+
+::: {#exr-shd-proof-c-threshold}
+#### Part (c)'s admission threshold
+
+Show that with admission stopped at backlog $\theta > \mu D$, admitted requests eventually all wait $\theta/\mu > D$, so the server's useful throughput is again $0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $\lambda > \mu$ the backlog reaches $\theta$ and stays there; each request admitted then has $\theta$ ahead of it and waits $\theta/\mu > D$: useless. So the threshold must be at most $\mu D$.
+
+## Python
+
+The fluid waits for three thresholds.
+
+```{.python .run}
+mu, D = 1000, 2
+for theta in (1000, 2000, 3000): print(theta, theta / mu, theta / mu <= D)
+```
+
+```{.text .run-output}
+1000 1.0 True
+2000 2.0 True
+3000 3.0 False
+```
+::::
+:::
+
+The sixth exercise combines shedding with retries. Shed requests that are retried come back.
+
+::: {#exr-shd-feedback}
+#### Shedding and the client's retries
+
+A server sheds $20\%$ of $10\,000$ requests a second, and clients retry each shed request once. What is the offered load, and what limits it (@prp-retry-load)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10\,000 + 2000 = 12\,000$, of which the server sheds even more; a retry budget caps retries at $10\%$ of requests, and an "overloaded; don't retry" response stops them.
+
+## Python
+
+The loads.
+
+```{.python .run}
+new = 10000
+print(new + 0.2 * new, "| with a 10% budget:", new + min(0.2, 0.1) * new)
+```
+
+```{.text .run-output}
+12000.0 | with a 10% budget: 11000.0
+```
+::::
+:::
+
+The seventh exercise sets the in-flight cap. Little's law relates it to throughput and latency.
+
+::: {#exr-shd-in-flight}
+#### Shedding by in-flight count
+
+A server does $640$ requests a second at $100\,\mathrm{ms}$ each with $64$ threads. Choose an in-flight cap so that admitted requests finish within $250\,\mathrm{ms}$ (part (b)), and check with
+Little's law (@thm-littles-law).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (b) with $(\lceil Q/64\rceil + 1)0.1 \leq 0.25$ allows $Q \leq 64$, an in-flight cap of $128$. At full throughput $640$ a second and cap $128$, Little's law gives a mean time in the
+server of $128/640 = 0.2\,\mathrm{s}$, within the bound.
+
+## Python
+
+The cap and Little's law.
+
+```{.python .run}
+import math
+Q = max(q for q in range(500) if (math.ceil(q / 64) + 1) * 0.1 <= 0.25)
+print(Q, Q + 64, (Q + 64) / 640)
+```
+
+```{.text .run-output}
+64 128 0.2
+```
+::::
+:::
+
+The eighth exercise sheds a whole class. The SRE book lists it among immediate steps.
+
+::: {#exr-shd-batch-first}
+#### Eliminating batch load
+
+During an overload, batch exports are $25\%$ of the feed's load. If they are stopped, by how much does the overload ratio $\lambda/\mu$ fall from $1.2$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+To $0.9$: below capacity, so the backlog drains (@prp-backlog (b)). The SRE book: "Some services have load that is important, but not critical. Consider turning off those sources of load"
+[@beyer2016site, Ch. 22, "Eliminate Batch Load"].
+
+## Python
+
+The ratio.
+
+```{.python .run}
+print(round(1.2 * 0.75, 3))
+```
+
+```{.text .run-output}
+0.9
+```
+::::
+:::
+
+The ninth exercise plots part (c)'s two regimes as numbers. Shedding keeps goodput flat at capacity.
+
+::: {#exr-shd-goodput-curve}
+#### Goodput against offered load
+
+For $\mu = 1000$, $D = 2$ and offered loads $\lambda = 800, 1000, 1200, 2000$, give the long-run useful throughput with and without shedding at $\mu D$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Below or at capacity both give $\lambda$; above, without shedding, $0$ in the long run, with shedding $1000$.
+
+## Python
+
+The table.
+
+```{.python .run}
+mu = 1000
+for lam in (800, 1000, 1200, 2000): print(lam, lam if lam <= mu else 0, min(lam, mu))
+```
+
+```{.text .run-output}
+800 800 800
+1000 1000 1000
+1200 0 1000
+2000 0 1000
+```
+::::
+:::
+
+The tenth exercise asks how to know part (c)'s protection works. The SRE book ranks load testing first.
+
+::: {#exr-shd-test-overload}
+#### Testing the overload path
+
+What is the first thing to do to prevent server overload, according to the SRE book, and what should the test measure?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+"Load test the server's capacity limits, and test the failure mode for overload. This is the most important exercise you should conduct in order to prevent server overload"
+[@beyer2016site, Ch. 22, "Preventing Server Overload"]. The test should push past capacity and measure goodput, latency of admitted requests and recovery after the load drops.
+
+## Python
+
+Goodput measured at increasing load in part (c)'s fluid model with shedding.
+
+```{.python .run}
+print([(lam, min(lam, 1000)) for lam in range(500, 2501, 500)])
+```
+
+```{.text .run-output}
+[(500, 500), (1000, 1000), (1500, 1000), (2000, 1000), (2500, 1000)]
+```
+::::
+:::
+
+::::

@@ -1,0 +1,508 @@
+---
+pagetitle: "Media upload and streaming"
+---
+
+# Media upload and streaming {#sec-media}
+
+Video and photo services spend most of their money moving bytes. Xu's estimate for a video platform: "Total daily storage space needed: 5 million * 10% * 300 MB = 150TB", and CDN costs of "$150,000 per day"
+[@SystemDesignInterview2021, Ch. 14]. This section designs upload, processing and streaming from object storage (@def-storage-kinds), pipelines as DAGs (@def-pipeline, @prp-dag), queues (@def-message-queue) and the CDN
+(@def-cdn, @prp-cdn-ttl-hit-ratio).
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 14], @tanAcingSystemDesign2024 [Ch. 12, pp. 266-286] and @sinhaSystemDesignGuide2024 [Ch. 14].
+
+## The design
+
+@fig-med-arch shows the upload path through processing and the streaming path through the CDN.
+
+![Media upload and streaming: clients upload originals to object storage through pre-signed URLs; a completion event starts a processing DAG that transcodes, makes thumbnails and checks content; outputs go to storage and the CDN, from which players stream segments at the bitrate their connection allows.](figures/media.svg){#fig-med-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-media-service}
+#### Media upload and streaming
+
+1. Clients **upload** originals directly to object storage, in parts, through **pre-signed URLs** issued by an API server, which records metadata; completion emits an event.
+2. A **processing pipeline**, a DAG of tasks, **transcodes** each video into several resolutions and bitrates, splits it into short **segments**, makes thumbnails and checks content; photos get resized versions.
+3. Players **stream** with an adaptive-bitrate protocol, fetching segments from a CDN at the highest bitrate the connection sustains.
+4. Popular media are served from the CDN; the long tail may be served from origin storage, encoded on demand, or kept only in the regions that watch it.
+:::
+
+::::
+
+Item 1 follows Xu's pre-signed upload URL [@SystemDesignInterview2021, Ch. 14, "Safety optimization: pre-signed upload URL"] and Tan's upload flow, in which the client may "Generate the thumbnail" and "Use a POST request to upload the compressed file to our
+CDN directory" [@tanAcingSystemDesign2024, Sec. 12.6.1, p. 272]. Item 2 is Xu's: "Facebook's streaming video engine uses a directed acyclic graph (DAG) programming model, which defines tasks in stages so they can be executed sequentially
+or parallelly" [@SystemDesignInterview2021, Ch. 14, "Directed acyclic graph (DAG) model"]. Item 3 is Xu's streaming protocols, "MPEG–DASH ... Apple HLS", with "Videos are streamed from CDN directly"
+[@SystemDesignInterview2021, Ch. 14, "Video streaming flow"]; in Sinha's words, "Adaptive streaming allows the video quality to adjust dynamically, based on the user's network conditions" [@sinhaSystemDesignGuide2024, Ch. 14]. Item 4 is Xu's cost-saving: "Only serve the most popular videos from CDN and other videos from our high capacity storage video servers", "Short videos can be encoded
+on-demand", and "Some videos are popular only in certain regions" [@SystemDesignInterview2021, Ch. 14, "Cost-saving optimization"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's numbers by @def-load-estimate. Storage per day and egress per day.
+
+::: {#exm-med-estimate}
+#### The estimate
+
+$5 \times 10^6$ users, $10\%$ uploading one $300\,\mathrm{MB}$ video a day: $150\,\mathrm{TB}$ a day of originals; $5$ views a day each: $7.5\,\mathrm{PB}$ of egress a day, "$150,000 per day" at $\$0.02$ per GB [@SystemDesignInterview2021, Ch. 14].
+
+```{.python .run}
+print(5e6 * 0.1 * 300e6 / 1e12, "TB/day", 5e6 * 5 * 0.3e9 / 1e15, "PB/day", 5e6 * 5 * 0.3 * 0.02)
+```
+
+```{.text .run-output}
+150.0 TB/day 7.5 PB/day 150000.0
+```
+:::
+
+The algorithmic core: item 4's split on a Zipf popularity. The CDN serves the head.
+
+::: {#exm-med-cost-split}
+#### Serving the long tail from origin
+
+$10^5$ videos with Zipf popularity, the top $10\%$ on the CDN at $\$0.02$ per GB and the rest from origin servers at an assumed $\$0.005$: the share of views on the CDN, the daily cost, and the all-CDN cost:
+
+```{.python .run}
+import numpy as np
+def cdn_split(videos=10**5, views=2.5e7, s=1.0, top_frac=0.1, gb=0.3, cdn=0.02, origin=0.005):
+    """Daily cost when the top fraction of videos by popularity is served from the CDN and the rest from origin servers."""
+    p = 1 / np.arange(1, videos + 1) ** s; p /= p.sum()
+    top = int(top_frac * videos); share = p[:top].sum()
+    return round(float(share), 3), round(views * gb * (share * cdn + (1 - share) * origin)), round(views * gb * cdn)
+for f in (0.01, 0.1, 0.3): print(f, cdn_split(top_frac=f))
+```
+
+```{.text .run-output}
+0.01 (0.619, 107153, 150000)
+0.1 (0.81, 128575, 150000)
+0.3 (0.9, 138797, 150000)
+```
+:::
+
+Item 2's tasks and their critical path by @prp-dag. Resolutions run in parallel.
+
+::: {#exm-med-dag}
+#### The transcoding DAG
+
+Split ($10$), then video encodes at $1080$p ($120$), $720$p ($60$), $480$p ($30$) in parallel with audio ($10$) and thumbnails ($5$), then a merge ($10$): the critical path is $140$ time units.
+
+```{.python .run}
+dur = {"split": 10, "e1080": 120, "e720": 60, "e480": 30, "audio": 10, "thumb": 5, "merge": 10}
+deps = {"e1080": ["split"], "e720": ["split"], "e480": ["split"], "audio": ["split"], "thumb": ["split"], "merge": ["e1080", "e720", "e480", "audio"]}
+f = {}
+for t in dur: f[t] = dur[t] + max((f[d] for d in deps.get(t, [])), default=0)
+print(f["merge"], f["thumb"])
+```
+
+```{.text .run-output}
+140 15
+```
+:::
+
+Item 2's segments also parallelise encoding. A long video is many short jobs.
+
+::: {#exm-med-segments}
+#### Segmenting for parallel encoding
+
+A one-hour video in $4\,\mathrm{s}$ segments is $900$ jobs; on $100$ workers, encoding takes $9$ segment-times instead of $900$, and a failed job redoes $4\,\mathrm{s}$, not an hour.
+
+```{.python .run}
+import math
+print(3600 // 4, math.ceil(900 / 100))
+```
+
+```{.text .run-output}
+900 9
+```
+:::
+
+Item 3's player picks the highest bitrate it can sustain. Throughput changes, so does the choice.
+
+::: {#exm-med-abr}
+#### Adaptive bitrate
+
+A player measuring throughput picks the largest ladder rung below $80\%$ of it:
+
+```{.python .run}
+ladder = [0.4, 1.0, 2.5, 5.0, 8.0]          # Mbit/s
+for bw in (1.5, 4.0, 12.0): print(bw, max([r for r in ladder if r <= 0.8 * bw] or [ladder[0]]))
+```
+
+```{.text .run-output}
+1.5 1.0
+4.0 2.5
+12.0 8.0
+```
+:::
+
+Item 1's upload bypasses the API servers. The URL carries a signature and an expiry.
+
+::: {#exm-med-presigned}
+#### A pre-signed upload
+
+Illustrative code:
+
+```{.python .illustrative}
+@app.post("/videos")
+def start_upload(meta: VideoMeta, user=Depends(auth)):
+    vid = ids.next()
+    db.insert(vid, user.id, meta, status="uploading")
+    url = storage.presign_put(f"originals/{vid}", expires_in=3600, max_bytes=5 * 2**30)
+    return {"video_id": vid, "upload_url": url}
+
+# storage emits an event on completion; the pipeline consumes it
+on_object_created("originals/", lambda obj: pipeline.submit(dag_for(obj)))
+```
+
+:::
+
+Item 2's workers by Little's law. Encode time sets the pool.
+
+::: {#exm-med-processing-rate}
+#### Processing capacity
+
+$5 \times 10^5$ uploads a day of $5$ minutes each, encoded at $2\times$ real time per rung for $4$ rungs, keep $5 \times 10^5 \times 300 \times 4/2/86\,400 = 3472$ encoders busy on average.
+
+```{.python .run}
+print(round(5e5 * 300 * 4 / 2 / 86400))
+```
+
+```{.text .run-output}
+3472
+```
+:::
+
+Tan's choice for photos. A small file made before upload.
+
+::: {#exm-med-flickr-thumbs}
+#### Thumbnails on the client
+
+Tan: "A 100 px thumbnail is about 40 KB, a negligible addition to a high-resolution photo" [@tanAcingSystemDesign2024, Sec. 12.6.1, p. 272]; generating it on the client saves the backend $2 \times 10^7$ resizes a day for the photo
+service.
+:::
+
+@prp-cdn-ttl-hit-ratio for segments. Popular segments almost always hit.
+
+::: {#exm-med-ttl}
+#### CDN hit ratio for media
+
+A segment requested $\lambda = 1$ time a second at an edge with a TTL of a day has $h = \lambda\Delta/(1 + \lambda\Delta) = 0.99999$; one requested once a week, $h = 0.125$.
+
+```{.python .run}
+for lam in (1, 1 / (7 * 86400)): print(round(lam * 86400 / (1 + lam * 86400), 5))
+```
+
+```{.text .run-output}
+0.99999
+0.125
+```
+:::
+
+Item 4's last saving. A video watched in one country need not be in every region.
+
+::: {#exm-med-regional}
+#### Regional popularity
+
+If $40\%$ of videos are watched mainly in one region, storing them on that region's CDN only cuts their storage copies from $5$ regions to $1$, $32\%$ of CDN storage.
+
+```{.python .run}
+print(round(0.4 * (1 - 1 / 5), 2))
+```
+
+```{.text .run-output}
+0.32
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise adds item 2's outputs. Renditions add to the original.
+
+::: {#exr-med-storage}
+#### Storage with renditions
+
+If renditions total $60\%$ of the original's size and three replicas are kept, what does a year of uploads need?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$150 \times 1.6 \times 3 \times 365 = 263\,\mathrm{PB}$; deleting originals after transcoding, or moving them to cold storage, saves $38\%$ of it.
+
+## Python
+
+The total.
+
+```{.python .run}
+print(round(150e12 * 1.6 * 3 * 365 / 1e15), round(1 / 1.6, 2))
+```
+
+```{.text .run-output}
+263 0.62
+```
+::::
+:::
+
+The second exercise chooses item 4's head from the core. The saving flattens.
+
+::: {#exr-med-split-choice}
+#### How much on the CDN
+
+Using the core, choose the fraction of videos on the CDN that keeps at least $80\%$ of views there, and give the saving.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10\%$ of videos carry $81\%$ of views; the daily cost falls from $\$150\,000$ to $\$128\,575$, a saving of $14\%$, because the tail still costs origin bandwidth; $5\%$ of videos carry only $75\%$ of views.
+
+## Python
+
+A finer search.
+
+```{.python .run}
+import numpy as np
+def cdn_split(videos=10**5, views=2.5e7, s=1.0, top_frac=0.1, gb=0.3, cdn=0.02, origin=0.005):
+    """Daily cost when the top fraction of videos by popularity is served from the CDN and the rest from origin servers."""
+    p = 1 / np.arange(1, videos + 1) ** s; p /= p.sum()
+    top = int(top_frac * videos); share = p[:top].sum()
+    return round(float(share), 3), round(views * gb * (share * cdn + (1 - share) * origin)), round(views * gb * cdn)
+for f in (0.05, 0.1, 0.2): print(f, cdn_split(top_frac=f))
+```
+
+```{.text .run-output}
+0.05 (0.752, 122125, 150000)
+0.1 (0.81, 128575, 150000)
+0.2 (0.867, 135024, 150000)
+```
+::::
+:::
+
+The third exercise uploads in parts. A dropped connection resumes.
+
+::: {#exr-med-resumable}
+#### Resumable uploads
+
+A $2\,\mathrm{GB}$ upload in $8\,\mathrm{MB}$ parts loses its connection at $70\%$. What is resent?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Only the part in flight: the client lists completed parts and resumes; Xu splits videos into chunks, which "allows fast resumable uploads when the previous upload failed" [@SystemDesignInterview2021, Ch. 14, "Speed optimization"].
+
+## Python
+
+Parts and the resend.
+
+```{.python .run}
+print(2e9 / 8e6, "parts; resend 8 MB instead of", 0.7 * 2e9 / 1e6, "MB")
+```
+
+```{.text .run-output}
+250.0 parts; resend 8 MB instead of 1400.0 MB
+```
+::::
+:::
+
+The fourth exercise retries a DAG task. Only the task is redone.
+
+::: {#exr-med-dag-failure}
+#### A failed encode
+
+The $720$p encode fails once. With retries (@def-failure-handling), what does the DAG's finish time become in @exm-med-dag?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $720$p branch takes $120$ instead of $60$, equal to the $1080$p branch, so the finish time stays $140$: slack on a non-critical branch absorbs one retry.
+
+## Python
+
+The new critical path.
+
+```{.python .run}
+dur = {"split": 10, "e1080": 120, "e720": 120, "e480": 30, "audio": 10, "merge": 10}
+print(10 + max(120, 120, 30, 10) + 10)
+```
+
+```{.text .run-output}
+140
+```
+::::
+:::
+
+The fifth exercise checks Xu's figure. It holds.
+
+::: {#exr-med-xu-cost}
+#### Checking Xu's cost
+
+Verify "5 million * 5 videos * 0.3GB * $0.02 = $150,000 per day".
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2.5 \times 10^7 \times 0.3 \times 0.02 = 1.5 \times 10^5$: correct, ignoring rendition sizes below the original's.
+
+## Python
+
+The product.
+
+```{.python .run}
+print(5e6 * 5 * 0.3 * 0.02)
+```
+
+```{.text .run-output}
+150000.0
+```
+::::
+:::
+
+The sixth exercise adds moderation to item 2. It is another DAG task.
+
+::: {#exr-med-content-check}
+#### Checking content
+
+Where should a content check go in the DAG, and what should happen while it runs?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In parallel with encoding, after split; the video stays private until the check passes, so a failed check deletes outputs without having served them.
+
+## Python
+
+Visibility state.
+
+```{.python .run}
+state = {"uploaded": "private", "checked_ok": "public", "checked_bad": "deleted"}
+print(state)
+```
+
+```{.text .run-output}
+{'uploaded': 'private', 'checked_ok': 'public', 'checked_bad': 'deleted'}
+```
+::::
+:::
+
+The seventh exercise changes item 3 for live video. Segments are produced as they are watched.
+
+::: {#exr-med-live}
+#### Live streaming
+
+What changes for a live stream, and what latency does a segment length of $4\,\mathrm{s}$ imply?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Encoding must keep up in real time and segments are published as they finish; the player buffers a few segments, so latency is roughly two to three segment lengths, $8$ to $12\,\mathrm{s}$, plus CDN propagation.
+
+## Python
+
+The latency range.
+
+```{.python .run}
+print(2 * 4, 3 * 4)
+```
+
+```{.text .run-output}
+8 12
+```
+::::
+:::
+
+The eighth exercise checks a catalogue service's encoding load. Few videos, many renditions.
+
+::: {#exr-med-sinha-encoding}
+#### Sinha's encoding estimate
+
+Sinha estimates for a streaming catalogue "The number of new videos added per day: 100", "The encoding time: 1.5 hours × 5 (multiple bitrates) = 7.5 hours per video" and "Daily encoding processing: 100 videos × 7.5 hours = 750
+hours" [@sinhaSystemDesignGuide2024, Ch. 14, "Processing estimation"]. How many encoders are busy on average, and how does this compare with the user-upload service of @exm-med-processing-rate?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$750/24 = 31.25$ encoders busy around the clock, if encoding runs at real time; the user-upload service needs about a hundred times more, because it ingests $5 \times 10^5$ videos a day rather than $100$.
+
+## Python
+
+The ratio.
+
+```{.python .run}
+print(750 / 24, round(3472 / (750 / 24)))
+```
+
+```{.text .run-output}
+31.25 111
+```
+::::
+:::
+
+The ninth exercise applies the design to photos. Smaller files, more of them.
+
+::: {#exr-med-photo-service}
+#### The photo service's media path
+
+For $2 \times 10^7$ photo uploads a day of $3\,\mathrm{MB}$ with four resized versions totalling $0.5\,\mathrm{MB}$, give storage per day with three replicas and the resize rate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2 \times 10^7 \times 3.5\,\mathrm{MB} \times 3 = 210\,\mathrm{TB}$ a day; $231$ uploads a second, $926$ resizes a second, a small worker pool (@exm-wq-photo-rates).
+
+## Python
+
+The numbers.
+
+```{.python .run}
+print(2e7 * 3.5e6 * 3 / 1e12, round(2e7 / 86400), round(4 * 2e7 / 86400))
+```
+
+```{.text .run-output}
+210.0 231 926
+```
+::::
+:::
+
+The tenth exercise summarises the media service. Upload, DAG, streaming, cost.
+
+::: {#exr-med-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$150\,\mathrm{TB}$ a day of originals by resumable pre-signed uploads; a transcoding DAG of segment-level jobs on about $3500$ encoders, critical path set by the largest rendition; adaptive-bitrate streaming of $4\,\mathrm{s}$ segments from the CDN;
+the popular head on the CDN, the tail from origin, regional placement; renditions and originals in tiered storage.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"TB/day": 150, "encoders": 3472, "segment_s": 4, "cdn_head": 0.1, "abr": "DASH/HLS"})
+```
+
+```{.text .run-output}
+{'TB/day': 150, 'encoders': 3472, 'segment_s': 4, 'cdn_head': 0.1, 'abr': 'DASH/HLS'}
+```
+::::
+:::
+
+::::

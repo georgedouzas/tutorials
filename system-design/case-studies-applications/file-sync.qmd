@@ -1,0 +1,591 @@
+---
+pagetitle: "File storage and sync"
+---
+
+# File storage and sync {#sec-file-sync}
+
+A file sync service keeps a user's files identical on all their devices and in the cloud. Xu's estimate: "50 million signed up users and 10 million DAU", "10 GB free space", "2 files per day" of "500 KB" on average
+[@SystemDesignInterview2021, Ch. 15, "Back of the envelope estimation"]. This section designs it from object storage (@def-storage-kinds), strongly consistent metadata (@def-consistency-models), real-time delivery
+(@def-real-time-delivery) and version vectors (@def-happens-before).
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 15] and @liuSystemDesignInterview2020 [Ch. 5, "Pass Chunk Delta with Rsync"; Ch. 6, "Cloud File Storage"].
+
+## The design
+
+@fig-fsy-arch shows the block path and the metadata path.
+
+![File storage and sync: clients send changed blocks to block servers, which compress, encrypt and store them in object storage, while the API servers record files, versions and block lists in a strongly consistent metadata database; a notification service tells the user's other devices, which fetch the new block list and the blocks they lack.](figures/file_sync.svg){#fig-fsy-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-file-sync}
+#### File storage and sync
+
+1. A file is split into **blocks**, either of a fixed size or at **content-defined** boundaries chosen where a rolling hash of the last bytes meets a condition; each block is named by a cryptographic hash of its content, and a file
+   **version** is the list of its block hashes.
+2. **Block servers** compress and encrypt blocks and store them in object storage; a **metadata database** holds users, files, versions and block lists, with strong consistency.
+3. **Delta sync** uploads only the blocks of a new version whose hashes the store lacks; **deduplication** stores each distinct block once.
+4. A **notification service** tells the user's other devices of a new version, which then download its block list and the blocks they lack.
+5. A **sync conflict** arises when two devices change the same file from the same base version; the first version processed wins, and the later one is kept beside it as a conflicted copy.
+6. Old versions are limited in number, and rarely used data is moved to **cold storage**.
+:::
+
+::::
+
+Items 1 to 3 are Xu's: block servers split "a file into blocks, compressing each block, and encrypting them", "only modified blocks are synced instead of the whole file", and "Two blocks are identical if they have the same hash value"
+[@SystemDesignInterview2021, Ch. 15, "Block servers" and "Save storage space"]; Dropbox "sets the maximal size of a block to 4MB" [@SystemDesignInterview2021, Ch. 15]. Item 1's rolling hash is Liu's rsync: "Each 2,048-byte chunk
+is calculated using a hash function like MD5 into 128 bits", and to move forward "you remove 1 and add 2 ... This is called rolling hash" [@liuSystemDesignInterview2020, Ch. 5, "Pass Chunk Delta with Rsync"]; cutting blocks where
+the hash meets a condition is the standard content-defined chunking, which the sources read do not describe. Item 2's consistency is Xu's: "Our system requires strong consistency by default" [@SystemDesignInterview2021, Ch. 15,
+"High consistency requirement"]. Item 5 is Xu's: "the first version that gets processed wins, and the version that gets processed later receives a conflict" [@SystemDesignInterview2021, Ch. 15, "Sync conflicts"]. Item 6 is Xu's
+"Set a limit" and "Moving infrequently used data to cold storage" [@SystemDesignInterview2021, Ch. 15, "Save storage space"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's numbers by @def-load-estimate. Allocated space is large, daily traffic small.
+
+::: {#exm-fsy-estimate}
+#### The estimate
+
+Xu: "Total space allocated: 50 million * 10 GB = 500 Petabyte" and "QPS for upload API: 10 million * 2 uploads / 24 hours / 3600 seconds = ~ 240" [@SystemDesignInterview2021, Ch. 15]; the exact quotient is $231$, the peak about
+$460$, and the uploads are $10\,\mathrm{TB}$ a day.
+
+```{.python .run}
+print(50e6 * 10e9 / 1e15, "PB", round(10e6 * 2 / 86400), round(2 * 10e6 * 2 / 86400), 10e6 * 2 * 500e3 / 1e12, "TB/day")
+```
+
+```{.text .run-output}
+500.0 PB 231 463 10.0 TB/day
+```
+:::
+
+The algorithmic core: chunking with content hashes. An insertion near the start shifts every fixed block, but only one or two content-defined ones.
+
+::: {#exm-fsy-chunking}
+#### Fixed and content-defined blocks
+
+A seeded $200\,\mathrm{kB}$ file gets $10$ bytes inserted at offset $1000$; the bytes a client must upload under delta sync, for fixed $2048$-byte blocks and for content-defined blocks cut by a gear hash:
+
+```{.python .run}
+import hashlib, random
+rng = random.Random(1505)
+GEAR = [rng.getrandbits(32) for _ in range(256)]
+def fixed_chunks(data, size=2048):
+    return [data[i:i + size] for i in range(0, len(data), size)]
+def cdc_chunks(data, mask=(1 << 11) - 1, lo=512, hi=8192):
+    """Content-defined chunks: cut where a rolling gear hash has its low 11 bits zero (mean about 2 kB)."""
+    out, start, h = [], 0, 0
+    for i, byte in enumerate(data):
+        h = ((h << 1) + GEAR[byte]) & 0xFFFFFFFF
+        n = i - start + 1
+        if (n >= lo and (h & mask) == 0) or n >= hi:
+            out.append(data[start:i + 1]); start, h = i + 1, 0
+    if start < len(data): out.append(data[start:])
+    return out
+def new_bytes(old, new, chunker):
+    have = {hashlib.sha256(c).digest() for c in chunker(old)}
+    return sum(len(c) for c in chunker(new) if hashlib.sha256(c).digest() not in have)
+old = bytes(rng.getrandbits(8) for _ in range(200_000))
+new = old[:1000] + b"inserted!!" + old[1000:]
+print(len(new), new_bytes(old, new, fixed_chunks), new_bytes(old, new, cdc_chunks), len(cdc_chunks(old)))
+```
+
+```{.text .run-output}
+200010 200010 1299 67
+```
+:::
+
+An append changes only the last fixed block. Fixed blocks suit logs.
+
+::: {#exm-fsy-append}
+#### Appending to a file
+
+Appending $5000$ bytes to the same file uploads the last block and the new ones under both schemes:
+
+```{.python .run}
+import hashlib, random
+rng = random.Random(1505)
+GEAR = [rng.getrandbits(32) for _ in range(256)]
+def fixed_chunks(data, size=2048):
+    return [data[i:i + size] for i in range(0, len(data), size)]
+def cdc_chunks(data, mask=(1 << 11) - 1, lo=512, hi=8192):
+    """Content-defined chunks: cut where a rolling gear hash has its low 11 bits zero (mean about 2 kB)."""
+    out, start, h = [], 0, 0
+    for i, byte in enumerate(data):
+        h = ((h << 1) + GEAR[byte]) & 0xFFFFFFFF
+        n = i - start + 1
+        if (n >= lo and (h & mask) == 0) or n >= hi:
+            out.append(data[start:i + 1]); start, h = i + 1, 0
+    if start < len(data): out.append(data[start:])
+    return out
+def new_bytes(old, new, chunker):
+    have = {hashlib.sha256(c).digest() for c in chunker(old)}
+    return sum(len(c) for c in chunker(new) if hashlib.sha256(c).digest() not in have)
+old = bytes(rng.getrandbits(8) for _ in range(200_000))
+new = old + bytes(rng.getrandbits(8) for _ in range(5000))
+print(new_bytes(old, new, fixed_chunks), new_bytes(old, new, cdc_chunks))
+```
+
+```{.text .run-output}
+6344 6552
+```
+:::
+
+Item 3 at the store. Identical blocks are stored once.
+
+::: {#exm-fsy-dedup}
+#### Deduplication across users
+
+If $30\%$ of uploaded blocks already exist, for example shared attachments, the store grows by $7\,\mathrm{TB}$ a day instead of $10$; deduplicating "at the account level", as Xu suggests, saves less but keeps one user's blocks from revealing
+another's.
+
+```{.python .run}
+print(10 * 0.7, "TB/day")
+```
+
+```{.text .run-output}
+7.0 TB/day
+```
+:::
+
+Item 4 by @prp-rt-polling (b). Xu's choice is long polling.
+
+::: {#exm-fsy-notify}
+#### Notifying devices
+
+Xu: "we opt for long polling", because "Communication for notification service is not bi-directional" [@SystemDesignInterview2021, Ch. 15, "Notification service"]; a device then learns of a change within about $1.5$ round trips, and
+$10^7$ online devices with a timeout of $60\,\mathrm{s}$ send at least $1.7 \times 10^5$ polls a second when nothing changes.
+
+```{.python .run}
+print(round(1e7 / 60))
+```
+
+```{.text .run-output}
+166667
+```
+:::
+
+Item 2's database as illustrative DDL. Versions point to block lists.
+
+::: {#exm-fsy-metadata}
+#### The metadata schema
+
+In outline:
+
+```{.code .illustrative}
+CREATE TABLE file      (file_id INTEGER PRIMARY KEY, user_id INTEGER, path TEXT, latest_version INTEGER);
+CREATE TABLE version   (file_id INTEGER, version INTEGER, device_id INTEGER, created_at INTEGER,
+                        PRIMARY KEY (file_id, version));
+CREATE TABLE version_block (file_id INTEGER, version INTEGER, seq INTEGER, block_hash BLOB,
+                        PRIMARY KEY (file_id, version, seq));
+CREATE TABLE block     (block_hash BLOB PRIMARY KEY, size INTEGER, location TEXT);
+```
+
+:::
+
+Item 5 by a conditional write (@prp-reservation (a)). The version number decides who was first.
+
+::: {#exm-fsy-conflict}
+#### A sync conflict
+
+Both laptops edit version $4$; the first commit "set latest to $5$ if latest is $4$" succeeds, the second fails, and its content is saved as a conflicted copy for the user to reconcile.
+
+```{.python .run}
+latest = {"f": 4}
+def commit(base):
+    if latest["f"] != base: return "conflict: keep as copy"
+    latest["f"] = base + 1; return f"version {latest['f']}"
+print(commit(4), "|", commit(4))
+```
+
+```{.text .run-output}
+version 5 | conflict: keep as copy
+```
+:::
+
+Item 1 with Liu's numbers. Sixteen bytes stand for two kilobytes.
+
+::: {#exm-fsy-rsync}
+#### Liu's rsync blocks
+
+A $1\,\mathrm{GB}$ file in $2048$-byte chunks has $4.9 \times 10^5$ chunks, whose MD5 sums are $7.8\,\mathrm{MB}$, $0.8\%$ of the file; Liu warns that this is overhead when files differ: "Use rsync when the files are similar"
+[@liuSystemDesignInterview2020, Ch. 5].
+
+```{.python .run}
+n = 1e9 / 2048; print(round(n), n * 16 / 1e6, "MB", round(16 / 2048 * 100, 2), "%")
+```
+
+```{.text .run-output}
+488281 7.8125 MB 0.78 %
+```
+:::
+
+Item 6's tiering. Most allocated space is never touched.
+
+::: {#exm-fsy-cold}
+#### Cold storage
+
+Of $500\,\mathrm{PB}$ allocated, perhaps $20\%$ is used; if half of the used data has not been read in a year and cold storage costs a fifth as much, moving it cuts the storage bill by $40\%$.
+
+```{.python .run}
+print(1 - (0.5 + 0.5 / 5))
+```
+
+```{.text .run-output}
+0.4
+```
+:::
+
+Items 1 to 4 from the client. Hash, ask, upload, commit.
+
+::: {#exm-fsy-client}
+#### The client's upload
+
+Illustrative client code:
+
+```{.python .illustrative}
+def sync_file(path, base_version):
+    blocks = chunk(read(path))
+    hashes = [sha256(b) for b in blocks]
+    missing = api.missing_blocks(hashes)                          # delta sync
+    for h, b in zip(hashes, blocks):
+        if h in missing: block_server.put(h, encrypt(compress(b)))
+    r = api.commit(path, base_version, hashes)                    # conditional on base_version
+    if r.conflict: save_conflicted_copy(path)
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks Xu's upload rate. It is rounded up.
+
+::: {#exr-fsy-xu-check}
+#### Checking Xu's estimate
+
+Check "10 million * 2 uploads / 24 hours / 3600 seconds = ~ 240" and the peak Xu gives, "Peak QPS = QPS * 2 = 480".
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The quotient is $231.5$, which rounds to $230$; Xu's $240$ and $480$ are generous by $4\%$, harmless in an estimate.
+
+## Python
+
+The quotient.
+
+```{.python .run}
+q = 10e6 * 2 / 86400; print(round(q, 1), round(2 * q))
+```
+
+```{.text .run-output}
+231.5 463
+```
+::::
+:::
+
+The second exercise trades item 1's block size. Small blocks sync less but cost more metadata.
+
+::: {#exr-fsy-block-size}
+#### Choosing the block size
+
+For a $1\,\mathrm{GB}$ file with $32$-byte hashes, compare the block-list size and the bytes uploaded after a one-byte edit for blocks of $64\,\mathrm{kB}$, $1\,\mathrm{MB}$ and $4\,\mathrm{MB}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The list has $10^9/s$ hashes, and an edit uploads one block: $64\,\mathrm{kB}$ blocks give a $500\,\mathrm{kB}$ list and $64\,\mathrm{kB}$ uploads; $4\,\mathrm{MB}$ blocks give $8\,\mathrm{kB}$ and $4\,\mathrm{MB}$. Dropbox's $4\,\mathrm{MB}$
+favours small metadata.
+
+## Python
+
+The trade-off.
+
+```{.python .run}
+for s in (64e3, 1e6, 4e6): print(int(s), round(1e9 / s * 32 / 1e3, 1), "kB list", int(s), "B upload")
+```
+
+```{.text .run-output}
+64000 500.0 kB list 64000 B upload
+1000000 32.0 kB list 1000000 B upload
+4000000 8.0 kB list 4000000 B upload
+```
+::::
+:::
+
+The third exercise sizes the core's blocks. A cut happens with probability $2^{-11}$ per byte.
+
+::: {#exr-fsy-cdc-mean}
+#### The mean content-defined block
+
+In the core, a cut is allowed after $512$ bytes and is made when $11$ hash bits are zero, which happens at each byte with probability $2^{-11}$, independently if the hash bits are random. What is the mean block size, ignoring the
+cap, and how does the run compare?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+After the minimum, the number of further bytes to the cut is geometric with mean $2^{11} = 2048$, so the mean is about $512 + 2048 = 2560$ bytes; the run's $200\,000/67 = 2985$ is close, with the cap and the sample's chance variation.
+
+## Python
+
+The run's mean.
+
+```{.python .run}
+import hashlib, random
+rng = random.Random(1505)
+GEAR = [rng.getrandbits(32) for _ in range(256)]
+def fixed_chunks(data, size=2048):
+    return [data[i:i + size] for i in range(0, len(data), size)]
+def cdc_chunks(data, mask=(1 << 11) - 1, lo=512, hi=8192):
+    """Content-defined chunks: cut where a rolling gear hash has its low 11 bits zero (mean about 2 kB)."""
+    out, start, h = [], 0, 0
+    for i, byte in enumerate(data):
+        h = ((h << 1) + GEAR[byte]) & 0xFFFFFFFF
+        n = i - start + 1
+        if (n >= lo and (h & mask) == 0) or n >= hi:
+            out.append(data[start:i + 1]); start, h = i + 1, 0
+    if start < len(data): out.append(data[start:])
+    return out
+def new_bytes(old, new, chunker):
+    have = {hashlib.sha256(c).digest() for c in chunker(old)}
+    return sum(len(c) for c in chunker(new) if hashlib.sha256(c).digest() not in have)
+old = bytes(rng.getrandbits(8) for _ in range(200_000))
+print(512 + 2048, round(len(old) / len(cdc_chunks(old))))
+```
+
+```{.text .run-output}
+2560 2985
+```
+::::
+:::
+
+The fourth exercise prices item 6's limit. Delta sync makes versions cheap.
+
+::: {#exr-fsy-versions}
+#### Storage for versions
+
+A $10\,\mathrm{MB}$ document saved $1000$ times, each save changing one $64\,\mathrm{kB}$ block: how much do all versions cost with block-level deduplication, and without?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With deduplication, $10\,\mathrm{MB} + 1000 \times 64\,\mathrm{kB} = 74\,\mathrm{MB}$; without, $10\,\mathrm{GB}$. Xu's example of a document "saved over 1000 times within a short period" [@SystemDesignInterview2021, Ch. 15] costs little once
+blocks are shared, so the version limit matters mostly for block lists.
+
+## Python
+
+Both totals.
+
+```{.python .run}
+print(10e6 + 1000 * 64e3, 1000 * 10e6)
+```
+
+```{.text .run-output}
+74000000.0 10000000000.0
+```
+::::
+:::
+
+The fifth exercise uses version vectors for item 5. Concurrent versions conflict.
+
+::: {#exr-fsy-conflict-detect}
+#### Detecting conflicts across devices
+
+Devices $a$ and $b$ edit offline; $a$'s version has vector $(2, 1)$ and $b$'s $(1, 2)$ over $(a, b)$. Show by @thm-logical-clocks (c) that the versions are concurrent, and say what the server does.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Neither vector is componentwise below the other, so the versions are concurrent: neither saw the other. The server keeps the first processed and stores the other as a conflicted copy, item 5.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+u, v = (2, 1), (1, 2)
+le = lambda x, y: all(a <= b for a, b in zip(x, y))
+print(le(u, v), le(v, u))
+```
+
+```{.text .run-output}
+False False
+```
+::::
+:::
+
+The sixth exercise meets a conflict between item 2's encryption and item 3's deduplication. Random keys defeat equality.
+
+::: {#exr-fsy-encrypt-dedup}
+#### Encryption and deduplication
+
+If each user encrypts blocks with their own key, can the store deduplicate across users?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+No: equal plaintext blocks give different ciphertexts. Deduplication then works within an account, Xu's choice, or with keys derived from the block's content, which reveals to the store that two users hold the same block.
+
+## Python
+
+Two keys, one block.
+
+```{.python .run}
+import hashlib, hmac
+blk = b"same block"
+print(hmac.new(b"key-ana", blk, hashlib.sha256).hexdigest()[:12], hmac.new(b"key-ben", blk, hashlib.sha256).hexdigest()[:12])
+```
+
+```{.text .run-output}
+5136fb311b77 3513e8f19aec
+```
+::::
+:::
+
+The seventh exercise justifies item 2. A stale block list loses data.
+
+::: {#exr-fsy-consistency}
+#### Why strong consistency
+
+What can go wrong if a device reads file metadata from an asynchronous replica?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It may see an old latest version, upload a change against it and, if the check also ran on the stale replica, overwrite a newer version; conditional commits must run on the leader, and reads that start a sync should be linearisable
+(@def-consistency-models). Xu: "It is unacceptable for a file to be shown differently by different clients at the same time" [@SystemDesignInterview2021, Ch. 15].
+
+## Python
+
+A stale read.
+
+```{.python .run}
+leader, replica = 5, 4
+print("commit against", replica, "rejected by leader" if replica != leader else "ok")
+```
+
+```{.text .run-output}
+commit against 4 rejected by leader
+```
+::::
+:::
+
+The eighth exercise completes item 4. The device fetches only blocks it lacks.
+
+::: {#exr-fsy-download}
+#### Downloading on another device
+
+After the edit of @exm-fsy-chunking, how many bytes does the user's phone download, if it held the old version?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The same as the upload: the blocks of the new list missing from the phone, $1299$ bytes for content-defined blocks; with fixed blocks, the whole file.
+
+## Python
+
+The phone's download.
+
+```{.python .run}
+import hashlib, random
+rng = random.Random(1505)
+GEAR = [rng.getrandbits(32) for _ in range(256)]
+def fixed_chunks(data, size=2048):
+    return [data[i:i + size] for i in range(0, len(data), size)]
+def cdc_chunks(data, mask=(1 << 11) - 1, lo=512, hi=8192):
+    """Content-defined chunks: cut where a rolling gear hash has its low 11 bits zero (mean about 2 kB)."""
+    out, start, h = [], 0, 0
+    for i, byte in enumerate(data):
+        h = ((h << 1) + GEAR[byte]) & 0xFFFFFFFF
+        n = i - start + 1
+        if (n >= lo and (h & mask) == 0) or n >= hi:
+            out.append(data[start:i + 1]); start, h = i + 1, 0
+    if start < len(data): out.append(data[start:])
+    return out
+def new_bytes(old, new, chunker):
+    have = {hashlib.sha256(c).digest() for c in chunker(old)}
+    return sum(len(c) for c in chunker(new) if hashlib.sha256(c).digest() not in have)
+old = bytes(rng.getrandbits(8) for _ in range(200_000))
+new = old[:1000] + b"inserted!!" + old[1000:]
+print(new_bytes(old, new, cdc_chunks))
+```
+
+```{.text .run-output}
+1299
+```
+::::
+:::
+
+The ninth exercise compares whole files, chunks and compression. The edit pattern decides.
+
+::: {#exr-fsy-liu-options}
+#### Liu's three options
+
+Liu lists "Pass the Whole File", "Pass the Chunks" and "Lossless Compression" [@liuSystemDesignInterview2020, Ch. 6, "File Upload"]. Which suits a $1\,\mathrm{kB}$ note, a $1\,\mathrm{GB}$ video edited once,
+and a $50\,\mathrm{MB}$ spreadsheet edited often?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The note: whole file, since checksums cost about as much as the data. The video: whole file once; it is rarely re-edited and already compressed. The spreadsheet: chunks, with compression of each block.
+
+## Python
+
+The choices.
+
+```{.python .run}
+print({"note": "whole", "video": "whole", "spreadsheet": "chunks + compression"})
+```
+
+```{.text .run-output}
+{'note': 'whole', 'video': 'whole', 'spreadsheet': 'chunks + compression'}
+```
+::::
+:::
+
+The tenth exercise summarises file sync. Estimate, blocks, metadata, notification, conflicts.
+
+::: {#exr-fsy-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$500\,\mathrm{PB}$ allocated, $231$ uploads a second and $10\,\mathrm{TB}$ a day; content-defined blocks named by SHA-256, compressed and encrypted by block servers into object storage, deduplicated per account; metadata in a
+strongly consistent database with conditional commits; long-polling notifications; first-wins conflicts with conflicted copies; version limits and cold storage.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"allocated_PB": 500, "uploads/s": 231, "TB/day": 10, "blocks": "content-defined, SHA-256", "notify": "long polling"})
+```
+
+```{.text .run-output}
+{'allocated_PB': 500, 'uploads/s': 231, 'TB/day': 10, 'blocks': 'content-defined, SHA-256', 'notify': 'long polling'}
+```
+::::
+:::
+
+::::

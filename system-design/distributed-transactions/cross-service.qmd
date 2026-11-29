@@ -1,0 +1,1078 @@
+---
+pagetitle: "Concurrency across services"
+---
+
+# Concurrency across services {#sec-cross-service}
+
+Inside one database, isolation keeps concurrent transactions apart (@def-transaction-isolation); across services, each request reads and writes separately, and
+two requests can collide. Liu: "Concurrency happens when more than one thread is trying to access and modify the same resource", and the examples are counters,
+ride matching, ticket booking and meeting rooms [@liuSystemDesignInterview2020, Ch. 5, "Concurrency Control and Transaction"]. This section defines locks,
+optimistic checks and reservations across services, and proves what each prevents.
+
+For more on this topic, see @liuSystemDesignInterview2020 [Ch. 5, "Concurrency Control and Transaction"] and @tanAcingSystemDesign2024 [Sec. 2.4.2,
+pp. 31-32, and Secs. 15.2.2-15.2.5, 15.7 and 15.8, pp. 334-335 and 345-350].
+
+## Locks, optimistic checks and reservations
+
+A request either takes the resource first, checks at the end that nobody else did, or holds it for a while on the user's behalf. Each choice trades waiting for
+retries or for lost sales.
+
+:::: {.statement-box}
+::: {#def-cross-service-concurrency}
+#### Locks, optimistic checks and reservations
+
+1. A **lost update** occurs when two requests read the same value and each writes a value computed from it, so that one write overwrites the other's effect. A
+   **double booking** occurs when two requests each find a unit free and both take it.
+2. A **pessimistic lock** is acquired before reading and released after writing; across services it is granted by a lock service, with a lease and a fencing
+   token (@def-coordination).
+3. An **optimistic check** gives each item a **version**, increased by every write, and a **conditional write** "set the item to $v$ if its version is still $w$",
+   which fails if another write came first; the request then reads again and retries.
+4. A **reservation** (hold) takes a unit for a client for a time $h$, after which it is released unless the client has confirmed it. **Materialised slots** divide
+   time into slots with one row per unit and slot, so that a booking takes rows.
+:::
+
+::::
+
+Item 1's lost update is Liu's counter: "Both threads read x simultaneously and see that x is 1, and both increment x by 1. Each thread thinks x is now 2 and persists
+x as 2. Instead of 3, the final result becomes 2" [@liuSystemDesignInterview2020, Ch. 5, "Concurrency Control and Transaction"]. Item 3 is Liu's optimistic
+locking, with "a version number (a.k.a eTag)" that "is a monotonic increasing number" [@liuSystemDesignInterview2020, Ch. 5, "Optimistic Locking"]. Item 4's
+hold is Tan's: "we can lock these dates for the room for a few minutes. During this time, searches by other users with overlapping dates will not return this
+room" [@tanAcingSystemDesign2024, Sec. 15.2.5, p. 335], and its slots are Liu's "Materialize Data" [@liuSystemDesignInterview2020, Ch. 5, "Write Skew With
+Phantom Data"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 1's lost update in two interleaved requests. The final value is one short.
+
+::: {#exm-hold-counter}
+#### Liu's counter
+
+Two requests read $x = 1$, both write $2$.
+
+```{.python .run}
+x = 1
+r1, r2 = x, x          # both read
+x = r1 + 1; x = r2 + 1 # both write
+print("final", x, "| expected", 3)
+```
+
+```{.text .run-output}
+final 2 | expected 3
+```
+:::
+
+The running example's shop has hourly slots. Two orders may want the same one.
+
+::: {#exm-hold-print-slots}
+#### Print-shop slots
+
+The print shop prints one order per slot. Two customers choose the $10{:}00$ slot at the same moment; without control, both are told it is theirs: a double booking.
+:::
+
+Liu distinguishes two kinds of pessimistic lock. Readers share, writers exclude.
+
+::: {#exm-hold-liu-locks}
+#### Read and write locks
+
+A write lock "does not allow other transactions to write and read the resource"; a read lock "allows others to read but not modify the resource"; and
+"in a highly concurrent environment to a given resource, the throughput can be limited", with deadlocks and "a rogue thread" needing "some timeout to release
+the lock" [@liuSystemDesignInterview2020, Ch. 5, "Pessimistic Locking"].
+:::
+
+Item 3 in a table. The update names the version it read.
+
+::: {#exm-hold-cas}
+#### A conditional write
+
+The second writer's conditional update matches no row, because the first changed the version.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE items (id INT, value INT, version INT)"); db.execute("INSERT INTO items VALUES (1, 1, 1)")
+def cas(new, read_version):
+    return db.execute("UPDATE items SET value = ?, version = version + 1 WHERE id = 1 AND version = ?", (new, read_version)).rowcount
+v = 1                                  # both read version 1, value 1
+print("first:", cas(2, v), "| second:", cas(2, v), "|", db.execute("SELECT * FROM items").fetchone())
+```
+
+```{.text .run-output}
+first: 1 | second: 0 | (1, 2, 2)
+```
+:::
+
+HTTP has item 3 built in. An entity tag is a version.
+
+::: {#exm-hold-etag}
+#### Conditional requests in HTTP
+
+A client reads a resource with its entity tag and sends its update with `If-Match` and that tag; the server refuses with `412 Precondition Failed` if the tag has
+changed. The validation of @def-http-caching uses the same tags for reads.
+
+```{.code .illustrative}
+PUT /photos/p7/caption HTTP/1.1
+If-Match: "v41"
+Content-Type: text/plain
+
+Sunset over the bay
+```
+:::
+
+Tan holds a listing while a guest considers it. The cost is bookings lost when guests walk away.
+
+::: {#exm-hold-tan-hold}
+#### Tan's five-minute hold
+
+The availability service can "lock a listing from a particular check-in date to check-out date for a few (e.g., five) minutes", with a client timer "slightly longer
+... because the clocks on the client and the backend host cannot be perfectly synchronized"; "this means that we will lose some bookings"
+[@tanAcingSystemDesign2024, Secs. 15.2.5 and 15.8, pp. 335, 349-350].
+:::
+
+Tan's availability table is materialised slots. Each listing has a row per date.
+
+::: {#exm-hold-tan-rows}
+#### Rows per date
+
+The availability table has columns listing, date, booking and a status that is "available, locked, or booked"; for one million listings and $180$ days at
+$40$ bytes a row it needs $7.2\,\mathrm{GB}$ [@tanAcingSystemDesign2024, Sec. 15.8, p. 349-350].
+
+```{.python .run}
+print(f"{1e6 * 180 * 40 / 1e9:.1f} GB")
+```
+
+```{.text .run-output}
+7.2 GB
+```
+:::
+
+Liu's answer to phantoms is to lock something that exists. A room row stands for all its time ranges.
+
+::: {#exm-hold-scope-up}
+#### Locking a larger resource
+
+When the times to lock do not exist as rows, "you can lock the whole meeting room using the meeting table's meeting room row instead of locking specific time
+ranges" [@liuSystemDesignInterview2020, Ch. 5, "Write Skew With Phantom Data"]: coarser, so less concurrent, but correct.
+:::
+
+Tan locks a shared configuration during a long edit. The lock is a column with a time.
+
+::: {#exm-hold-tan-config}
+#### Locking a configuration being edited
+
+A configuration row gets a timestamp column "unix_locked" and the editor's name and email; "one user can lock a configuration for a certain period (e.g., 10
+minutes), and another user finds that it is locked" [@tanAcingSystemDesign2024, Sec. 2.4.2, pp. 31-32]: item 2's lease, kept in the data itself.
+:::
+
+Liu points out that some concurrency is created by the product. Removing a choice removes a race.
+
+::: {#exm-hold-liu-product}
+#### Changing the requirement
+
+In ride sharing, letting riders pick a driver creates contention for drivers; "you can always change the requirement to not allow riders to select the driver ...
+Instead, the system can choose the driver for the rider" [@liuSystemDesignInterview2020, Ch. 5, "Change Product Requirement to Simplify"]. The print shop can
+likewise offer the next free slot rather than a chosen hour.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise counts lost updates on a like counter. Each read-modify-write overlapping another loses one.
+
+::: {#exr-hold-lost-likes}
+#### Lost likes
+
+A photo receives $100$ likes in pairs that read and write at the same time. What does the counter show, and what two fixes avoid the loss?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each pair loses one increment, so it shows $50$. An atomic increment in the store (`x = x + 1` in one statement) avoids reading in the client; or the like set of
+@exm-idc-likes, which is idempotent and commutative.
+
+## Python
+
+The pairs.
+
+```{.python .run}
+x = 0
+for _ in range(50):
+    a = b = x
+    x = a + 1; x = b + 1
+print("counter", x, "| likes", 100)
+```
+
+```{.text .run-output}
+counter 50 | likes 100
+```
+::::
+:::
+
+The second exercise bounds a locked resource's rate. One holder at a time.
+
+::: {#exr-hold-lock-throughput}
+#### Throughput under a lock
+
+Booking a slot holds an exclusive lock for $40\,\mathrm{ms}$ across two service calls. What is the largest booking rate per slot, and per shop with $20$ slots locked
+individually or with one shop-wide lock?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1/0.04 = 25$ bookings a second per lock: $25$ per shop with a shop-wide lock, $500$ with a lock per slot. Liu's scope of the lock is this trade.
+
+## Python
+
+The rates.
+
+```{.python .run}
+hold = 0.04
+print("per lock", 1 / hold, "| shop-wide", 1 / hold, "| per slot", 20 / hold)
+```
+
+```{.text .run-output}
+per lock 25.0 | shop-wide 25.0 | per slot 500.0
+```
+::::
+:::
+
+The third exercise examines Tan's availability check. Under snapshot isolation it can double-book.
+
+::: {#exr-hold-select-insert}
+#### Check then insert
+
+Tan's service uses "an SQL transaction on the leader host. First, make a SELECT query to check if the listing is available on the requested dates. Second, make
+an INSERT or UPDATE query to mark the listing accordingly" [@tanAcingSystemDesign2024, Sec. 15.8, p. 350]. Show that two such transactions under snapshot
+isolation (@def-transaction-isolation) can both succeed, and what makes the check safe.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both read a snapshot in which the dates are free, and both insert their booking rows: write skew, since neither writes a row the other wrote. Tan's own fix is "SQL row
+locking", `SELECT ... FOR UPDATE`, which makes the second wait; or a uniqueness constraint on (listing, date), which makes the second insert fail.
+
+## Python
+
+Two snapshot transactions and a unique constraint.
+
+```{.python .run}
+bookings = []
+snap1 = list(bookings); snap2 = list(bookings)          # both see no booking
+if not snap1: bookings.append(("l1", "d1", "guest A"))
+if not snap2: bookings.append(("l1", "d1", "guest B"))
+print("without a constraint:", bookings)
+import sqlite3
+db = sqlite3.connect(":memory:"); db.execute("CREATE TABLE b (listing TEXT, day TEXT, guest TEXT, UNIQUE (listing, day))")
+res = []
+for g in ("guest A", "guest B"):
+    try:
+        with db: db.execute("INSERT INTO b VALUES ('l1', 'd1', ?)", (g,)); res.append(g + " booked")
+    except sqlite3.IntegrityError: res.append(g + " refused")
+print("with a constraint:", res)
+```
+
+```{.text .run-output}
+without a constraint: [('l1', 'd1', 'guest A'), ('l1', 'd1', 'guest B')]
+with a constraint: ['guest A booked', 'guest B refused']
+```
+::::
+:::
+
+The fourth exercise crashes a lock holder. The lease frees the lock; the fencing token stops the late writer.
+
+::: {#exr-hold-lease-lock}
+#### A lock that outlives its holder
+
+A booking service takes a lock on a slot from a lock service with a $10\,\mathrm{s}$ lease, pauses for $15\,\mathrm{s}$, and then writes. What does
+@prp-lease-fencing guarantee, and what must the slot's store check?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The lease expires after $10\,\mathrm{s}$ and another service may take the lock; the paused writer's request carries an older token, which the store rejects by part (b)
+of @prp-lease-fencing, if it checks tokens. Without the check, the late write overwrites the new holder's booking.
+
+## Python
+
+Tokens at the store.
+
+```{.python .run}
+highest = 0
+def write(token, value, store):
+    global highest
+    if token < highest: return "rejected"
+    highest = token; store.append(value); return "accepted"
+store = []
+print(write(34, "B books", store), write(33, "A's late write", store), store)
+```
+
+```{.text .run-output}
+accepted rejected ['B books']
+```
+::::
+:::
+
+The fifth exercise asks what a version must be. It must never repeat.
+
+::: {#exr-hold-version-overflow}
+#### Versions that wrap
+
+A version is stored in one byte and increases by one per write. What can go wrong, and what does item 3 need?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+After $256$ writes the version returns to its old value, and a writer that read long ago can pass the check and overwrite: the ABA problem. Item 3 needs a version that
+never repeats for the item, such as a $64$-bit counter.
+
+## Python
+
+A stale writer after wrap-around.
+
+```{.python .run}
+version, read = 7, 7
+for _ in range(256): version = (version + 1) % 256
+print("stale writer's check passes:", version == read)
+```
+
+```{.text .run-output}
+stale writer's check passes: True
+```
+::::
+:::
+
+The sixth exercise follows Liu's warning about optimistic locking. Under contention most attempts fail.
+
+::: {#exr-hold-retry-ux}
+#### Retries reach the user
+
+Liu: "in a highly concurrent environment where many threads access and write to the same resource it can lead to many failures and retries. These failures may
+bubble up to the end-users" [@liuSystemDesignInterview2020, Ch. 5, "Optimistic Locking"]. Ten users edit one caption at once. How many attempts fail?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In rounds where all remaining users retry, one succeeds per round: $1 + 2 + \cdots + 10 = 55$ attempts, $45$ failures. For long edits by people, Tan's edit lock
+(@exm-hold-tan-config) spares them the lost work.
+
+## Python
+
+The rounds.
+
+```{.python .run}
+k = 10
+attempts = sum(range(1, k + 1))
+print("attempts", attempts, "| failures", attempts - k)
+```
+
+```{.text .run-output}
+attempts 55 | failures 45
+```
+::::
+:::
+
+The seventh exercise chooses Tan's hold length. Short holds frustrate, long ones idle the slot.
+
+::: {#exr-hold-hold-length}
+#### How long to hold
+
+Customers who will buy take a time to pay that is exponential with mean $90\,\mathrm{s}$. What fraction of them does a hold of $h = 120$ and of $300\,\mathrm{s}$ cover?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1 - e^{-h/90}$: $0.74$ and $0.96$. The rest lose their hold before paying and may find the slot gone; a hold extended on activity, as Tan's early release on new
+searches, helps both ways.
+
+## Python
+
+The two fractions.
+
+```{.python .run}
+import math
+for h in (120, 300): print(h, f"{1 - math.exp(-h / 90):.2f}")
+```
+
+```{.text .run-output}
+120 0.74
+300 0.96
+```
+::::
+:::
+
+The eighth exercise sizes materialised slots. One row per shop and hour.
+
+::: {#exr-hold-slots-size}
+#### Slots for the print shops
+
+There are $5000$ shops with $12$ hourly slots a day, bookable $60$ days ahead, at $40$ bytes a row. How large is the table, and how many rows does a two-hour order
+take?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5000 \times 12 \times 60 = 3.6 \times 10^6$ rows, $144\,\mathrm{MB}$: small. A two-hour order takes two rows, inserted in one transaction.
+
+## Python
+
+The size.
+
+```{.python .run}
+rows = 5000 * 12 * 60
+print(rows, "rows,", rows * 40 / 1e6, "MB")
+```
+
+```{.text .run-output}
+3600000 rows, 144.0 MB
+```
+::::
+:::
+
+The ninth exercise books intervals directly. The check must see every overlapping booking.
+
+::: {#exr-hold-predicate}
+#### Overlapping intervals without slots
+
+Bookings are stored as intervals $[a, b)$. Write the overlap test, and show that two transactions checking it on a snapshot can both insert overlapping intervals.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$[a, b)$ and $[c, d)$ overlap if $a < d$ and $c < b$. Two transactions each find no overlap in their snapshot and insert: write skew again, since no row is shared.
+Liu's remedies are a predicate lock, a lock on the room row, or materialised slots.
+
+## Python
+
+The test and the race.
+
+```{.python .run}
+overlap = lambda x, y: x[0] < y[1] and y[0] < x[1]
+existing = []
+a, b = (10, 12), (11, 13)
+ok_a = not any(overlap(a, e) for e in existing); ok_b = not any(overlap(b, e) for e in existing)
+existing += [a] * ok_a + [b] * ok_b
+print("both inserted:", existing, "| they overlap:", overlap(a, b))
+```
+
+```{.text .run-output}
+both inserted: [(10, 12), (11, 13)] | they overlap: True
+```
+::::
+:::
+
+The tenth exercise needs a check spanning two services. No single conditional write covers both.
+
+::: {#exr-hold-cross-service}
+#### A check across two services
+
+A print order may be placed only if the photo still exists (metadata service) and the slot is free (shop service). Why can a conditional write in one service not
+guarantee both, and what does the design use instead?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each conditional write checks only its own store; the photo can be deleted between the check in one service and the write in the other. Either the saga of
+@sec-sagas reserves the slot and then checks the photo, compensating if it is gone, or the photo's deletion is made to cancel open orders; a cross-service lock is
+the pessimistic alternative.
+
+## Python
+
+The race.
+
+```{.python .run}
+photo_exists, slot_free = True, True
+check = photo_exists and slot_free
+photo_exists = False                 # deleted by another request
+slot_free = False if check else slot_free
+print("order placed for a deleted photo:", check and not photo_exists)
+```
+
+```{.text .run-output}
+order placed for a deleted photo: True
+```
+::::
+:::
+
+::::
+
+## What each control prevents
+
+Conditional writes prevent lost updates, unique slots prevent double bookings, and holds cost capacity in proportion to their length. The proposition proves the
+three and counts optimistic retries.
+
+:::: {.statement-box}
+::: {#prp-reservation}
+#### Conditional writes, unique slots and holds
+
+(a) If a store executes each conditional write atomically, then among requests that read the same version of an item at most one conditional write succeeds, and
+every successful write replaces exactly the value that its request read: no update is lost.
+
+(b) If each booking inserts, in one transaction, one row per (unit, slot) it occupies into a table with a uniqueness constraint on (unit, slot), no two committed
+bookings share a slot of a unit.
+
+(c) If holds are requested at rate $\lambda_h$, a fraction $c$ are confirmed and the others last $h$, the mean number of units held by unconfirmed holds is
+$\lambda_h(1 - c)h$.
+
+(d) If $k$ requests contend for one item with optimistic checks, in rounds in which every remaining request reads and then attempts its conditional write, exactly one
+succeeds per round, and the $k$ requests make $k(k + 1)/2$ attempts in all.
+:::
+
+::::
+
+*Proof.* (a) The conditional writes on the item execute one at a time. The first to execute with version $w$ finds version $w$, succeeds and increases the version; every
+later one with $w$ finds a larger version and fails. A successful write found the version it read, so no write came between its read and its write, and the value it
+replaces is the value it read.
+
+(b) Suppose two committed bookings share (unit, slot). Each committed transaction inserted a row with that pair, so the table would hold two rows with it, which the
+constraint forbids; the second insert to execute fails, and its transaction, being atomic, commits none of its rows.
+
+(c) Unconfirmed holds start at rate $\lambda_h(1 - c)$ and each lasts $h$; by Little's law (@thm-littles-law) the mean number present is the rate times the time.
+
+(d) In a round with $m$ requests, all read the current version and attempt; by (a) exactly one succeeds, the first to execute. So round $j$ has $k - j + 1$ attempts, and the
+$k$ rounds make $k + (k - 1) + \cdots + 1 = k(k + 1)/2$. $\square$
+
+Part (a) is Liu's account of optimistic locking: the second thread "checks that v1 is outdated against the current version number v2 and fails the request" [@liuSystemDesignInterview2020,
+Ch. 5, "Optimistic Locking"]. Part (b) is why materialised slots turn a booking problem into "a ticket booking service". Part (c) prices Tan's "we will lose some
+bookings".
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) with ten writers who read the same version. One succeeds.
+
+::: {#exm-bk-cas-run}
+#### Many writers, one winner
+
+Ten requests read version $1$ and attempt; one write succeeds and the version becomes $2$.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE c (id INT, caption TEXT, version INT)"); db.execute("INSERT INTO c VALUES (1, 'old', 1)")
+wins = sum(db.execute("UPDATE c SET caption = ?, version = version + 1 WHERE id = 1 AND version = 1", (f"edit {i}",)).rowcount for i in range(10))
+print("successes", wins, "|", db.execute("SELECT * FROM c").fetchone())
+```
+
+```{.text .run-output}
+successes 1 | (1, 'edit 0', 2)
+```
+:::
+
+Liu's counter with part (a). The loser retries and the final count is right.
+
+::: {#exm-bk-counter-cas}
+#### The counter with versions
+
+The second request's write fails; it reads again and writes $3$.
+
+```{.python .run}
+x, ver = 1, 1
+def cas(new, read_ver):
+    global x, ver
+    if ver != read_ver: return False
+    x, ver = new, ver + 1; return True
+r1 = r2 = (x, ver)
+cas(r1[0] + 1, r1[1])
+if not cas(r2[0] + 1, r2[1]):
+    r2 = (x, ver); cas(r2[0] + 1, r2[1])
+print("final", x)
+```
+
+```{.text .run-output}
+final 3
+```
+:::
+
+Part (b) in `sqlite3`. The second order's insert fails and nothing of it commits.
+
+::: {#exm-bk-slots-run}
+#### Two orders for one slot
+
+Order $A$ takes slots $10$ and $11$; order $B$ wants $11$ and $12$ and is refused as a whole.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE slots (shop TEXT, hour INT, order_id TEXT, UNIQUE (shop, hour))")
+def book(order, hours):
+    try:
+        with db:
+            for h in hours: db.execute("INSERT INTO slots VALUES ('s1', ?, ?)", (h, order))
+        return "booked"
+    except sqlite3.IntegrityError:
+        return "refused"
+print(book("A", [10, 11]), book("B", [11, 12]), db.execute("SELECT hour, order_id FROM slots ORDER BY hour").fetchall())
+```
+
+```{.text .run-output}
+booked refused [(10, 'A'), (11, 'A')]
+```
+:::
+
+Part (c) for the print shops. Abandoned holds idle a few slots at any time.
+
+::: {#exm-bk-holds}
+#### Capacity held by holds
+
+Holds are requested at $2$ per second, $30\%$ are confirmed, and the others last $300\,\mathrm{s}$: on average $420$ slots are held by holds that will not be confirmed.
+
+```{.python .run}
+lam, c, h = 2, 0.3, 300
+print(lam * (1 - c) * h)
+```
+
+```{.text .run-output}
+420.0
+```
+:::
+
+Part (d) for five contenders. Fifteen attempts.
+
+::: {#exm-bk-rounds}
+#### Rounds of optimistic retries
+
+With $k = 5$, the rounds have $5, 4, 3, 2, 1$ attempts, $15$ in all, and the last request succeeds after five tries.
+
+```{.python .run}
+k = 5
+print([k - j for j in range(k)], sum(range(1, k + 1)))
+```
+
+```{.text .run-output}
+[5, 4, 3, 2, 1] 15
+```
+:::
+
+Part (c) checked by simulating holds. The time-average count matches the formula.
+
+::: {#exm-bk-sim-holds}
+#### Holds by simulation
+
+Holds arrive as a Poisson process of rate $2$; unconfirmed ones last $300\,\mathrm{s}$. The simulated average is close to $420$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(45)
+T = 200000
+starts = np.cumsum(rng.exponential(1 / 2, int(2.2 * T)))
+starts = starts[starts < T]
+unconfirmed = starts[rng.random(len(starts)) > 0.3]
+held_time = np.minimum(unconfirmed + 300, T) - unconfirmed
+print(f"time-average held {held_time.sum() / T:.0f} | formula {2 * 0.7 * 300:.0f}")
+```
+
+```{.text .run-output}
+time-average held 420 | formula 420
+```
+:::
+
+Tan returns a conflict when a booking finds the listing taken. It is part (b)'s refusal, reported to the user.
+
+::: {#exm-bk-tan-409}
+#### Refusing a stale booking
+
+Search results come from followers and may be stale; "if a guest attempts to book an unavailable listing, the booking service can return a 409 response", and a metric
+should watch how often [@tanAcingSystemDesign2024, Sec. 15.8, p. 350].
+:::
+
+Part (b) forbids double bookings; some businesses want them. Tan contrasts hotels with home rentals.
+
+::: {#exm-bk-tan-overbook}
+#### Hotels overbook on purpose
+
+"A hotel can allow overbooking of its cheaper rooms because it can expect a few cancellations to occur ... Airbnb hosts cannot do this, so we cannot allow double
+bookings" [@tanAcingSystemDesign2024, Sec. 15.2.5, p. 335]. Overbooking replaces the uniqueness constraint by a capacity above the number of units.
+:::
+
+Part (a) never makes a request wait. Liu names the benefit.
+
+::: {#exm-bk-lock-free}
+#### No waiting with optimistic checks
+
+Optimistic locking "doesn't have to wait on a lock like in pessimistic locking, it continues to apply its business logic and persists back to the database. The
+throughput will be better without the overhead to acquire and release the pessimistic lock" [@liuSystemDesignInterview2020, Ch. 5, "Optimistic Locking"],
+when contention is low; part (d) is the price when it is high.
+:::
+
+Liu's meeting rooms become slots. The requirement changes slightly.
+
+::: {#exm-bk-meeting}
+#### Meeting rooms in half hours
+
+Liu suggests agreeing "that people can only book in 30-minute blocks, and you can create records for those 30-minute blocks. Then it becomes similar to a ticket
+booking service" [@liuSystemDesignInterview2020, Ch. 5, "Write Skew With Phantom Data"]: part (b) applies once the blocks exist as rows.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) under random interleavings. No update may be lost.
+
+::: {#exr-bk-proof-a}
+#### Part (a) by simulation
+
+Simulate $20$ increments of a counter by requests that read, wait a random time and write conditionally, retrying on failure, and check the final value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By part (a) each successful write replaces the value its request read, so each success adds exactly one; all $20$ eventually succeed, and the counter ends at $20$.
+
+## Python
+
+An interleaving simulation.
+
+```{.python .run}
+import random
+random.seed(46)
+x, ver = 0, 0
+pending = [None] * 20                         # each request's last read (value, version)
+done = 0
+while done < 20:
+    i = random.randrange(20)
+    if pending[i] == "done": continue
+    if pending[i] is None: pending[i] = (x, ver); continue       # read
+    val, v = pending[i]
+    if v == ver: x, ver = val + 1, ver + 1; pending[i] = "done"; done += 1
+    else: pending[i] = None                                     # retry: read again
+print("final", x)
+```
+
+```{.text .run-output}
+final 20
+```
+::::
+:::
+
+The second exercise makes part (b)'s transaction matter. Without it a failed booking keeps some slots.
+
+::: {#exr-bk-partial}
+#### A booking that fails half-way
+
+Order $B$ inserts its slots one statement at a time without a transaction, and the second insert fails. What remains, and why does part (b) require one transaction?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Its first slot stays booked for an order that failed, blocking it for others. Part (b)'s proof uses atomicity: the failed insert aborts the whole transaction, so none of
+$B$'s rows commit.
+
+## Python
+
+Without a transaction.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:", isolation_level=None)
+db.execute("CREATE TABLE slots (hour INT UNIQUE, order_id TEXT)"); db.execute("INSERT INTO slots VALUES (11, 'A')")
+for h in (10, 11):
+    try: db.execute("INSERT INTO slots VALUES (?, 'B')", (h,))
+    except sqlite3.IntegrityError: break
+print(db.execute("SELECT * FROM slots ORDER BY hour").fetchall())
+```
+
+```{.text .run-output}
+[(10, 'B'), (11, 'A')]
+```
+::::
+:::
+
+The third exercise prices part (c). Held slots are slots not sold.
+
+::: {#exr-bk-hold-cost}
+#### What holds cost
+
+With the numbers of @exm-bk-holds and $5000$ shops of $12$ slots bookable for a day ahead, what fraction of slots is idle under abandoned holds, and with
+$h = 120\,\mathrm{s}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$420$ of $6 \times 10^4$ slots, $0.7\%$; with $h = 120$, $168$, $0.28\%$. Shorter holds free capacity but cover fewer buyers (@exr-hold-hold-length).
+
+## Python
+
+The fractions.
+
+```{.python .run}
+total = 5000 * 12
+for h in (300, 120):
+    held = 2 * 0.7 * h
+    print(h, f"s: {held:.0f} held, {held / total:.2%}")
+```
+
+```{.text .run-output}
+300 s: 420 held, 0.70%
+120 s: 168 held, 0.28%
+```
+::::
+:::
+
+The fourth exercise checks the count of part (d). Each round, the fastest writer wins.
+
+::: {#exr-bk-proof-d}
+#### Part (d) by simulation
+
+Simulate rounds for $k = 1, \dots, 8$ with a random winner each round and compare the attempts with $k(k + 1)/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By part (a) exactly one attempt succeeds per round whichever executes first, so the count does not depend on the winner; the simulation confirms $k(k + 1)/2$.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import random
+random.seed(47)
+for k in range(1, 9):
+    left, attempts = list(range(k)), 0
+    while left:
+        attempts += len(left)
+        left.remove(random.choice(left))
+    print(k, attempts, k * (k + 1) // 2)
+```
+
+```{.text .run-output}
+1 1 1
+2 3 3
+3 6 6
+4 10 10
+5 15 15
+6 21 21
+7 28 28
+8 36 36
+```
+::::
+:::
+
+The fifth exercise adds random backoff to part (d). Contention falls when retries are spread.
+
+::: {#exr-bk-backoff}
+#### Spreading optimistic retries
+
+If losers wait a random time before retrying, so that rounds no longer contain everyone, how does the number of attempts change? Simulate $k = 10$ requests whose
+read-and-write takes $1$ unit and whose retries wait a uniform time in $[0, 10]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Spread retries overlap less, so fewer attempts fail: the run averages about $25$ attempts against $55$ in rounds. It is the jitter of @def-failure-handling,
+applied to contention.
+
+## Python
+
+A time simulation.
+
+```{.python .run}
+import random
+random.seed(48)
+def run(k=10, spread=10.0):
+    pending = [(random.uniform(0, 1), i) for i in range(k)]
+    writes, attempts = [], 0            # times at which successful writes land
+    while pending:
+        pending.sort(); t, i = pending.pop(0)
+        attempts += 1                   # reads at t, writes at t + 1
+        if any(t < w <= t + 1 for w in writes):
+            pending.append((t + 1 + random.uniform(0, spread), i))      # conflict: back off
+        else:
+            writes.append(t + 1)
+    return attempts
+print("mean attempts with spread retries:", sum(run() for _ in range(2000)) / 2000, "| all in rounds: 55")
+```
+
+```{.text .run-output}
+mean attempts with spread retries: 25.42 | all in rounds: 55
+```
+::::
+:::
+
+The sixth exercise compares part (b) with a pessimistic lock. Both prevent double booking; they fail differently.
+
+::: {#exr-bk-unique-vs-lock}
+#### Constraint or lock
+
+Compare a uniqueness constraint with a lock on the shop for preventing double bookings: what does each cost, and what does the losing request see?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The constraint costs nothing until a conflict, and the loser gets an immediate error to report (a $409$). The lock serialises every booking of the shop, conflicting or
+not, and the loser waits and then finds the slot taken. With many shops and rare conflicts, the constraint is cheaper; the lock suits checks a constraint cannot express.
+
+## Python
+
+Bookings per second for one shop with $40\,\mathrm{ms}$ critical sections.
+
+```{.python .run}
+print("shop lock: at most", 1 / 0.04, "bookings/s | constraint: limited by the database's insert rate")
+```
+
+```{.text .run-output}
+shop lock: at most 25.0 bookings/s | constraint: limited by the database's insert rate
+```
+::::
+:::
+
+The seventh exercise confirms a hold safely. The confirmation is a conditional write on the hold.
+
+::: {#exr-bk-hold-confirm}
+#### Confirming a hold
+
+A hold has an expiry time. Write the confirmation so that a hold that expired, and perhaps was given to someone else, cannot be confirmed.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Confirm with a conditional update: set booked where the slot is held by this customer and the expiry is in the future, by the store's clock. If it changes no row, the
+hold is gone. Part (a)'s argument applies with (holder, expiry) as the version.
+
+## Python
+
+The conditional confirmation.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE s (hour INT, holder TEXT, expires INT, status TEXT)")
+db.execute("INSERT INTO s VALUES (10, 'alice', 1000, 'held')")
+def confirm(who, now):
+    return db.execute("UPDATE s SET status = 'booked' WHERE hour = 10 AND holder = ? AND expires > ? AND status = 'held'", (who, now)).rowcount
+print("alice at 900:", confirm("alice", 900), "| bob at 900:", confirm("bob", 900))
+```
+
+```{.text .run-output}
+alice at 900: 1 | bob at 900: 0
+```
+::::
+:::
+
+The eighth exercise follows Tan's two timers. The client's must outlast the server's.
+
+::: {#exr-bk-clock-hold}
+#### Whose clock ends the hold
+
+Tan shows a six-minute timer on the client for a five-minute hold, because "the clocks on the client and the backend host cannot be perfectly synchronized"
+[@tanAcingSystemDesign2024, Sec. 15.8, p. 350]. Which clock decides, and why is the client's timer longer rather than shorter?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The server's clock decides, since it executes the confirmation of @exr-bk-hold-confirm. A longer client timer can let a user try to confirm after the hold
+expired, and be told it is gone; a shorter one would make users give up holds that are still valid. Tan's choice errs towards trying; @prp-lease-fencing (a)'s rule
+for leases errs the other way, for a client that acts on a lease without asking.
+
+## Python
+
+The window in which a confirmation is refused.
+
+```{.python .run}
+server_hold, client_timer = 300, 360
+print("seconds in which the client still shows the hold but the server has released it:", client_timer - server_hold)
+```
+
+```{.text .run-output}
+seconds in which the client still shows the hold but the server has released it: 60
+```
+::::
+:::
+
+The ninth exercise combines parts (b) and (c). A held slot turns away a customer who would have paid.
+
+::: {#exr-bk-lost-sale}
+#### Holds and lost sales
+
+At a shop with one slot left, holds arrive at rate $\lambda_h = 1/60$ per second, $30\%$ are confirmed, unconfirmed ones last $300\,\mathrm{s}$. Roughly what
+fraction of the time is the slot held by a customer who will not buy?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (c) the mean number of unconfirmed holds would be $(1/60)(0.7)(300) = 3.5$ if they could overlap; with one slot they cannot, so the slot is blocked most of the
+time by holds that end without a sale. A single scarce slot needs short holds, or none.
+
+## Python
+
+The formula's value.
+
+```{.python .run}
+print(round((1 / 60) * 0.7 * 300, 2))
+```
+
+```{.text .run-output}
+3.5
+```
+::::
+:::
+
+The tenth exercise applies part (a) across a saga. The order checks the photo's version.
+
+::: {#exr-bk-photo-delete}
+#### Deleting a photo during an order
+
+The print order records the photo's version when the order starts; the shop prints only if the version is unchanged. Which race of @exr-hold-cross-service does this
+close, and which remains?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Edits of the photo between ordering and printing are caught, since an edit increases the version and the print step's conditional check fails. A deletion is caught only
+if deletion also changes the version or leaves a tombstone, and a check on one service still cannot stop a change in another between the check and the print; the saga's
+compensation handles what remains.
+
+## Python
+
+A version check at the print step.
+
+```{.python .run}
+photo = {"version": 3}
+order_version = photo["version"]
+photo["version"] += 1                         # edited after the order
+print("print allowed:", photo["version"] == order_version)
+```
+
+```{.text .run-output}
+print allowed: False
+```
+::::
+:::
+
+::::

@@ -1,0 +1,1097 @@
+---
+pagetitle: "Components, coupling and deployment"
+---
+
+# Components, coupling and deployment {#sec-components}
+
+An architecture is first a set of components and the dependencies between them. Gandhi: component coupling is "the degree to which components know about and rely on
+each other. The more the components interact, the more tightly coupled the system is and the harder it will be to maintain" [@gandhiHeadFirstSoftware2024, Ch. 4,
+p. 145]. This section defines components, coupling metrics, partitioning and deployment models, and proves what the metrics add up to and what a change can reach.
+
+For more on this topic, see @gandhiHeadFirstSoftware2024 [Ch. 4, pp. 145-153, and Ch. 5, pp. 170-177] and @reisFundamentalsDataEngineering2022 [Ch. 3,
+"Principle 6: Build Loosely Coupled Systems"].
+
+## Components, coupling, partitioning and deployment
+
+Components and their dependencies form a directed graph, and a deployment groups the components into units. @fig-cmpn-deploy shows the photo service both ways.
+
+![The photo service's six components deployed as one unit and as separate services. Arrows are dependencies; in the distributed deployment each crosses the
+network.](figures/deployment_models.svg){#fig-cmpn-deploy width=95%}
+
+:::: {.statement-box}
+::: {#def-components}
+#### Components, coupling, partitioning and deployment models
+
+1. A **logical component** is a unit of a system's functionality with a well-defined role. The **dependency graph** has an edge $u \to v$ when $u$ depends on $v$, by
+   calling it or using its data.
+2. The **afferent coupling** $C_a(v)$ of a component is the number of components that depend on it, its **efferent coupling** $C_e(v)$ the number it depends on, and its
+   **total coupling** $C_t(v) = C_a(v) + C_e(v)$. Its **instability** is $I(v) = C_e(v)/(C_a(v) + C_e(v))$, and $0$ for an isolated component.
+3. Two components are **coupled** if a change in one might cause a change in the other.
+4. An architecture is **technically partitioned** if its top-level components follow technical concerns (presentation, business rules, persistence), and **domain
+   partitioned** if they follow parts of the problem domain.
+5. A **monolithic** deployment runs all components as one unit, in one process; a **distributed** deployment runs them as several units that communicate over the
+   network.
+:::
+
+::::
+
+Items 2 to 5 are Gandhi's: afferent coupling, "sometimes referred to as fan-in, or incoming, coupling", is "denoted as CA", efferent coupling is "fan-out coupling or
+outgoing coupling ... denoted as CE", and "CA + CE = CT" [@gandhiHeadFirstSoftware2024, Ch. 4, pp. 146-148]; "Two components are coupled if a change in one component
+might cause a change in the other component" [@gandhiHeadFirstSoftware2024, Ch. 4, p. 153]; partitioning and deployment models are Chapter 5's
+[@gandhiHeadFirstSoftware2024, Ch. 5, pp. 170-172]. Instability is the usual ratio from static analysis; the sources read do not define it.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 2's metrics for the running example. Upload depends on four components, Accounts on none.
+
+::: {#exm-cmpn-photo}
+#### The photo service's dependency graph
+
+Upload calls Accounts, Feed, Search and Notify; Feed calls Accounts; Prints calls Accounts and Notify.
+
+```{.python .run}
+def coupling(edges, nodes):
+    Ca = {v: sum(1 for a, b in edges if b == v) for v in nodes}    # afferent: who depends on v
+    Ce = {v: sum(1 for a, b in edges if a == v) for v in nodes}    # efferent: what v depends on
+    I = {v: (Ce[v] / (Ca[v] + Ce[v]) if Ca[v] + Ce[v] else 0.0) for v in nodes}
+    return Ca, Ce, I
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+Ca, Ce, I = coupling(edges, nodes)
+for v in nodes: print(f"{v:9s} Ca={Ca[v]} Ce={Ce[v]} Ct={Ca[v] + Ce[v]} I={I[v]:.2f}")
+```
+
+```{.text .run-output}
+Upload    Ca=0 Ce=4 Ct=4 I=1.00
+Feed      Ca=1 Ce=1 Ct=2 I=0.50
+Search    Ca=1 Ce=0 Ct=1 I=0.00
+Notify    Ca=2 Ce=0 Ct=2 I=0.00
+Accounts  Ca=3 Ce=0 Ct=3 I=0.00
+Prints    Ca=0 Ce=2 Ct=2 I=1.00
+```
+:::
+
+Gandhi's first example has one component with two incoming edges. Its afferent coupling is $2$.
+
+::: {#exm-cmpn-gandhi-auction}
+#### Gandhi's auction components
+
+Auction Registration and Automatic Payment both depend on Bidder Profile, so "the Bidder Profile component has an afferent coupling level of 2"; Bid Capture depends on Bid Streamer and
+Bid Tracker, "an efferent coupling level of 2" [@gandhiHeadFirstSoftware2024, Ch. 4, pp. 146-147].
+:::
+
+Gandhi decouples a component by moving knowledge. The total stays the same.
+
+::: {#exm-cmpn-demeter}
+#### The Law of Demeter
+
+Moving the "low stock" logic from Order Placement to Inventory Management "reduced the coupling of the Order Placement component", but "the total system coupling level remained the
+same ... we didn't remove the knowledge from the system, we just moved it" [@gandhiHeadFirstSoftware2024, Ch. 4, p. 151].
+:::
+
+Many edges in every direction make every change reach far. Gandhi's name for it is a ball of mud.
+
+::: {#exm-cmpn-ball}
+#### A big ball of mud
+
+A diagram with "so many component interactions and dependencies that the diagram starts to look like a ball of mud (or maybe like a bowl of spaghetti)"
+[@gandhiHeadFirstSoftware2024, Ch. 4, p. 145]: in a complete dependency graph on $n$ components, each has $C_t = 2(n - 1)$.
+
+```{.python .run}
+n = 6
+edges = [(a, b) for a in range(n) for b in range(n) if a != b]
+print("edges", len(edges), "| C_t of each", sum(1 for a, b in edges if 0 in (a, b)))
+```
+
+```{.text .run-output}
+edges 30 | C_t of each 10
+```
+:::
+
+Gandhi's namespaces show the two partitionings. The domain is first or second in the name.
+
+::: {#exm-cmpn-partition}
+#### Technical or domain partitioning
+
+Technically partitioned: `app.presentation.customer`, `app.services.customer`; domain partitioned: `app.customer.presentation`, `app.customer.services`
+[@gandhiHeadFirstSoftware2024, Ch. 5, p. 171]. The photo service's `upload.api`, `upload.storage` is domain partitioned.
+:::
+
+Gandhi lists the monolith's strengths. Most come from having one process.
+
+::: {#exm-cmpn-mono-pros}
+#### What a monolith is good at
+
+Simplicity, feasibility, cost, debuggability and reliability: "A monolith is an island. It makes few or no network calls, which usually means more reliable applications"
+[@gandhiHeadFirstSoftware2024, Ch. 5, p. 174].
+:::
+
+The distributed model trades simplicity for independence. Gandhi lists its strengths and costs.
+
+::: {#exm-cmpn-dist-pros}
+#### What a distributed deployment is good at
+
+Scalability, modularity, testability, deployability and fault tolerance, against performance, cost, simplicity and debuggability; "It's easy to underestimate how hard distributed
+computing is!" [@gandhiHeadFirstSoftware2024, Ch. 5, pp. 176-177].
+:::
+
+Reis lists four properties of a loosely coupled system. The third is item 3's coupling, avoided.
+
+::: {#exm-cmpn-reis}
+#### Loose coupling in Reis
+
+Components "interface with other services through abstraction layers", so "internal changes to a system component don't require changes in other parts ... there is no waterfall,
+global release cycle for the whole system" [@reisFundamentalsDataEngineering2022, Ch. 3, "Principle 6: Build Loosely Coupled Systems"].
+:::
+
+Instability is $0$ for a component everyone uses and that uses nothing. It is $1$ for one that only uses others.
+
+::: {#exm-cmpn-instability}
+#### Stable and unstable components
+
+In the photo graph, Accounts has $I = 0$ and Upload $I = 1$: Accounts is depended on and should change rarely; Upload depends on others and may change freely.
+:::
+
+Item 5's choice decides which edges become network calls. In a monolith none do.
+
+::: {#exm-cmpn-network-calls}
+#### Calls that cross the network
+
+Deployed as one unit the seven edges are function calls; deployed as six services all seven are network calls; with Upload, Feed and Accounts together, four remain.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+units = {"Upload": 0, "Feed": 0, "Accounts": 0, "Search": 1, "Notify": 2, "Prints": 3}
+print("network edges:", sum(units[a] != units[b] for a, b in edges), "of", len(edges))
+```
+
+```{.text .run-output}
+network edges: 4 of 7
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the coupling of a small graph. It is Gandhi's sharpen-your-pencil task in miniature.
+
+::: {#exr-cmpn-sharpen}
+#### Gandhi's exercise
+
+Compute $C_a$, $C_e$ and $C_t$ for a graph with edges $A \to B$, $A \to C$, $B \to C$, $D \to C$, and the system's total coupling.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$A$: $(0, 2, 2)$; $B$: $(1, 1, 2)$; $C$: $(3, 0, 3)$; $D$: $(0, 1, 1)$. The total, the sum of the $C_t$, is $8 = 2 \times 4$ edges.
+
+## Python
+
+The metrics.
+
+```{.python .run}
+def coupling(edges, nodes):
+    Ca = {v: sum(1 for a, b in edges if b == v) for v in nodes}    # afferent: who depends on v
+    Ce = {v: sum(1 for a, b in edges if a == v) for v in nodes}    # efferent: what v depends on
+    I = {v: (Ce[v] / (Ca[v] + Ce[v]) if Ca[v] + Ce[v] else 0.0) for v in nodes}
+    return Ca, Ce, I
+nodes = "ABCD"; edges = [("A", "B"), ("A", "C"), ("B", "C"), ("D", "C")]
+Ca, Ce, I = coupling(edges, nodes)
+print({v: (Ca[v], Ce[v], Ca[v] + Ce[v]) for v in nodes}, "| total", sum(Ca[v] + Ce[v] for v in nodes))
+```
+
+```{.text .run-output}
+{'A': (0, 2, 2), 'B': (1, 1, 2), 'C': (3, 0, 3), 'D': (0, 1, 1)} | total 8
+```
+::::
+:::
+
+The second exercise applies the Law of Demeter to Upload. An event moves knowledge out of it.
+
+::: {#exr-cmpn-decouple}
+#### Decoupling Upload
+
+Upload calls Feed, Search and Notify after each upload. Replace those three edges by Feed, Search and Notify depending on an Events component that Upload writes to. Compute Upload's $C_e$
+before and after, and the system's total coupling.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Upload's $C_e$ falls from $4$ to $2$ (Accounts and Events); the three subscribers and Upload gain an edge each to Events, so the edges go from $7$ to $8$ and the total coupling from $14$ to $16$: knowledge moves rather than
+vanishes, as Gandhi's example warns.
+
+## Python
+
+Both graphs.
+
+```{.python .run}
+def coupling(edges, nodes):
+    Ca = {v: sum(1 for a, b in edges if b == v) for v in nodes}    # afferent: who depends on v
+    Ce = {v: sum(1 for a, b in edges if a == v) for v in nodes}    # efferent: what v depends on
+    I = {v: (Ce[v] / (Ca[v] + Ce[v]) if Ca[v] + Ce[v] else 0.0) for v in nodes}
+    return Ca, Ce, I
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+after = [e for e in edges if not (e[0] == "Upload" and e[1] in ("Feed", "Search", "Notify"))]
+after += [("Upload", "Events"), ("Feed", "Events"), ("Search", "Events"), ("Notify", "Events")]
+for name, E, N in (("before", edges, nodes), ("after", after, nodes + ["Events"])):
+    Ca, Ce, I = coupling(E, N)
+    print(name, "Upload Ce", Ce["Upload"], "| edges", len(E))
+```
+
+```{.text .run-output}
+before Upload Ce 4 | edges 7
+after Upload Ce 2 | edges 8
+```
+::::
+:::
+
+The third exercise answers one of Gandhi's questions. A cook who does everything is partitioned by neither concern nor domain.
+
+::: {#exr-cmpn-short-order}
+#### A short-order cook
+
+Gandhi asks whether a short-order cook, who cooks, serves, takes payments and cleans, is partitioned technically or by domain [@gandhiHeadFirstSoftware2024, Ch. 5, p. 171].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By domain, if anything: one worker covers every technical role for the diner's whole meal, as a domain module covers every layer of its subdomain; in software terms the cook is a
+monolith of one.
+
+## Python
+
+Roles per worker in the two restaurants.
+
+```{.python .run}
+fancy = {"host": ["greet"], "server": ["serve"], "chef": ["cook"], "busser": ["clean"]}
+diner = {"cook": ["greet", "serve", "cook", "clean"]}
+print("roles per worker:", {k: len(v) for k, v in fancy.items()}, {k: len(v) for k, v in diner.items()})
+```
+
+```{.text .run-output}
+roles per worker: {'host': 1, 'server': 1, 'chef': 1, 'busser': 1} {'cook': 4}
+```
+::::
+:::
+
+The fourth exercise finds the components a change may affect. They are those that depend on it, directly or not.
+
+::: {#exr-cmpn-impact}
+#### What a change can reach
+
+Accounts changes its interface. Which components may have to change? Which if Notify changes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Those with a path to it: Upload, Feed and Prints for Accounts; Upload and Prints for Notify. The ancestors in the dependency graph are the possible blast radius of the change, by item 3.
+
+## Python
+
+Reverse reachability.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+def ancestors(v):
+    out, stack = set(), [v]
+    while stack:
+        x = stack.pop()
+        for a, b in edges:
+            if b == x and a not in out: out.add(a); stack.append(a)
+    return sorted(out)
+print("Accounts:", ancestors("Accounts"), "| Notify:", ancestors("Notify"))
+```
+
+```{.text .run-output}
+Accounts: ['Feed', 'Prints', 'Upload'] | Notify: ['Prints', 'Upload']
+```
+::::
+:::
+
+The fifth exercise adds an edge back. A cycle makes every member reach every other.
+
+::: {#exr-cmpn-cycle}
+#### A dependency cycle
+
+Feed starts calling Upload to fetch captions. What changes in the change impact of each, and why are cycles avoided?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Upload and Feed now depend on each other, so a change to either may reach the other and everything that depends on either; neither can be built, tested or deployed first. An acyclic graph
+has a topological order (@prp-dag (a)), along which components can be built and released.
+
+## Python
+
+The cycle test.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+E = edges + [("Feed", "Upload")]
+adj = {}
+for a, b in E: adj.setdefault(a, []).append(b)
+def reach(u):
+    seen, st = set(), [u]
+    while st:
+        x = st.pop()
+        for y in adj.get(x, []):
+            if y not in seen: seen.add(y); st.append(y)
+    return seen
+print("Upload reaches itself:", "Upload" in reach("Upload"))
+```
+
+```{.text .run-output}
+Upload reaches itself: True
+```
+::::
+:::
+
+The sixth exercise splits a component by role. Gandhi warns against components named after entities.
+
+::: {#exr-cmpn-cohesion}
+#### Cohesion and the entity trap
+
+A component "PhotoManager" uploads, resizes, captions, recommends and bills prints. Gandhi calls naming components after entities "the entity trap" [@gandhiHeadFirstSoftware2024, Ch. 4,
+p. 136]. Split it by role and compute the new couplings if billing needs captions.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Upload, Captions, Recommendations and Prints, each with one role; Prints depends on Captions. Each component's coupling is small and its reasons to change are few, the cohesion Gandhi asks for
+when analysing roles and responsibilities.
+
+## Python
+
+The split graph.
+
+```{.python .run}
+def coupling(edges, nodes):
+    Ca = {v: sum(1 for a, b in edges if b == v) for v in nodes}    # afferent: who depends on v
+    Ce = {v: sum(1 for a, b in edges if a == v) for v in nodes}    # efferent: what v depends on
+    I = {v: (Ce[v] / (Ca[v] + Ce[v]) if Ca[v] + Ce[v] else 0.0) for v in nodes}
+    return Ca, Ce, I
+nodes = ["Upload", "Captions", "Recommend", "Prints"]
+edges = [("Upload", "Captions"), ("Recommend", "Captions"), ("Prints", "Captions")]
+Ca, Ce, I = coupling(edges, nodes)
+print({v: (Ca[v], Ce[v]) for v in nodes})
+```
+
+```{.text .run-output}
+{'Upload': (0, 1), 'Captions': (3, 0), 'Recommend': (0, 1), 'Prints': (0, 1)}
+```
+::::
+:::
+
+The seventh exercise prices item 5's network calls. Gandhi points to the fallacies of distributed computing.
+
+::: {#exr-cmpn-fallacies}
+#### The network is not reliable
+
+Gandhi warns that architects underestimate the network and suggests looking up "The Fallacies of Distributed Computing" [@gandhiHeadFirstSoftware2024, Ch. 5, p. 177]. If each network call
+fails with probability $10^{-4}$ and an upload makes the four calls of @exm-cmpn-network-calls, how often does an upload hit a failed call, monolithic and distributed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Monolithic: never from the network. Distributed: $1 - (1 - 10^{-4})^4 \approx 4 \times 10^{-4}$, $8000$ uploads a day at $2 \times 10^7$; each needs a retry or a fallback.
+
+## Python
+
+The probability.
+
+```{.python .run}
+p = 1e-4
+print(f"{1 - (1 - p) ** 4:.2e}, per day {2e7 * (1 - (1 - p) ** 4):.0f}")
+```
+
+```{.text .run-output}
+4.00e-04, per day 7999
+```
+::::
+:::
+
+The eighth exercise chooses which components to deploy together. Fewer network edges, fewer independent units.
+
+::: {#exr-cmpn-units}
+#### Choosing deployment units
+
+Find the grouping of the six components into two units that minimises the number of network edges, with each unit holding at least two components.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Exhaustive search over the groupings finds that putting Notify and Prints in one unit and the other four in the other leaves only $2$ crossing edges, Upload → Notify and Prints → Accounts.
+
+## Python
+
+A search.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+import itertools
+best = None
+for r in range(2, 5):
+    for A in itertools.combinations(nodes, r):
+        cross = sum((a in A) != (b in A) for a, b in edges)
+        if best is None or cross < best[0]: best = (cross, A)
+print(best)
+```
+
+```{.text .run-output}
+(2, ('Notify', 'Prints'))
+```
+::::
+:::
+
+The ninth exercise states Gandhi's trade-off. Centralised knowledge is easy to read and risky to change.
+
+::: {#exr-cmpn-gandhi-loose}
+#### Tight or loose
+
+Gandhi contrasts "Centralized workflow, but more risk with each change" with "Distributed workflow, but less risk with each change" [@gandhiHeadFirstSoftware2024, Ch. 4, p. 153]. Express both in
+terms of $C_e$ of the orchestrating component and the number of components one must read to follow the workflow.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Tight: the orchestrator has $C_e = 4$, so four components can break it, but the workflow is read in one place. Loose: its $C_e$ is $2$ and the workflow is spread over three components,
+which must all be read. Neither is better in general; it is the first law's trade-off.
+
+## Python
+
+The two numbers for both designs.
+
+```{.python .run}
+print("tight: Ce 4, components to read 1 | loose: Ce 2, components to read 3")
+```
+
+```{.text .run-output}
+tight: Ce 4, components to read 1 | loose: Ce 2, components to read 3
+```
+::::
+:::
+
+The tenth exercise relates deployment units to network modularity. Good units have many edges inside and few across.
+
+::: {#exr-cmpn-modular-network}
+#### Coupling and modularity
+
+Count, for the grouping of @exm-cmpn-network-calls, the edges inside units and across them, and the fraction inside. Why does a high fraction suit a distributed deployment?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Three edges inside and four across: $3/7 = 0.43$ inside. Edges across units are network calls, so a grouping with most edges inside makes fewer remote calls; this is the idea behind community
+detection by modularity in [Networks](../../complexity-science/networks/communities.qmd#def-modularity), applied to deployment.
+
+## Python
+
+The counts.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+units = {"Upload": 0, "Feed": 0, "Accounts": 0, "Search": 1, "Notify": 2, "Prints": 3}
+inside = sum(units[a] == units[b] for a, b in edges)
+print(inside, len(edges) - inside, round(inside / len(edges), 2))
+```
+
+```{.text .run-output}
+3 4 0.43
+```
+::::
+:::
+
+::::
+
+## What coupling metrics add up to
+
+Coupling metrics are counts of edges, so their sums are fixed by the number of edges; and what a change can reach is fixed by the paths of the graph. The proposition proves both.
+
+:::: {.statement-box}
+::: {#prp-coupling}
+#### Sums, ranges and reach of coupling
+
+Let a dependency graph have components $V$ and edges $E$, without loops or repeated edges.
+
+(a) $\sum_vC_a(v) = \sum_vC_e(v) = |E|$, so the system's total coupling $\sum_vC_t(v)$ is $2|E|$. Redirecting an edge, replacing $u \to w$ by $v \to w$, leaves the total unchanged.
+
+(b) $0 \leq I(v) \leq 1$, with $I(v) = 0$ for a component that depends on nothing and $I(v) = 1$ for one on which nothing depends but which depends on something.
+
+(c) If coupling is only through dependencies, a change to $v$ can require changes only in components with a directed path to $v$. If the graph is acyclic, no component reaches itself, and the
+components can be ordered so that every dependency points to an earlier one.
+
+(d) If components are grouped into deployment units and the edge $e$ is used $r_e$ times per request, a request makes $\sum_{e \text{ across units}}r_e$ network calls; the number is $0$ for one unit and
+$\sum_er_e$ for one unit per component.
+:::
+
+::::
+
+*Proof.* (a) Each edge $u \to v$ adds $1$ to $C_e(u)$ and $1$ to $C_a(v)$, and nothing else; summing over the edges, each sum is $|E|$, and the total is their sum. Redirecting an edge removes one edge
+and adds one, so $|E|$, and the total, are unchanged, while $C_e(u)$ falls and $C_e(v)$ rises by one.
+
+(b) $C_e \leq C_a + C_e$ and both are non-negative; the cases are $C_e = 0$ with $C_a > 0$ (or the isolated case, $0$ by definition) and $C_a = 0$ with $C_e > 0$.
+
+(c) By assumption, a change to $v$ can affect only components that depend on $v$, and, repeating the argument, those that depend on them; these are exactly the components with a directed path to $v$. In
+an acyclic graph a path from $v$ to $v$ would be a cycle, so no component reaches itself, and by @prp-dag (a) a topological order exists; reversed, it puts every dependency first.
+
+(d) A call along an edge inside a unit is a call within one process; one across units is a network call, made $r_e$ times per request. With one unit no edge crosses; with one unit per component every edge
+does. $\square$
+
+Part (a) is Gandhi's observation that the Law of Demeter moves coupling rather than removing it (@exm-cmpn-demeter); part (c) turns item 3's informal coupling into reachability; part (d) is the
+cost of distribution in calls.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) on the running example. Seven edges, total coupling fourteen.
+
+::: {#exm-cpl-sums}
+#### The sums for the photo graph
+
+$\sum C_a = \sum C_e = 7$ and $\sum C_t = 14$.
+
+```{.python .run}
+def coupling(edges, nodes):
+    Ca = {v: sum(1 for a, b in edges if b == v) for v in nodes}    # afferent: who depends on v
+    Ce = {v: sum(1 for a, b in edges if a == v) for v in nodes}    # efferent: what v depends on
+    I = {v: (Ce[v] / (Ca[v] + Ce[v]) if Ca[v] + Ce[v] else 0.0) for v in nodes}
+    return Ca, Ce, I
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+Ca, Ce, I = coupling(edges, nodes)
+print(sum(Ca.values()), sum(Ce.values()), sum(Ca[v] + Ce[v] for v in nodes))
+```
+
+```{.text .run-output}
+7 7 14
+```
+:::
+
+Gandhi's order system has a total coupling of nine. It includes an edge from outside the diagram.
+
+::: {#exm-cpl-gandhi-nine}
+#### Gandhi's total of nine
+
+Order Placement has $C_a = 1$, from the request that places an order, and $C_e = 4$; four other components have $C_t = 1$: $5 + 4 = 9$ [@gandhiHeadFirstSoftware2024, Ch. 4, p. 150]. By part (a) that is
+$2 \times 4 + 1$: four internal edges counted twice and one external edge counted once, at its end inside the diagram.
+:::
+
+Part (a)'s redirection on the photo graph. Prints stops calling Notify and Accounts calls it instead.
+
+::: {#exm-cpl-redirect}
+#### Redirecting an edge
+
+Total coupling stays $14$; Prints' $C_e$ falls to $1$ and Accounts' rises to $1$.
+
+```{.python .run}
+def coupling(edges, nodes):
+    Ca = {v: sum(1 for a, b in edges if b == v) for v in nodes}    # afferent: who depends on v
+    Ce = {v: sum(1 for a, b in edges if a == v) for v in nodes}    # efferent: what v depends on
+    I = {v: (Ce[v] / (Ca[v] + Ce[v]) if Ca[v] + Ce[v] else 0.0) for v in nodes}
+    return Ca, Ce, I
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+E2 = [e for e in edges if e != ("Prints", "Notify")] + [("Accounts", "Notify")]
+for E in (edges, E2):
+    Ca, Ce, I = coupling(E, nodes)
+    print("total", sum(Ca[v] + Ce[v] for v in nodes), "| Prints Ce", Ce["Prints"], "| Accounts Ce", Ce["Accounts"])
+```
+
+```{.text .run-output}
+total 14 | Prints Ce 2 | Accounts Ce 0
+total 14 | Prints Ce 1 | Accounts Ce 1
+```
+:::
+
+Part (b)'s range on the photo graph. Extremes at the leaves and roots.
+
+::: {#exm-cpl-instability-range}
+#### Instability across the graph
+
+Accounts, Search and Notify, which depend on nothing, have $I = 0$; Upload and Prints, on which nothing depends, have $I = 1$; Feed has $I = 1/2$.
+:::
+
+Part (c)'s order for the photo graph. Dependencies come first.
+
+::: {#exm-cpl-order}
+#### A build order
+
+A topological order with dependencies first: Accounts, Feed, Notify, Prints, Search, Upload.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+order, done = [], set()
+while len(order) < len(nodes):
+    v = sorted(x for x in nodes if x not in done and all(b in done for a, b in edges if a == x))[0]
+    order.append(v); done.add(v)
+print(order)
+```
+
+```{.text .run-output}
+['Accounts', 'Feed', 'Notify', 'Prints', 'Search', 'Upload']
+```
+:::
+
+Part (d) with call counts. Upload calls Search twice per request.
+
+::: {#exm-cpl-calls}
+#### Network calls per upload
+
+With $r = 2$ for Upload → Search and $1$ elsewhere, the fully distributed deployment makes $8$ network calls per request through all edges; the grouping of @exm-cmpn-network-calls makes $5$.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+r = {e: 1 for e in edges}; r[("Upload", "Search")] = 2
+units = {"Upload": 0, "Feed": 0, "Accounts": 0, "Search": 1, "Notify": 2, "Prints": 3}
+print("all apart", sum(r.values()), "| grouped", sum(r[e] for e in edges if units[e[0]] != units[e[1]]))
+```
+
+```{.text .run-output}
+all apart 8 | grouped 5
+```
+:::
+
+Part (c) assumes coupling only through dependencies. A shared database couples components without an edge.
+
+::: {#exm-cpl-hidden}
+#### Coupling that the graph does not show
+
+If Feed and Search both read Upload's table, a schema change in Upload breaks them although neither calls Upload: Gandhi's microservices own their data for this reason, since otherwise when "one
+microservice changes the structure of its data ... all of those other services will need to change" [@gandhiHeadFirstSoftware2024, Ch. 10, p. 308]. The table must be drawn as a component for part (c) to
+apply.
+:::
+
+In a strongly connected graph every component reaches every other. Part (c)'s impact is everything.
+
+::: {#exm-cpl-ball}
+#### Reach in a ball of mud
+
+In the complete graph of @exm-cmpn-ball each component has $n - 1$ ancestors: any change may reach the whole system.
+:::
+
+A library used by every component has afferent coupling equal to all others. Its changes reach everyone.
+
+::: {#exm-cpl-library}
+#### A shared library
+
+A logging library used by all six components has $C_a = 6$ and $I = 0$; by part (c) a breaking change reaches all of them, the "binary coupling" Pacheco describes for internal shared libraries
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 2, "Binary coupling"].
+:::
+
+Part (d)'s first case. A monolith pays nothing for its edges in network calls.
+
+::: {#exm-cpl-monolith-zero}
+#### No network calls in a monolith
+
+With one unit every edge is in-process, which is Gandhi's "A monolith is an island" (@exm-cmpn-mono-pros); the price is that its units cannot be deployed or scaled separately.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) on random graphs. The sums always equal the number of edges.
+
+::: {#exr-cpl-proof-a}
+#### Part (a) by machine
+
+Generate random directed graphs and check $\sum C_a = \sum C_e = |E|$ and that redirecting a random edge leaves the total unchanged.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The proof counts each edge once in each sum; the check confirms it on random graphs.
+
+## Python
+
+Random graphs.
+
+```{.python .run}
+def coupling(edges, nodes):
+    Ca = {v: sum(1 for a, b in edges if b == v) for v in nodes}    # afferent: who depends on v
+    Ce = {v: sum(1 for a, b in edges if a == v) for v in nodes}    # efferent: what v depends on
+    I = {v: (Ce[v] / (Ca[v] + Ce[v]) if Ca[v] + Ce[v] else 0.0) for v in nodes}
+    return Ca, Ce, I
+import random
+random.seed(110)
+ok = True
+for _ in range(500):
+    n = random.randint(2, 10); nodes = list(range(n))
+    E = list({(a, b) for a, b in ((random.randrange(n), random.randrange(n)) for _ in range(15)) if a != b})
+    Ca, Ce, I = coupling(E, nodes)
+    ok &= sum(Ca.values()) == sum(Ce.values()) == len(E)
+    if E:
+        u, w = E[0]; v = random.choice([x for x in nodes if x != w])
+        E2 = E[1:] + [(v, w)]
+        Ca2, Ce2, _ = coupling(E2, nodes)
+        ok &= sum(Ca2[x] + Ce2[x] for x in nodes) == 2 * len(E2)
+print(ok)
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The second exercise extends part (a) to external callers. They count once.
+
+::: {#exr-cpl-external}
+#### Edges from outside
+
+If $E_x$ edges come from outside the system into components, show that the total coupling counted over the system's components is $2|E| + |E_x|$, and check Gandhi's nine.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Internal edges count once at each end; an external edge has only its inner end in the system. Gandhi's order example has $|E| = 4$, $|E_x| = 1$: $9$.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(2 * 4 + 1)
+```
+
+```{.text .run-output}
+9
+```
+::::
+:::
+
+The third exercise averages part (c) over components. It measures how entangled a graph is.
+
+::: {#exr-cpl-impact-count}
+#### Average blast radius
+
+Compute the mean number of ancestors per component in the photo graph, and after adding Feed → Upload.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Before, Accounts has $3$, Feed, Search and Notify $1$ or $2$, Upload and Prints $0$; after the cycle, Upload and Feed reach each other, and the mean rises. The run gives both.
+
+## Python
+
+Reverse reachability for all components.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+def mean_anc(E):
+    tot = 0
+    for v in nodes:
+        seen, st = set(), [v]
+        while st:
+            x = st.pop()
+            for a, b in E:
+                if b == x and a not in seen and a != v: seen.add(a); st.append(a)
+        tot += len(seen)
+    return tot / len(nodes)
+print(round(mean_anc(edges), 2), round(mean_anc(edges + [("Feed", "Upload")]), 2))
+```
+
+```{.text .run-output}
+1.17 1.67
+```
+::::
+:::
+
+The fourth exercise merges the two services that call each other most. Network calls fall by their calls.
+
+::: {#exr-cpl-merge-units}
+#### Merging two services
+
+With call counts $r$ of @exm-cpl-calls and one unit per component, which merge of two components removes the most network calls per request?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (d), merging $u$ and $v$ removes $r_{u \to v} + r_{v \to u}$ calls: Upload and Search, with $2$. Whether to merge also depends on how independently the two must change and deploy.
+
+## Python
+
+All pairs.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+import itertools
+r = {e: 1 for e in edges}; r[("Upload", "Search")] = 2
+best = max(itertools.combinations(nodes, 2), key=lambda p: r.get(p, 0) + r.get(p[::-1], 0))
+print(best, r.get(best, 0) + r.get(best[::-1], 0))
+```
+
+```{.text .run-output}
+('Upload', 'Search') 2
+```
+::::
+:::
+
+The fifth exercise checks whether dependencies point to more stable components. In the photo graph they do.
+
+::: {#exr-cpl-stable-deps}
+#### Depending on the stable
+
+For every edge $u \to v$ of the photo graph, compare $I(u)$ and $I(v)$. Why is it convenient that dependencies point towards components with lower instability?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every edge goes from a component with $I(u) \geq I(v)$; the components most depended on change least often, so fewer changes propagate. This rule of thumb is not in the sources read and is stated here
+only as a check on the graph.
+
+## Python
+
+The comparison.
+
+```{.python .run}
+def coupling(edges, nodes):
+    Ca = {v: sum(1 for a, b in edges if b == v) for v in nodes}    # afferent: who depends on v
+    Ce = {v: sum(1 for a, b in edges if a == v) for v in nodes}    # efferent: what v depends on
+    I = {v: (Ce[v] / (Ca[v] + Ce[v]) if Ca[v] + Ce[v] else 0.0) for v in nodes}
+    return Ca, Ce, I
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+Ca, Ce, I = coupling(edges, nodes)
+print(all(I[a] >= I[b] for a, b in edges), [(a, b, round(I[a], 2), round(I[b], 2)) for a, b in edges][:3])
+```
+
+```{.text .run-output}
+True [('Upload', 'Accounts', 1.0, 0.0), ('Upload', 'Feed', 1.0, 0.5), ('Upload', 'Search', 1.0, 0.0)]
+```
+::::
+:::
+
+The sixth exercise assigns layers to an acyclic graph. Each component sits above everything it uses.
+
+::: {#exr-cpl-acyclic-layers}
+#### Layers from an acyclic graph
+
+Define the level of a component as $0$ if it depends on nothing and otherwise $1$ plus the largest level of its dependencies. Compute the levels of the photo graph and show every edge goes to a lower
+level.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+In an acyclic graph the recursion terminates by part (c), and each component's level exceeds each dependency's by construction. The levels give a layered picture of any acyclic graph.
+
+## Python
+
+The levels.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+from functools import lru_cache
+@lru_cache(None)
+def level(v): return 1 + max((level(b) for a, b in edges if a == v), default=-1)
+print({v: level(v) for v in nodes}, all(level(a) > level(b) for a, b in edges))
+```
+
+```{.text .run-output}
+{'Upload': 2, 'Feed': 1, 'Search': 0, 'Notify': 0, 'Accounts': 0, 'Prints': 1} True
+```
+::::
+:::
+
+The seventh exercise prices part (d)'s calls in time. Each network call adds a round trip.
+
+::: {#exr-cpl-latency}
+#### Latency of network calls
+
+In-process calls take $1\,\mu\mathrm{s}$, network calls $1\,\mathrm{ms}$. Find the time per upload spent in the calls of @exm-cpl-calls for one unit, the grouped deployment and one unit per component, if calls are
+sequential.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One unit: $8\,\mu\mathrm{s}$. Grouped: $5$ network calls and $3$ local, about $5\,\mathrm{ms}$. All apart: $8\,\mathrm{ms}$. A thousandfold difference per call, the "performance" con of Gandhi's distributed model.
+
+## Python
+
+The sums.
+
+```{.python .run}
+for name, net, local in (("one unit", 0, 8), ("grouped", 5, 3), ("apart", 8, 0)):
+    print(name, f"{net * 1e-3 + local * 1e-6:.4f} s")
+```
+
+```{.text .run-output}
+one unit 0.0000 s
+grouped 0.0050 s
+apart 0.0080 s
+```
+::::
+:::
+
+The eighth exercise adds a shared database to the graph. Part (c) then finds the hidden coupling.
+
+::: {#exr-cpl-hidden-db}
+#### Drawing the database
+
+Add a component "UploadDB" with edges from Upload, Feed and Search. Which components can a change to UploadDB reach, and what does Gandhi's data ownership change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Upload, Feed and Search, and their ancestors. With data ownership only Upload depends on UploadDB, and Feed and Search reach Upload's data through its interface, so a schema change reaches Upload only.
+
+## Python
+
+Reach with and without sharing.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+def anc(E, v):
+    seen, st = set(), [v]
+    while st:
+        x = st.pop()
+        for a, b in E:
+            if b == x and a not in seen: seen.add(a); st.append(a)
+    return sorted(seen)
+shared = edges + [("Upload", "UploadDB"), ("Feed", "UploadDB"), ("Search", "UploadDB")]
+owned = edges + [("Upload", "UploadDB")]
+print("shared:", anc(shared, "UploadDB"), "| owned:", anc(owned, "UploadDB"))
+```
+
+```{.text .run-output}
+shared: ['Feed', 'Search', 'Upload'] | owned: ['Upload']
+```
+::::
+:::
+
+The ninth exercise relates afferent coupling to the cost of a breaking change. Each dependent must change.
+
+::: {#exr-cpl-fan-in-risk}
+#### Risk of a highly depended-on component
+
+A breaking change to a component costs one day of work for each component that depends on it directly and half a day for each indirect one. Compute the cost for Accounts and for Notify.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Accounts: direct Upload, Feed, Prints, three days; no indirect beyond them: $3$ days. Notify: Upload and Prints, $2$ days. High afferent coupling makes breaking changes expensive, which is why such components need
+stable, backward-compatible contracts (@def-web-api).
+
+## Python
+
+The costs.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+def cost(v):
+    direct = {a for a, b in edges if b == v}
+    seen, st = set(direct), list(direct)
+    while st:
+        x = st.pop()
+        for a, b in edges:
+            if b == x and a not in seen: seen.add(a); st.append(a)
+    return len(direct) + 0.5 * len(seen - direct)
+print(cost("Accounts"), cost("Notify"))
+```
+
+```{.text .run-output}
+3.0 2.0
+```
+::::
+:::
+
+The tenth exercise separates the component graph from deployment. The same graph can be deployed many ways.
+
+::: {#exr-cpl-modules-vs-units}
+#### Logical versus physical
+
+Gandhi distinguishes "logical versus physical architecture" [@gandhiHeadFirstSoftware2024, Ch. 4, p. 127]. Show that the coupling metrics of part (a) do not depend on the deployment, while part (d)'s
+network calls do.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$C_a$, $C_e$ and $I$ are functions of the graph only; the number of network calls depends on which edges cross units. Coupling is a logical property, its cost in network calls a physical one.
+
+## Python
+
+One graph, three deployments.
+
+```{.python .run}
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+for units in ({v: 0 for v in nodes}, {v: i for i, v in enumerate(nodes)}, {"Upload": 0, "Feed": 0, "Accounts": 0, "Search": 1, "Notify": 2, "Prints": 3}):
+    print("edges", len(edges), "| network", sum(units[a] != units[b] for a, b in edges))
+```
+
+```{.text .run-output}
+edges 7 | network 0
+edges 7 | network 7
+edges 7 | network 4
+```
+::::
+:::
+
+::::

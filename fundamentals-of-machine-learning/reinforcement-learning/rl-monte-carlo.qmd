@@ -1,0 +1,310 @@
+---
+pagetitle: "Monte Carlo Methods"
+---
+
+# Monte Carlo Methods {#sec-rl-monte-carlo}
+
+Monte Carlo (MC) methods learn value functions and optimal policies from experience in the form of sample episodes. Unlike dynamic
+programming, MC methods do not require a model of the environment and can learn from actual or simulated interaction. MC methods
+are particularly useful for episodic tasks where episodes naturally terminate.
+
+## Monte Carlo prediction
+
+**Key Principle:** MC methods estimate value functions by averaging sample returns. The law of large numbers guarantees that these
+averages converge to the expected values as the number of samples increases.
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Sec. 5.1, pp. 92--94] and @zhao2025rl [Secs. 5.2--5.3, pp. 80--88].
+
+**Monte Carlo Policy Evaluation:** To evaluate a policy $\pi$, we generate episodes following $\pi$ and average the returns
+observed from each state:
+
+$$v_\pi(s) = \mathbb{E}_\pi[G_t \mid S_t = s] \approx \frac{1}{N(s)} \sum_{i=1}^{N(s)} G_t^{(i)}$$
+
+where $N(s)$ is the number of times state $s$ has been visited and $G_t^{(i)}$ is the return from the $i$-th visit.
+
+A state can be visited several times in one episode, and the two standard estimators differ in which visits they count. The
+definition below fixes both.
+
+:::: {.statement-box}
+::: {#def-rl-first-visit-monte-carlo}
+#### First-visit and every-visit Monte Carlo
+
+- **First-Visit MC:** Average returns only from the first time a state is visited in each episode. This is the most commonly used
+variant.
+
+- **Every-Visit MC:** Average returns from all visits to a state within episodes.
+:::
+
+::::
+
+Both methods converge to $v_\pi(s)$ as the
+number of visits approaches infinity, but first-visit MC has simpler theoretical properties.
+
+**Algorithm (First-Visit MC Policy Evaluation):** ``` Input: Policy π to be evaluated Initialize: V(s) arbitrarily for all s ∈ S
+Returns(s) ← empty list for all s ∈ S
+
+Repeat forever: Generate an episode following π: S₀, A₀, R₁, S₁, A₁, R₂, ..., Sₜ G ← 0 For each step t = T-1, T-2, ..., 0: G ← γG
+    + R_{t+1} If S_t does not appear in S₀, S₁, ..., S_{t-1}: Append G to Returns(S_t) V(S_t) ← average(Returns(S_t)) ```
+
+**Incremental Implementation:** Instead of maintaining a list of all returns, we can update the value estimate incrementally:
+
+$$V(S_t) \leftarrow V(S_t) + \alpha[G_t - V(S_t)]$$
+
+where $\alpha$ is a step-size parameter. This is equivalent to an exponentially weighted moving average when $\alpha$ is constant,
+giving more weight to recent returns. For $\alpha = 1/N(s)$, this reduces to the sample average.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A single episode that revisits a state is enough to see the two estimators disagree. The returns are computed backwards, as in the
+algorithm.
+
+::: {#exm-rl-first-every-visit}
+#### First visit versus every visit
+
+With $\gamma = 1$, the episode $A, R_1 = 1, A, R_2 = 0, B, R_3 = 2$, terminal, has returns $G_0 = 3$, $G_1 = 2$, $G_2 = 2$. State
+$A$ is visited at $t = 0$ and $t = 1$: first-visit MC records $3$, every-visit MC records $3$ and $2$, with average $2.5$. State
+$B$ is visited once and both record $2$.
+:::
+::::
+
+The exercise adds a second episode and checks that the incremental update reproduces the sample average. This is the form in which
+MC estimates are implemented.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The incremental implementation with $\alpha = 1/N(s)$ should agree with the sample average of
+@def-rl-first-visit-monte-carlo. The reader verifies it on one update.
+
+::: {#exr-rl-mc-incremental}
+#### Incremental averaging
+
+After the episode of @exm-rl-first-every-visit, a second episode $B, R_1 = 4$, terminal, is observed. Compute the first-visit
+estimate of $v_\pi(B)$ as a sample average and with the incremental rule, $\alpha = 1/N(B)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+The recorded returns for $B$ are $2$ and $4$, with average $3$. Incrementally, $V(B) = 2$ after the first episode, $N(B) = 2$ after
+the second, and $V(B) \leftarrow 2 + \frac{1}{2}(4 - 2) = 3$.
+:::
+::::
+
+## Exploration in Monte Carlo control
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Secs. 5.3--5.4, pp. 97--101] and @zhao2025rl [Sec. 5.4, pp. 89--91].
+
+**Monte Carlo Estimation of Action Values:** For control (finding optimal policies), we need to estimate action values
+$q_\pi(s,a)$ rather than state values. The process is similar:
+
+$$q_\pi(s,a) \approx \frac{1}{N(s,a)} \sum_{i=1}^{N(s,a)} G_t^{(i)}$$
+
+where $N(s,a)$ is the number of times action $a$ has been taken in state $s$.
+
+**The Exploration Problem:** A fundamental challenge in MC control is ensuring that all state-action pairs are visited
+sufficiently often. If the policy is deterministic, many state-action pairs may never be visited, preventing accurate value
+estimation.
+
+**Exploring Starts:** One solution is to specify that episodes start in a state-action pair, with every pair having non-zero
+probability of being selected as the start. This ensures all pairs are visited infinitely often.
+
+**Algorithm (MC Control with Exploring Starts):** ``` Initialize: Q(s,a) arbitrarily for all s ∈ S, a ∈ A π(s) arbitrarily for all
+s ∈ S Returns(s,a) ← empty list for all s ∈ S, a ∈ A
+
+Repeat forever: Choose S₀ ∈ S, A₀ ∈ A(S₀) randomly (exploring starts) Generate episode from S₀, A₀ following π G ← 0 For each step
+    t = T-1, T-2, ..., 0: G ← γG + R_{t+1} If (S_t, A_t) does not appear in (S₀,A₀), ..., (S_{t-1},A_{t-1}): Append G to
+    Returns(S_t, A_t) Q(S_t, A_t) ← average(Returns(S_t, A_t)) π(S_t) ← argmax_a Q(S_t, a) ```
+
+**ε-Greedy Policies:** A more practical approach is to use $\varepsilon$-greedy policies, which ensure continued exploration. The definition below gives the probability it assigns to each action.
+
+:::: {.statement-box}
+::: {#def-rl-epsilon-greedy-policy}
+#### ε-greedy policy
+
+$$\pi(a \mid s) = \begin{cases} 1-\varepsilon+\varepsilon/|\mathcal{A}(s)| & \text{if } a = \arg\max_{a'} Q(s,a') \\
+\varepsilon/|\mathcal{A}(s)| & \text{otherwise} \end{cases}$$
+:::
+
+::::
+
+With probability $1-\varepsilon$, the greedy action is selected; with probability $\varepsilon$, a random action is chosen. This ensures
+all actions are tried with non-zero probability.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The usual choice $\varepsilon = 0.1$ with four actions gives concrete probabilities. They show that the greedy action is also among
+the random choices, which is why its probability exceeds $1 - \varepsilon$.
+
+::: {#exm-rl-epsilon-greedy-four-actions}
+#### Four actions with ε = 0.1
+
+With $|\mathcal{A}(s)| = 4$ and $\varepsilon = 0.1$, the greedy action has probability $0.9 + 0.025 = 0.925$ and each of the three
+others $0.025$; the total is $0.925 + 3 \cdot 0.025 = 1$.
+:::
+::::
+
+The exercise checks that the definition gives a probability distribution in general. It also gives the lower bound on every
+action's probability that makes the policy exploratory.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The formula of @def-rl-epsilon-greedy-policy must define a probability distribution for every $\varepsilon \in [0, 1]$. The reader
+checks normalization and the lower bound $\varepsilon / |\mathcal{A}(s)|$.
+
+::: {#exr-rl-epsilon-greedy-normalization}
+#### ε-greedy is a distribution
+
+Show that the $\varepsilon$-greedy probabilities sum to one and that every action has probability at least $\varepsilon /
+|\mathcal{A}(s)|$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+With $n = |\mathcal{A}(s)|$, the sum is $(1 - \varepsilon + \varepsilon/n) + (n - 1)\varepsilon/n = 1 - \varepsilon + \varepsilon = 1$. Every
+probability is $\varepsilon/n$ plus a non-negative term ($1 - \varepsilon \geq 0$ for the greedy action), so each is at least
+$\varepsilon/n$.
+:::
+::::
+
+**On-Policy vs. Off-Policy:**
+
+- **On-Policy Methods:** Learn the value of the policy being used to make decisions (e.g., learning the value of an
+$\varepsilon$-greedy policy while following it).
+
+- **Off-Policy Methods:** Learn the value of one policy (target policy) while following another policy (behavior policy). This
+allows learning about optimal policies while following exploratory policies.
+
+**Algorithm (On-Policy First-Visit MC Control):** ``` Initialize: Q(s,a) arbitrarily for all s ∈ S, a ∈ A Returns(s,a) ← empty
+list for all s ∈ S, a ∈ A π ← ε-greedy policy derived from Q
+
+Repeat forever: Generate episode following π G ← 0 For each step t = T-1, T-2, ..., 0: G ← γG + R_{t+1} If (S_t, A_t) does not
+    appear in (S₀,A₀), ..., (S_{t-1},A_{t-1}): Append G to Returns(S_t, A_t) Q(S_t, A_t) ← average(Returns(S_t, A_t)) π ← ε-greedy
+    policy derived from Q ```
+
+A fixed $\varepsilon$ explores forever but never becomes greedy, so the policy it learns is only the best $\varepsilon$-soft one. The
+GLIE conditions say how $\varepsilon$ must decay for convergence to an optimal policy
+[@suttonReinforcementLearningIntroduction2018, Sec. 6.4, p. 129].
+For the GLIE conditions and SARSA's convergence under them, see
+@murphy2023probabilistic [Sec. 35.2.4, p. 1153].
+
+:::: {.statement-box}
+::: {#def-rl-glie}
+#### GLIE (Greedy in the Limit with Infinite Exploration)
+
+For convergence to the optimal policy, we need the exploration parameter
+$\varepsilon$ to decrease over time while ensuring infinite exploration:
+
+1. All state-action pairs are visited infinitely often: $\lim_{k \to \infty} N_k(s,a) = \infty$
+2. The policy converges to greedy:
+$\lim_{k \to \infty} \varepsilon_k = 0$
+:::
+
+::::
+
+A common schedule is $\varepsilon_k = 1/k$, which satisfies GLIE conditions. The example and exercise explain why, and which nearby
+schedules fail.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The schedule $\varepsilon_k = 1/k$ is the standard GLIE example. Its two properties pull in opposite directions, and the harmonic
+series balances them.
+
+::: {#exm-rl-glie-harmonic}
+#### The schedule ε_k = 1/k
+
+With $\varepsilon_k = 1/k$ in episode $k$, $\varepsilon_k \to 0$, so condition 2 holds. The expected number of exploratory choices in a
+given state, visited in every episode, is proportional to $\sum_k 1/k = \infty$, and since the choices are independent the second
+Borel-Cantelli lemma gives infinitely many of them with probability one, which is what condition 1 needs.
+:::
+::::
+
+Both conditions are needed, and schedules that tend to zero too quickly break the first. The exercise examines two schedules that
+fail for opposite reasons.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+Not every schedule tending to zero satisfies @def-rl-glie. The reader examines a constant schedule and one that decays too fast.
+
+::: {#exr-rl-glie-schedules}
+#### Schedules that fail
+
+Decide whether $\varepsilon_k = 0.1$ and $\varepsilon_k = 1/k^2$ satisfy the GLIE conditions.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\varepsilon_k = 0.1$ explores forever but does not tend to zero, so condition 2 fails. For $\varepsilon_k = 1/k^2$, $\sum_k 1/k^2 <
+\infty$, so by the first Borel-Cantelli lemma only finitely many exploratory choices occur with probability one; after the last
+of them the policy is greedy, and pairs it never selects stop being visited, so condition 1 can fail.
+:::
+::::
+
+## Off-policy Monte Carlo
+
+For more on this topic, see @suttonReinforcementLearningIntroduction2018 [Sec. 5.5, eqs. 5.3--5.6, pp. 103--105].
+
+**Off-Policy Monte Carlo:** Off-policy methods use importance sampling to estimate the value of the target policy $\pi$ from
+episodes generated by a behavior policy $b$:
+
+$$v_\pi(s) = \mathbb{E}_b\left[\frac{\pi(A_t \mid S_t)}{b(A_t \mid S_t)} \frac{\pi(A_{t+1} \mid S_{t+1})}{b(A_{t+1} \mid S_{t+1})} \cdots
+\frac{\pi(A_T \mid S_T)}{b(A_T \mid S_T)} G_t \bigg| S_t = s\right]$$
+
+The weights in this expectation correct for the different action probabilities of the two policies. The definition below names
+them and the two estimators built from them.
+
+:::: {.statement-box}
+::: {#def-rl-importance-sampling-estimators}
+#### Importance sampling estimators
+
+The importance sampling ratio is:
+
+$$\rho_{t:T-1} = \prod_{k=t}^{T-1} \frac{\pi(A_k \mid S_k)}{b(A_k \mid S_k)}$$
+
+**Ordinary Importance Sampling:** Simply scales returns by the importance sampling ratio:
+
+$$V(s) = \frac{\sum_{t \in \mathcal{T}(s)} \rho_{t:T(t)-1} G_t}{|\mathcal{T}(s)|}$$
+
+**Weighted Importance Sampling:** Uses a weighted average:
+
+$$V(s) = \frac{\sum_{t \in \mathcal{T}(s)} \rho_{t:T(t)-1} G_t}{\sum_{t \in \mathcal{T}(s)} \rho_{t:T(t)-1}}$$
+:::
+
+::::
+
+The ordinary estimator is unbiased but can have high variance. The weighted estimator is biased (though the bias converges to
+zero) but typically has lower variance and is preferred in practice.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+One-step episodes make the ratios easy to compute. The example evaluates a deterministic target policy from data of a uniform
+behavior policy.
+
+::: {#exm-rl-importance-sampling-one-step}
+#### Two one-step episodes
+
+The target policy always takes $a_1$; the behavior policy picks $a_1$ or $a_2$ with probability $\frac12$. Two episodes from $s$
+give $(a_1, G = 1)$ and $(a_2, G = 0)$, with ratios $\rho = \frac{1}{1/2} = 2$ and $\rho = \frac{0}{1/2} = 0$. Ordinary
+importance sampling gives $\frac{2 \cdot 1 + 0 \cdot 0}{2} = 1$, and weighted importance sampling $\frac{2 \cdot 1}{2 + 0} = 1$.
+:::
+::::
+
+The exercise proves the unbiasedness claim in the one-step case and shows where the weighted estimator's bias comes from. Both
+facts are visible with a single sample.
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The two estimators of @def-rl-importance-sampling-estimators behave differently with one sample. The reader computes the mean of
+the ordinary one and the value of the weighted one.
+
+::: {#exr-rl-importance-sampling-bias}
+#### Bias of the two estimators
+
+For one-step episodes from $s$, show that $\mathbb{E}_b[\rho G] = v_\pi(s)$ when $b(a \mid s) > 0$ wherever $\pi(a \mid s) > 0$,
+and show that with a single sample of non-zero ratio the weighted estimator equals the observed return $G$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+$\mathbb{E}_b[\rho G] = \sum_a b(a \mid s) \frac{\pi(a \mid s)}{b(a \mid s)} \mathbb{E}[G \mid s, a] = \sum_a \pi(a \mid s)
+\mathbb{E}[G \mid s, a] = v_\pi(s)$. With one sample, the weighted estimator is $\rho G / \rho = G$, whose mean under $b$ is
+$v_b(s)$ rather than $v_\pi(s)$: this is its bias, which disappears as the number of samples grows.
+:::
+::::
+
+**Advantages of Monte Carlo Methods:** 1. **Model-free:** No need for environment dynamics 2. **Unbiased estimates:** Returns are
+actual outcomes, not bootstrapped estimates 3. **Focused updates:** Can focus on important states 4. **Simple implementation:**
+Conceptually straightforward
+
+**Disadvantages:** 1. **High variance:** Returns can vary significantly across episodes 2. **Episodic only:** Requires episodes to
+terminate 3. **Delayed learning:** Must wait until episode ends to update 4. **Sample inefficiency:** Each return updates only
+states in that episode
+
+Monte Carlo methods provide a foundation for understanding reinforcement learning and are particularly useful when episodes are
+short or when a model is unavailable [@zhao2025rl, Ch. 5, pp. 77--100; @suttonReinforcementLearningIntroduction2018, Ch. 5, pp. 91--117].

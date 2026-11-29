@@ -1,0 +1,1898 @@
+---
+pagetitle: "Approximate aggregation"
+---
+
+# Approximate aggregation {#sec-approximate}
+
+Some questions about large streams can be answered within a small error from a small summary. Tan: "Estimation algorithms trade off accuracy for lower complexity. Examples of
+estimation algorithms include HyperLogLog for cardinality (COUNT DISTINCT) estimate in the Presto distributed SQL query engine and count-min sketch for estimating frequencies of events in
+a stream of data" [@tanAcingSystemDesign2024, Sec. 3.6, pp. 70-71]. This section defines sampling, the count-min sketch and HyperLogLog, proves the count-min error bound
+and the properties of registers and samples, and quotes HyperLogLog's accuracy from its paper.
+
+For more on this topic, see @cormode2005improved [Secs. 3-4], @flajolet2007hyperloglog [Secs. 1-4], @sinhaSystemDesignGuide2024 [Ch. 3, "Count-min sketch" and "HyperLogLog"], @tanAcingSystemDesign2024 [Secs. 4.5 and 17.7]
+and @liuSystemDesignInterview2020 [Ch. 5, "Sampling", and App. 5, "HyperLogLog" and "Count-Min Sketch"].
+
+## Samples, count-min sketches and cardinality registers
+
+A sample keeps a fraction of the events, a sketch keeps a fixed table of counters, and registers keep one small number per bucket of hash values.
+
+:::: {.statement-box}
+::: {#def-approximate}
+#### Samples, count-min sketches and HyperLogLog
+
+1. A **Bernoulli sample** with rate $s$ keeps each event independently with probability $s$; a count $X$ in the sample estimates the full count by $X/s$.
+2. A **count-min sketch** with width $w$ and depth $d$ is a table of $d \times w$ counters, initially zero, with hash functions $h_1, \dots, h_d$ from items to $\{1, \dots, w\}$. An update
+   $(i, c)$ adds $c$ to the counter $(j, h_j(i))$ of every row $j$; the **point query** for item $i$ returns $\hat a_i = \min_j\mathrm{count}[j, h_j(i)]$.
+3. A **HyperLogLog** sketch hashes each item to $p + q$ bits: the first $p$ bits choose one of $m = 2^p$ **registers**, and the **rank** of the item is the position of the first $1$ among the
+   remaining $q$ bits ($q + 1$ if there is none). Each register holds the largest rank of the items assigned to it, $M_j$ ($0$ if none). With the **indicator**
+   $Z = \bigl(\sum_{j=1}^m 2^{-M_j}\bigr)^{-1}$, the **raw estimate** of the number of distinct items is $\hat n = \alpha_m m^2 Z$, a normalised harmonic mean of the $2^{M_j}$, with the constant
+   $$
+   \alpha_m = \Bigl(m\int_0^\infty\Bigl(\log_2\frac{2 + u}{1 + u}\Bigr)^m du\Bigr)^{-1}.
+   $$
+   The **corrected estimate** $\hat n^\ast$ is $m\ln(m/V)$ if $\hat n \leq \frac52 m$ and the number $V$ of registers equal to $0$ is positive; $-2^{p+q}\ln(1 - \hat n/2^{p+q})$ if
+   $\hat n > 2^{p+q}/30$; and $\hat n$ otherwise.
+:::
+
+::::
+
+Item 2 is the paper's data structure: "a two-dimensional array counts with width w and depth d", where "when an update $(i_t, c_t)$ arrives ... $c_t$ is added to one count in each row; the counter
+is determined by $h_j$", and "the answer to $Q(i)$ is given by $\hat a_i = \min_j\mathrm{count}[j, h_j(i)]$" [@cormode2005improved, Secs. 3 and 4.1]. Item 3 is the HyperLogLog paper's
+algorithm. Its Figure 2 takes "the binary address determined by the first b bits of x" as the register (the paper's $b$ is the chapter's $p$), lets $\rho(s)$ be "the position of the leftmost
+1-bit ($\rho(0001\cdots) = 4$)" (the chapter's rank), sets $M[j] := \max(M[j], \rho(w))$ for the remaining bits $w$, computes "the 'indicator' function" $Z$ and returns $E := \alpha_m m^2Z$; the
+integral is its Equation (3) [@flajolet2007hyperloglog, Sec. 1, Eqs. (1)-(3) and Fig. 2, p. 141]. In its notation $\alpha_m = 1/(mJ_0(m))$ with $J_0(m) = \int_0^\infty f(u)^m\,du$ and
+$f(u) = \log_2\frac{2 + u}{1 + u}$, and $\alpha_m \sim 1/(2\log 2) \approx 0.72134$ as $m \to \infty$ [@flajolet2007hyperloglog, Sec. 3.2, Eq. (29), pp. 149-150]. Its program, Figure 3, starts the
+registers at $0$ instead of $-\infty$, as item 3 does, hashes on $32$ bits and tabulates "$\alpha_{16} = 0.673$; $\alpha_{32} = 0.697$; $\alpha_{64} = 0.709$; $\alpha_m = 0.7213/(1 + 1.079/m)$ for
+$m \geq 128$" [@flajolet2007hyperloglog, Sec. 4, Fig. 3, p. 151]. Started at $0$ or at $-\infty$, the registers give the same $Z$ whenever no register is empty, since every rank is at least $1$.
+
+The corrections are the paper's too. Below $n = \frac52 m$ "nonlinear distortions start appearing", and since $n$ items thrown into $m$ registers leave about $me^{-n/m}$ of them empty, "upon
+observing V empty bins amongst a total of m ... n must be close to m log(m/V)"; near $2^L$ items, for an $L$-bit hash, collisions make $E$ count about $2^L(1 - e^{-n/2^L})$ distinct hash values,
+and "the inversion of that relation then gives us the approximate equation $n = -2^L\log(1 - E/2^L)$" [@flajolet2007hyperloglog, Sec. 4 (ii)-(iii), pp. 151-152]. The paper's $\log$ is the natural
+logarithm. Figure 3 states both corrections for $L = 32$, with the thresholds $E \leq \frac52 m$ and $E > \frac1{30}2^{32}$; item 3 writes them for $L = p + q$, which extends the large-range
+threshold by the chapter's choice. Read literally, the figure's second test ("if $E \leq \frac1{30}2^{32}$ then set $E^\ast := E$") would undo the first; its comments "small range correction",
+"intermediate range—no correction" and "large range correction" show three exclusive cases, which is how item 3 reads them.
+
+Sinha's description splits the hashes "randomly into k buckets", keeps the maximal run of trailing zeros in each and uses a harmonic mean [@sinhaSystemDesignGuide2024, Ch. 3, "HyperLogLog"]:
+trailing bits instead of the paper's leading bits, which for uniform bits gives the same law.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Item 1 on the views. One view in a hundred is kept.
+
+::: {#exm-apx-sample}
+#### Sampling views
+
+Keeping $1\%$ of $5 \times 10^9$ daily views leaves $5 \times 10^7$, and a photo with $10^4$ views is estimated from about $100$ sampled ones. Tan: "With sampling in writes, we write data at a lower
+rate than if we write all data points" [@tanAcingSystemDesign2024, Sec. 4.5, p. 88].
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(80)
+true, s = 10**4, 0.01
+est = rng.binomial(true, s, 5) / s
+print("estimates", est)
+```
+
+```{.text .run-output}
+estimates [10200.  9100.  8600. 10300. 11300.]
+```
+:::
+
+Liu samples a driver's location updates. Fewer points, coarser route.
+
+::: {#exm-apx-liu-sampling}
+#### Sampling locations
+
+Instead of saving every update, "you can just sample it for a fraction of the data. That way, you reduce to a fraction of QPS and storage. The downside might be that the final route won't have
+granular information" [@liuSystemDesignInterview2020, Ch. 5, "Sampling"].
+:::
+
+Item 2 on a skewed stream. Estimates are never below the truth.
+
+::: {#exm-apx-cms-run}
+#### A count-min sketch in code
+
+A sketch of $w = 272$, $d = 5$ on $10^5$ Zipf-distributed views of $10^4$ photos; the run prints true counts and estimates for the top photos and one rare photo.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import numpy as np
+from collections import Counter
+rng = np.random.default_rng(81)
+p = 1 / np.arange(1, 10001); p /= p.sum()
+stream = rng.choice(10000, 100000, p=p)
+cm = CountMin(272, 5)
+for x in stream: cm.add(int(x))
+truth = Counter(int(x) for x in stream)
+print([(x, truth[x], cm.query(x)) for x in (0, 1, 2, 9999)])
+```
+
+```{.text .run-output}
+[(0, 10103, 10195), (1, 5113, 5212), (2, 3391, 3501), (9999, 0, 132)]
+```
+:::
+
+Sinha follows a stream of four letters through five rows. The minimum removes the collision.
+
+::: {#exm-apx-sinha-walk}
+#### Sinha's walk-through
+
+After the stream $A, A, B, D, \dots$, the counters for $A$ are $(2, 2, 3, 2, 2)$, so "the count of A is 2", the $3$ coming from a collision with $B$ [@sinhaSystemDesignGuide2024, Ch. 3,
+"Count-min sketch"].
+:::
+
+Tan's sketch is a few thousand wide and five deep. It replaces a table as large as the catalogue.
+
+::: {#exm-apx-tan-size}
+#### Sizes in Tan
+
+"The width is usually a few thousand while the height is small and represents a number of hash functions (e.g., 5)"; the sketch "replaces a potentially big hash table with a count-min sketch 2D
+array of predefined size that remains fixed regardless of the data set size" [@tanAcingSystemDesign2024, Sec. 17.7.1, pp. 388-389].
+:::
+
+Item 3's registers. Each holds the largest rank of the items it received.
+
+::: {#exm-apx-registers}
+#### Registers in code
+
+Sixteen registers ($p = 4$) for the hashes of $1000$ user identifiers.
+
+```{.python .run}
+import hashlib
+def h64(x): return int.from_bytes(hashlib.blake2b(str(x).encode(), digest_size=8).digest(), "big")
+p, q = 4, 60
+M = [0] * 2 ** p
+for u in range(1000):
+    v = h64(u); j = v >> q; rest = v & ((1 << q) - 1)
+    rank = q - rest.bit_length() + 1          # position of the first 1 among the q bits
+    M[j] = max(M[j], rank)
+print(M)
+```
+
+```{.text .run-output}
+[6, 9, 7, 8, 4, 6, 8, 9, 7, 9, 8, 4, 6, 8, 6, 6]
+```
+:::
+
+Item 3's constant from its integral, against the paper's table. A simulation checks both.
+
+::: {#exm-apx-hll-calibrate}
+#### The constant $\alpha_{64}$
+
+For $m = 64$ the integral gives $\alpha_{64} = 0.7092$, the paper's $0.709$, and the formula for $m \geq 128$ would give $0.7093$. A simulation with sets of $10^4$ distinct items finds the
+constant that makes $m^2Z$ unbiased on average, $n$ divided by the mean of $m^2Z$, and the relative spread of $\alpha_{64}m^2Z$; the paper's standard error for $m = 64$ is
+$\beta_{64}/\sqrt{64} = 1.054/8 = 0.132$ [@flajolet2007hyperloglog, Theorem 1, p. 142].
+
+```{.python .run}
+import numpy as np
+m = 64
+u = np.linspace(0, 400, 400001) / m                      # the integrand is concentrated near u = 0
+alpha = 1 / (m * np.trapezoid(np.log2((2 + u) / (1 + u)) ** m, u))
+print(f"alpha_64: integral {alpha:.4f}, Figure 3 0.709, 0.7213/(1 + 1.079/m) = {0.7213 / (1 + 1.079 / m):.4f}")
+rng = np.random.default_rng(82)
+n, q = 10000, 50
+raw = []
+for _ in range(400):
+    reg = rng.integers(0, m, n)
+    ranks = np.minimum(rng.geometric(0.5, n), q + 1)       # first 1 bit at position k with probability 2^-k
+    M = np.zeros(m); np.maximum.at(M, reg, ranks)
+    raw.append(m * m / np.sum(2.0 ** -M))
+raw = np.array(raw)
+print(f"simulated constant {n / raw.mean():.3f}; relative spread of alpha m^2 Z {np.std(alpha * raw) / n:.3f}, beta_64/sqrt(m) = {1.054 / 8:.3f}")
+```
+
+```{.text .run-output}
+alpha_64: integral 0.7092, Figure 3 0.709, 0.7213/(1 + 1.079/m) = 0.7093
+simulated constant 0.707; relative spread of alpha m^2 Z 0.128, beta_64/sqrt(m) = 0.132
+```
+:::
+
+Liu's unique-viewer counts would need fifty terabytes as sets. A sketch per video needs kilobytes.
+
+::: {#exm-apx-liu-unique}
+#### Unique viewers in Liu's design
+
+Sets of user identifiers for $10^8$ videos with $5 \times 10^4$ viewers each need "50 TB" [@liuSystemDesignInterview2020, Ch. 6, "Number of Unique Users"]. A sketch of $m = 1024$ registers of $6$ bits
+is $768$ bytes, $77\,\mathrm{GB}$ for all videos.
+
+```{.python .run}
+print(f"sets {1e8 * 5e4 * 10 / 1e12:.0f} TB, sketches {1e8 * 1024 * 6 / 8 / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+sets 50 TB, sketches 77 GB
+```
+:::
+
+Tan names two engines' uses. Approximate distinct counts are built into SQL engines.
+
+::: {#exm-apx-tan-presto}
+#### Approximation in a query engine
+
+HyperLogLog serves "cardinality (COUNT DISTINCT) estimate in the Presto distributed SQL query engine" [@tanAcingSystemDesign2024, Sec. 3.6, pp. 70-71]; the query below is illustrative.
+
+```{.sql .illustrative}
+SELECT photo_id, approx_distinct(viewer_id) AS viewers
+FROM fact_view
+WHERE view_date = DATE '2026-11-27'
+GROUP BY photo_id;
+```
+:::
+
+A sketch counts; a heap remembers the candidates. Together they give top photos.
+
+::: {#exm-apx-heavy}
+#### Heavy hitters with a heap
+
+Each view updates the sketch and, if the photo's estimate exceeds the smallest in a heap of size $k$, the heap; Liu notes that "you will still have to go through the videos and create a min-heap
+to get the top K" [@liuSystemDesignInterview2020, Ch. 6, "Top Watched YouTube Video"].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks a procedure in Tan. A sketch cannot rank items it does not store.
+
+::: {#exr-apx-tan-second}
+#### The second most frequent item
+
+Tan proposes to find the second most frequent item by taking "the second highest number in each row ... and then the minimum of these numbers" [@tanAcingSystemDesign2024, Sec. 17.7.1, p. 389].
+Show that this is not an estimate of any item's count, and say what is needed instead.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The second-largest counters of different rows may belong to different items, and a counter can be a sum of many items' collisions; their minimum is attached to no item. The sketch answers point
+queries for items one names; to find frequent items one must keep candidates, as in @exm-apx-heavy.
+
+## Python
+
+A case where the procedure names no item's count.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+cm = CountMin(4, 3, seed=5)
+stream = ["a"] * 6 + ["b"] * 4 + ["c"] * 3 + ["d"] * 3 + ["e"] * 2
+for x in stream: cm.add(x)
+second = min(sorted(row, reverse=True)[1] for row in cm.t)
+print("rows", cm.t, "| Tan's value", second, "| estimates", {x: cm.query(x) for x in "abcde"})
+```
+
+```{.text .run-output}
+rows [[2, 9, 3, 4], [4, 3, 9, 2], [3, 4, 2, 9]] | Tan's value 4 | estimates {'a': 9, 'b': 4, 'c': 9, 'd': 3, 'e': 2}
+```
+::::
+:::
+
+The second exercise checks Sinha's formula against the paper's. Taking $2^{L+1}$ of a harmonic mean of ranks is not HyperLogLog's estimator.
+
+::: {#exr-apx-sinha-hll}
+#### Sinha's estimate
+
+Sinha estimates the number of visitors as $2^{L+1}$ where $L$ is the harmonic mean of the $k$ bucket maxima [@sinhaSystemDesignGuide2024, Ch. 3, "HyperLogLog"]. Compare it with the paper's
+estimator $E = \alpha_m m^2Z$ [@flajolet2007hyperloglog, Eq. (3), p. 141]: which mean is taken, of what, and where is the factor $m$? Then compute both with $k = m = 64$ buckets and $n = 10^4$
+distinct items.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The paper's estimator is "a normalized version of the harmonic mean of the $2^{M^{(j)}}$" [@flajolet2007hyperloglog, Sec. 1, p. 141]: each register sees about $n/m$ items, so its maximum
+"should be close to $\log_2(n/m)$", the harmonic mean $mZ$ of the $2^{M_j}$ "is then likely to be of the order of $n/m$", and "$m^2Z$ should be of the order of $n$", with $\alpha_m$ removing "a
+systematic multiplicative bias". Sinha's formula takes the harmonic mean of the ranks $M_j$, not of the $2^{M_j}$, exponentiates afterwards, and has no factor $m$, so it estimates neither $n$ nor
+$n/m$. The run shows it below $n$ by a factor of about $13$, while item 3's estimate with the paper's $\alpha_{64} = 0.709$ is $17\%$ high, about $1.3$ times its standard error of $13\%$ for $m = 64$ (@exm-apx-hll-calibrate): of the
+right order, and no closer, with so few registers.
+
+## Python
+
+Both estimates on simulated registers.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(83)
+m, n = 64, 10000
+reg = rng.integers(0, m, n); ranks = rng.geometric(0.5, n)
+M = np.zeros(m); np.maximum.at(M, reg, ranks)
+L = m / np.sum(1 / np.maximum(M, 1))
+print(f"Sinha 2^(L+1) = {2 ** (L + 1):.0f}, item 3 with alpha_64 = 0.709: {0.709 * m * m / np.sum(2.0 ** -M):.0f}, true {n}")
+```
+
+```{.text .run-output}
+Sinha 2^(L+1) = 757, item 3 with alpha_64 = 0.709: 11716, true 10000
+```
+::::
+:::
+
+The third exercise reads Liu's intuition. The counts given are of endings, not beginnings.
+
+::: {#exr-apx-liu-bits}
+#### Leading or trailing bits
+
+Liu writes that "50% of the numbers' bits start with 1 (001, 101, 011, 111)" and "If you see a number's starting bit of 100, that means you've probably seen eight numbers"
+[@liuSystemDesignInterview2020, App. 5, "HyperLogLog"]. Check the examples against the paper's statement of the same idea, "observing in the stream S at the beginning of a string a
+bit-pattern $0^{\rho-1}1$ is more or less a likely indication that the cardinality n of S is at least $2^\rho$" [@flajolet2007hyperloglog, Introduction, p. 139], and restate the intuition correctly.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$001, 101, 011, 111$ all end in $1$; numbers ending in $10$ are $010, 110$, a quarter; ending in $100$, only $100$, an eighth. So Liu's examples count trailing bits, and his "starting bit of
+100" is the paper's pattern $0^{\rho - 1}1$ with $\rho = 3$, $001$, read from the other end. The intuition: a pattern of probability $2^{-\rho}$, such as $\rho - 1$ zeros then a one at a fixed end,
+is seen about once in $2^\rho$ distinct hashes, so its presence suggests at least about $2^\rho$ items, which is what a register's rank records. Either end serves when the bits are uniform and
+independent; the paper uses the beginning (rank $= \rho$, the leftmost $1$), and its "more or less a likely indication" is why one register is not enough and $m$ of them are averaged.
+
+## Python
+
+The fractions of 3-bit numbers by ending, and the paper's pattern at the beginning.
+
+```{.python .run}
+nums = [format(i, "03b") for i in range(8)]
+for end in ("1", "10", "100"):
+    print("ending", end, [n for n in nums if n.endswith(end)])
+print("starting 001", [n for n in nums if n.startswith("001")])
+```
+
+```{.text .run-output}
+ending 1 ['001', '011', '101', '111']
+ending 10 ['010', '110']
+ending 100 ['100']
+starting 001 ['001']
+```
+::::
+:::
+
+The fourth exercise sizes a count-min sketch from the paper's formulas. The error is relative to the total count.
+
+::: {#exr-apx-cms-size}
+#### Sizing a sketch
+
+For daily views, $\lVert a\rVert_1 = 5 \times 10^9$, find $w$ and $d$ for an additive error of at most $5000$ views with probability $0.999$, and the memory at $4$ bytes a counter.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\varepsilon = 5000/(5 \times 10^9) = 10^{-6}$, so $w = \lceil e \times 10^6\rceil = 2\,718\,282$ and $d = \lceil\ln 1000\rceil = 7$: $1.9 \times 10^7$ counters, $76\,\mathrm{MB}$, by @cormode2005improved [Sec. 3]. A photo
+with $10^4$ views is then known to $50\%$; the error bound favours frequent items.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+import math
+eps, delta = 5000 / 5e9, 1e-3
+w, d = math.ceil(math.e / eps), math.ceil(math.log(1 / delta))
+print(w, d, f"{w * d * 4 / 1e6:.0f} MB")
+```
+
+```{.text .run-output}
+2718282 7 76 MB
+```
+::::
+:::
+
+The fifth exercise asks how a sample treats rare photos. Many are not sampled at all.
+
+::: {#exr-apx-sample-rare}
+#### Samples miss rare items
+
+With a $1\%$ sample, what is the probability that a photo with $50$ views appears in the sample at all, and with $10^4$ views?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1 - 0.99^{50} = 0.39$ and $1 - 0.99^{10^4} \approx 1$. Samples estimate large counts well and small ones poorly; a count-min sketch errs the other way only in relative terms, by overestimating small
+counts.
+
+## Python
+
+The probabilities.
+
+```{.python .run}
+for n in (50, 10**4): print(n, f"{1 - 0.99 ** n:.3f}")
+```
+
+```{.text .run-output}
+50 0.395
+10000 1.000
+```
+::::
+:::
+
+The sixth exercise merges registers across days. Unique viewers of a week come from seven daily sketches.
+
+::: {#exr-apx-registers-merge}
+#### Merging daily sketches
+
+Compute registers for the viewers of each of seven days with overlapping viewers, merge them by maximum, and compare with the registers of the week's union.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+They are identical, since each register's value depends only on the hashes of the items assigned to it, and the maximum over the union is the maximum of the daily maxima. Weekly distinct counts
+come from daily sketches without rereading the views.
+
+## Python
+
+The merge.
+
+```{.python .run}
+import hashlib, random
+random.seed(84)
+def regs(items, p=6, q=58):
+    M = [0] * 2 ** p
+    for x in items:
+        v = int.from_bytes(hashlib.blake2b(str(x).encode(), digest_size=8).digest(), "big")
+        j, rest = v >> q, v & ((1 << q) - 1)
+        M[j] = max(M[j], q - rest.bit_length() + 1)
+    return M
+days = [set(random.sample(range(5000), 1500)) for _ in range(7)]
+merged = [max(col) for col in zip(*(regs(d) for d in days))]
+print("merged equals union:", merged == regs(set().union(*days)))
+```
+
+```{.text .run-output}
+merged equals union: True
+```
+::::
+:::
+
+The seventh exercise merges sketches built on different hosts. Counters add.
+
+::: {#exr-apx-cms-merge}
+#### Merging count-min sketches
+
+Two hosts count views with sketches of the same width, depth and hash functions. Show that adding the tables counter by counter gives the sketch of all views, and why different hash functions
+would not allow it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each counter is a sum of the updates hashed to it; with the same functions, the same cells receive the same items' updates on both hosts, so the sums add. With different functions a cell means
+different sets of items on each host, and the sum means nothing.
+
+## Python
+
+Two halves of a stream.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import random
+random.seed(85)
+stream = [random.randrange(300) for _ in range(5000)]
+a, b, whole = CountMin(50, 4), CountMin(50, 4), CountMin(50, 4)
+for x in stream[:2500]: a.add(x)
+for x in stream[2500:]: b.add(x)
+for x in stream: whole.add(x)
+print([[x + y for x, y in zip(r1, r2)] for r1, r2 in zip(a.t, b.t)] == whole.t)
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The eighth exercise adds negative updates. The minimum's guarantee needs non-negative counts.
+
+::: {#exr-apx-cms-negative}
+#### Deletions and the minimum
+
+Unlikes are negative updates. Show that with negative updates the minimum can underestimate, and what the paper uses then [@cormode2005improved, Sec. 4.1].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A collision with an item whose count went down can make a counter smaller than $a_i$, so the minimum may be below the truth. For the general case the paper takes the median of the $d$ counters
+and proves a two-sided bound of $3\varepsilon\lVert a\rVert_1$ with probability $1 - \delta^{1/4}$ (Theorem 2), quoted here, not proved.
+
+## Python
+
+A collision with a negative count.
+
+```{.python .run}
+counters = {"cell": 0}
+counters["cell"] += 5        # item x, 5 likes
+counters["cell"] += -3       # item y, which shares the cell, net -3 after unlikes
+print("estimate for x:", counters["cell"], "| true:", 5)
+```
+
+```{.text .run-output}
+estimate for x: 2 | true: 5
+```
+::::
+:::
+
+The ninth exercise compares exact and approximate distinct counts. Sets grow with the data, registers do not.
+
+::: {#exr-apx-memory-compare}
+#### Memory of three summaries
+
+For $10^9$ distinct daily viewers, compare a set of $8$-byte identifiers, a bitmap indexed by identifier, and $m = 2^{14}$ registers of $6$ bits.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Set: $8\,\mathrm{GB}$ plus overhead; bitmap over identifiers up to $2^{33}$: $1\,\mathrm{GB}$; registers: $12\,\mathrm{kB}$, with a standard error of about $1.04/\sqrt m = 0.81\%$, the paper's
+result for large $n$ [@flajolet2007hyperloglog, Theorem 1, p. 142]. The set and the bitmap are exact.
+
+## Python
+
+The sizes and the standard error.
+
+```{.python .run}
+m = 2 ** 14
+print(f"set {1e9 * 8 / 1e9:.0f} GB, bitmap {2 ** 33 / 8 / 1e9:.1f} GB, registers {m * 6 / 8 / 1e3:.1f} kB, standard error {1.04 / m ** 0.5:.2%}")
+```
+
+```{.text .run-output}
+set 8 GB, bitmap 1.1 GB, registers 12.3 kB, standard error 0.81%
+```
+::::
+:::
+
+The tenth exercise samples by user instead of by event. Per-user questions need whole users.
+
+::: {#exr-apx-sample-ratio}
+#### Sampling users or events
+
+To estimate the mean number of views per user, should the sample keep $1\%$ of events or $1\%$ of users? Simulate both.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Sampling events thins every user, so per-user counts in the sample are a hundredth of the truth and their distribution is distorted for light users; sampling users, by a hash of the user
+identifier, keeps each sampled user's views complete. The mean per user is then estimated directly.
+
+## Python
+
+Both samples.
+
+```{.python .run}
+import numpy as np, zlib
+rng = np.random.default_rng(86)
+views = rng.poisson(50, 100000)                     # views per user
+ev_sample = rng.binomial(views, 0.01)
+user_keep = np.array([zlib.crc32(str(u).encode()) % 100 == 0 for u in range(100000)])
+print(f"true mean {views.mean():.1f} | event sample, scaled {ev_sample.mean() / 0.01:.1f} but per-user zeros {np.mean(ev_sample == 0):.2f} | user sample {views[user_keep].mean():.1f}")
+```
+
+```{.text .run-output}
+true mean 50.0 | event sample, scaled 49.9 but per-user zeros 0.61 | user sample 49.4
+```
+::::
+:::
+
+::::
+
+## The count-min error bound
+
+The count-min sketch never undercounts, and overcounts by more than a fraction $\varepsilon$ of the total only with probability $\delta$. The proof is the paper's, through Markov's inequality.
+
+:::: {.statement-box}
+::: {#thm-count-min}
+#### Error of the count-min sketch (Cormode and Muthukrishnan)
+
+Let a stream of updates $(i, c)$ with $c > 0$ give each item $i$ the count $a_i$, with total $\lVert a\rVert_1 = \sum_ia_i$. Let a count-min sketch have $d$ rows of $w$ counters and hash functions
+$h_1, \dots, h_d$ chosen independently, each from a family with $\mathbb P(h_j(i) = h_j(k)) \leq 1/w$ for $i \neq k$.
+
+(a) For every item, $\hat a_i \geq a_i$.
+
+(b) If $w = \lceil e/\varepsilon\rceil$ and $d = \lceil\ln(1/\delta)\rceil$, then $\mathbb P(\hat a_i > a_i + \varepsilon\lVert a\rVert_1) \leq \delta$.
+
+(c) The sketch has $wd$ counters, and each update and each point query reads or writes $d$ of them.
+
+(d) Two sketches with the same $w$, $d$ and hash functions, added counter by counter, give the sketch of the combined stream.
+:::
+
+::::
+
+*Proof.* (a) The counter $(j, h_j(i))$ receives all of $i$'s updates and possibly others: $\mathrm{count}[j, h_j(i)] = a_i + X_{i,j}$ with $X_{i,j} = \sum_{k \neq i}I_{i,j,k}a_k$, where
+$I_{i,j,k} = 1$ if $h_j(k) = h_j(i)$. Since the $a_k$ are non-negative, $X_{i,j} \geq 0$, so every counter, and their minimum, is at least $a_i$.
+
+(b) By linearity of expectation, $\mathbb E X_{i,j} = \sum_{k \neq i}a_k\mathbb P(h_j(k) = h_j(i)) \leq \lVert a\rVert_1/w \leq (\varepsilon/e)\lVert a\rVert_1$. By Markov's inequality (item 4 of
+[expectation](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-expectation)), $\mathbb P(X_{i,j} \geq \varepsilon\lVert a\rVert_1) \leq \mathbb P(X_{i,j} \geq e\,\mathbb EX_{i,j})
+\leq 1/e$ when $\mathbb EX_{i,j} > 0$, and the probability is $0$ when $\mathbb EX_{i,j} = 0$. The estimate exceeds $a_i + \varepsilon\lVert a\rVert_1$ only if every row's $X_{i,j}$ does; the rows' hash
+functions are independent, so this has probability at most $e^{-d} \leq \delta$.
+
+(c) The table has $d$ rows of $w$ counters; an update adds to one counter per row and a query reads one per row.
+
+(d) Each counter is the sum of the updates hashed to it. With the same hash functions, a counter of the combined stream receives the updates of the first stream that reach it and those of the second,
+so it is the sum of the two counters. $\square$
+
+This is Theorem 1 of @cormode2005improved [Sec. 4.1], with its proof; the paper states $\mathbb P(h_j(i) = h_j(k)) \leq 1/\mathrm{range}(h_j) = \varepsilon/e$ for pairwise-independent families. The bound is
+additive in the total count, so it is tight for frequent items and loose for rare ones.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) on a stream. Every estimate is at least the truth.
+
+::: {#exm-cms-never-under}
+#### Never an underestimate
+
+On $10^5$ random views of $10^4$ photos, no estimate of a sketch with $w = 500$, $d = 4$ is below the true count.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import random
+from collections import Counter
+random.seed(87)
+stream = [random.randrange(10000) for _ in range(100000)]
+cm = CountMin(500, 4)
+for x in stream: cm.add(x)
+truth = Counter(stream)
+print("underestimates:", sum(cm.query(x) < truth[x] for x in range(10000)))
+```
+
+```{.text .run-output}
+underestimates: 0
+```
+:::
+
+Part (b) by measurement. Far fewer than a fraction $\delta$ of items exceed the bound.
+
+::: {#exm-cms-bound-check}
+#### The bound in practice
+
+With $\varepsilon = 0.01$, $\delta = 0.05$ ($w = 272$, $d = 3$), the fraction of items whose error exceeds $\varepsilon\lVert a\rVert_1$ is measured on a uniform stream.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import math, random
+from collections import Counter
+random.seed(88)
+eps, delta = 0.01, 0.05
+w, d = math.ceil(math.e / eps), math.ceil(math.log(1 / delta))
+stream = [random.randrange(5000) for _ in range(50000)]
+cm = CountMin(w, d)
+for x in stream: cm.add(x)
+truth = Counter(stream)
+bad = sum(cm.query(x) - truth[x] > eps * len(stream) for x in range(5000))
+print(w, d, f"fraction over the bound {bad / 5000:.4f} (at most {delta})")
+```
+
+```{.text .run-output}
+272 3 fraction over the bound 0.0000 (at most 0.05)
+```
+:::
+
+Part (c) in the paper's words. Space grows as $1/\varepsilon$, not $1/\varepsilon^2$.
+
+::: {#exm-cms-paper-space}
+#### The paper's space
+
+The paper's sketch "takes wd words"; earlier sketches needed space $O(\frac{1}{\varepsilon^2}\log\frac1\delta)$, and "the dependence on ε here is improved from $1/\varepsilon^2$ to $1/\varepsilon$" [@cormode2005improved,
+Secs. 3 and 4.1].
+:::
+
+The paper avoids variances. Non-negative errors make Markov enough.
+
+::: {#exm-cms-markov}
+#### Why Markov's inequality suffices
+
+"All prior analyses of sketch structures compute the variance of their estimators in order to apply the Chebyshev inequality, which brings the dependency on $\varepsilon^2$. Directly applying the Markov
+inequality yields a more direct analysis which depends only on $\varepsilon$" [@cormode2005improved, Sec. 4.1]; see [Chebyshev's inequality](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-chebyshev-inequality).
+:::
+
+Part (b)'s $d$ grows slowly with $1/\delta$. Each extra row divides the failure probability by $e$.
+
+::: {#exm-cms-depth}
+#### Depth against failure probability
+
+$\delta = 0.1, 0.01, 0.001, 10^{-6}$ need $d = 3, 5, 7, 14$ rows.
+
+```{.python .run}
+import math
+print([math.ceil(math.log(1 / d)) for d in (0.1, 0.01, 0.001, 1e-6)])
+```
+
+```{.text .run-output}
+[3, 5, 7, 14]
+```
+:::
+
+With skewed counts, a frequent item's relative error is small. Part (b) is relative to the total.
+
+::: {#exm-cms-skew}
+#### Skew helps the frequent items
+
+On the Zipf stream of @exm-apx-cms-run, the most viewed photo's estimate is within a fraction of a per cent of its count, a rare photo's many times its count.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import numpy as np
+from collections import Counter
+rng = np.random.default_rng(81)
+p = 1 / np.arange(1, 10001); p /= p.sum()
+stream = rng.choice(10000, 100000, p=p)
+cm = CountMin(272, 5)
+for x in stream: cm.add(int(x))
+truth = Counter(int(x) for x in stream)
+for x in (0, 5000):
+    print(x, truth[x], cm.query(x), f"relative error {(cm.query(x) - truth[x]) / max(truth[x], 1):.2f}")
+```
+
+```{.text .run-output}
+0 10103 10195 relative error 0.01
+5000 1 123 relative error 122.00
+```
+:::
+
+Part (d) for Tan's multi-tier aggregation. Hosts send sketches, not tables.
+
+::: {#exm-cms-merge-hosts}
+#### Sketches from many hosts
+
+Each aggregation host of @tanAcingSystemDesign2024 [Sec. 4.5.2] can keep a sketch with shared hash functions and send it upward; the next tier adds them, by part (d), into the sketch of all
+events, of the same fixed size.
+:::
+
+The paper also answers range sums. A range is a sum of point queries.
+
+::: {#exm-cms-range}
+#### Range queries
+
+The paper notes that "a range query is a sum of point queries" [@cormode2005improved, Sec. 2], so the views of all photos with identifiers in a range can be estimated; summing point estimates adds
+their errors, and the paper's Theorem 4 uses dyadic ranges to keep it small (quoted, not proved).
+:::
+
+Part (a) makes estimates safe for ranking candidates. A true heavy hitter is never ranked below its count.
+
+::: {#exm-cms-top}
+#### Top photos from a sketch and a heap
+
+Keeping the $10$ largest estimates in a heap during the Zipf stream of @exm-apx-cms-run recovers the true top $10$ here.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import heapq
+import numpy as np
+from collections import Counter
+rng = np.random.default_rng(81)
+p = 1 / np.arange(1, 10001); p /= p.sum()
+stream = [int(x) for x in rng.choice(10000, 100000, p=p)]
+cm = CountMin(272, 5); best = {}
+for x in stream:
+    cm.add(x); best[x] = cm.query(x)
+    if len(best) > 50: best = dict(heapq.nlargest(20, best.items(), key=lambda kv: kv[1]))
+top = sorted(heapq.nlargest(10, best, key=best.get))
+print(top == sorted(x for x, _ in Counter(stream).most_common(10)), top)
+```
+
+```{.text .run-output}
+True [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+```
+:::
+
+The paper stresses its constants. Earlier sketches hid factors in the hundreds.
+
+::: {#exm-cms-constants}
+#### Small constants
+
+"In [5] for example, the constant factors within the big-Oh notation is at least 256; here, the constant factor is less than 3" [@cormode2005improved, Sec. 4.1]: $w d = \lceil e/\varepsilon\rceil\lceil\ln(1/\delta)\rceil$
+counters.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise measures the failure probability for one item. It should be at most $\delta$.
+
+::: {#exr-cms-proof-b}
+#### Part (b) by simulation
+
+For a fixed item in a uniform stream, rebuild the sketch with $200$ independent seeds and measure the fraction of seeds where its error exceeds $\varepsilon\lVert a\rVert_1$, for $\varepsilon = 0.02$,
+$\delta = 0.2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Part (b) bounds the probability over the hash functions by $e^{-d}$ with $d = 2$: $0.135 \leq 0.2$. The simulation, with hashes from seeded CRC32 standing for independent families, stays below it.
+
+## Python
+
+Independent seeds.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import math, random
+random.seed(89)
+eps, delta = 0.02, 0.2
+w, d = math.ceil(math.e / eps), math.ceil(math.log(1 / delta))
+stream = [random.randrange(2000) for _ in range(20000)]
+true0 = stream.count(0)
+fails = 0
+for seed in range(200):
+    cm = CountMin(w, d, seed=seed)
+    for x in stream: cm.add(x)
+    fails += cm.query(0) - true0 > eps * len(stream)
+print(w, d, f"failure fraction {fails / 200:.3f} <= {math.exp(-d):.3f}")
+```
+
+```{.text .run-output}
+136 2 failure fraction 0.000 <= 0.135
+```
+::::
+:::
+
+The second exercise replaces the minimum by the mean. Means include the worst collisions.
+
+::: {#exr-cms-why-min}
+#### Minimum or mean
+
+With non-negative updates, why is the minimum over rows a better estimate than the mean? Compare both on a stream.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every row overestimates, by (a); the minimum is the least overestimate, so it is never worse than the mean, and part (b)'s argument needs only one good row, while the mean is pulled up by any bad
+one.
+
+## Python
+
+Both estimators.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import random
+from collections import Counter
+random.seed(90)
+stream = [random.randrange(3000) for _ in range(30000)]
+cm = CountMin(100, 5)
+for x in stream: cm.add(x)
+truth = Counter(stream)
+err_min = sum(cm.query(x) - truth[x] for x in range(3000)) / 3000
+err_mean = sum(sum(cm.t[j][cm._h(j, x)] for j in range(5)) / 5 - truth[x] for x in range(3000)) / 3000
+print(f"mean error with min {err_min:.1f}, with mean {err_mean:.1f}")
+```
+
+```{.text .run-output}
+mean error with min 235.9, with mean 299.6
+```
+::::
+:::
+
+The third exercise spends a fixed memory. Width reduces the error, depth the failure probability.
+
+::: {#exr-cms-wider-or-deeper}
+#### Wider or deeper
+
+With $10^4$ counters, compare $w = 10^4$, $d = 1$ with $w = 2000$, $d = 5$ using part (b)'s two quantities.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$d = 1$: error scale $e/w = 2.7 \times 10^{-4}$ of the total with failure probability up to $1/e$; $d = 5$: error scale $1.4 \times 10^{-3}$ with failure probability $e^{-5} = 0.007$. The paper's choice $w = e/\varepsilon$,
+$d = \ln(1/\delta)$ minimises the space for given $(\varepsilon, \delta)$ [@cormode2005improved, Sec. 4.1].
+
+## Python
+
+The two settings.
+
+```{.python .run}
+import math
+for w, d in ((10000, 1), (2000, 5)): print(w, d, f"eps {math.e / w:.1e}, delta {math.exp(-d):.3f}")
+```
+
+```{.text .run-output}
+10000 1 eps 2.7e-04, delta 0.368
+2000 5 eps 1.4e-03, delta 0.007
+```
+::::
+:::
+
+The fourth exercise reruns Tan's sequence. The estimates of the letters follow part (a).
+
+::: {#exr-cms-tan-example}
+#### Tan's five-letter example
+
+Run the sequence "A C B C C" through a sketch with five rows, as Tan does [@tanAcingSystemDesign2024, Sec. 17.7.1, pp. 388-389], and check that every estimate is at least the true count.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+C has $3$, A and B $1$; each estimate is at least its count, and equals it where some row has no collision, which with five letters and five rows is likely.
+
+## Python
+
+The run.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+cm = CountMin(10, 5, seed=1)
+for x in "ACBCC": cm.add(x)
+print({x: cm.query(x) for x in "ABC"})
+```
+
+```{.text .run-output}
+{'A': 1, 'B': 1, 'C': 3}
+```
+::::
+:::
+
+The fifth exercise checks the hash condition of the theorem. A standard family gives collisions with probability about $1/w$.
+
+::: {#exr-cms-pairwise}
+#### Pairwise independence
+
+For the family $h(x) = ((ax + b) \bmod P) \bmod w$ with a prime $P$ and random $a \neq 0$, $b$, measure the collision probability of two fixed items over random $(a, b)$, for $w = 50$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The measured probability is close to $1/w = 0.02$, as the theorem's condition requires; this is the family the paper uses [@cormode2005improved, Sec. 3], stored "using 2 words".
+
+## Python
+
+A Monte Carlo estimate.
+
+```{.python .run}
+import random
+random.seed(91)
+P, w, x, y = 2**31 - 1, 50, 12345, 67890
+hits = 0
+for _ in range(100000):
+    a, b = random.randrange(1, P), random.randrange(P)
+    hits += ((a * x + b) % P) % w == ((a * y + b) % P) % w
+print(hits / 100000)
+```
+
+```{.text .run-output}
+0.02021
+```
+::::
+:::
+
+The sixth exercise turns part (b) into views. The bound is the same for every photo.
+
+::: {#exr-cms-total-error}
+#### Error for a popular photo
+
+With $\varepsilon = 10^{-5}$ on $5 \times 10^9$ views, what is the error bound, and what relative error does it mean for a photo with $10^7$ views and one with $10^3$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 \times 10^4$ views: $0.5\%$ of $10^7$, but fifty times $10^3$. The sketch ranks popular photos well and says little about unpopular ones.
+
+## Python
+
+The relative errors.
+
+```{.python .run}
+bound = 1e-5 * 5e9
+for n in (1e7, 1e3): print(n, f"{bound / n:.3g}")
+```
+
+```{.text .run-output}
+10000000.0 0.005
+1000.0 50
+```
+::::
+:::
+
+The seventh exercise changes the update rule. Raising only the smallest counters reduces overestimates.
+
+::: {#exr-cms-conservative}
+#### Conservative update
+
+A **conservative** update raises each of an item's $d$ counters only to $\max(\text{counter}, \hat a_i + c)$. Does part (a) still hold? Compare the mean error with the plain sketch.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Yes: by induction each of the item's counters stays at least its count, since after an update the smallest is at least $\hat a_i + c \geq a_i + c$. The error falls, as the run shows; part (d), adding
+sketches, no longer holds, since counters are no longer sums.
+
+## Python
+
+Both rules.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import random
+from collections import Counter
+random.seed(92)
+stream = [random.randrange(3000) for _ in range(30000)]
+plain, cons = CountMin(200, 4), CountMin(200, 4)
+for x in stream:
+    plain.add(x)
+    est = cons.query(x) + 1
+    for j in range(4):
+        k = cons._h(j, x); cons.t[j][k] = max(cons.t[j][k], est)
+truth = Counter(stream)
+e = lambda s: sum(s.query(x) - truth[x] for x in range(3000)) / 3000
+print(f"mean error plain {e(plain):.1f}, conservative {e(cons):.1f}, underestimates {sum(cons.query(x) < truth[x] for x in range(3000))}")
+```
+
+```{.text .run-output}
+mean error plain 109.2, conservative 54.9, underestimates 0
+```
+::::
+:::
+
+The eighth exercise checks part (d) for several sketches. Addition is associative, so any grouping works.
+
+::: {#exr-cms-proof-d}
+#### Part (d) with three hosts
+
+Split a stream among three hosts, add their sketches in two different groupings, and compare with the sketch of the whole stream.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By part (d) applied twice, and associativity of addition, every grouping gives the whole stream's sketch.
+
+## Python
+
+Three hosts.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import random
+random.seed(93)
+stream = [random.randrange(500) for _ in range(6000)]
+parts = [stream[i::3] for i in range(3)]
+sk = []
+for part in parts:
+    c = CountMin(40, 3)
+    for x in part: c.add(x)
+    sk.append(c.t)
+add = lambda A, B: [[a + b for a, b in zip(r1, r2)] for r1, r2 in zip(A, B)]
+whole = CountMin(40, 3)
+for x in stream: whole.add(x)
+print(add(add(sk[0], sk[1]), sk[2]) == whole.t == add(sk[0], add(sk[1], sk[2])))
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The ninth exercise asks which items a threshold on estimates admits. Part (b) bounds the impostors' true counts.
+
+::: {#exr-cms-heavy-false}
+#### False heavy hitters
+
+Report every photo with $\hat a_i \geq \phi\lVert a\rVert_1$. Show that every true heavy hitter is reported, and that a reported photo has, with probability at least $1 - \delta$, a true count at least
+$(\phi - \varepsilon)\lVert a\rVert_1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A photo with $a_i \geq \phi\lVert a\rVert_1$ has $\hat a_i \geq a_i$ by (a), so it is reported. A reported photo has $a_i \geq \hat a_i - \varepsilon\lVert a\rVert_1 \geq (\phi - \varepsilon)\lVert a\rVert_1$ unless its
+estimate exceeds the bound of (b), which has probability at most $\delta$: the paper's heavy-hitters guarantee in its simplest form [@cormode2005improved, Sec. 5.2].
+
+## Python
+
+Reported photos on a Zipf stream.
+
+```{.python .run}
+import zlib
+class CountMin:
+    def __init__(self, w, d, seed=0):
+        self.w, self.d, self.seed = w, d, seed
+        self.t = [[0] * w for _ in range(d)]
+    def _h(self, j, x):                      # one fixed hash per row
+        return zlib.crc32(f"{self.seed}:{j}:{x}".encode()) % self.w
+    def add(self, x, c=1):
+        for j in range(self.d): self.t[j][self._h(j, x)] += c
+    def query(self, x):
+        return min(self.t[j][self._h(j, x)] for j in range(self.d))
+import numpy as np
+from collections import Counter
+rng = np.random.default_rng(94)
+p = 1 / np.arange(1, 2001) ** 1.2; p /= p.sum()
+stream = [int(x) for x in rng.choice(2000, 50000, p=p)]
+cm = CountMin(272, 5)
+for x in stream: cm.add(x)
+truth = Counter(stream); N = len(stream); phi, eps = 0.01, 0.01
+rep = {x for x in range(2000) if cm.query(x) >= phi * N}
+heavy = {x for x in range(2000) if truth[x] >= phi * N}
+print("all heavy reported:", heavy <= rep, "| reported below (phi - eps) N:", sum(truth[x] < (phi - eps) * N for x in rep))
+```
+
+```{.text .run-output}
+all heavy reported: True | reported below (phi - eps) N: 0
+```
+::::
+:::
+
+The tenth exercise sizes a sketch for today's views. The chapter's Lambda speed layer could use it.
+
+::: {#exr-cms-width-memory}
+#### Sketch for the speed layer
+
+Size a sketch for a day's $5 \times 10^9$ views with $\varepsilon = 10^{-5}$, $\delta = 10^{-3}$ and $4$-byte counters, and compare with the hash table of @exr-lk-speed-memory.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$w = 271\,829$, $d = 7$, $7.6\,\mathrm{MB}$, against $0.48\,\mathrm{GB}$; the error is at most $5 \times 10^4$ views per photo with probability $0.999$. For a speed layer corrected nightly, that may be enough.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+import math
+w, d = math.ceil(math.e / 1e-5), math.ceil(math.log(1e3))
+print(w, d, f"{w * d * 4 / 1e6:.1f} MB, error bound {1e-5 * 5e9:.0f}")
+```
+
+```{.text .run-output}
+271829 7 7.6 MB, error bound 50000
+```
+::::
+:::
+
+::::
+
+## Registers and samples
+
+A register's value has a simple distribution, registers merge exactly, and a sample's estimate is unbiased with a known variance. The proposition proves these facts behind the
+distinct counts and samples of this section, and quotes the accuracy of HyperLogLog's estimate from its paper.
+
+:::: {.statement-box}
+::: {#prp-cardinality}
+#### Registers, merging, samples and the accuracy of HyperLogLog
+
+Let the hashes of distinct items be independent and uniformly distributed on bit strings of length $p + q$.
+
+(a) If $n$ distinct items are assigned to one register, its value $M$ satisfies $\mathbb P(M \leq r) = (1 - 2^{-r})^n$ for $0 \leq r \leq q$; repeated items do not change it.
+
+(b) The register-wise maximum of the registers of two sets of items is the registers of their union.
+
+(c) A register takes one of the $q + 2$ values $0, \dots, q + 1$, so it can be stored in $\lceil\log_2(q + 2)\rceil$ bits; for $p + q = 64$ and $p = 14$, in $6$ bits.
+
+(d) In a Bernoulli sample of rate $s$ from $N$ events, the estimate $X/s$ of $N$ has mean $N$ and variance $N(1 - s)/s$, so its relative standard deviation is $\sqrt{(1 - s)/(sN)}$.
+
+(e) (Quoted from @flajolet2007hyperloglog [Sec. 1, Definition 1 and Theorem 1, pp. 141-142].) Let the hashed values be an "ideal multiset of cardinality n", "a sequence obtained by arbitrary
+replications and permutations applied to n uniform identically distributed random variables over the real interval [0, 1]", and let the algorithm of @def-approximate, item 3, with $m \geq 3$
+registers started at $-\infty$ and without corrections, return the estimate $E = \alpha_m m^2Z$. Write $\mathbb E_n$ and $\operatorname{Var}_n$ for the mean and variance in this model. Then
+
+  (i) "the estimate E is asymptotically almost unbiased in the sense that" $\frac1n\mathbb E_n(E) = 1 + \delta_1(n) + o(1)$ as $n \to \infty$, "where $|\delta_1(n)| < 5 \cdot 10^{-5}$ as soon as
+  $m \geq 16$";
+
+  (ii) "the standard error defined as" $\frac1n\sqrt{\operatorname{Var}_n(E)}$ satisfies, as $n \to \infty$, $\frac1n\sqrt{\operatorname{Var}_n(E)} = \frac{\beta_m}{\sqrt m} + \delta_2(n) + o(1)$,
+  "where $|\delta_2(n)| < 5 \cdot 10^{-4}$ as soon as $m \geq 16$, the constants $\beta_m$ being bounded, with $\beta_{16} = 1.106$, $\beta_{32} = 1.070$, $\beta_{64} = 1.054$, $\beta_{128} = 1.046$,
+  and $\beta_\infty = \sqrt{3\log(2) - 1} = 1.03896$".
+:::
+
+::::
+
+*Proof.* (a) An item has rank at most $r$ if and only if one of the first $r$ of its $q$ rank bits is $1$, which has probability $1 - 2^{-r}$. $M \leq r$ if and only if every one of the $n$ distinct items has
+rank at most $r$; by independence the probability is $(1 - 2^{-r})^n$. A repeated item has the same hash, hence the same register and rank, and leaves the maximum unchanged.
+
+(b) An item's register and rank are functions of its hash. For each register $j$, the maximum rank over the union's items assigned to $j$ is the larger of the maxima over each set's items assigned to $j$,
+with $0$ for none.
+
+(c) Ranks are $1, \dots, q + 1$, and an empty register is $0$. For $p = 14$, $q = 50$, there are $52$ values, and $2^6 = 64 \geq 52$.
+
+(d) $X$, the number of events kept, is binomial with parameters $N$ and $s$ ([binomial distribution](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-binomial-distribution)),
+with mean $Ns$ and variance $Ns(1 - s)$. Dividing by $s$ gives mean $N$ and variance $N(1 - s)/s$.
+
+(e) is quoted. The paper proves it by poissonization, Mellin transforms and analytic depoissonization, and obtains $\alpha_m = 1/(mJ_0(m))$ and
+$\beta_m = \sqrt m\sqrt{J_1(m)/J_0(m)^2 - 1}$ with $J_s(m) = \int_0^\infty u^sf(u)^m\,du$ [@flajolet2007hyperloglog, Secs. 2-3, pp. 142-150]. $\square$
+
+The paper states parts (a) to (c) in its own terms. For part (a), the rank "is geometrically distributed according to $\mathbb P(Y \geq k) = 2^{1-k}$", and the maximum of $\nu$ ranks satisfies
+$\mathbb P(M = k) = (1 - \frac1{2^k})^\nu - (1 - \frac1{2^{k-1}})^\nu$, the difference of part (a)'s law at $k$ and $k - 1$ [@flajolet2007hyperloglog, Sec. 2.1, p. 143]. For part (b), "given an
+arbitrary partitioning of the original file into subfiles, it suffices to collect register values and apply componentwise a max operation" [p. 154, note 4]. For part (c), register "values a priori
+range in the interval $0 \dots L + 1 - \log_2 m$", which is $0, \dots, q + 1$ for an $L = p + q$ bit hash, and "with hashed values of 32 bits, this means that 5 bits ('short bytes') are
+sufficient" [Sec. 4, p. 152].
+
+Part (a) is the source of the "rarer pattern, more items" intuition of Liu and Sinha: the median of $M$ is about $\log_2 n$. Parts (b) and (c) are why distinct counts merge across days and hosts in a
+fixed, small memory. Part (e) is the accuracy: a relative error "typically about $1.04/\sqrt m$" [@flajolet2007hyperloglog, Abstract; Fig. 1, p. 140], $6.5\%$ for $m = 256$ and $0.81\%$ for
+$m = 2^{14}$. Its hypotheses matter. The model is one of ideal hashes, uniform reals with infinitely many bits; the statement is asymptotic in $n$; and it is about the registers started at
+$-\infty$, which agree with item 3's registers started at $0$ when no register is empty, "with an overwhelming probability, as soon as $n \gg m\log m$" [Sec. 4 (i), p. 151]. For smaller $n$ the
+small-range correction takes over. The paper adds that the estimates are "approximately Gaussian", so they "are expected to be within $\sigma$, $2\sigma$, $3\sigma$ of the exact count in
+respectively 65%, 95%, 99% of all the cases", with $\sigma \approx 1.04/\sqrt m$ [Sec. 4, p. 152]; a Gaussian gives $68\%$ for the first.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) against a simulation. The register of $1000$ items is usually near $\log_2 1000 \approx 10$.
+
+::: {#exm-hll-distribution}
+#### One register's distribution
+
+The formula and a simulation of $10^4$ registers agree on $\mathbb P(M \leq r)$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(95)
+n = 1000
+M = rng.geometric(0.5, (10000, n)).max(axis=1)
+for r in (8, 10, 12):
+    print(r, f"simulated {np.mean(M <= r):.3f}, formula {(1 - 2.0 ** -r) ** n:.3f}")
+```
+
+```{.text .run-output}
+8 simulated 0.020, formula 0.020
+10 simulated 0.379, formula 0.376
+12 simulated 0.789, formula 0.783
+```
+:::
+
+Part (a) gives the median of $M$. It grows with $\log_2 n$.
+
+::: {#exm-hll-median}
+#### The median rank
+
+$\mathbb P(M \leq r) = 1/2$ at $r \approx \log_2(n/\ln 2)$: for $n = 10^3, 10^6, 10^9$ about $10.5$, $20.5$ and $30.4$.
+
+```{.python .run}
+import math
+for n in (1e3, 1e6, 1e9): print(int(n), round(math.log2(n / math.log(2)), 1))
+```
+
+```{.text .run-output}
+1000 10.5
+1000000 20.5
+1000000000 30.4
+```
+:::
+
+Part (a)'s last claim in code. Viewing a photo twice changes nothing.
+
+::: {#exm-hll-duplicates}
+#### Duplicates do not count
+
+Registers of a viewer list with every viewer repeated ten times equal those of the list without repeats.
+
+```{.python .run}
+import hashlib
+def regs(items, p=5, q=59):
+    M = [0] * 2 ** p
+    for x in items:
+        v = int.from_bytes(hashlib.blake2b(str(x).encode(), digest_size=8).digest(), "big")
+        j, rest = v >> q, v & ((1 << q) - 1)
+        M[j] = max(M[j], q - rest.bit_length() + 1)
+    return M
+viewers = list(range(300))
+print(regs(viewers) == regs(viewers * 10))
+```
+
+```{.text .run-output}
+True
+```
+:::
+
+Part (e) by simulation. The standard error of $256$ registers is about $6.5\%$.
+
+::: {#exm-hll-estimate}
+#### Estimating distinct viewers
+
+With $m = 256$, the paper's $\alpha_{256} = 0.7213/(1 + 1.079/256)$ and $n = 10^5$ distinct viewers, ideal hashes are simulated $400$ times. Here $n/m \approx 390$, so no register is empty and the
+raw estimate is the paper's $E$. The mean relative error should be near $0$ and the standard error near $1.04/\sqrt{256} = 0.065$; the run also counts the estimates within $\sigma$, $2\sigma$ and
+$3\sigma$, against the paper's $65\%$, $95\%$ and $99\%$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(96)
+m, n = 256, 100000
+alpha = 0.7213 / (1 + 1.079 / m)                           # Figure 3, m >= 128
+rel = []
+for _ in range(400):
+    reg = rng.integers(0, m, n); ranks = rng.geometric(0.5, n)
+    M = np.zeros(m); np.maximum.at(M, reg, ranks)
+    rel.append(alpha * m * m / np.sum(2.0 ** -M) / n - 1)
+rel = np.array(rel); s = 1.04 / np.sqrt(m)
+print(f"mean error {rel.mean():+.4f}, standard error {rel.std():.4f}, 1.04/sqrt(m) = {s:.4f}")
+print("within 1, 2, 3 sigma:", [round(float(np.mean(np.abs(rel) <= k * s)), 3) for k in (1, 2, 3)])
+```
+
+```{.text .run-output}
+mean error -0.0024, standard error 0.0623, 1.04/sqrt(m) = 0.0650
+within 1, 2, 3 sigma: [0.667, 0.97, 0.998]
+```
+
+With $400$ trials the measured standard error is itself uncertain by about $0.065/\sqrt{800} \approx 0.002$, so $0.062$ agrees with the theorem's $0.065$.
+:::
+
+Part (c) for a common layout. Sixteen thousand registers fit in twelve kilobytes.
+
+::: {#exm-hll-bits}
+#### Six bits a register
+
+With $p = 14$, $m = 16384$ registers of $6$ bits take $12\,\mathrm{kB}$; Sinha's "5 bits ... so let's say a byte" for a $30$-bit hash [@sinhaSystemDesignGuide2024, Ch. 3, "HyperLogLog"] is the same count,
+$\lceil\log_2 32\rceil = 5$. The paper's design point is smaller still: "using m = 2048, hashing on 32 bits, and short bytes of 5 bit length each: cardinalities till values over N = $10^9$ can be
+estimated with a typical accuracy of 2% using 1.5kB (kilobyte) of storage" [@flajolet2007hyperloglog, Introduction, p. 140].
+
+```{.python .run}
+import math
+print(math.ceil(math.log2(50 + 2)), 2 ** 14 * 6 / 8 / 1000, "kB")
+```
+
+```{.text .run-output}
+6 12.288 kB
+```
+:::
+
+Part (b) across days. The week's sketch is the maximum of the days'.
+
+::: {#exm-hll-merge-week}
+#### Weekly distinct viewers
+
+A photo's daily sketches are merged into a weekly sketch without reading any view twice, as @exr-apx-registers-merge checked; summing daily distinct counts would count returning viewers again.
+:::
+
+Part (d) for a sampled photo. A larger true count gives a smaller relative error.
+
+::: {#exm-hll-sample-error}
+#### Error of a sample
+
+At $s = 0.01$, relative standard deviation is $\sqrt{0.99/(0.01N)}$: $31\%$ for $N = 10^3$, $3.1\%$ for $10^5$.
+
+```{.python .run}
+import math
+for N in (1e3, 1e5, 1e7): print(int(N), f"{math.sqrt(0.99 / (0.01 * N)):.3%}")
+```
+
+```{.text .run-output}
+1000 31.464%
+100000 3.146%
+10000000 0.315%
+```
+:::
+
+The sample's mean and variance match the formula. Many seeded samples are drawn.
+
+::: {#exm-hll-sample-sim}
+#### Part (d) by simulation
+
+For $N = 10^4$ and $s = 0.05$, the mean and variance of $X/s$ over $2 \times 10^4$ samples agree with $N$ and $N(1 - s)/s$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(97)
+N, s = 10000, 0.05
+est = rng.binomial(N, s, 20000) / s
+print(f"mean {est.mean():.0f}, variance {est.var():.0f}, formula {N * (1 - s) / s:.0f}")
+```
+
+```{.text .run-output}
+mean 9999, variance 189084, formula 190000
+```
+:::
+
+Part (a) for few items. With few items many registers are empty.
+
+::: {#exm-hll-small}
+#### Small sets
+
+With $m = 1024$ registers and $n = 100$ items, about $1024\,e^{-100/1024} \approx 929$ registers are empty, and part (e), which needs $n \gg m\log m$, says nothing; each empty register adds
+$2^0 = 1$ to $1/Z$, so the raw estimate is near $\alpha_m m \approx 0.72m$ whatever the small $n$, the paper's "0.7m when n = 0 (!)" [@flajolet2007hyperloglog, Sec. 4 (ii), p. 151]. The raw estimate
+is below $\frac52 m$, so item 3's small-range correction $m\ln(m/V)$ applies: it counts empty registers, the linear counting of the storage chapter's Bloom filter analysis
+(@prp-bloom-false-positive), which the paper takes from the Hit Counting algorithm of Whang and others [Sec. 4 (ii), pp. 151-152].
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(98)
+m, n = 1024, 100
+alpha = 0.7213 / (1 + 1.079 / m)
+reg = rng.integers(0, m, n); ranks = rng.geometric(0.5, n)
+M = np.zeros(m); np.maximum.at(M, reg, ranks)
+raw = alpha * m * m / np.sum(2.0 ** -M)
+V = int(np.sum(M == 0))
+print(f"raw {raw:.0f} (<= 5m/2 = {2.5 * m:.0f}), empty registers V = {V}, m ln(m/V) = {m * np.log(m / V):.0f}, true {n}")
+```
+
+```{.text .run-output}
+raw 785 (<= 5m/2 = 2560), empty registers V = 928, m ln(m/V) = 101, true 100
+```
+:::
+
+Tan treats accuracy as a non-functional requirement. Approximation is chosen, not suffered.
+
+::: {#exm-hll-tan}
+#### Accuracy as a requirement
+
+"Accuracy of data means that the data values are correct and are not approximations. Estimation algorithms trade off accuracy for lower complexity" [@tanAcingSystemDesign2024, Sec. 3.6, p. 70]: a
+distinct-viewer count for a dashboard may use registers; a payout to creators may not.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) by enumeration on short hashes. Every assignment of bits is listed.
+
+::: {#exr-hll-proof-a}
+#### Part (a) exactly
+
+For $n = 3$ items with $q = 3$ rank bits, enumerate all $2^9$ bit assignments and compute $\mathbb P(M \leq r)$ for $r = 0, \dots, 3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each item's rank is $1 + $ the number of leading zeros, or $4$ if all are zero; enumerating all assignments gives $(1 - 2^{-r})^3$: $0$, $0.125$, $0.422$, $0.670$.
+
+## Python
+
+The enumeration.
+
+```{.python .run}
+import itertools
+q, n = 3, 3
+def rank(bits): return next((i + 1 for i, b in enumerate(bits) if b), q + 1)
+cases = list(itertools.product([0, 1], repeat=q * n))
+for r in range(4):
+    p = sum(max(rank(c[i * q:(i + 1) * q]) for i in range(n)) <= r for c in cases) / len(cases)
+    print(r, round(p, 4), round((1 - 2 ** -r) ** n, 4))
+```
+
+```{.text .run-output}
+0 0.0 0
+1 0.125 0.125
+2 0.4219 0.4219
+3 0.6699 0.6699
+```
+::::
+:::
+
+The second exercise applies part (c). The number of bits grows doubly logarithmically.
+
+::: {#exr-hll-registers-size}
+#### Registers for other hash lengths
+
+How many bits does a register need for $32$-bit and $128$-bit hashes with $p = 14$? Compare with the paper's range $0, \dots, L + 1 - \log_2 m$ [@flajolet2007hyperloglog, Sec. 4, p. 152].
+With $32$-bit hashes, from which estimate does the paper correct for collisions, and what does the correction make of $10^9$ distinct daily viewers?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$q = 18$: $20$ values, $5$ bits. $q = 114$: $116$ values, $7$ bits. The paper's range for $L = 32$, $m = 2^{14}$ is $0, \dots, 19$, the same $20$ values. The number of distinct items a register
+can tell apart grows exponentially with its bits. With $32$-bit hashes the large-range correction starts at $E > 2^{32}/30 \approx 1.4 \times 10^8$. $10^9$ items have about
+$2^{32}(1 - e^{-10^9/2^{32}}) \approx 8.9 \times 10^8$ distinct hash values, which is what the raw estimate counts, and $-2^{32}\ln(1 - E/2^{32})$ maps that back to $10^9$. A $64$-bit hash makes
+the correction unnecessary for any count of this chapter, at the cost of one more bit a register.
+
+## Python
+
+The counts and the correction.
+
+```{.python .run}
+import math
+for b in (32, 64, 128): print(b, "bits:", math.ceil(math.log2(b - 14 + 2)), "bits a register")
+n, L = 1e9, 32
+seen = 2 ** L * (1 - math.exp(-n / 2 ** L))               # distinct 32-bit hash values among n items
+print(f"threshold 2^32/30 = {2 ** 32 / 30:.3g}; distinct hashes of 1e9 items {seen:.3g}; corrected {-2 ** L * math.log(1 - seen / 2 ** L):.3g}")
+```
+
+```{.text .run-output}
+32 bits: 5 bits a register
+64 bits: 6 bits a register
+128 bits: 7 bits a register
+threshold 2^32/30 = 1.43e+08; distinct hashes of 1e9 items 8.92e+08; corrected 1e+09
+```
+::::
+:::
+
+The third exercise shows why distinct counts do not add. Sketches merge, counts do not.
+
+::: {#exr-hll-union-not-sum}
+#### Union is not a sum
+
+Monday has $10^4$ distinct viewers, Tuesday $10^4$, with $8000$ in common. What do the sum of counts and the merged sketch estimate?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The sum gives $2 \times 10^4$; the union has $1.2 \times 10^4$, which the merged registers estimate, by part (b).
+
+## Python
+
+A simulation with the paper's constant $\alpha_{512}$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(99)
+m = 512
+alpha = 0.7213 / (1 + 1.079 / m)
+reg_of = rng.integers(0, m, 12000); rank_of = rng.geometric(0.5, 12000)   # a fixed "hash" per viewer id
+def regs(ids):
+    M = np.zeros(m); np.maximum.at(M, reg_of[ids], rank_of[ids]); return M
+est = lambda M: alpha * m * m / np.sum(2.0 ** -M)
+mon, tue = regs(np.arange(10000)), regs(np.arange(2000, 12000))
+print(f"sum of daily estimates {est(mon) + est(tue):.0f} | merged estimate {est(np.maximum(mon, tue)):.0f} | true union 12000")
+```
+
+```{.text .run-output}
+sum of daily estimates 20947 | merged estimate 12900 | true union 12000
+```
+::::
+:::
+
+The fourth exercise inverts part (d). A target error sets the rate.
+
+::: {#exr-hll-sample-size}
+#### Sample rate for an accuracy
+
+What sample rate gives a relative standard deviation of $1\%$ for a count of $10^6$, and for $10^4$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(1 - s)/(sN) = 10^{-4}$ gives $s = 1/(1 + 10^{-4}N)$: $s = 0.0099$ for $N = 10^6$ and $s = 0.5$ for $10^4$. Small counts need large samples.
+
+## Python
+
+The rates.
+
+```{.python .run}
+for N in (1e6, 1e4): print(int(N), round(1 / (1 + 1e-4 * N), 4))
+```
+
+```{.text .run-output}
+1000000 0.0099
+10000 0.5
+```
+::::
+:::
+
+The fifth exercise breaks part (a)'s uniformity. A hash with fixed low bits inflates ranks.
+
+::: {#exr-hll-hash-quality}
+#### A bad hash
+
+User identifiers are even numbers, and the "hash" is the identifier itself. What happens to the ranks if ranks are counted from the low bits, and why does a good hash matter?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every identifier ends in $0$, so ranks counted from the low end are at least $2$, and the estimate doubles; part (a) assumes uniform independent bits, which a real hash function approximates and an
+identifier does not.
+
+## Python
+
+Ranks from raw identifiers and from a hash.
+
+```{.python .run}
+import hashlib
+ids = range(0, 20000, 2)
+low_rank = lambda v: (v & -v).bit_length() if v else 64
+raw = min(low_rank(v) for v in ids if v)
+hashed = min(low_rank(int.from_bytes(hashlib.blake2b(str(v).encode(), digest_size=8).digest(), "big")) for v in ids)
+print("smallest rank from identifiers", raw, "| from a hash", hashed)
+```
+
+```{.text .run-output}
+smallest rank from identifiers 2 | from a hash 1
+```
+::::
+:::
+
+The sixth exercise compares two ways to count distinct viewers. Sampling events does not estimate distinct counts simply.
+
+::: {#exr-hll-sample-registers}
+#### Sampling or registers for distinct counts
+
+Why does a $1\%$ Bernoulli sample of view events not estimate distinct viewers by dividing by $0.01$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A viewer with many views is almost surely in the sample, one with a single view rarely; dividing the sample's distinct count by $s$ overcounts heavy viewers' contribution, a bias that part (d), about
+counts of events, does not cover. Registers estimate distinct counts directly; sampling users by hash, as in @exr-apx-sample-ratio, also works.
+
+## Python
+
+The biased estimate.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(100)
+views = np.concatenate([np.full(1000, 100), np.full(9000, 1)])    # 1000 heavy, 9000 single-view viewers
+kept = rng.binomial(views, 0.01) > 0
+print("true distinct", len(views), "| sample distinct / 0.01:", int(kept.sum() / 0.01))
+```
+
+```{.text .run-output}
+true distinct 10000 | sample distinct / 0.01: 73100
+```
+::::
+:::
+
+The seventh exercise samples a fixed number instead. The variance shrinks by a finite-population factor.
+
+::: {#exr-hll-proof-d}
+#### Part (d) without replacement
+
+If exactly $k = sN$ events are kept, chosen uniformly without replacement, what is the variance of the estimate of a subset count $A$ by $X/s$? Compare by simulation with the Bernoulli case for $A$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$X$ is hypergeometric, with variance $k\frac{A}{N}(1 - \frac{A}{N})\frac{N - k}{N - 1}$, smaller than the binomial $sA(1 - s)$ for the Bernoulli sample. The run compares the two.
+
+## Python
+
+Both samples.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(101)
+N, A, s = 10000, 2000, 0.1
+k = int(s * N)
+bern = rng.binomial(A, s, 20000) / s
+hyper = rng.hypergeometric(A, N - A, k, 20000) / s
+print(f"Bernoulli variance {bern.var():.0f} | fixed-size {hyper.var():.0f}")
+```
+
+```{.text .run-output}
+Bernoulli variance 17983 | fixed-size 14647
+```
+::::
+:::
+
+The eighth exercise shows why one register is not enough. A single high rank misleads.
+
+::: {#exr-hll-max-error}
+#### Overestimates from one register
+
+Using a single register ($m = 1$), the estimate $2^M$ of $n = 1000$: find from part (a) the probability that it exceeds $8000$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2^M > 8000$ means $M \geq 13$: $1 - (1 - 2^{-12})^{1000} = 0.22$. One register gives order-of-magnitude answers. Many registers, averaged by a harmonic mean, reduce the relative standard error
+to about $1.04/\sqrt m$ by part (e): $13\%$ for $m = 64$ and $3.3\%$ for $m = 1024$, for large $n$.
+
+## Python
+
+The probability and the standard errors.
+
+```{.python .run}
+print("one register:", round(1 - (1 - 2 ** -12) ** 1000, 3), "| standard error with m = 64, 1024:", [round(1.04 / m ** 0.5, 3) for m in (64, 1024)])
+```
+
+```{.text .run-output}
+one register: 0.217 | standard error with m = 64, 1024: [0.13, 0.033]
+```
+::::
+:::
+
+The ninth exercise checks part (b) on random sets. Merging by maximum must equal the union's registers.
+
+::: {#exr-hll-merge-proof}
+#### Part (b) by machine
+
+For random pairs of sets, compute registers with a fixed hash and check part (b).
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The proof uses only that registers and ranks are functions of the hash; the check confirms it on random sets.
+
+## Python
+
+Random sets.
+
+```{.python .run}
+import hashlib, random
+random.seed(102)
+def regs(items, p=4, q=60):
+    M = [0] * 2 ** p
+    for x in items:
+        v = int.from_bytes(hashlib.blake2b(str(x).encode(), digest_size=8).digest(), "big")
+        M[v >> q] = max(M[v >> q], q - (v & ((1 << q) - 1)).bit_length() + 1)
+    return M
+ok = True
+for _ in range(200):
+    A, B = set(random.sample(range(1000), 50)), set(random.sample(range(1000), 50))
+    ok &= [max(a, b) for a, b in zip(regs(A), regs(B))] == regs(A | B)
+print(ok)
+```
+
+```{.text .run-output}
+True
+```
+::::
+:::
+
+The tenth exercise checks Liu's size for HyperLogLog. A count is not a sketch.
+
+::: {#exr-hll-liu-memory}
+#### Liu's memory estimate
+
+Liu sizes the HyperLogLog option as one $8$-byte count per video, $1\,\mathrm{GB}$ for $10^8$ videos [@liuSystemDesignInterview2020, Ch. 6, "Number of Unique Users"]. What does a sketch per video actually
+need, with $m = 1024$ registers of the paper's $5$ bits for $32$-bit hashes and of $6$ bits for $64$-bit hashes (part (c)), what standard error does it give (part (e)), and why is a count not enough?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A count cannot be updated without knowing whether a viewer is new; the sketch must be kept, $m$ registers per video: $768$ bytes at $6$ bits, $77\,\mathrm{GB}$ in all (@exm-apx-liu-unique), or
+$640$ bytes and $64\,\mathrm{GB}$ at the paper's $5$ bits, which suffice for $32$-bit hashes [@flajolet2007hyperloglog, Sec. 4, p. 152] and for $5 \times 10^4$ viewers a video, far below the
+large-range threshold. The standard error is $1.04/\sqrt{1024} \approx 3.2\%$. Liu's $1\,\mathrm{GB}$ is the size of the answers, one number per video derived from the registers when queried, not
+of the sketches that produce them; it is $64$ to $77$ times too small.
+
+## Python
+
+The sizes and the standard error.
+
+```{.python .run}
+for bits in (6, 5):
+    print(f"{bits}-bit registers: {1024 * bits / 8:.0f} B per video, {1e8 * 1024 * bits / 8 / 1e9:.0f} GB in all", end=" | ")
+print(f"Liu {1e8 * 10 / 1e9:.0f} GB | standard error {1.04 / 1024 ** 0.5:.1%}")
+```
+
+```{.text .run-output}
+6-bit registers: 768 B per video, 77 GB in all | 5-bit registers: 640 B per video, 64 GB in all | Liu 1 GB | standard error 3.2%
+```
+::::
+:::
+
+::::

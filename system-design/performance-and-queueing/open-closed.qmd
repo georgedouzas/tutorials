@@ -1,0 +1,1151 @@
+---
+pagetitle: "Open and closed systems and load testing"
+---
+
+# Open and closed systems and load testing {#sec-open-closed}
+
+A load test measures the curve that the queueing models predict, and how it applies the load decides what it measures.
+Pacheco and Sgro distinguish two aims: "Load testing proves the system can handle the expected peak volume, whereas stress
+testing goes beyond the upper limit of what the service or system can handle" [@pachecoPrinciplesSoftwareArchitecture2024,
+Ch. 7, "Practical stress testing"]. The load itself can be applied in two ways: requests can arrive at a rate fixed in advance,
+whatever the system does, or a fixed number of users can each wait for an answer before asking again. This section defines the
+two kinds of system, the service demands that locate the bottleneck, and the knee, and proves the operational bounds of a
+closed system, which follow from Little's law and from counting alone and show where the knee of a load test must lie.
+
+For more on this topic, see @pachecoPrinciplesSoftwareArchitecture2024 [Ch. 7, "Practical stress testing"],
+@gilbertSoftwareArchitecturePatterns2024 [Ch. 12, "The USE method" and "The RED method"] and @zukerman2013introduction
+[Sec. 3.3 and Homework 3.3].
+
+## Open and closed systems
+
+In an open system the arrival rate is an input. In a closed system it is an output: the users send as fast as the answers
+allow. The definition makes the distinction and introduces the service demands, which carry the rest of the section.
+
+:::: {.statement-box}
+::: {#def-open-closed-system}
+#### Open and closed systems, service demands and the knee
+
+Let a system consist of resources $k = 1, \dots, K$ (processors, disks, a database, a downstream service).
+
+1. The system is **open** if requests arrive from outside at a rate $\lambda$ that does not depend on the state of the system,
+   such as a Poisson stream. It is **closed** if a fixed population of $M$ users (or load-generator threads) each repeat a cycle:
+   submit a request, wait for its response, then **think** for a time with mean $Z$ before the next request.
+2. Over a window of length $\Delta$ in which $C$ requests complete, the **throughput** is $X = C/\Delta$; if resource $k$ is busy for
+   a total time $B_k$, its utilisation is $\rho_k = B_k/\Delta$ and its **service demand** is $D_k = B_k/C$, the busy time per
+   completed request. The total demand is $D = \sum_kD_k$, and a resource with the largest demand $D_{\max} = \max_kD_k$ is a
+   **bottleneck**.
+3. A **load test** applies an open load (a target rate) or a closed load (a number of virtual users) at increasing levels and
+   measures $X$, the response times and the $\rho_k$ at each level. The **knee** is the range of load in which the mean response
+   time starts to grow steeply; the system is **saturated** when a bottleneck is busy nearly all the time.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Pacheco and Sgro list what a stress test finds. Two items are about capacity.
+
+::: {#exm-oc-stress-findings}
+#### What a stress test finds
+
+With stress tests "we can figure out" race conditions and leaks, and "Capacity: Can we handle our expected load? What if we grow
+the user base 2x? 5x? 10x?" and "Bottlenecks: Under max load, what are the key scalability bottlenecks shown by the system? Do we
+have a bottleneck on CPU, memory, disk I/O, or on a downstream dependency?" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7,
+"Practical stress testing"]. The first is the capacity of @def-response-time; the second is the bottleneck of item 2.
+:::
+
+A load generator is configured by the kind of load. Pacheco and Sgro's Gatling example sets a number of users.
+
+::: {#exm-oc-gatling}
+#### Virtual users
+
+In Pacheco and Sgro's Gatling script, "Line 18 specifies the number of concurrent 'users' we want to execute; the example shows 1,
+but it could be hundreds of thousands", and "Gatling has other execution strategies, such as rampUsers, stressPeakUsers,
+constantUsersPerSec" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 7, Code 7.4]. Each user that waits for its response before the
+next request, with a pause between them (the script's `pause(5)`), makes the test a closed system with $Z = 5\,\mathrm{s}$; a
+strategy that fixes users per second fixes an arrival rate instead.
+:::
+
+Zukerman's always-full system of @exm-little-always-full is a closed system without thinking. Its response time follows from the
+population.
+
+::: {#exm-oc-zukerman-closed}
+#### A closed system without think time
+
+$N$ customers circulate through $k$ busy servers, each departure replaced at once: "$\mathbb E[D] = N/(k\mu)$"
+[@zukerman2013introduction, Homework 3.3, p. 115]. It is item 1 with $M = N$ and $Z = 0$, whose throughput is $k\mu$ because the
+servers never idle. Adding customers only lengthens the queue.
+:::
+
+Real users form a closed system too, but a very large one. Its think times make it look open.
+
+::: {#exm-oc-real-users}
+#### Real users
+
+Each of the photo service's users loads a feed page, looks at it for a while, then scrolls. With $10^8$ users, think times of
+minutes and response times of milliseconds, a user's next request hardly depends on how fast the last one was answered, so the
+arrivals behave like an open stream whose rate is set by the users, not by the servers. A load generator with $50$ threads and no
+think time behaves very differently.
+:::
+
+Service demands add the work of a request at each resource. The feed request visits three.
+
+::: {#exm-oc-demands}
+#### Demands of a feed request
+
+A feed request uses $0.5\,\mathrm{ms}$ of an application server's processor, one cache lookup of $0.05\,\mathrm{ms}$, and, for the
+$30\%$ that miss, a database query of $2\,\mathrm{ms}$: $D_{\mathrm{app}} = 0.5$, $D_{\mathrm{cache}} = 0.05$ and $D_{\mathrm{db}} =
+0.3 \times 2 = 0.6\,\mathrm{ms}$, so $D = 1.15\,\mathrm{ms}$. If one database serves the traffic of one application server, the
+database, not the application, is the bottleneck.
+:::
+
+Demands can be measured without timing individual requests. A window's busy times and its completions suffice.
+
+::: {#exm-oc-measured-demand}
+#### Measuring a demand
+
+In a one-minute window a database was busy $33\,\mathrm{s}$ while the service completed $60\,000$ requests. By item 2, $\rho_{\mathrm{db}}
+= 0.55$ and $D_{\mathrm{db}} = 33/60\,000 = 0.55\,\mathrm{ms}$ per request, whatever the number of queries each request made; the
+monitoring of utilisations and of the request count, two of Gilbert's USE and RED metrics, gives every demand.
+:::
+
+Gilbert's USE method looks at the same quantities from the resource's side. Saturation is its second letter.
+
+::: {#exm-oc-use}
+#### Utilisation, saturation, errors
+
+The USE method monitors "Utilization – The percentage of capacity that is in use", "Saturation – When we exceed the capacity of a
+resource" and "Errors"; Gilbert suggests "a threshold alert that lets us know when utilization reaches 60% so that we can make the
+necessary adjustments to ensure we have plenty of headroom for traffic spikes" [@gilbertSoftwareArchitecturePatterns2024,
+Ch. 12, "The USE method" and "Capacity and concurrency limits"]. At $60\%$ an exponential server's mean response time is $2.5$ service
+times (@thm-mm1); at $90\%$ it is ten.
+:::
+
+An open load test needs its own clock. The script below is illustrative: it needs a running service and is not run.
+
+::: {#exm-oc-load-script}
+#### An open and a closed load generator
+
+The open generator schedules requests at exponentially distributed intervals and sends each on time, whether or not earlier ones
+have been answered; the closed one runs $M$ loops that wait for each response. Only the first can push a system past its knee
+at a chosen rate.
+
+```{.code .illustrative}
+# Illustrative: needs a running feed service at FEED_URL and the aiohttp package; not run, no recorded output.
+import asyncio, random, time, aiohttp
+
+async def call(session, latencies, scheduled):
+    async with session.get(FEED_URL) as r:
+        await r.read()
+    latencies.append(time.monotonic() - scheduled)     # measured from the planned send time
+
+async def open_load(rate, seconds):                     # arrival rate fixed in advance
+    latencies, tasks = [], []
+    async with aiohttp.ClientSession() as s:
+        t, end = time.monotonic(), time.monotonic() + seconds
+        while t < end:
+            t += random.expovariate(rate)
+            await asyncio.sleep(max(0, t - time.monotonic()))
+            tasks.append(asyncio.create_task(call(s, latencies, t)))
+        await asyncio.gather(*tasks)
+    return latencies
+
+async def closed_load(users, think, seconds):           # M users, think time Z
+    latencies, end = [], time.monotonic() + seconds
+    async with aiohttp.ClientSession() as s:
+        async def user():
+            while time.monotonic() < end:
+                await call(s, latencies, time.monotonic())
+                await asyncio.sleep(random.expovariate(1 / think) if think else 0)
+        await asyncio.gather(*(user() for _ in range(users)))
+    return latencies
+```
+
+Measuring from the planned send time is what makes the open generator's latencies honest when the service stalls.
+:::
+
+A closed generator understates the tail when the service stalls. Its users stop sending while they wait.
+
+::: {#exm-oc-stall}
+#### A stall seen by a closed generator
+
+During a one-second stall, an open generator at $1000$ requests per second sends $1000$ requests that all wait, with response times
+from $0$ to $1\,\mathrm{s}$. A closed generator with $10$ users and no think time sends only $10$ requests, which wait about $1\,\mathrm{s}$
+each, and then nothing; the stall contributes $10$ slow measurements among thousands of fast ones instead of $1000$. Item 1 is the
+reason: in a closed system, a slower response delays the next request.
+:::
+
+@fig-oc-closed-network draws a closed system as a queueing network. The users' think time is a box like any other.
+
+::: {#exm-oc-network-figure}
+#### A closed queueing network
+
+In @fig-oc-closed-network $M$ virtual users think for a mean time $Z$, then send a request that uses an application server and,
+with probability $0.3$, the database before returning to its user. The demands of @exm-oc-demands sit on the boxes (the cache's small
+demand is left out, so $D = 1.1\,\mathrm{ms}$), and the throughput $X$ flows around the loop.
+
+![A closed system: virtual users with think time, an application tier and a database, with the demand of each per
+request.](figures/closed_network.svg){#fig-oc-closed-network width=75%}
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise classifies workloads. The question is whether the arrival rate depends on the response time.
+
+::: {#exr-oc-classify}
+#### Open or closed?
+
+Classify, and say what sets the rate: (1) a fleet of sensors that each report every $10\,\mathrm{s}$ regardless of the answers; (2) a
+batch job with $16$ worker threads that each fetch the next record after storing the last; (3) $10^8$ users browsing a feed; (4) a
+mobile app that retries a failed request at once; (5) a load test with `constantUsersPerSec(100)`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(1) open: the rate is fixed by the sensors. (2) closed with $M = 16$ and $Z \approx 0$: the rate is whatever the system allows. (3)
+closed in principle, effectively open because think times dwarf response times (@exm-oc-real-users). (4) open for first attempts,
+but retries add load that grows with failures, a feedback that neither model captures. (5) open: a fixed number of new users per
+second.
+
+## Python
+
+The rule as a function of two flags.
+
+```{.python .run}
+cases = {"sensors": (False, None), "batch workers": (True, 0.0), "feed users": (True, 60.0), "load test, users/s": (False, None)}
+for name, (waits, think) in cases.items():
+    kind = "closed" if waits else "open"
+    note = "" if not waits else (" (behaves as open: think time >> response time)" if think and think > 1 else " (rate set by the system)")
+    print(f"{name:18s}: {kind}{note}")
+```
+
+```{.text .run-output}
+sensors           : open
+batch workers     : closed (rate set by the system)
+feed users        : closed (behaves as open: think time >> response time)
+load test, users/s: open
+```
+::::
+:::
+
+The second exercise computes demands and the bottleneck from a monitoring window. It applies item 2.
+
+::: {#exr-oc-demands}
+#### Demands from a window
+
+In a $10$-minute window the service completed $9 \times 10^5$ requests; the application processors were busy $5400$ processor-seconds
+over $20$ machines, the database $378\,\mathrm{s}$ and the cache $45\,\mathrm{s}$. Give the throughput, each resource's demand per request
+(per machine for the application tier) and utilisation, and the bottleneck.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$X = 1500$ per second. The application tier's total demand is $5400/9 \times 10^5 = 6\,\mathrm{ms}$ of processor per request, spread
+over $20$ machines, so each machine has a demand of $0.3\,\mathrm{ms}$ per request of the whole service and utilisation $0.45$; the
+database has $0.42\,\mathrm{ms}$ and $\rho = 0.63$; the cache $0.05\,\mathrm{ms}$ and $0.075$. The database is the bottleneck: it limits
+the service to $1/0.42\,\mathrm{ms} = 2381$ requests per second.
+
+## Python
+
+The demands and utilisations.
+
+```{.python .run}
+window, done = 600.0, 9e5
+busy = {"app (per machine)": 5400 / 20, "database": 378.0, "cache": 45.0}
+X = done / window
+for k, b in busy.items():
+    print(f"{k:18s}: demand {b / done * 1000:.3f} ms, utilisation {b / window:.3f}")
+D_max = max(b / done for b in busy.values())
+print(f"throughput {X:.0f}/s, bound 1/D_max = {1 / D_max:.0f}/s")
+```
+
+```{.text .run-output}
+app (per machine) : demand 0.300 ms, utilisation 0.450
+database          : demand 0.420 ms, utilisation 0.630
+cache             : demand 0.050 ms, utilisation 0.075
+throughput 1500/s, bound 1/D_max = 2381/s
+```
+::::
+:::
+
+The third exercise asks how fast an open system can be loaded. The bottleneck's demand answers it.
+
+::: {#exr-oc-open-saturation}
+#### The open system's limit
+
+Prove that an open system observed over a long window in which it keeps up ($X = \lambda$) has $\rho_k = \lambda D_k$ for every
+resource, so that it can keep up only if $\lambda \leq 1/D_{\max}$. For the demands of @exm-oc-demands, what arrival rate saturates
+one application server with its own database?
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By item 2, $\rho_k = B_k/\Delta = (C/\Delta)(B_k/C) = XD_k$, and $X = \lambda$ when the system keeps up. Since $\rho_k \leq 1$, $\lambda
+\leq 1/D_k$ for every $k$, the strongest constraint being $1/D_{\max}$. With $D_{\mathrm{db}} = 0.6\,\mathrm{ms}$ the limit is $1667$
+requests per second, below the application server's $2000$.
+
+## Python
+
+The limits per resource.
+
+```{.python .run}
+D = {"app": 0.5e-3, "cache": 0.05e-3, "db": 0.6e-3}
+for k, d in D.items():
+    print(f"{k:5s}: saturates at {1 / d:,.0f} requests/s")
+print("system limit:", round(1 / max(D.values())), "requests/s")
+```
+
+```{.text .run-output}
+app  : saturates at 2,000 requests/s
+cache: saturates at 20,000 requests/s
+db   : saturates at 1,667 requests/s
+system limit: 1667 requests/s
+```
+::::
+:::
+
+The fourth exercise simulates the stall of @exm-oc-stall. The two generators report different p99s for the same service.
+
+::: {#exr-oc-stall-sim}
+#### Two generators, one stall
+
+A server answers each request in $10\,\mathrm{ms}$, except that it stalls completely for $1\,\mathrm{s}$ every $30\,\mathrm{s}$. Simulate
+$300\,\mathrm{s}$ with an open generator at $50$ requests per second and with a closed generator of one user and no think time, which
+also sends about $50$ requests per second when no stall occurs at $Z = 10\,\mathrm{ms}$, and compare the p99s they report.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The open generator keeps sending during each stall, so about $3\%$ of its requests wait up to a second and its p99 is several hundred
+milliseconds. The closed user sends one request into each stall and waits, so only one measurement in about $1500$ is slow and its p99
+is $10\,\mathrm{ms}$: the closed test hides the stalls. Measuring the open generator from the planned send time (@exm-oc-load-script)
+is what preserves them.
+
+## Python
+
+Both generators against the same stalling server.
+
+```{.python .run}
+import numpy as np
+def finish(t):                                   # completion time of a request sent at t to the stalling server
+    phase = t % 30.0
+    start = t if phase >= 1.0 else t - phase + 1.0
+    return start + 0.01
+rng = np.random.default_rng(24)
+sends = np.cumsum(rng.exponential(1 / 50, 15_000)); sends = sends[sends < 300]
+open_lat = np.array([finish(t) - t for t in sends])
+closed_lat, t = [], 0.0
+while t < 300:
+    d = finish(t); closed_lat.append(d - t); t = d + 0.01      # think time 10 ms
+p99 = lambda x: np.quantile(x, 0.99, method="inverted_cdf")
+print(f"open: {len(open_lat)} requests, p99 {p99(open_lat) * 1000:.0f} ms; closed: {len(closed_lat)} requests, p99 {p99(closed_lat) * 1000:.0f} ms")
+```
+
+```{.text .run-output}
+open: 14967 requests, p99 715 ms; closed: 14507 requests, p99 10 ms
+```
+::::
+:::
+
+The fifth exercise sizes a closed load test for a target rate. Little's law applied to the loop of users gives it.
+
+::: {#exr-oc-users-for-rate}
+#### Users for a target rate
+
+A closed test should reach $X = 1500$ requests per second against a service whose response time at that rate is expected to be
+$W = 40\,\mathrm{ms}$. Use Little's law (@thm-littles-law) on the loop of users, each of whom is always either waiting or thinking, to
+find the number of users needed with $Z = 0$ and with $Z = 1\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Every user is in the loop at all times, so the loop holds $M$ users; each request's stay in the loop is its response time plus the
+following think time, $W + Z$; the rate into the loop is $X$. Little's law gives $M = X(W + Z)$: $60$ users without think time and
+$1560$ with a second of it.
+
+## Python
+
+The two populations.
+
+```{.python .run}
+X, W = 1500, 0.040
+for Z in (0.0, 1.0):
+    print(f"Z = {Z} s: M = {X * (W + Z):.0f} users")
+```
+
+```{.text .run-output}
+Z = 0.0 s: M = 60 users
+Z = 1.0 s: M = 1560 users
+```
+::::
+:::
+
+The sixth exercise checks the plan of a stress test in Pacheco and Sgro's sense. It goes beyond the expected peak.
+
+::: {#exr-oc-stress-plan}
+#### A load test and a stress test
+
+Plan the open load levels of a test for one feed server: a load test up to the expected peak of $1192$ requests per second, and a
+stress test beyond it up to twice the capacity of $2000$. For each level give the utilisation and, under the M/M/1 model of
+@thm-mm1, the predicted mean response time, or "unstable".
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Steps of $400$ requests per second from $400$ to $4000$: the load test ends at the step that covers $1192$; above $2000$ the server
+cannot keep up, the backlog grows during each step, and the stress test observes how the server fails (errors, timeouts, memory)
+rather than a response time.
+
+## Python
+
+The levels.
+
+```{.python .run}
+mu = 2000
+for lam in range(400, 4001, 400):
+    rho = lam / mu
+    w = f"{1000 / (mu - lam):.2f} ms" if rho < 1 else "unstable"
+    tag = "load test" if lam <= 1200 else "stress test"
+    print(f"{lam:5d}/s: rho {rho:.2f}, W {w:9s} ({tag})")
+```
+
+```{.text .run-output}
+  400/s: rho 0.20, W 0.62 ms   (load test)
+  800/s: rho 0.40, W 0.83 ms   (load test)
+ 1200/s: rho 0.60, W 1.25 ms   (load test)
+ 1600/s: rho 0.80, W 2.50 ms   (stress test)
+ 2000/s: rho 1.00, W unstable  (stress test)
+ 2400/s: rho 1.20, W unstable  (stress test)
+ 2800/s: rho 1.40, W unstable  (stress test)
+ 3200/s: rho 1.60, W unstable  (stress test)
+ 3600/s: rho 1.80, W unstable  (stress test)
+ 4000/s: rho 2.00, W unstable  (stress test)
+```
+::::
+:::
+
+The seventh exercise compares an open and a closed system with the same mean load. The closed system cannot run away.
+
+::: {#exr-oc-open-vs-closed}
+#### The same load, two kinds of system
+
+A server with exponential service of mean $1\,\mathrm{ms}$ receives (a) a Poisson stream of $900$ requests per second, or (b)
+requests from $M = 10$ closed users with exponential think time of mean $Z = 10\,\mathrm{ms}$, whose rate without any queueing,
+$M/(1\,\mathrm{ms} + Z) = 909$ per second, is about the same. Simulate both and compare the mean response times.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The open system is an M/M/1 queue at $\rho = 0.9$, with $W = 10\,\mathrm{ms}$. The closed one can never hold more than $10$ requests,
+so its queue is bounded: its response time is under $3\,\mathrm{ms}$, and its throughput, about $780$ per second, falls short of
+$909$ because each user's waiting delays its next request. A closed load test with few users cannot reproduce the tail of an open
+workload of a similar rate.
+
+## Python
+
+Two seeded simulations.
+
+```{.python .run}
+import numpy as np, heapq
+rng = np.random.default_rng(25)
+n = 200_000
+a = np.cumsum(rng.exponential(1 / 900, n)); s = rng.exponential(0.001, n)
+d = np.empty(n); free = 0.0
+for i in range(n):
+    free = max(free, a[i]) + s[i]; d[i] = free
+print(f"open : X {n / d[-1]:.0f}/s, W {np.mean(d - a) * 1000:.2f} ms")
+M, Z = 10, 0.010
+events = [(rng.exponential(Z), u) for u in range(M)]; heapq.heapify(events)
+free, done, total = 0.0, 0, 0.0
+while done < n:
+    t, u = heapq.heappop(events)
+    free = max(free, t) + rng.exponential(0.001)
+    total += free - t; done += 1
+    heapq.heappush(events, (free + rng.exponential(Z), u))
+print(f"closed: X {done / free:.0f}/s, W {total / done * 1000:.2f} ms")
+```
+
+```{.text .run-output}
+open : X 902/s, W 9.83 ms
+closed: X 784/s, W 2.76 ms
+```
+::::
+:::
+
+The eighth exercise turns Gilbert's $60\%$ alert into time. Growth decides when headroom runs out.
+
+::: {#exr-oc-headroom-time}
+#### Time until saturation
+
+A bottleneck is at $\rho = 0.6$ and the load grows $5\%$ per month. How many months until it reaches $0.9$, and how many until
+$1.0$? What does the M/M/1 model predict for the mean response time at each, in service times?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By the utilisation law of @exr-oc-open-saturation, $\rho$ grows with the load: $0.6 \times 1.05^m = 0.9$ gives $m = \log 1.5/\log
+1.05 = 8.3$ months, and $1.0$ is reached after $10.5$ months. The mean response time goes from $2.5$ to $10$ service times at $0.9$,
+and has no steady state at $1.0$. An alert at $60\%$ leaves about eight months to add capacity before the knee.
+
+## Python
+
+The months.
+
+```{.python .run}
+from math import log
+for target in (0.9, 1.0):
+    m = log(target / 0.6) / log(1.05)
+    print(f"rho = {target}: after {m:.1f} months; W = {'unbounded' if target >= 1 else f'{1 / (1 - target):.0f} service times'}")
+```
+
+```{.text .run-output}
+rho = 0.9: after 8.3 months; W = 10 service times
+rho = 1.0: after 10.5 months; W = unbounded
+```
+::::
+:::
+
+The ninth exercise finds the knee of a measured curve. Item 3 defines it loosely; the exercise makes a rule.
+
+::: {#exr-oc-find-knee}
+#### Locating the knee
+
+A load test measures mean response times of $1.0, 1.1, 1.3, 1.6, 2.1, 3.0, 5.2, 11$ ms at utilisations $\rho = 0.2, 0.3, 0.4, 0.5,
+0.6, 0.7, 0.8, 0.9$. Define the knee as the first load at which the slope
+of $W$ exceeds twice its slope at low load, and find it. Compare with the M/M/1 curve $W = 1/(1 - \rho)$ in units of the service
+time.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The low-load slope, between $0.2$ and $0.3$, is $1\,\mathrm{ms}$ per unit of $\rho$; the slope first exceeds $2$ on the interval from $0.4$ to
+$0.5$ and keeps rising. By this rule the knee begins at $\rho = 0.4$. The M/M/1 curve, $1.25, 1.43, 1.67, 2, 2.5, 3.3, 5, 10$, has the
+same shape; "the knee" depends on the rule chosen, and a design should state its target utilisation rather than rely on the word.
+
+## Python
+
+The slopes and the rule.
+
+```{.python .run}
+rho = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+W = [1.0, 1.1, 1.3, 1.6, 2.1, 3.0, 5.2, 11.0]
+slopes = [(W[i + 1] - W[i]) / 0.1 for i in range(len(W) - 1)]
+base = slopes[0]
+knee = next(rho[i] for i, s in enumerate(slopes) if s > 2 * base)
+print("slopes:", [round(s, 1) for s in slopes]); print("knee begins at rho =", knee)
+print("M/M/1:", [round(1 / (1 - r), 2) for r in rho])
+```
+
+```{.text .run-output}
+slopes: [1.0, 2.0, 3.0, 5.0, 9.0, 22.0, 58.0]
+knee begins at rho = 0.4
+M/M/1: [1.25, 1.43, 1.67, 2.0, 2.5, 3.33, 5.0, 10.0]
+```
+::::
+:::
+
+The tenth exercise asks which resource to upgrade. Only the bottleneck's demand limits throughput.
+
+::: {#exr-oc-upgrade}
+#### Which upgrade helps?
+
+With the demands of @exm-oc-demands, compare the limit $1/D_{\max}$ after (a) making the application processor twice as fast, (b)
+making the database twice as fast, and (c) adding a cache that removes half of the database queries.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Now $D_{\max} = D_{\mathrm{db}} = 0.6\,\mathrm{ms}$ and the limit is $1667$ per second. (a) leaves the database at $0.6$: no gain. (b)
+halves it to $0.3$, and the application ($0.5$) becomes the bottleneck: $2000$ per second. (c) also halves the database's demand,
+with the same result as (b) and no new hardware.
+
+## Python
+
+The three limits.
+
+```{.python .run}
+base = {"app": 0.5, "cache": 0.05, "db": 0.6}
+options = {"now": base, "(a) faster app": {**base, "app": 0.25}, "(b) faster db": {**base, "db": 0.3},
+           "(c) fewer queries": {**base, "db": 0.3}}
+for name, D in options.items():
+    k = max(D, key=D.get)
+    print(f"{name:18s}: bottleneck {k:5s}, limit {1000 / D[k]:,.0f} requests/s")
+```
+
+```{.text .run-output}
+now               : bottleneck db   , limit 1,667 requests/s
+(a) faster app    : bottleneck db   , limit 1,667 requests/s
+(b) faster db     : bottleneck app  , limit 2,000 requests/s
+(c) fewer queries : bottleneck app  , limit 2,000 requests/s
+```
+::::
+:::
+::::
+
+## Operational bounds and the knee
+
+The bounds below need no model of arrivals or service times. They follow from the identities of item 2 and from Little's law
+applied to the loop of a closed system, and they bound the throughput and the response time of the system at every population.
+Their two pieces meet at a population $M^*$: below it the system is limited by its users, above it by its bottleneck. That
+population is where a closed load test's knee must lie.
+
+:::: {.statement-box}
+::: {#prp-operational-bounds}
+#### Operational bounds of a closed system
+
+Consider a closed system as in @def-open-closed-system with $M$ users, observed over windows on which the long-run limits of
+@thm-littles-law exist, with throughput $X$, mean response time $W$, mean think time $Z$, demands $D_k$, $D = \sum_kD_k$ and
+$D_{\max} = \max_kD_k$. Suppose that a request is served by at most one resource at a time, so that its response time is at
+least the sum of its service times. Then:
+
+(a) (**utilisation law**) $\rho_k = XD_k$ for every resource;
+
+(b) (**bottleneck bound**) $X \leq 1/D_{\max}$;
+
+(c) (**response time law**) $W = M/X - Z$;
+
+(d) (**bounds**) $X \leq \min\bigl(M/(D + Z),\ 1/D_{\max}\bigr)$ and $W \geq \max\bigl(D,\ MD_{\max} - Z\bigr)$;
+
+(e) (**knee**) the two throughput bounds are equal at $M^* = (D + Z)/D_{\max}$; for $M \leq M^*$ the first is the smaller, and for
+$M \geq M^*$ the second.
+:::
+
+::::
+
+*Proof.* (a) With the notation of item 2, $\rho_k = B_k/\Delta = (C/\Delta)(B_k/C) = XD_k$; the identity holds on every window and so
+in the limit.
+
+(b) A resource is busy at most all the time, $\rho_k \leq 1$, so by (a) $XD_k \leq 1$ for every $k$, in particular for a bottleneck.
+
+(c) Treat the loop as a system in the sense of @thm-littles-law: a "request" enters it when a user submits a request and leaves when
+that user submits the next one, so its stay is the response time plus the following think time, with mean $W + Z$, and its entry rate
+is $X$. Every user always has exactly one such stay in progress, so the number in the system is $M$ at all times and its time average
+is $M$. Little's law gives $M = X(W + Z)$, that is $W = M/X - Z$.
+
+(d) Each request's response time is at least the sum of its service times, whose average over the completed requests is $\sum_kB_k/C
+= D$; so $W \geq D$. By (c), $X = M/(W + Z) \leq M/(D + Z)$, which with (b) gives the first bound. By (c) and (b), $W = M/X - Z \geq
+MD_{\max} - Z$, which with $W \geq D$ gives the second.
+
+(e) $M/(D + Z) = 1/D_{\max}$ exactly when $M = (D + Z)/D_{\max}$, and $M/(D + Z)$ increases in $M$ while $1/D_{\max}$ does not
+depend on it. $\square$
+
+The bounds draw two straight lines for each quantity. Below $M^*$ throughput can grow at most linearly with the number of users and
+the response time can be as low as $D$; above $M^*$ throughput is capped at $1/D_{\max}$ and each further user adds at least
+$D_{\max}$ to the response time. The real curves lie on the safe side of the lines and bend around their corner; queueing, which the
+bounds ignore, makes the bend gradual, as the M/M/1 curve of @fig-mm1-response bends around $\rho = 1$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The response time law gives the response time from three counts. No timing of individual requests is needed.
+
+::: {#exm-opb-response-law}
+#### Response time from counts
+
+A closed test with $M = 200$ users and $Z = 1\,\mathrm{s}$ completes $X = 190$ requests per second. By part (c), $W = 200/190 - 1 =
+53\,\mathrm{ms}$. If the generator also reports a mean of $20\,\mathrm{ms}$, one of the two measurements is wrong, for example because
+the generator excludes timeouts.
+:::
+
+The knee of the feed test follows from the demands of @exm-oc-demands. Part (e) computes it.
+
+::: {#exm-opb-feed-knee}
+#### The knee of a feed test
+
+With $D = 1.15\,\mathrm{ms}$, $D_{\max} = 0.6\,\mathrm{ms}$ and virtual users with $Z = 0$, part (e) gives $M^* = 1.15/0.6 = 1.9$: two
+users without think time already saturate the database. With $Z = 1\,\mathrm{s}$, $M^* = 1001.15/0.6 = 1669$ users. A test that ramps
+users must reach these numbers to see the knee at all.
+:::
+
+@fig-opb-closed-bounds shows the bounds with a simulated closed system. The simulated curves bend around the corner of the lines.
+
+::: {#exm-opb-figure}
+#### The bounds and the curves
+
+In @fig-opb-closed-bounds, a seeded simulation of the system of @fig-oc-closed-network with exponential services and think times gives
+the throughput and the mean response time for $1$ to $80$ users; both lie within the bounds of part (d) and approach them far from
+$M^*$.
+
+![Throughput (left) and mean response time (right) of a simulated closed system against the number of users, with the bounds of the
+proposition (dashed) meeting at the knee.](figures/closed_bounds.svg){#fig-opb-closed-bounds width=100%}
+:::
+
+Part (a) gives demands from monitoring. It is how the inputs of the bounds are measured.
+
+::: {#exm-opb-utilisation-law}
+#### Demands from utilisation
+
+A database at $\rho = 0.63$ while the service completes $1500$ requests per second has $D_{\mathrm{db}} = 0.63/1500 = 0.42\,\mathrm{ms}$ by
+part (a), as in @exr-oc-demands. The law is an identity, so it holds whatever the queueing inside the database.
+:::
+
+Part (b) says which upgrade cannot help. Capacity added elsewhere than at the bottleneck is idle.
+
+::: {#exm-opb-non-bottleneck}
+#### Upgrading the wrong resource
+
+Doubling the application servers in @exr-oc-upgrade lowers $D_{\mathrm{app}}$ but leaves $1/D_{\max}$ at $1667$ requests per second,
+so by part (b) no population of users gets more than that; part (d)'s response-time bound for large $M$, $MD_{\max} - Z$, is
+unchanged too.
+:::
+
+Zukerman's always-full system is part (c) at its extreme. Without think time the population is all in the system.
+
+::: {#exm-opb-zukerman}
+#### The always-full system again
+
+With $Z = 0$ and $k$ always-busy servers of rate $\mu$, $X = k\mu$ and part (c) gives $W = M/(k\mu)$, Zukerman's $N/(k\mu)$
+[@zukerman2013introduction, Homework 3.3, p. 115]. Here the bottleneck bound is attained: $D_{\max} = 1/(k\mu)$ per request for the pool
+seen as one resource of $k$ servers, and $X = 1/D_{\max}$.
+:::
+
+An open system obeys part (a) too. Its throughput is its arrival rate.
+
+::: {#exm-opb-open}
+#### The open version
+
+In an open system that keeps up, $X = \lambda$ and part (a) gives $\rho_k = \lambda D_k$ (@exr-oc-open-saturation). The feed's
+database at $\lambda = 1192$ requests per second and $D_{\mathrm{db}} = 0.6\,\mathrm{ms}$ has $\rho_{\mathrm{db}} = 0.72$; by @thm-mm1,
+if it behaved as an M/M/1 queue, its part of the response time would be $1/(1 - 0.72) = 3.6$ times its demand.
+:::
+
+Beyond the knee each additional user adds a fixed amount to the response time. Part (d) gives the amount.
+
+::: {#exm-opb-linear-growth}
+#### One more user
+
+Above $M^*$ the lower bound $MD_{\max} - Z$ rises by $D_{\max}$ per user: with $D_{\max} = 0.6\,\mathrm{ms}$, a thousand users beyond the
+knee add at least $0.6\,\mathrm{s}$ to every response. A closed system does not become unstable, as an open one does; it becomes slow
+linearly, which is why closed tests show a straight line where open ones show a wall.
+:::
+
+Real users think for a long time. Their knee is at a very large population.
+
+::: {#exm-opb-real-users}
+#### The knee for real users
+
+For users with $Z = 60\,\mathrm{s}$ and a single feed server with its database, $M^* = (60 + 0.00115)/0.0006 = 10^5$ users, so the
+$10^8$ users of the service need about $1000$ such server pairs at the knee, and more for headroom. The number of users a service can
+support is its think time divided by its bottleneck demand.
+:::
+
+A simulation checks part (c) against measured averages. The law holds exactly in the long run.
+
+::: {#exm-opb-simulation}
+#### Checking the response time law
+
+A seeded closed system with $M = 20$ users, exponential think time $Z = 10\,\mathrm{ms}$ and one exponential server of mean
+$1\,\mathrm{ms}$: the run below measures $X$ and $W$ and compares $W$ with $M/X - Z$.
+
+```{.python .run}
+import heapq, numpy as np
+rng = np.random.default_rng(26)
+M, Z, S, n = 20, 0.010, 0.001, 300_000
+events = [(rng.exponential(Z), u) for u in range(M)]; heapq.heapify(events)
+free, total, done = 0.0, 0.0, 0
+while done < n:
+    t, u = heapq.heappop(events)
+    free = max(free, t) + rng.exponential(S)
+    total += free - t; done += 1
+    heapq.heappush(events, (free + rng.exponential(Z), u))
+X, W = done / free, total / done
+print(f"X = {X:.1f}/s, W = {W * 1000:.3f} ms, M/X - Z = {(M / X - Z) * 1000:.3f} ms; bounds: X <= {min(M / (S + Z), 1 / S):.0f}")
+```
+
+```{.text .run-output}
+X = 998.9/s, W = 10.030 ms, M/X - Z = 10.023 ms; bounds: X <= 1000
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise tabulates part (d). It gives both bounds for a range of populations.
+
+::: {#exr-opb-table}
+#### A table of bounds
+
+For $D = 1.15\,\mathrm{ms}$, $D_{\max} = 0.6\,\mathrm{ms}$ and $Z = 10\,\mathrm{ms}$, tabulate the throughput and response-time bounds
+for $M = 1, 5, 10, 18, 20, 50, 100$, and give $M^*$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$M^* = 11.15/0.6 = 18.6$. Below it the throughput bound is $M/11.15\,\mathrm{ms}$ and the response-time bound $1.15\,\mathrm{ms}$; above
+it $1667$ per second and $0.6M - 10\,\mathrm{ms}$.
+
+## Python
+
+The table.
+
+```{.python .run}
+D, Dmax, Z = 1.15, 0.6, 10.0                       # ms
+print(f"M* = {(D + Z) / Dmax:.2f}")
+for M in (1, 5, 10, 18, 20, 50, 100):
+    print(f"M = {M:3d}: X <= {min(M / (D + Z), 1 / Dmax) * 1000:7.1f}/s, W >= {max(D, M * Dmax - Z):6.2f} ms")
+```
+
+```{.text .run-output}
+M* = 18.58
+M =   1: X <=    89.7/s, W >=   1.15 ms
+M =   5: X <=   448.4/s, W >=   1.15 ms
+M =  10: X <=   896.9/s, W >=   1.15 ms
+M =  18: X <=  1614.3/s, W >=   1.15 ms
+M =  20: X <=  1666.7/s, W >=   2.00 ms
+M =  50: X <=  1666.7/s, W >=  20.00 ms
+M = 100: X <=  1666.7/s, W >=  50.00 ms
+```
+::::
+:::
+
+The second exercise proves part (c) for a window that starts and ends with every user thinking. Then no limit is needed.
+
+::: {#exr-opb-window}
+#### The law on a window
+
+Suppose that at the start and the end of a window of length $\Delta$ every user is thinking, and that the window contains whole cycles
+only. Prove that $M\Delta = \sum_i(W_i + Z_i)$ over the $C$ requests of the window, where $Z_i$ is the think time after request $i$, and
+deduce $W = M/X - Z$ with $W$ and $Z$ the averages over the window.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each user's time in the window is the sum of its response times and think times, since it is always doing one or the other and the
+window holds whole cycles. Summing over users gives $M\Delta = \sum_i(W_i + Z_i)$. Dividing by $C$, $M\Delta/C = W + Z$, and $\Delta/C =
+1/X$, so $M/X = W + Z$: the window version of @exr-little-window-error.
+
+## Python
+
+A seeded closed system of ten users: over a long horizon the users' total time, $M$ times the horizon, equals the sum of
+their cycles up to the requests still in progress at the end.
+
+```{.python .run}
+import heapq, numpy as np
+rng = np.random.default_rng(27)
+M, Z, S, n = 10, 0.010, 0.001, 200_000
+ev = [(rng.exponential(Z), u) for u in range(M)]; heapq.heapify(ev)
+free, cycles = 0.0, 0.0
+for _ in range(n):
+    t, u = heapq.heappop(ev)
+    free = max(free, t) + rng.exponential(S)
+    think = rng.exponential(Z)
+    cycles += (free - t) + think
+    heapq.heappush(ev, (free + think, u))
+horizon = max(t for t, _ in ev)
+print(f"M x horizon {M * horizon:.2f} s, sum of cycles {cycles:.2f} s, relative difference {abs(M * horizon - cycles) / cycles:.1e}")
+```
+
+```{.text .run-output}
+M x horizon 2556.26 s, sum of cycles 2556.03 s, relative difference 9.2e-05
+```
+::::
+:::
+
+The third exercise inverts part (c) to find the think time. Monitoring rarely records it.
+
+::: {#exr-opb-think-time}
+#### The users' think time
+
+A service has $M = 5 \times 10^5$ connected users, a throughput of $8000$ requests per second and a mean response time of $60\,\mathrm{ms}$.
+What is the users' mean think time, assuming each has at most one request outstanding?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (c), $Z = M/X - W = 62.5 - 0.06 = 62.4\,\mathrm{s}$. The response time is a negligible part of each cycle, as for real users in
+@exm-oc-real-users.
+
+## Python
+
+The think time.
+
+```{.python .run}
+M, X, W = 5e5, 8000, 0.060
+print(f"Z = {M / X - W:.2f} s")
+```
+
+```{.text .run-output}
+Z = 62.44 s
+```
+::::
+:::
+
+The fourth exercise uses part (d) to check measurements for consistency. A measured point outside the bounds is an error.
+
+::: {#exr-opb-consistency}
+#### Impossible measurements
+
+With $D = 2\,\mathrm{ms}$, $D_{\max} = 1\,\mathrm{ms}$ and $Z = 0$, a test reports $(M, X, W) = (1, 520, 1.9)$, $(4, 980, 4.1)$ and $(8,
+1100, 7.0)$, with $X$ per second and $W$ in milliseconds. Which reports violate part (c) or (d)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first has $W = 1.9 < D = 2$, impossible, and $X = 520 > M/D = 500$; the second is consistent ($M/X = 4.08 \approx W$ and $X \leq 1000$);
+the third has $X = 1100 > 1/D_{\max} = 1000$, impossible, and $M/X = 7.3 \neq 7.0$. Such points indicate a wrong demand or a
+generator that drops slow requests.
+
+## Python
+
+The checks.
+
+```{.python .run}
+D, Dmax, Z = 2.0, 1.0, 0.0
+for M, X, W in ((1, 520, 1.9), (4, 980, 4.1), (8, 1100, 7.0)):
+    bad = []
+    if W < D: bad.append("W < D")
+    if X / 1000 > min(M / (D + Z), 1 / Dmax): bad.append("X above bound")
+    if abs(M / X * 1000 - Z - W) > 0.1 * W: bad.append("response time law")
+    print(f"M = {M}: {'consistent' if not bad else ', '.join(bad)}")
+```
+
+```{.text .run-output}
+M = 1: W < D, X above bound
+M = 4: consistent
+M = 8: X above bound
+```
+::::
+:::
+
+The fifth exercise finds the knee of a balanced system. When all demands are equal, $M^*$ is the number of resources plus the think
+time's share.
+
+::: {#exr-opb-balanced}
+#### A balanced system
+
+Prove that if $K$ resources have equal demands $D_k = \delta$, then $M^* = K + Z/\delta$. Why does balancing the demands raise the
+throughput bound for a given total demand $D$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$D = K\delta$ and $D_{\max} = \delta$, so $M^* = (K\delta + Z)/\delta = K + Z/\delta$. For a fixed total $D$, $D_{\max} \geq D/K$ with equality
+only when all demands are equal; so the bottleneck bound $1/D_{\max} \leq K/D$ is largest for a balanced system. Shifting work from the
+bottleneck to an idle resource raises capacity without reducing total work.
+
+## Python
+
+Two systems with the same total demand.
+
+```{.python .run}
+for name, demands in (("balanced", [0.5, 0.5, 0.5]), ("unbalanced", [1.0, 0.3, 0.2])):
+    D, Dmax = sum(demands), max(demands)
+    print(f"{name:10s}: D = {D} ms, X <= {1000 / Dmax:.0f}/s, M* (Z = 0) = {D / Dmax:.1f}")
+```
+
+```{.text .run-output}
+balanced  : D = 1.5 ms, X <= 2000/s, M* (Z = 0) = 3.0
+unbalanced: D = 1.5 ms, X <= 1000/s, M* (Z = 0) = 1.5
+```
+::::
+:::
+
+The sixth exercise asks how many users keep the response time within a target. Part (d) gives a necessary condition.
+
+::: {#exr-opb-max-users}
+#### Users within a target
+
+With $D_{\max} = 0.6\,\mathrm{ms}$ and $Z = 60\,\mathrm{s}$, prove that a mean response time of at most $W^\circ = 100\,\mathrm{ms}$ is
+possible only for $M \leq (W^\circ + Z)/D_{\max}$, and compute the bound. Is the bound sufficient?
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By part (d), $W \geq MD_{\max} - Z$, so $W \leq W^\circ$ requires $MD_{\max} - Z \leq W^\circ$. The bound is $60.1/0.0006 = 100\,167$
+users. It is not sufficient: it ignores queueing, and near $M^*$ the true response time is well above the bound; a model or a test
+is needed to find how far.
+
+## Python
+
+The bound.
+
+```{.python .run}
+Dmax, Z, Wt = 0.0006, 60.0, 0.100
+print(f"M <= {(Wt + Z) / Dmax:,.0f} users; knee M* with D = 1.15 ms: {(0.00115 + Z) / Dmax:,.0f}")
+```
+
+```{.text .run-output}
+M <= 100,167 users; knee M* with D = 1.15 ms: 100,002
+```
+::::
+:::
+
+The seventh exercise shows how the knee moves when the bottleneck becomes faster. It is part (e) before and after an upgrade.
+
+::: {#exr-opb-move-knee}
+#### Moving the knee
+
+With $D_{\mathrm{app}} = 0.5$, $D_{\mathrm{cache}} = 0.05$, $D_{\mathrm{db}} = 0.6\,\mathrm{ms}$ and $Z = 10\,\mathrm{ms}$, give $M^*$ and the
+throughput bound, then the same after halving $D_{\mathrm{db}}$. By how much does each change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Before: $D = 1.15$, $M^* = 18.6$, $X \leq 1667$ per second. After: $D = 0.85$, $D_{\max} = 0.5$ (now the application), $M^* = 21.7$, $X
+\leq 2000$. The throughput bound rises by $20\%$, not $100\%$: halving the database's demand makes another resource the bottleneck.
+
+## Python
+
+Before and after.
+
+```{.python .run}
+Z = 10.0
+for name, d in (("before", {"app": 0.5, "cache": 0.05, "db": 0.6}), ("after", {"app": 0.5, "cache": 0.05, "db": 0.3})):
+    D, Dmax = sum(d.values()), max(d.values())
+    print(f"{name:6s}: D = {D:.2f} ms, bottleneck {max(d, key=d.get)}, M* = {(D + Z) / Dmax:.1f}, X <= {1000 / Dmax:.0f}/s")
+```
+
+```{.text .run-output}
+before: D = 1.15 ms, bottleneck db, M* = 18.6, X <= 1667/s
+after : D = 0.85 ms, bottleneck app, M* = 21.7, X <= 2000/s
+```
+::::
+:::
+
+The eighth exercise simulates a closed system across the knee and checks the bounds point by point. It is the data behind
+@fig-opb-closed-bounds.
+
+::: {#exr-opb-simulate}
+#### The bounds in a simulation
+
+Simulate the closed system of @exm-opb-simulation for $M = 2, 11, 40$ and check that the measured $X$ and $W$ satisfy part (d).
+How close is each point to the nearer bound?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Here $D = D_{\max} = 1\,\mathrm{ms}$ and $Z = 10\,\mathrm{ms}$, so $M^* = 11$. At $M = 2$ the throughput is close to $M/(D + Z)$; at $M =
+40$, close to $1/D_{\max}$, with $W$ close to $MD_{\max} - Z = 30\,\mathrm{ms}$; at the knee, $M = 11$, both are furthest from their
+bounds, because queueing is largest relative to the bounds there.
+
+## Python
+
+The three simulations.
+
+```{.python .run}
+import heapq, numpy as np
+def closed(M, Z=0.010, S=0.001, n=100_000, seed=28):
+    rng = np.random.default_rng(seed)
+    ev = [(rng.exponential(Z), u) for u in range(M)]; heapq.heapify(ev)
+    free = total = 0.0
+    for _ in range(n):
+        t, u = heapq.heappop(ev)
+        free = max(free, t) + rng.exponential(S); total += free - t
+        heapq.heappush(ev, (free + rng.exponential(Z), u))
+    return n / free, total / n
+for M in (2, 11, 40):
+    X, W = closed(M)
+    print(f"M = {M:2d}: X = {X:6.0f} (bound {min(M / 0.011, 1000):6.0f}), W = {W * 1000:6.2f} ms (bound {max(1, M - 10):5.1f})")
+```
+
+```{.text .run-output}
+M =  2: X =    180 (bound    182), W =   1.09 ms (bound   1.0)
+M = 11: X =    836 (bound   1000), W =   3.16 ms (bound   1.0)
+M = 40: X =   1000 (bound   1000), W =  29.95 ms (bound  30.0)
+```
+::::
+:::
+
+The ninth exercise relates the knee of a closed test to the utilisation of an open one. The bottleneck's utilisation is the common
+measure.
+
+::: {#exr-opb-utilisation-at-knee}
+#### Utilisation along the bound
+
+Prove that on the throughput bound $X = M/(D + Z)$, the bottleneck's utilisation is $\rho_{\max} = M/M^*$, so that the knee is where the
+bottleneck would be fully used if there were no queueing. For the system of @exr-opb-table, at which $M$ would $\rho_{\max}$ be $0.6$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By part (a), $\rho_{\max} = XD_{\max} = MD_{\max}/(D + Z) = M/M^*$. At $\rho_{\max} = 0.6$, $M = 0.6M^* = 0.6 \times 18.6 = 11.2$. Since
+the actual throughput is below the bound, the actual utilisation at $M = 11$ is below $0.6$, and a test aimed at $60\%$ needs a few more
+users than $11$.
+
+## Python
+
+The population for $60\%$.
+
+```{.python .run}
+D, Dmax, Z = 1.15, 0.6, 10.0
+Mstar = (D + Z) / Dmax
+print(f"M* = {Mstar:.2f}; rho_max = 0.6 at M = {0.6 * Mstar:.1f} on the bound")
+```
+
+```{.text .run-output}
+M* = 18.58; rho_max = 0.6 at M = 11.2 on the bound
+```
+::::
+:::
+
+The tenth exercise plans a closed load test for the feed with all of the section's tools. It ends the chapter's arithmetic.
+
+::: {#exr-opb-test-plan}
+#### A test plan for the feed
+
+A test of one feed server and its database uses virtual users with $Z = 100\,\mathrm{ms}$ and the demands of @exm-oc-demands. Give the
+knee $M^*$, the population at which the bottleneck reaches $60\%$ on the bound, the throughput bound, and the number of requests per step
+needed to estimate the p99 at each step (@prp-quantile-estimate, at least $299$, rounded up to $1000$ for a stable count). How long must
+each step last at the bound?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$D = 1.15\,\mathrm{ms}$, $D_{\max} = 0.6\,\mathrm{ms}$, so $M^* = 101.15/0.6 = 169$ users, $60\%$ at about $101$ users, and $X \leq 1667$
+per second. Steps of $1000$ requests last at least $0.6\,\mathrm{s}$ at the bound and longer below it; in practice each step runs for
+a minute, long compared with the warm-up of the queues, and the plan steps users from $20$ to $300$ to cover both sides of the knee.
+
+## Python
+
+The plan's numbers.
+
+```{.python .run}
+D, Dmax, Z = 1.15e-3, 0.6e-3, 0.100
+Mstar = (D + Z) / Dmax
+print(f"M* = {Mstar:.0f}, 60% at M = {0.6 * Mstar:.0f}, X <= {1 / Dmax:.0f}/s, 1000 requests take >= {1000 * Dmax:.2f} s")
+print("steps:", list(range(20, 301, 40)))
+```
+
+```{.text .run-output}
+M* = 169, 60% at M = 101, X <= 1667/s, 1000 requests take >= 0.60 s
+steps: [20, 60, 100, 140, 180, 220, 260, 300]
+```
+::::
+:::
+::::

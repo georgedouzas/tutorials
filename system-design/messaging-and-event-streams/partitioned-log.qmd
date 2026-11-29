@@ -1,0 +1,1121 @@
+---
+pagetitle: "The partitioned log"
+---
+
+# The partitioned log {#sec-partitioned-log}
+
+A broker that deletes messages once they are consumed is a queue; one that keeps them in order is a log. Kafka was built on the second idea:
+"Each partition of a topic corresponds to a logical log ... Every time a producer publishes a message to a partition, the broker simply appends the
+message to the last segment file" [@kreps2011kafka, Sec. 3.1]. This section defines partitions, offsets and consumer groups, and proves how a
+group shares partitions, what order it gives, and which messages it processes twice after a crash.
+
+For more on this topic, see @kreps2011kafka [Secs. 3.1-3.3], @sinhaSystemDesignGuide2024 [Ch. 7, "Kafka"],
+@pachecoPrinciplesSoftwareArchitecture2024 [Ch. 8, "Apache Kafka"], @liuSystemDesignInterview2020 [Ch. 5, "Message Queue"] and
+@reisFundamentalsDataEngineering2022 [Ch. 5, pp. 179-181].
+
+## Partitions, offsets and consumer groups
+
+Partitions divide a topic so that it can be read in parallel, and consumer groups divide the partitions among consumers. @fig-plog-groups shows two
+groups reading one topic.
+
+![A topic of four partitions read by two consumer groups. Within a group each partition has one consumer; each group reads every partition at its own
+offsets.](figures/consumer_groups.svg){#fig-plog-groups width=90%}
+
+:::: {.statement-box}
+::: {#def-partitioned-log}
+#### Partitioned logs, offsets and consumer groups
+
+1. A **log** is an append-only sequence of messages, and the position of a message in it is its **offset**; offsets increase along the log. A topic
+   is divided into **partitions** $0, \dots, N_p - 1$, each a log. A producer chooses the partition of each message, at random or as a function of
+   a **partition key**, such as $h(k) \bmod N_p$ for a hash $h$.
+2. Messages are retained for a retention period whatever has been consumed (@def-pubsub), so a consumer can **replay** a partition from an earlier
+   offset.
+3. A **consumer group** is a set of consumers sharing one subscription: each partition is assigned to one consumer of the group at a time, so each
+   message is processed by one consumer of the group, and every group receives every message of the topic.
+4. A group's **committed offset** for a partition is the offset from which a consumer resumes it after a restart or a reassignment; a consumer
+   **commits** an offset to record its progress. The **lag** of a group on a partition is the partition's end offset minus the committed offset.
+:::
+
+::::
+
+Items 1 to 3 follow the Kafka paper: each message "is addressed by its logical offset in the log", and in a consumer group "each message is
+delivered to only one of the consumers within the group. Different consumer groups each independently consume the full set of subscribed messages"
+[@kreps2011kafka, Secs. 3.1 and 3.2]. Kafka's offsets are byte positions, "increasing but not consecutive"; this chapter numbers messages
+$0, 1, 2, \dots$, Pacheco's "position of the message in a partition" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 8, "Apache Kafka"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Kafka stores a partition as files of about a gigabyte. A message's offset is where it starts.
+
+::: {#exm-plog-segments}
+#### Segments and byte offsets
+
+A log "is implemented as a set of segment files of approximately the same size (e.g., 1GB)", and "to compute the id of the next message, we have to
+add the length of the current message to its id" [@kreps2011kafka, Sec. 3.1]. The run gives the byte offsets of five messages.
+
+```{.python .run}
+lengths = [215, 180, 240, 199, 205]
+offsets, o = [], 0
+for n in lengths:
+    offsets.append(o); o += n
+print("offsets", offsets, "| next", o)
+```
+
+```{.text .run-output}
+offsets [0, 215, 395, 635, 834] | next 1039
+```
+:::
+
+A partition is a list that only grows. Each group keeps its own offset in it.
+
+::: {#exm-plog-code}
+#### A log with offsets and replay
+
+Two groups read one log at their own offsets; one replays from offset $1$ without disturbing the other.
+
+```{.python .run}
+class Log:
+    def __init__(self): self.entries = []
+    def append(self, msg): self.entries.append(msg); return len(self.entries) - 1
+    def read(self, offset, n): return self.entries[offset:offset + n]
+log = Log()
+for i in range(5): log.append(f"upload:{i}")
+committed = {"thumbnails": 0, "search": 0}
+for group in committed:
+    batch = log.read(committed[group], 3); committed[group] += len(batch)
+committed["search"] = 1                                  # replay from offset 1
+print(committed, log.read(committed["search"], 2))
+```
+
+```{.text .run-output}
+{'thumbnails': 3, 'search': 1} ['upload:1', 'upload:2']
+```
+:::
+
+A key decides the partition. Reis's example takes a remainder.
+
+::: {#exm-plog-key}
+#### Partitioning by key
+
+Messages "with the same partition key will always end up in the same partition"; in Reis's figure the key is divided by $3$ and the remainder is
+the partition [@reisFundamentalsDataEngineering2022, Ch. 5, pp. 180-181]. The run partitions uploads by user with a fixed hash, `zlib.crc32`, so that
+every process computes the same partition.
+
+```{.python .run}
+import zlib
+from collections import Counter
+users = [f"user{i}" for i in range(10000)]
+part = {u: zlib.crc32(u.encode()) % 8 for u in users}
+print("user42 ->", part["user42"], "| counts per partition:", sorted(Counter(part.values()).values()))
+```
+
+```{.text .run-output}
+user42 -> 6 | counts per partition: [1248, 1248, 1249, 1249, 1251, 1251, 1252, 1252]
+```
+:::
+
+Kafka's default retention is a week. The sources agree on the number.
+
+::: {#exm-plog-retention}
+#### A week of uploads
+
+Kafka deletes a message once it "has been retained in the broker longer than a certain period, typically 7 days" [@kreps2011kafka, Sec. 3.1];
+"the default for Kafka is 7 days but you can use it as a trade-off discussion" [@liuSystemDesignInterview2020, Ch. 5, "Message Queue"]; and "Kafka can
+be configured for indefinite retention, limited by available disk space" [@reisFundamentalsDataEngineering2022, Ch. 7, p. 248]. A week of upload
+messages is $140\,\mathrm{GB}$ (@exr-ps-retention-size).
+:::
+
+The thumbnail and search services read the same topic as two groups. Each group splits the partitions among its own consumers.
+
+::: {#exm-plog-groups-photo}
+#### Two groups on the upload topic
+
+The thumbnail group has many consumers, since a thumbnail costs $0.2\,\mathrm{s}$; the search group has a few. Each processes every upload once, as
+@fig-plog-groups shows; a third group added later starts at the oldest retained offset or at the end, "depending on a configuration"
+[@kreps2011kafka, Sec. 3.2].
+:::
+
+Retention makes replay possible. Kafka gives two uses.
+
+::: {#exm-plog-rewind}
+#### Rewinding after a bug
+
+"When there is an error in application logic in the consumer, the application can re-play certain messages after the error is fixed"; and a
+consumer that flushes to a store only periodically "can checkpoint the smallest offset of the unflushed messages and re-consume from that offset when
+it's restarted" [@kreps2011kafka, Sec. 3.1].
+:::
+
+Pacheco calls the free choice of offset Kafka's best feature. It serves live and historical consumers alike.
+
+::: {#exm-plog-pacheco}
+#### Reading from the head or the tail
+
+Consumers "can either read from the head or the tail of the partition", which "allows you to do real-time processing by reading from the head, and
+historical re-processing, read from the tail or from a specific offset in the Topic" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 8, "Apache
+Kafka"]. Pacheco's "tail" is the oldest end here.
+:::
+
+A broker finds the segment of an offset by search. Kafka keeps the first offset of every segment in memory.
+
+::: {#exm-plog-index}
+#### Finding a segment
+
+"Each broker keeps in memory a sorted list of offsets, including the offset of the first message in every segment file. The broker locates the
+segment file where the requested message resides by searching the offset list" [@kreps2011kafka, Sec. 3.1]; the run uses binary search with the
+segment offsets of Kafka's Figure 2.
+
+```{.python .run}
+import bisect
+starts = [0, 14517018, 30706778, 2050706778]          # first offsets of segments, as in the paper's figure
+for off in (215, 14517018, 30706779, 2614516809):
+    print(off, "-> segment", bisect.bisect_right(starts, off) - 1)
+```
+
+```{.text .run-output}
+215 -> segment 0
+14517018 -> segment 1
+30706779 -> segment 2
+2614516809 -> segment 3
+```
+:::
+
+Item 4's lag counts messages. Divided by the partition's rate it becomes a delay.
+
+::: {#exm-plog-lag}
+#### Lag in messages and in seconds
+
+A partition receiving $694/64 = 10.8$ messages per second with end offset $1\,200\,000$ and committed offset $1\,195\,000$ has lag $5000$, about
+$460\,\mathrm{s}$ of messages.
+
+```{.python .run}
+rate = 3 * 2e7 / 86400 / 64
+end, committed = 1_200_000, 1_195_000
+print(f"lag {end - committed} messages = {(end - committed) / rate:.0f} s")
+```
+
+```{.text .run-output}
+lag 5000 messages = 461 s
+```
+:::
+
+Order within a partition is free; order across a topic needs one partition. Liu names the trade-off.
+
+::: {#exm-plog-liu-order}
+#### Global order costs parallelism
+
+"If you need global ordering, having multiple partitions will remove that global ordering guarantee"; the question is "Can you sacrifice
+throughput by having one partition to guarantee global ordering?" [@liuSystemDesignInterview2020, Ch. 5, "Message Queue"]. One partition has one
+consumer per group, so a group's throughput is one consumer's.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise uses Kafka's cumulative acknowledgement. One number records a whole prefix.
+
+::: {#exr-plog-acks}
+#### Acknowledging an offset
+
+Kafka: "If the consumer acknowledges a particular message offset, it implies that the consumer has received all messages prior to that offset in
+the partition" [@kreps2011kafka, Sec. 3.1]. Why does a log allow this, and what does it cost compared with acknowledging each message?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A partition is consumed in offset order by one consumer of a group, so the processed messages form a prefix, which one offset describes. The broker
+keeps one number per group and partition instead of a state per message; the cost is that a message cannot be acknowledged out of order, so one slow
+message holds back the offset of all after it.
+
+## Python
+
+Per-message state against one offset for $10^6$ messages.
+
+```{.python .run}
+n = 10**6
+per_message = n            # one flag per message
+cumulative = 1             # one offset
+print("states kept:", per_message, "vs", cumulative)
+```
+
+```{.text .run-output}
+states kept: 1000000 vs 1
+```
+::::
+:::
+
+The second exercise counts segment files. Deletion by whole files keeps a little extra.
+
+::: {#exr-plog-segments-count}
+#### Segments for a week
+
+A topic receives $2 \times 10^7$ messages of $1\,\mathrm{kB}$ a day in one partition, in segments of $1\,\mathrm{GB}$, and deletes a segment when its
+newest message is older than $7$ days. How many segments are kept, and how much older than $7$ days can the oldest message be?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A day fills $20\,\mathrm{GB}$, $20$ segments, so a week is about $140$, plus the active one. A segment is deleted only when its newest message passes
+$7$ days, and its oldest is up to one fill time older, $86400/20 = 4320\,\mathrm{s}$: the oldest retained message is up to $7$ days and $72$ minutes
+old.
+
+## Python
+
+The counts.
+
+```{.python .run}
+per_day, size, seg = 2e7, 1e3, 1e9
+fill = seg / (per_day * size) * 86400
+print(f"segments per day {per_day * size / seg:.0f}, kept about {7 * per_day * size / seg:.0f} + 1, fill time {fill:.0f} s")
+```
+
+```{.text .run-output}
+segments per day 20, kept about 140 + 1, fill time 4320 s
+```
+::::
+:::
+
+The third exercise rewinds one group. Item 3 says the other is unaffected.
+
+::: {#exr-plog-groups}
+#### Groups do not disturb each other
+
+In @exm-plog-code, the search group rewinds to offset $0$ while the thumbnail group continues. Show that the thumbnail group reads each message once
+and the search group reads some twice.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each group's progress is its own committed offset, and reading does not change the log, so the thumbnail group's reads are unaffected; the search
+group reads offsets $0$ to $2$ twice.
+
+## Python
+
+Both groups' reads.
+
+```{.python .run}
+log = [f"u{i}" for i in range(5)]
+reads = {"thumbnails": [], "search": []}
+pos = {"thumbnails": 0, "search": 0}
+def poll(g, n):
+    reads[g] += log[pos[g]:pos[g] + n]; pos[g] = min(len(log), pos[g] + n)
+poll("thumbnails", 3); poll("search", 3); pos["search"] = 0
+poll("thumbnails", 3); poll("search", 5)
+print(reads)
+```
+
+```{.text .run-output}
+{'thumbnails': ['u0', 'u1', 'u2', 'u3', 'u4'], 'search': ['u0', 'u1', 'u2', 'u0', 'u1', 'u2', 'u3', 'u4']}
+```
+::::
+:::
+
+The fourth exercise measures Reis's hotspot. One key can overload one partition.
+
+::: {#exr-plog-hot-key}
+#### A hot key
+
+Reis warns that a partition key must not generate "hotspotting—a disproportionate number of messages delivered to one partition"
+[@reisFundamentalsDataEngineering2022, Ch. 5, p. 181]. One account produces $5\%$ of uploads, partitioned by user into $32$ partitions. How much more
+than the mean does its partition receive?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Its partition receives $0.05 + 0.95/32 = 0.0797$ of the traffic against a mean of $1/32 = 0.03125$: $2.55$ times the mean. The consumer of that partition
+needs $2.55$ times the capacity of the others, or the key must be split, for example by adding a suffix, at the cost of per-key order.
+
+## Python
+
+The ratio.
+
+```{.python .run}
+share, P = 0.05, 32
+print(f"{(share + (1 - share) / P) * P:.2f} times the mean")
+```
+
+```{.text .run-output}
+2.55 times the mean
+```
+::::
+:::
+
+The fifth exercise changes $N_p$. Most keys move, as for any modular hash.
+
+::: {#exr-plog-repartition}
+#### Changing the number of partitions
+
+A topic partitioned by $h(k) \bmod N_p$ grows from $8$ to $12$ partitions. What fraction of keys keeps its partition, and what happens to the order of
+a key's messages at the change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A key keeps its partition when $h \bmod 8 = h \bmod 12$, which for $h$ uniform modulo $24$ happens for $h \bmod 24 \in \{0, \dots, 7\}$: one third.
+The other two thirds move, as in @thm-consistent-hashing. Messages of a moved key before and after the change are in different partitions, so their
+order is no longer guaranteed.
+
+## Python
+
+The count over $10^5$ keys.
+
+```{.python .run}
+import zlib
+keys = [zlib.crc32(f"user{i}".encode()) for i in range(100000)]
+print(f"kept: {sum(k % 8 == k % 12 for k in keys) / len(keys):.3f}")
+```
+
+```{.text .run-output}
+kept: 0.329
+```
+::::
+:::
+
+The sixth exercise asks why Kafka does not delete consumed messages. The broker does not know who has consumed what.
+
+::: {#exr-plog-why-time}
+#### Why retention is by time
+
+Kafka's broker is "stateless": "the information about how much each consumer has consumed is not maintained by the broker, but by the consumer
+itself ... this makes it tricky to delete a message" [@kreps2011kafka, Sec. 3.1]. Three groups have committed offsets $900$, $400$ and $50$ on a
+partition of $1000$ messages. Which messages could a delete-when-consumed broker remove, and what does time-based retention give instead?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Only those all groups have consumed, below $50$, and only if the broker learned the three offsets. Time-based retention needs no such knowledge, and
+lets a slow group, or a new one, still find its messages for the whole period.
+
+## Python
+
+The common prefix.
+
+```{.python .run}
+committed = {"g1": 900, "g2": 400, "g3": 50}
+print("removable under delete-when-consumed: offsets below", min(committed.values()))
+```
+
+```{.text .run-output}
+removable under delete-when-consumed: offsets below 50
+```
+::::
+:::
+
+The seventh exercise checks a summary of Kafka against the paper. The paper promises less.
+
+::: {#exr-plog-sinha}
+#### Read once and in order?
+
+Sinha writes that "Kafka takes care of maintaining the offset of messages for each consumer, ensuring that each message is read once and in order"
+[@sinhaSystemDesignGuide2024, Ch. 7, "Kafka"]. Compare with the paper.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Three corrections. The consumers, not the broker, maintain the offsets (@exr-plog-why-time). Delivery is at least once, not once (@exm-dl-kafka). And
+order holds within a partition only: "there is no guarantee on the ordering of messages coming from different partitions" [@kreps2011kafka,
+Sec. 3.3].
+
+## Python
+
+Two partitions read by one consumer, interleaved.
+
+```{.python .run}
+parts = {0: ["a1", "a2"], 1: ["b1", "b2"]}
+produced = ["a1", "b1", "a2", "b2"]
+consumed = parts[1] + parts[0]                     # the consumer happens to read partition 1 first
+print("produced", produced, "| consumed", consumed)
+```
+
+```{.text .run-output}
+produced ['a1', 'b1', 'a2', 'b2'] | consumed ['b1', 'b2', 'a1', 'a2']
+```
+::::
+:::
+
+The eighth exercise counts copies. Kafka avoids two of the four.
+
+::: {#exr-plog-sendfile}
+#### Copies saved by sendfile
+
+Sending file bytes to a socket the usual way "includes 4 data copying and 2 system calls"; sendfile "typically avoids 2 of the copies and 1 system call"
+[@kreps2011kafka, Sec. 3.1]. How many copies are made for a message read by three groups, each way, if the first read brings it into the page cache?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first of the four copies, from the disk into the page cache, is made once; the other three are made per send. Usually $1 + 3 \times 3 = 10$; with
+sendfile $1 + 3 \times 1 = 4$, since only the copy to the network remains per send.
+
+## Python
+
+The counts.
+
+```{.python .run}
+groups = 3
+print("usual:", 1 + 3 * groups, "| sendfile:", 1 + 1 * groups)
+```
+
+```{.text .run-output}
+usual: 10 | sendfile: 4
+```
+::::
+:::
+
+The ninth exercise checks a percentage in the Kafka paper. The overheads are given per message.
+
+::: {#exr-plog-space}
+#### Seventy percent more space
+
+The paper's messages were $200$ bytes, with "an overhead of 9 bytes in Kafka, versus 144 bytes in ActiveMQ. This means that ActiveMQ was using 70% more
+space than Kafka" [@kreps2011kafka, Sec. 5]. Check the figure.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(200 + 144)/(200 + 9) = 1.65$: $65\%$ more space for the messages themselves. The paper also names ActiveMQ's index structures as an overhead, which
+may account for the rest.
+
+## Python
+
+The ratio.
+
+```{.python .run}
+print(f"{(200 + 144) / (200 + 9) - 1:.1%} more")
+```
+
+```{.text .run-output}
+64.6% more
+```
+::::
+:::
+
+The tenth exercise checks the paper's throughput against its network. Batching brought the producer close to the link's limit.
+
+::: {#exr-plog-link}
+#### An almost saturated link
+
+With batches of $50$, Kafka published "400,000 messages per second" of $200$ bytes, and "a single Kafka producer almost saturated the 1Gb link"
+[@kreps2011kafka, Sec. 5]. Find the bit rate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$4 \times 10^5 \times 209 \times 8 = 6.7 \times 10^8$ bits per second with the $9$-byte overhead, two thirds of $1\,\mathrm{Gb/s}$, before the headers of
+the batches and of the network protocols.
+
+## Python
+
+The product.
+
+```{.python .run}
+print(f"{4e5 * 209 * 8 / 1e9:.2f} Gb/s")
+```
+
+```{.text .run-output}
+0.67 Gb/s
+```
+::::
+:::
+
+::::
+
+## Assignment, ordering and duplicates in a group
+
+How a group shares partitions sets its throughput; how it commits offsets sets its duplicates. The proposition gives both, and the order that a
+partition provides.
+
+:::: {.statement-box}
+::: {#prp-consumer-group}
+#### Consumer groups: assignment, order and duplicates
+
+Let a topic have $N_p$ partitions $0, \dots, N_p - 1$ and a consumer group $N_c$ consumers $0, \dots, N_c - 1$, and write $N_p = qN_c + r$ with
+$0 \leq r < N_c$.
+
+(a) The **range assignment** gives consumer $j$ the partitions $s_j, \dots, s_{j+1} - 1$, where $s_j = jq + \min(j, r)$. Every partition has exactly
+one owner; consumer $j$ owns $q + 1$ partitions if $j < r$ and $q$ otherwise, between $\lfloor N_p/N_c \rfloor$ and $\lceil N_p/N_c \rceil$; and if
+$N_c > N_p$, then $N_c - N_p$ consumers own none. If messages arrive at rate $\lambda$, spread evenly over the partitions, and a consumer processes
+$\mu$ per unit time, then every consumer keeps up if and only if $\lceil N_p/N_c \rceil\,\lambda/N_p \leq \mu$.
+
+(b) Let the partition of a message be a function of its key, let the messages of one key be appended in the order they were produced, and let each
+partition be processed by one consumer at a time, in offset order, every new owner starting at the committed offset, which is never beyond the first
+unprocessed message. Then the first processings of the messages of one key happen in the order they were produced. Messages in different partitions
+have no such guarantee.
+
+(c) Let $o_u$ be the first unprocessed offset of a partition when its consumer crashes, and $o_c$ the committed offset. If the consumer commits an
+offset only after processing every message before it, then $o_c \leq o_u$, the new owner processes the $o_u - o_c$ messages from $o_c$ to $o_u - 1$
+a second time, and skips none. If it commits an offset before processing the messages before it, then $o_c \geq o_u$, and the $o_c - o_u$ messages
+from $o_u$ to $o_c - 1$ are never processed, while none is processed twice.
+:::
+
+::::
+
+*Proof.* (a) $s_0 = 0$, $s_{N_c} = N_cq + r = N_p$, and $s_{j+1} - s_j = q + 1$ if $j < r$ and $q$ otherwise. So the ranges are consecutive and
+together cover $0, \dots, N_p - 1$, each partition in exactly one. The counts are $q = \lfloor N_p/N_c \rfloor$ and, when $r > 0$, $q + 1 =
+\lceil N_p/N_c \rceil$; when $r = 0$ all are $N_p/N_c$. If $N_c > N_p$, then $q = 0$ and $r = N_p$, so consumers $N_p, \dots, N_c - 1$ own none.
+A consumer owning $n_j$ partitions receives $n_j\lambda/N_p$ messages per unit time, at most $\lceil N_p/N_c \rceil\lambda/N_p$; by @prp-backlog it
+keeps up, its backlog not growing without bound, if and only if this is at most $\mu$.
+
+(b) Messages of one key are in one partition, where their offsets follow the order of production. In that partition, the messages processed at least
+once always form a prefix, the offsets below some $u$: an owner processes in offset order from a committed offset that is at most $u$, so it first
+repeats offsets below $u$ and then processes $u, u + 1, \dots$; the first message it processes for the first time is always the smallest unprocessed.
+So first processings happen in offset order, which is the order of production. Different partitions may have different consumers that do not
+coordinate, so nothing orders their processings.
+
+(c) Committing after processing, every committed offset has all messages before it processed, so $o_c \leq o_u$. The new owner starts at $o_c$: it
+repeats $o_c, \dots, o_u - 1$ and then processes the rest for the first time, in order, skipping none. Committing before processing, the consumer has
+processed only messages before the committed offset, so $o_u \leq o_c$; the new owner starts at $o_c$, never processes $o_u, \dots, o_c - 1$, and
+repeats nothing, since everything below $o_u$ was processed once. $\square$
+
+Part (c) is the at-least-once and at-most-once of @prp-idempotent-consumer (a), with the offset as the acknowledgement. The Kafka paper's duplicates
+are part (c)'s: those "after the last offset successfully committed to zookeeper" [@kreps2011kafka, Sec. 3.3].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The range assignment on a small case. Loads differ by at most one.
+
+::: {#exm-cg-range}
+#### Ten partitions, three consumers
+
+With $N_p = 10$ and $N_c = 3$, $q = 3$ and $r = 1$: consumer $0$ owns $0$ to $3$, consumer $1$ owns $4$ to $6$, consumer $2$ owns $7$ to $9$.
+
+```{.python .run}
+def ranges(Np, Nc):
+    q, r = divmod(Np, Nc)
+    s = [j * q + min(j, r) for j in range(Nc + 1)]
+    return [list(range(s[j], s[j + 1])) for j in range(Nc)]
+print(ranges(10, 3))
+```
+
+```{.text .run-output}
+[[0, 1, 2, 3], [4, 5, 6], [7, 8, 9]]
+```
+:::
+
+Part (a) leaves extra consumers idle. Adding consumers beyond $N_p$ adds nothing.
+
+::: {#exm-cg-idle}
+#### More consumers than partitions
+
+With $N_p = 10$ and $N_c = 12$, ten consumers own one partition each and two own none.
+
+```{.python .run}
+def ranges(Np, Nc):
+    q, r = divmod(Np, Nc)
+    s = [j * q + min(j, r) for j in range(Nc + 1)]
+    return [s[j + 1] - s[j] for j in range(Nc)]
+print(ranges(10, 12))
+```
+
+```{.text .run-output}
+[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]
+```
+:::
+
+Kafka asks for many more partitions than consumers. Part (a) says why.
+
+::: {#exm-cg-overpartition}
+#### Over-partitioning
+
+"In order for the load to be truly balanced, we require many more partitions in a topic than the consumers in each group" [@kreps2011kafka,
+Sec. 3.2]. The busiest consumer's load relative to the mean is $\lceil N_p/N_c \rceil/(N_p/N_c)$: for three consumers, $1.2$ with ten partitions
+and $1.02$ with a hundred.
+
+```{.python .run}
+import math
+Nc = 3
+for Np in (4, 10, 100):
+    print(Np, "partitions:", round(math.ceil(Np / Nc) / (Np / Nc), 3))
+```
+
+```{.text .run-output}
+4 partitions: 1.5
+10 partitions: 1.2
+100 partitions: 1.02
+```
+:::
+
+The thumbnail group can have enough total capacity and still fall behind. Part (a)'s condition is about the busiest consumer.
+
+::: {#exm-cg-thumbnails}
+#### Enough capacity, still behind
+
+At $\lambda = 694$ and $\mu = 5$, $150$ consumers have capacity $750$. With $200$ partitions, $50$ consumers own two, receiving $6.94$ per second,
+more than $5$: they fall behind. With $300$ partitions the busiest own two, at $4.63$: all keep up.
+
+```{.python .run}
+import math
+lam, mu, Nc = 3 * 2e7 / 86400, 5, 150
+for Np in (150, 200, 300):
+    load = math.ceil(Np / Nc) * lam / Np
+    print(Np, "partitions: busiest consumer", round(load, 2), "per s,", "keeps up" if load <= mu else "falls behind")
+```
+
+```{.text .run-output}
+150 partitions: busiest consumer 4.63 per s, keeps up
+200 partitions: busiest consumer 6.94 per s, falls behind
+300 partitions: busiest consumer 4.63 per s, keeps up
+```
+:::
+
+Part (b) on a stream of keyed messages. Each key keeps its order; the topic does not.
+
+::: {#exm-cg-order}
+#### Order per key, not per topic
+
+Captions of three photos are edited twice each and partitioned by photo; two consumers read the partitions in turn.
+
+```{.python .run}
+produced = [("p1", 1), ("p2", 1), ("p3", 1), ("p1", 2), ("p2", 2), ("p3", 2)]
+partition_of = {"p1": 0, "p2": 1, "p3": 0}          # a function of the key
+parts = {0: [], 1: []}
+for key, v in produced: parts[partition_of[key]].append((key, v))
+consumed = parts[1] + parts[0]                       # partition 1 happens to be read first
+per_key = {k: [v for kk, v in consumed if kk == k] for k in ("p1", "p2", "p3")}
+print("topic order kept:", consumed == produced, "| per key:", per_key)
+```
+
+```{.text .run-output}
+topic order kept: False | per key: {'p1': [1, 2], 'p2': [1, 2], 'p3': [1, 2]}
+```
+:::
+
+The paper's guarantee is part (b). It is stated per partition.
+
+::: {#exm-cg-kafka-order}
+#### Kafka's order guarantee
+
+"Kafka guarantees that messages from a single partition are delivered to a consumer in order. However, there is no guarantee on the ordering of
+messages coming from different partitions" [@kreps2011kafka, Sec. 3.3].
+:::
+
+Part (c) with commits every five messages. The new owner repeats what was processed since the last commit.
+
+::: {#exm-cg-crash}
+#### Duplicates after a crash
+
+A consumer commits after messages $4$ and $9$, processes $10$ to $12$ and crashes; the new owner starts at $10$ and processes $10$ to $12$ again.
+
+```{.python .run}
+processed, committed = [], 0
+for o in range(13):
+    processed.append(o)
+    if o % 5 == 4: committed = o + 1          # commit after processing
+for o in range(committed, 15): processed.append(o)   # new owner
+dups = sorted({o for o in processed if processed.count(o) > 1})
+print("committed", committed, "| processed twice", dups)
+```
+
+```{.text .run-output}
+committed 10 | processed twice [10, 11, 12]
+```
+:::
+
+Committing first turns duplicates into losses. The second half of part (c).
+
+::: {#exm-cg-commit-first}
+#### Losses with early commits
+
+A consumer commits offset $15$ on receiving a batch of messages $10$ to $14$, processes $10$ and $11$, and crashes; the new owner starts at $15$, and
+$12$ to $14$ are never processed.
+
+```{.python .run}
+committed, processed = 15, list(range(12))          # batch 10..14 committed on receipt; crash after 11
+processed += list(range(committed, 18))
+print("never processed:", sorted(set(range(18)) - set(processed)))
+```
+
+```{.text .run-output}
+never processed: [12, 13, 14]
+```
+:::
+
+Pacheco locates Kafka's order in the topic and group. Part (b) locates it in the partition.
+
+::: {#exm-cg-pacheco}
+#### Same group is not enough
+
+Pacheco writes that "ordering can be achieved in some systems, like Kafka by using the same topic and consumer group"
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 3, "Embrace async with an Event-Driven Architecture"]. By part (b) the messages must also share a partition, which a common key
+gives; a topic with several partitions read by one group still reorders messages of different partitions (@exm-cg-order).
+:::
+
+Assignment changes when consumers come and go. Kafka's consumers recompute it themselves.
+
+::: {#exm-cg-rebalance}
+#### Rebalancing
+
+Each consumer, notified of a change, computes a range assignment and claims its partitions; notifications "may come at
+slightly different times", so a consumer may find a partition still owned, in which case it "simply releases all the partitions that it currently
+owns, waits a bit and retries the rebalance process. In practice, the rebalance process often stabilizes after only a few retries" [@kreps2011kafka,
+Sec. 3.2]. The ownership registry, a coordination service in the sense of @def-coordination, keeps one owner per partition throughout, which part (b)
+needs.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise reads the assignment step of the Kafka paper literally. Integer division drops partitions.
+
+::: {#exr-cg-kafka-integer}
+#### Kafka's Algorithm 1
+
+Kafka's rebalance lets "$N = |P_T|/|C_T|$" and assigns consumer $j$ "partitions from $j*N$ to $(j+1)*N - 1$" [@kreps2011kafka, Sec. 3.2,
+Algorithm 1]. With $10$ partitions and $3$ consumers and integer division, which partitions have no owner? Show that part (a)'s ranges fix it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$N = 3$ gives $0$-$2$, $3$-$5$ and $6$-$8$: partition $9$ has no owner, and in general the last $N_p \bmod N_c$ partitions are never read. The paper's text
+says the consumer "range-partitions $P_T$ into $|C_T|$ chunks", which part (a)'s ranges do, giving the remainder to the first $r$ consumers.
+
+## Python
+
+Both assignments.
+
+```{.python .run}
+Np, Nc = 10, 3
+N = Np // Nc
+literal = [list(range(j * N, (j + 1) * N)) for j in range(Nc)]
+q, r = divmod(Np, Nc); s = [j * q + min(j, r) for j in range(Nc + 1)]
+fixed = [list(range(s[j], s[j + 1])) for j in range(Nc)]
+print("literal:", literal, "unowned", sorted(set(range(Np)) - {p for c in literal for p in c}))
+print("ranges: ", fixed)
+```
+
+```{.text .run-output}
+literal: [[0, 1, 2], [3, 4, 5], [6, 7, 8]] unowned [9]
+ranges:  [[0, 1, 2, 3], [4, 5, 6], [7, 8, 9]]
+```
+::::
+:::
+
+The second exercise checks part (a) exhaustively. Every partition must have one owner.
+
+::: {#exr-cg-check-a}
+#### Part (a) for all small cases
+
+Prove that $s_j$ is non-decreasing, and check part (a)'s claims for all $1 \leq N_p, N_c \leq 40$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$s_{j+1} - s_j = q + [j < r] \geq 0$. The check verifies one owner per partition, counts $q$ or $q + 1$, and $\max(N_c - N_p, 0)$ idle consumers.
+
+## Python
+
+The exhaustive check.
+
+```{.python .run}
+ok = True
+for Np in range(1, 41):
+    for Nc in range(1, 41):
+        q, r = divmod(Np, Nc); s = [j * q + min(j, r) for j in range(Nc + 1)]
+        owners = [j for j in range(Nc) for _ in range(s[j], s[j + 1])]
+        counts = [s[j + 1] - s[j] for j in range(Nc)]
+        ok &= len(owners) == Np and sorted(sum((list(range(s[j], s[j + 1])) for j in range(Nc)), [])) == list(range(Np))
+        ok &= set(counts) <= {Np // Nc, -(-Np // Nc)} and counts.count(0) == max(Nc - Np, 0)
+print("all cases hold:", ok)
+```
+
+```{.text .run-output}
+all cases hold: True
+```
+::::
+:::
+
+The third exercise inverts part (a)'s condition. It finds the partitions for a given group.
+
+::: {#exr-cg-min-partitions}
+#### The fewest partitions
+
+For the thumbnail group with $N_c = 150$, $\lambda = 694$ and $\mu = 5$, find the smallest $N_p$ with which every consumer keeps up.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $N_p \leq 150$ each consumer owns at most one partition, receiving $694/N_p$, which is at most $5$ from $N_p = 139$ on: the smallest is $139$,
+with $11$ consumers idle. For $151 \leq N_p \leq 277$ some consumers own two partitions, at $1388/N_p > 5$, and they fall behind; from $N_p = 278$
+on the condition holds again.
+
+## Python
+
+A search over $N_p$.
+
+```{.python .run}
+import math
+lam, mu, Nc = 3 * 2e7 / 86400, 5, 150
+good = [Np for Np in range(1, 1000) if math.ceil(Np / Nc) * lam / Np <= mu]
+print("smallest", good[0], "| first above 150:", next(n for n in good if n > 150))
+```
+
+```{.text .run-output}
+smallest 139 | first above 150: 278
+```
+::::
+:::
+
+The fourth exercise compares another assignment. Balance is the same; ranges differ.
+
+::: {#exr-cg-round-robin}
+#### Round-robin assignment
+
+Assign partition $p$ to consumer $p \bmod N_c$. Show that the counts are the same as in part (a).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Consumer $j$ gets the $p < N_p$ with $p \equiv j$, of which there are $q + 1$ if $j < r$ and $q$ otherwise, exactly part (a)'s counts. The partitions
+differ: round robin interleaves them, ranges keep them consecutive.
+
+## Python
+
+Both for $N_p = 10$, $N_c = 3$.
+
+```{.python .run}
+Np, Nc = 10, 3
+rr = [[p for p in range(Np) if p % Nc == j] for j in range(Nc)]
+q, r = divmod(Np, Nc); s = [j * q + min(j, r) for j in range(Nc + 1)]
+print("round robin", rr, "| range counts", [s[j + 1] - s[j] for j in range(Nc)])
+```
+
+```{.text .run-output}
+round robin [[0, 3, 6, 9], [1, 4, 7], [2, 5, 8]] | range counts [4, 3, 3]
+```
+::::
+:::
+
+The fifth exercise counts what a rebalance moves. Each moved partition costs a pause and duplicates.
+
+::: {#exr-cg-moves}
+#### Partitions moved by a new consumer
+
+A group of $3$ consumers on $12$ partitions grows to $4$. How many partitions change owner under the range assignment, and what is the least possible?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Ranges go from $0$-$3$, $4$-$7$, $8$-$11$ to $0$-$2$, $3$-$5$, $6$-$8$, $9$-$11$: partitions $3$, $6$, $7$, $9$, $10$, $11$ move, six. The least is three,
+the new consumer's share, taking one from each. Every moved partition is paused while it changes hands and may repeat messages by part (c).
+
+## Python
+
+The owners before and after.
+
+```{.python .run}
+def owner(Np, Nc):
+    q, r = divmod(Np, Nc); s = [j * q + min(j, r) for j in range(Nc + 1)]
+    return {p: j for j in range(Nc) for p in range(s[j], s[j + 1])}
+a, b = owner(12, 3), owner(12, 4)
+print("moved:", [p for p in range(12) if a[p] != b[p]])
+```
+
+```{.text .run-output}
+moved: [3, 6, 7, 9, 10, 11]
+```
+::::
+:::
+
+The sixth exercise breaks part (b)'s order assumption with two producers. Their messages are ordered by arrival.
+
+::: {#exr-cg-two-producers}
+#### Two producers of one key
+
+Two servers produce edits of one caption at nearly the same time; the edit made second reaches the broker first. In what order are they processed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In append order, so the later edit is processed first: part (b) orders messages as they were appended, which matches the order of production only for
+one producer sending in order. Across producers, the versions of @prp-idempotent-consumer (d) are needed.
+
+## Python
+
+Append order against production order.
+
+```{.python .run}
+made = [("server A", "edit 1", 0.000), ("server B", "edit 2", 0.001)]
+latency = {"server A": 0.010, "server B": 0.002}
+appended = sorted(made, key=lambda m: m[2] + latency[m[0]])
+print([m[1] for m in appended])
+```
+
+```{.text .run-output}
+['edit 2', 'edit 1']
+```
+::::
+:::
+
+The seventh exercise breaks the order with one producer. A retried message lands after its successor.
+
+::: {#exr-cg-retry-reorder}
+#### A retry reorders
+
+A producer sends $m_1$ and $m_2$ of one key without waiting; $m_1$'s first send is lost and retried after $m_2$ is appended. What order does the partition
+hold, and how does the producer avoid it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$m_2, m_1$: the assumption "appended in the order produced" fails. Sending one message at a time per key, waiting for each acknowledgement, restores it, at
+the cost of throughput; so does a sequence number per producer that the broker checks before appending.
+
+## Python
+
+The sends.
+
+```{.python .run}
+partition = []
+sends = [("m1", "lost"), ("m2", "ok"), ("m1", "ok")]
+for m, outcome in sends:
+    if outcome == "ok": partition.append(m)
+print(partition)
+```
+
+```{.text .run-output}
+['m2', 'm1']
+```
+::::
+:::
+
+The eighth exercise averages part (c) over crash times. Frequent commits mean few duplicates.
+
+::: {#exr-cg-commit-interval}
+#### Duplicates against commit frequency
+
+A consumer commits after every $k$ messages and crashes at a uniformly random point. Find the mean number of messages processed twice, and its value for
+$k = 1$ and $k = 100$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (c), it repeats the messages processed since the last commit, uniformly $0, \dots, k - 1$: mean $(k - 1)/2$, so $0$ for $k = 1$ and $49.5$ for
+$k = 100$. Committing after every message costs a write per message; Tan's checkpointing makes the same trade [@tanAcingSystemDesign2024,
+Sec. 3.3.6, p. 62].
+
+## Python
+
+A simulation.
+
+```{.python .run}
+import random
+random.seed(7)
+for k in (1, 100):
+    crashes = [random.randrange(10**6) for _ in range(20000)]
+    print(k, sum(c % k for c in crashes) / len(crashes))
+```
+
+```{.text .run-output}
+1 0.0
+100 49.6159
+```
+::::
+:::
+
+The ninth exercise reads Kafka's indexer example as part (c). Processing ends when the data is flushed.
+
+::: {#exr-cg-indexer}
+#### Committing what was flushed
+
+A full-text indexer flushes to disk every $1000$ messages; Kafka's advice is to "checkpoint the smallest offset of the unflushed messages"
+[@kreps2011kafka, Sec. 3.1]. Show that this is committing after processing, and find the worst number of messages indexed twice.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Taking "processed" to mean "flushed", the checkpoint is an offset all of whose predecessors are processed, so part (c) applies: no message is lost, and
+those after the checkpoint are re-indexed, at most $999$, when the crash comes just before a flush.
+
+## Python
+
+Crash just before the second flush.
+
+```{.python .run}
+flushed_upto, indexed = 0, []
+for o in range(1999):
+    indexed.append(o)
+    if (o + 1) % 1000 == 0: flushed_upto = o + 1     # flush, then checkpoint
+indexed += list(range(flushed_upto, 2000))            # restart from the checkpoint
+print("checkpoint", flushed_upto, "| indexed twice:", len(indexed) - 2000)
+```
+
+```{.text .run-output}
+checkpoint 1000 | indexed twice: 999
+```
+::::
+:::
+
+The tenth exercise reads the Kafka paper's Hadoop loader. Storing data and offsets together gives effectively once.
+
+::: {#exr-cg-hdfs}
+#### Data and offsets together
+
+The loader stores "both data and offsets ... in HDFS only on the successful completion of the job" [@kreps2011kafka, Sec. 4]. Show that a restarted task
+neither loses nor duplicates messages.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The output and the offset are written together, so either both reflect a batch or neither does: the offset is the key of @prp-idempotent-consumer (b)
+for the whole batch. A restarted task resumes at the stored offset, which part (c) says loses nothing, and the batch whose output was not stored is
+written once, after the restart: the paper's "without duplicating or losing messages in the event of a task restart".
+
+## Python
+
+A job that fails once.
+
+```{.python .run}
+log = list(range(10))
+store = {"offset": 0, "data": []}
+def job(batch_end, fail):
+    out = log[store["offset"]:batch_end]
+    if fail: return                                  # nothing is stored
+    store["data"] += out; store["offset"] = batch_end    # stored together
+job(5, False); job(10, True); job(10, False)
+print(store["data"] == log, store)
+```
+
+```{.text .run-output}
+True {'offset': 10, 'data': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}
+```
+::::
+:::
+
+::::

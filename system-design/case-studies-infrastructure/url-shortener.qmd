@@ -1,0 +1,571 @@
+---
+pagetitle: "A URL shortener"
+---
+
+# A URL shortener {#sec-url-shortener}
+
+A URL shortener maps long URLs to short aliases and redirects. Xu's interviewer sets the scale: "100 million URLs are generated per day", and the alias should be "As short as possible", made of
+"numbers (0-9) and characters (a-z, A-Z)" [@SystemDesignInterview2021, Ch. 8]. This section designs it from identifiers (@def-unique-id), web interfaces (@def-web-api) and caches
+(@def-cache-patterns).
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 8] and @sinhaSystemDesignGuide2024 [Ch. 9].
+
+## The design
+
+@fig-url-arch shows the two paths: shortening through an identifier service, redirecting through a cache.
+
+![The URL shortener: writes take an identifier from a range-allocated counter, encode it in base 62 and store the pair; redirects read the alias from a cache in front of the partitioned store and answer with a 301 or 302.](figures/url_shortener.svg){#fig-url-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-url-shortener}
+#### URL shortener
+
+1. The service exposes `POST /api/v1/data/shorten`, which takes a long URL and returns an alias, and `GET /{alias}`, which answers with a redirect to the long URL: **301** (moved permanently), which
+   browsers cache, or **302** (found), which sends every click to the service.
+2. An alias is the **base-62** representation of an integer identifier, in the alphabet of digits, lower-case and upper-case letters; aliases of length $\ell$ number $62^\ell$.
+3. Identifiers come from a **range-allocated counter**: a range server hands each counter server a block of $k$ consecutive integers, which it issues in order; a counter server that crashes loses
+   the rest of its block.
+4. The mapping (identifier, alias, long URL) is stored in a partitioned table keyed by alias, with a cache of popular aliases in front of it; an existing long URL may be looked up to return its earlier
+   alias.
+5. Shortening requests are rate-limited per client.
+:::
+
+::::
+
+Item 1 is Xu's: "A 301 redirect shows that the requested URL is 'permanently' moved ... the browser caches the response", while with a 302 "subsequent requests for the same URL will be sent to the URL
+shortening service first", so "if analytics is important, 302 redirect is a better choice" [@SystemDesignInterview2021, Ch. 8, "URL redirecting"]. Item 2 is Xu's base-62 conversion, "the mappings are:
+0-0, ..., 9-9, 10-a, 11-b, ..., 35-z, 36-A, ..., 61-Z", with length $7$ because "62 ^ n = ~3.5 trillion, 3.5 trillion is more than enough to hold 365 billion URLs" [@SystemDesignInterview2021, Ch. 8,
+"Hash function"]. Item 3 is Sinha's "distributed counters approach": "divide the 3.5 T sequence numbers into multiple ranges of 'k' size ... We have multiple counter servers talking to this Range Server
+and asking for a range", where on a crash "The range is discarded" [@sinhaSystemDesignGuide2024, Ch. 9, "Core challenge"]. Item 4 follows Xu's flow, in which "The system checks if the longURL is in the
+database" and the mapping "is stored in a cache to improve performance" [@SystemDesignInterview2021, Ch. 8, "URL shortening deep dive" and "URL redirecting deep dive"]. Item 5 is Xu's wrap-up: "malicious
+users send an overwhelmingly large number of URL shortening requests. Rate limiter helps" [@SystemDesignInterview2021, Ch. 8, "Wrap up"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+@def-load-estimate for Xu's numbers. Writes, reads and storage.
+
+::: {#exm-url-estimate}
+#### The estimate
+
+$10^8$ new URLs a day give $1157$ writes a second; Xu's read-to-write ratio of $10$ gives $11\,574$ reads a second; a peak factor of $2$ doubles both. Over ten years, $3.65 \times 10^{11}$ records of about
+$100$ bytes of long URL plus $7$ of alias and $8$ of identifier, $42\,\mathrm{TB}$, $126\,\mathrm{TB}$ with three replicas.
+
+```{.python .run}
+w = 1e8 / 86400; r = 10 * w; n = 1e8 * 365 * 10
+print(round(w), round(r), f"{n:.2e}", round(n * 115 / 1e12), round(3 * n * 115 / 1e12), "TB")
+```
+
+```{.text .run-output}
+1157 11574 3.65e+11 42 126 TB
+```
+:::
+
+Item 2's encoding, checked against Xu's examples. It is a bijection between integers and strings.
+
+::: {#exm-url-base62}
+#### Base 62 both ways
+
+Xu converts $11157$ to "2TX" and $2009215674938$ to "zn9edcu" [@SystemDesignInterview2021, Ch. 8]:
+
+```{.python .run}
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"     # Xu's order: 0-9, a-z, A-Z
+def encode(n):
+    s = ""
+    while True:
+        n, r = divmod(n, 62); s = ALPHABET[r] + s
+        if n == 0: return s
+def decode(s):
+    n = 0
+    for ch in s: n = 62 * n + ALPHABET.index(ch)
+    return n
+for n in (11157, 2009215674938): print(n, encode(n), decode(encode(n)) == n)
+```
+
+```{.text .run-output}
+11157 2TX True
+2009215674938 zn9edcu True
+```
+:::
+
+Item 2's length for the ten-year volume. Seven characters suffice.
+
+::: {#exm-url-length}
+#### How long an alias
+
+$62^6 = 5.7 \times 10^{10} < 3.65 \times 10^{11} \leq 62^7 = 3.5 \times 10^{12}$: length $7$, with room for nearly ten times the volume.
+
+```{.python .run}
+import math
+print(62 ** 6, 62 ** 7, math.ceil(math.log(3.65e11) / math.log(62)))
+```
+
+```{.text .run-output}
+56800235584 3521614606208 7
+```
+:::
+
+Xu's alternative cuts a hash to seven characters. Collisions follow @prp-id-collision.
+
+::: {#exm-url-hash-collisions}
+#### Hashing instead of counting
+
+Taking $7$ base-62 characters of a hash gives $N_b = 62^7$ values; after $n = 10^7$ URLs the collision probability is already $1 - e^{-n^2/(2N_b)} = 1.000$, so every write must check the store, as Xu's
+"recursively append a new predefined string until no more collision is discovered" does [@SystemDesignInterview2021, Ch. 8].
+
+```{.python .run}
+import math
+Nb = 62 ** 7
+for n in (1e5, 1e6, 1e7): print(f"{n:.0e}", round(1 - math.exp(-n * n / (2 * Nb)), 4))
+```
+
+```{.text .run-output}
+1e+05 0.0014
+1e+06 0.1324
+1e+07 1.0
+```
+:::
+
+A hash-prefix shortener on seeded URLs. Collisions appear at the predicted rate.
+
+::: {#exm-url-collision-check}
+#### The collision check, run
+
+With $3$ base-62 characters ($238\,328$ values), $2000$ URLs need $14$ re-probes, against an expected $n^2/(2N_b) \approx 8.4$ first collisions; linear re-probing adds the rest:
+
+```{.python .run}
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"     # Xu's order: 0-9, a-z, A-Z
+def encode(n):
+    s = ""
+    while True:
+        n, r = divmod(n, 62); s = ALPHABET[r] + s
+        if n == 0: return s
+def decode(s):
+    n = 0
+    for ch in s: n = 62 * n + ALPHABET.index(ch)
+    return n
+import hashlib
+seen, collisions = {}, 0
+for i in range(2000):
+    url = f"https://example.org/photo/{i}"
+    alias = encode(int(hashlib.sha256(url.encode()).hexdigest(), 16) % 62 ** 3)
+    while alias in seen: collisions += 1; alias = encode((decode(alias) + 1) % 62 ** 3)
+    seen[alias] = url
+print(collisions, round(2000 * 1999 / 2 / 62 ** 3, 1))
+```
+
+```{.text .run-output}
+14 8.4
+```
+:::
+
+Item 3's counter servers. Ranges never overlap, so aliases never collide.
+
+::: {#exm-url-ranges}
+#### Range allocation
+
+Three counter servers take blocks of $10^6$; their identifiers are disjoint by construction, the generator-field argument of @prp-id-collision (c).
+
+```{.python .run}
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"     # Xu's order: 0-9, a-z, A-Z
+def encode(n):
+    s = ""
+    while True:
+        n, r = divmod(n, 62); s = ALPHABET[r] + s
+        if n == 0: return s
+def decode(s):
+    n = 0
+    for ch in s: n = 62 * n + ALPHABET.index(ch)
+    return n
+next_block, k = 0, 10**6
+def take():
+    global next_block; b = next_block; next_block += k; return range(b, b + k)
+servers = [take() for _ in range(3)]
+print([encode(s[0]) for s in servers], len(set().union(*[set(s[:1000]) for s in servers])))
+```
+
+```{.text .run-output}
+['0', '4c92', '8oi4'] 3000
+```
+:::
+
+Item 4's cache sized for the hot set. A Zipf popularity makes a small cache effective.
+
+::: {#exm-url-cache}
+#### Caching redirects
+
+If clicks follow a Zipf law over $10^9$ live aliases, caching the most popular $2\%$ serves most redirects; with a hit ratio of $0.9$ the store sees $1157$ reads a second instead of $11\,574$
+(@prp-cache-load).
+
+```{.python .run}
+print(round(11574 * (1 - 0.9)))
+```
+
+```{.text .run-output}
+1157
+```
+:::
+
+Item 1's choice changes the load. Browsers cache a 301.
+
+::: {#exm-url-301-302}
+#### 301 or 302
+
+With a 301, a user clicking the same alias ten times sends one request; with a 302, ten, all countable for analytics. If a tenth of clicks are repeats by the same browser, a 301 saves a tenth of the load
+and loses those clicks from the counts.
+:::
+
+Item 1's interface as illustrative code. The handler shortens or redirects.
+
+::: {#exm-url-api}
+#### The service code
+
+In outline:
+
+```{.python .illustrative}
+@app.post("/api/v1/data/shorten")
+def shorten(body: ShortenRequest):
+    if alias := table.alias_for(body.long_url): return {"short_url": BASE + alias}
+    ident = counter.next_id()                      # range-allocated, item 3
+    alias = encode(ident)                          # base 62, item 2
+    table.put(alias, ident, body.long_url)
+    return {"short_url": BASE + alias}
+
+@app.get("/{alias}")
+def redirect(alias: str):
+    url = cache.get(alias) or table.long_url(alias)
+    if url is None: raise HTTPException(404)
+    cache.set(alias, url)
+    return RedirectResponse(url, status_code=302)  # 302 keeps analytics, item 1
+```
+
+:::
+
+Sinha's numbers differ from Xu's. A wider row and a larger read ratio.
+
+::: {#exm-url-sinha-estimate}
+#### Sinha's estimate
+
+Sinha rounds each record to $1500$ bytes, so "365 B* 1500 bytes ~= 500 TB" and "1.5 PB" with three replicas, and takes reads at $100$ times writes, "100 k RPS" [@sinhaSystemDesignGuide2024, Ch. 9,
+"Estimates and calculations"]; the exact products are $548\,\mathrm{TB}$ and $1.6\,\mathrm{PB}$.
+
+```{.python .run}
+print(3.65e11 * 1500 / 1e12, 3 * 3.65e11 * 1500 / 1e15)
+```
+
+```{.text .run-output}
+547.5 1.6425
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks Xu's arithmetic. Years are counted twice.
+
+::: {#exr-url-xu-storage}
+#### Xu's storage figure
+
+Xu writes "365 billion * 100 bytes * 10 years = 365 TB" [@SystemDesignInterview2021, Ch. 8]. Correct it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $365$ billion records already cover ten years; $3.65 \times 10^{11} \times 100 = 36.5\,\mathrm{TB}$. Multiplying by $10$ again counts the years twice.
+
+## Python
+
+The product.
+
+```{.python .run}
+print(3.65e11 * 100 / 1e12, "TB")
+```
+
+```{.text .run-output}
+36.5 TB
+```
+::::
+:::
+
+The second exercise checks Sinha's conversion. Divide repeatedly by $62$.
+
+::: {#exr-url-sinha-base62}
+#### Sinha's base-62 example
+
+Sinha converts $9234529445$ with the alphabet a-z, A-Z, 0-9 to the digits $\{10, 4, 14, 4, 39, 23\}$ and "keoeNx" [@sinhaSystemDesignGuide2024, Ch. 9]. Recompute.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$9234529445 = 148\,944\,023 \times 62 + 19$, not $148\,907\,051 \times 62 + 23$; the digits are $\{10, 4, 59, 8, 59, 19\}$ and the alias, in Sinha's alphabet, "ke7i7t". The first division is already wrong.
+
+## Python
+
+The conversion.
+
+```{.python .run}
+alph = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+n, d = 9234529445, []
+print(divmod(n, 62))
+while n: n, r = divmod(n, 62); d.append(r)
+print(d[::-1], "".join(alph[x] for x in d[::-1]))
+```
+
+```{.text .run-output}
+(148944023, 19)
+[10, 4, 59, 8, 59, 19] ke7i7t
+```
+::::
+:::
+
+The third exercise prices item 3's loss. A crash discards a block.
+
+::: {#exr-url-range-loss}
+#### Identifiers lost to crashes
+
+With blocks of $10^6$, $20$ counter servers and one crash a week each, what fraction of the $62^7$ identifiers is wasted in ten years, and what does Sinha's periodic checkpoint every $N = 1000$ change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$20 \times 52 \times 10 = 10\,400$ crashes lose at most $1.04 \times 10^{10}$ identifiers, $0.3\%$ of $62^7$; with checkpoints, at most $1000$ each, $10^7$ in all. Sinha: "we just discard only N counters at the maximum per
+server per failure" [@sinhaSystemDesignGuide2024, Ch. 9].
+
+## Python
+
+The losses.
+
+```{.python .run}
+crashes = 20 * 52 * 10
+print(crashes * 1e6 / 62 ** 7, crashes * 1000)
+```
+
+```{.text .run-output}
+0.0029531908408338015 10400000
+```
+::::
+:::
+
+The fourth exercise finds a weakness of sequential identifiers. Consecutive aliases can be enumerated.
+
+::: {#exr-url-predictable}
+#### Predictable aliases
+
+With a counter, alias $n + 1$ follows alias $n$. Why is this a privacy problem, and how can it be avoided without losing uniqueness?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Anyone can walk the aliases and find others' links. Applying a fixed bijection to the identifier before encoding, such as multiplication by a constant coprime to $62^7$ modulo $62^7$, keeps uniqueness and scrambles the
+order.
+
+## Python
+
+A scrambling bijection.
+
+```{.python .run}
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"     # Xu's order: 0-9, a-z, A-Z
+def encode(n):
+    s = ""
+    while True:
+        n, r = divmod(n, 62); s = ALPHABET[r] + s
+        if n == 0: return s
+def decode(s):
+    n = 0
+    for ch in s: n = 62 * n + ALPHABET.index(ch)
+    return n
+M, a = 62 ** 7, 1580030173
+assert __import__("math").gcd(a, M) == 1
+print([encode(a * n % M) for n in (1000, 1001, 1002)])
+```
+
+```{.text .run-output}
+['rOFLAh2', 'rQoHeiF', 'rS7CSki']
+```
+::::
+:::
+
+The fifth exercise completes the estimate with item 4 of @def-load-estimate. Reads dominate.
+
+::: {#exr-url-servers}
+#### How many servers
+
+If a web server handles $2000$ redirects a second within its latency budget at $70\%$ utilisation, how many serve the peak of $23\,148$ reads a second?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\lceil 23\,148/(0.7 \times 2000)\rceil = 17$.
+
+## Python
+
+The count.
+
+```{.python .run}
+import math
+print(math.ceil(23148 / (0.7 * 2000)))
+```
+
+```{.text .run-output}
+17
+```
+::::
+:::
+
+The sixth exercise prices item 4's lookup of existing long URLs. It needs an index on the long URL.
+
+::: {#exr-url-dedup}
+#### Returning the same alias
+
+What does looking up the long URL before issuing an identifier cost, and when is it worth it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A second index, keyed by a hash of the long URL, as large as the table's URL column, and one more read per write. It saves storage when many users shorten the same URLs; if the same URL should yield per-user aliases
+for analytics, it should be skipped.
+
+## Python
+
+Index size for $3.65 \times 10^{11}$ URLs with $16$-byte hashes and $8$-byte identifiers.
+
+```{.python .run}
+print(3.65e11 * 24 / 1e12, "TB")
+```
+
+```{.text .run-output}
+8.76 TB
+```
+::::
+:::
+
+The seventh exercise partitions item 4's table. The alias is the natural key.
+
+::: {#exr-url-partition}
+#### Partitioning the table
+
+Partition the table over $64$ nodes. Should the key be hashed, and what does a range partition by identifier do to recent writes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Hash partition by alias: reads and writes spread evenly (@def-partitioning). A range partition by identifier sends all new writes to the last range, a hot spot, because identifiers are issued in order.
+
+## Python
+
+Writes per node for a day of sequential identifiers, by range and by hash.
+
+```{.python .run}
+import collections, hashlib
+ids = range(10**5)                                      # a day's identifiers, issued in order
+space = 62 ** 7
+by_range = collections.Counter(i * 64 // space for i in ids)
+by_hash = collections.Counter(int(hashlib.md5(str(i).encode()).hexdigest(), 16) % 64 for i in ids)
+print(max(by_range.values()), max(by_hash.values()))
+```
+
+```{.text .run-output}
+100000 1680
+```
+::::
+:::
+
+The eighth exercise adds expiry. Storage then stops growing.
+
+::: {#exr-url-expiry}
+#### Expiring links
+
+If links expire after two years unless clicked, and $80\%$ are never clicked after the first month, what is the steady-state number of records?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+About two years of writes for clicked links and one month for the rest: $10^8 \times (0.2 \times 730 + 0.8 \times 30) = 1.7 \times 10^{10}$ records, $2\,\mathrm{TB}$ at $115$ bytes, instead of growing without end.
+
+## Python
+
+The count.
+
+```{.python .run}
+n = 1e8 * (0.2 * 730 + 0.8 * 30)
+print(f"{n:.1e}", round(n * 115 / 1e12, 1))
+```
+
+```{.text .run-output}
+1.7e+10 2.0
+```
+::::
+:::
+
+The ninth exercise sizes item 5's limit. Normal users create few links.
+
+::: {#exr-url-abuse}
+#### Rate limits for shortening
+
+A typical user creates $3$ links a day; a spammer, $10^5$. Choose a token bucket (@thm-rate-limits (a)) that never bothers the first and caps the second.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$b = 20$, $r = 50$ a day: a user may make $20$ at once and $70$ in a day at most; a spammer is capped at $70$ a day per key, and per-IP and per-account keys together bound sybil attacks only partly.
+
+## Python
+
+The daily bound.
+
+```{.python .run}
+print(20 + 50 * 1)
+```
+
+```{.text .run-output}
+70
+```
+::::
+:::
+
+The tenth exercise writes the design end to end. Estimate, identifiers, storage, cache, limits.
+
+::: {#exr-url-design}
+#### The full design
+
+Summarise the design and its numbers.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1157$ writes and $11\,574$ reads a second, twice that at the peak; aliases of $7$ base-62 characters from range-allocated counters; a hash-partitioned table of $42\,\mathrm{TB}$ ($126$ replicated); a cache serving $90\%$ of
+redirects; $17$ web servers; 302 redirects for analytics; a token bucket per client on shortening.
+
+## Python
+
+The summary as data.
+
+```{.python .run}
+print({"writes/s": 1157, "reads/s": 11574, "alias": 7, "storage_TB": 42, "cache_hit": 0.9, "web": 17, "redirect": 302})
+```
+
+```{.text .run-output}
+{'writes/s': 1157, 'reads/s': 11574, 'alias': 7, 'storage_TB': 42, 'cache_hit': 0.9, 'web': 17, 'redirect': 302}
+```
+::::
+:::
+
+::::

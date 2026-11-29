@@ -1,0 +1,1245 @@
+---
+pagetitle: "Communities"
+---
+
+# Communities {#sec-communities}
+
+Between the single node and the whole network lies the mesoscopic scale of communities: groups of nodes more likely to be linked among themselves than to the rest, which Thurner and coauthors call noisy components
+[@thurnerIntroductionTheoryComplex2018, Sec. 4.6]. Friends form circles, proteins form complexes, and web pages form topics. There are many methods to find communities, and Thurner and coauthors stress that community detection is
+"rarely an exact business" [@thurnerIntroductionTheoryComplex2018, Secs. 4.6 and 4.6.4.5]; most of them optimise or are judged by one function, the modularity, which compares the links inside groups with a null model.
+
+For more on this topic, see @thurnerIntroductionTheoryComplex2018 [Sec. 4.6] and @jensenComplexityScienceStudy2023 [Sec. 8.3].
+
+## Modularity
+
+Thurner and coauthors define the modularity of a partition against a null model with link probabilities $P_{ij}$, eq. (4.42), and choose the configuration model, $P_{ij} = k_ik_j/(2L)$, eq. (4.43)
+[@thurnerIntroductionTheoryComplex2018, Sec. 4.6.4]. Jensen derives the same function, eq. (8.32), by counting the expected links inside a cluster, eq. (8.31) [@jensenComplexityScienceStudy2023, Sec. 8.3].
+
+:::: {.statement-box}
+::: {#def-modularity}
+#### Modularity of a partition
+
+Let a network with $L \geq 1$ links have adjacency matrix $\mathbf A$ and degrees $k_i$, and let a partition assign node $i$ to the community $c_i$. The **modularity** of the partition is
+$$
+Q = \frac1{2L}\sum_{i, j}\Big(A_{ij} - \frac{k_ik_j}{2L}\Big)\delta(c_i, c_j),
+$$
+with $\delta$ the Kronecker delta. For a community $c$, $L_c$ denotes the number of links with both ends in $c$ and $d_c = \sum_{i \in c}k_i$ its total degree. The **modularity matrix** is $M_{ij} = A_{ij} - k_ik_j/(2L)$.
+:::
+
+::::
+
+The term $k_ik_j/(2L)$ is the expected number of links between $i$ and $j$ when the stubs of the configuration model are paired at random. The package's `network_measures(kind='communities')` maximises $Q$ approximately by the Louvain
+method, which Thurner and coauthors and Jensen describe: move single nodes to the neighbouring community that raises $Q$ most, merge each community into a supernode, and repeat [@thurnerIntroductionTheoryComplex2018, Sec. 4.6.4.2;
+@jensenComplexityScienceStudy2023, Sec. 8.3]. It also offers label propagation and reports the agreement with a reference partition. The package gives the modularity of the partitions it finds, not of a given one, so the examples
+compute $Q$ of given partitions from the definition, which the package's Louvain value checks where the two partitions coincide (scikit-complexity #69).
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example computes the modularity of an obvious split. Two cliques of five nodes joined by one link are two communities.
+
+::: {#exm-mod-cliques}
+#### Two cliques
+
+Each clique has $L_c = 10$ links and $d_c = 21$, with $L = 21$. Summing the definition over the pairs inside each community gives $Q = \sum_c(L_c/L - (d_c/(2L))^2)$, so $Q = 2(10/21 - (21/42)^2) = 20/21 - 1/2 \approx 0.452$. The package's Louvain partition is this split.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import network_measures
+G = nx.barbell_graph(5, 0)
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+c = np.array([0] * 5 + [1] * 5)
+Q = ((A - np.outer(k, k) / (2 * L)) * (c[:, None] == c[None, :])).sum() / (2 * L)
+r = network_measures(G, kind="communities", random_state=0)
+print(f"Q of the split {Q:.4f}; 20/21 - 1/2 = {20 / 21 - 0.5:.4f}; package {r.modularity[0]:.4f} with labels {r.labels[0].tolist()}")
+```
+
+```{.text .run-output}
+Q of the split 0.4524; 20/21 - 1/2 = 0.4524; package 0.4524 with labels [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
+```
+:::
+
+Planted communities are found when they are clear. The package's default structure system is a stochastic block model of $4$ blocks of $100$ nodes with in-block mean degree $16$ and out-block mean degree $2$.
+
+::: {#exm-mod-sbm}
+#### A planted partition
+
+Louvain recovers the blocks exactly, an agreement of $1$, with modularity near $0.63$; the planted partition has expected modularity about $\frac{16}{18} - \frac14 \approx 0.64$, since each block holds a quarter of the link ends.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.systems.mathematics.networks import NetworkStructureAnalysisSystem
+G = NetworkStructureAnalysisSystem(random_state=1).prepare().system_.space.graph
+r = network_measures(G, kind="communities", reference="block", random_state=1)
+print(f"nodes {G.number_of_nodes()}, links {G.number_of_edges()}; modularity {r.modularity[0]:.4f}; communities {len(set(r.labels[0].tolist()))}; agreement {r.agreement[0]:.3f}")
+```
+
+```{.text .run-output}
+nodes 400, links 3561; modularity 0.6345; communities 4; agreement 1.000
+```
+:::
+
+Zachary's karate club split into two after a dispute, and the split is recorded as the node attribute `club`. It is the standard test of community detection. NetworkX stores the club with link weights, counts of shared
+activities, and the package's community detection uses them; the examples of this chapter set every weight to $1$, so that the network is simple, as in @def-modularity.
+
+::: {#exm-mod-karate}
+#### The karate club
+
+Louvain finds four communities of higher modularity than the two-club split, and its agreement with the split is partial: maximal modularity and the sociological split are different questions.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import network_measures
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+club = np.array([G.nodes[v]["club"] == "Officer" for v in G])
+Q_club = ((A - np.outer(k, k) / (2 * L)) * (club[:, None] == club[None, :])).sum() / (2 * L)
+r = network_measures(G, kind="communities", reference="club", random_state=0)
+print(f"Q of the club split {Q_club:.4f}; Louvain {r.modularity[0]:.4f} with {len(set(r.labels[0].tolist()))} communities, agreement {r.agreement[0]:.3f}")
+```
+
+```{.text .run-output}
+Q of the club split 0.3582; Louvain 0.4198 with 4 communities, agreement 0.588
+```
+:::
+
+Random graphs have high-modularity partitions too. A large modularity does not prove that a network has communities.
+
+::: {#exm-mod-random}
+#### Modularity without communities
+
+An Erdős-Rényi graph with $N = 1000$ and $z = 4$ and the Barabási-Albert graph of the same size, neither with planted structure, both have Louvain partitions with $Q$ near $0.5$.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem, RandomGraphEnsemblesSystem
+er = simulate(RandomGraphEnsemblesSystem(1000, mean_degree=4.0, steps=10), until=10, random_state=2).get_network(-1).get_graph()
+ba = simulate(BarabasiAlbertSystem(1000, random_state=2), until=997, random_state=2).get_network(-1).get_graph()
+for name, G in (("Erdos-Renyi", er), ("Barabasi-Albert", ba)):
+    r = network_measures(G, kind="communities", random_state=2)
+    print(f"{name}: Louvain modularity {r.modularity[0]:.4f}, communities {len(set(r.labels[0].tolist()))}")
+```
+
+```{.text .run-output}
+Erdos-Renyi: Louvain modularity 0.5081, communities 38
+Barabasi-Albert: Louvain modularity 0.5182, communities 20
+```
+:::
+
+Lattices are cut into arcs. A ring lattice has no communities in any intuitive sense, but long arcs have few links leaving them.
+
+::: {#exm-mod-ring}
+#### Arcs of a ring
+
+On a ring lattice of $600$ nodes with $z = 4$, Louvain finds arcs of a few dozen nodes with modularity above $0.8$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import RandomGraphEnsemblesSystem
+G = simulate(RandomGraphEnsemblesSystem(600, ensemble="watts_strogatz", mean_degree=4, rewiring=0.0, steps=1), until=1, random_state=0).get_network(-1).get_graph()
+r = network_measures(G, kind="communities", random_state=3)
+sizes = np.bincount(r.labels[0])
+print(f"modularity {r.modularity[0]:.4f}; {len(sizes)} communities, sizes {sizes.min()}-{sizes.max()}")
+```
+
+```{.text .run-output}
+modularity 0.8977; 21 communities, sizes 19-42
+```
+:::
+
+Label propagation is a faster heuristic. Each node repeatedly adopts the most common label among its neighbours.
+
+::: {#exm-mod-label}
+#### Two methods
+
+On the planted partition, label propagation comes close to the blocks, with an agreement below $1$; on the karate club it finds a partition of much lower modularity than Louvain.
+
+```{.python .run}
+import networkx as nx
+from skcomplex.core.analysis import network_measures
+from skcomplex.systems.mathematics.networks import NetworkStructureAnalysisSystem
+sbm = NetworkStructureAnalysisSystem(random_state=1).prepare().system_.space.graph
+karate = nx.karate_club_graph()
+nx.set_edge_attributes(karate, 1, "weight")
+for name, G, ref in (("blocks", sbm, "block"), ("karate", karate, "club")):
+    for method in ("louvain", "label_propagation"):
+        r = network_measures(G, kind="communities", method=method, reference=ref, random_state=4)
+        print(f"{name}, {method}: modularity {r.modularity[0]:.4f}, agreement {r.agreement[0]:.3f}")
+```
+
+```{.text .run-output}
+blocks, louvain: modularity 0.6345, agreement 1.000
+blocks, label_propagation: modularity 0.5324, agreement 0.857
+karate, louvain: modularity 0.4151, agreement 0.600
+karate, label_propagation: modularity 0.3251, agreement 0.364
+```
+:::
+
+The Girvan-Newman algorithm removes the link of largest edge betweenness, eq. (4.41), until the network falls apart [@thurnerIntroductionTheoryComplex2018, Sec. 4.6.3]. The package has no edge betweenness, so NetworkX supplies the
+divisive steps, and the modularity of each level is computed from the definition.
+
+::: {#exm-mod-girvan-newman}
+#### Removing bridges
+
+On the karate club, the levels of Girvan-Newman reach a modularity of about $0.40$ at five communities, below Louvain's $0.42$: the divisive method does not optimise $Q$, it only records it.
+
+```{.python .run}
+# Fallback to NetworkX for the divisive steps: the package has no edge betweenness or Girvan-Newman method (scikit-complexity #69).
+import itertools
+import networkx as nx
+import numpy as np
+from networkx.algorithms.community import girvan_newman
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+M = A - np.outer(k, k) / (2 * L)
+def Q(parts):
+    c = np.zeros(len(A), int)
+    for label, part in enumerate(parts):
+        c[list(part)] = label
+    return (M * (c[:, None] == c[None, :])).sum() / (2 * L)
+for level, parts in enumerate(itertools.islice(girvan_newman(G), 5), start=2):
+    print(f"{level} communities: Q = {Q(parts):.4f}")
+```
+
+```{.text .run-output}
+2 communities: Q = 0.3600
+3 communities: Q = 0.3488
+4 communities: Q = 0.3632
+5 communities: Q = 0.4013
+6 communities: Q = 0.3925
+```
+:::
+
+The modularity matrix gives a spectral bisection. Thurner writes $Q = \mathbf s^{\mathsf T}\mathbf M\mathbf s/(4L)$ for $s_i = \pm1$, eq. (4.44), so the leading eigenvector of $\mathbf M$, rounded to signs, is a good split
+[@thurnerIntroductionTheoryComplex2018, Sec. 4.6.4.4].
+
+::: {#exm-mod-spectral}
+#### Splitting by the leading eigenvector
+
+On a stochastic block model of two blocks, the signs of the leading eigenvector of $\mathbf M$ recover the blocks exactly, with a modularity slightly above that of the package's Louvain partition, which misplaces some nodes.
+
+```{.python .run}
+# Fallback to NumPy for the eigenvector: the package has no spectral community method (scikit-complexity #69).
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import network_measures
+from skcomplex.systems.mathematics.networks import NetworkStructureAnalysisSystem
+G = nx.stochastic_block_model([150, 150], [[0.08, 0.01], [0.01, 0.08]], seed=5)
+nx.set_node_attributes(G, {v: int(v >= 150) for v in G}, "block")
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+M = A - np.outer(k, k) / (2 * L)
+s = np.sign(np.linalg.eigh(M)[1][:, -1])
+r = network_measures(NetworkStructureAnalysisSystem(G, null_samples=0).prepare().system_.space.graph, kind="communities", reference="block", random_state=5)
+print(f"spectral split: Q = {s @ M @ s / (4 * L):.4f}, agreement with the blocks {abs(np.mean(s[:150] > 0) - np.mean(s[150:] > 0)):.3f}; Louvain: Q = {r.modularity[0]:.4f}, {len(set(r.labels[0].tolist()))} communities, agreement {r.agreement[0]:.3f}")
+```
+
+```{.text .run-output}
+spectral split: Q = 0.3905, agreement with the blocks 1.000; Louvain: Q = 0.3843, 2 communities, agreement 0.900
+```
+:::
+
+The Louvain method depends on the order in which it visits nodes. Different seeds give partitions of similar but not identical modularity.
+
+::: {#exm-mod-seeds}
+#### Several runs
+
+On the Barabási-Albert graph of @exm-mod-random, five seeds give modularities that differ in the second or third decimal, with different numbers of communities.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(1000, random_state=2), until=997, random_state=2).get_network(-1).get_graph()
+for seed in range(5):
+    r = network_measures(G, kind="communities", random_state=seed)
+    print(f"seed {seed}: modularity {r.modularity[0]:.4f}, communities {len(set(r.labels[0].tolist()))}")
+```
+
+```{.text .run-output}
+seed 0: modularity 0.5226, communities 19
+seed 1: modularity 0.5134, communities 20
+seed 2: modularity 0.5182, communities 20
+seed 3: modularity 0.5169, communities 21
+seed 4: modularity 0.5193, communities 18
+```
+:::
+
+Jensen's gravity model replaces the configuration null model by one that decays with distance, eq. (8.36), $P_{ij} = m_im_jf(d_{ij})$, for networks embedded in space such as mobility between cities [@jensenComplexityScienceStudy2023,
+Sec. 8.3].
+
+::: {#exm-mod-gravity}
+#### A spatial null model
+
+With nodes on a line and links that are local, the configuration null model rewards cutting the line into arcs, as in @exm-mod-ring; a null model in which $P_{ij}$ falls with $|i - j|$ expects these local links and rewards only groups denser than
+distance alone explains. The choice of null model is part of the definition of a community, which is why the package's choice, the configuration model, is a modelling decision rather than a neutral one.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the modularity of two triangles joined by a link. It is the smallest case with a clear split.
+
+::: {#exr-mod-triangles}
+#### Two triangles
+
+Compute $Q$ for the split of two triangles joined by one link into the two triangles, and compare with the package.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$L = 7$, $L_c = 3$ and $d_c = 7$ for both triangles, so $Q = 2(3/7 - (7/14)^2) = 6/7 - 1/2 = 5/14 \approx 0.357$.
+
+## Python
+
+The package's Louvain partition finds this split.
+
+```{.python .run}
+import networkx as nx
+from skcomplex.core.analysis import network_measures
+G = nx.Graph([(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (2, 3)])
+r = network_measures(G, kind="communities", random_state=0)
+print(round(r.modularity[0], 4), round(5 / 14, 4), r.labels[0].tolist())
+```
+
+```{.text .run-output}
+0.3571 0.3571 [0, 0, 0, 1, 1, 1]
+```
+::::
+:::
+
+The second exercise computes the modularity of the finest partition. Every node is its own community.
+
+::: {#exr-mod-singletons}
+#### Singletons
+
+Show that putting every node in its own community gives $Q = -\sum_ik_i^2/(2L)^2 < 0$, and evaluate it for a star of $10$ leaves.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Only the diagonal terms $i = j$ remain, $A_{ii} = 0$, so $Q = -\sum_ik_i^2/(2L)^2$. For the star, $L = 10$, $\sum k_i^2 = 100 + 10 = 110$, $Q = -110/400 = -0.275$.
+
+## Python
+
+From the definition.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.star_graph(10))
+k, L = A.sum(axis=1), A.sum() / 2
+print(np.trace(A - np.outer(k, k) / (2 * L)) / (2 * L))
+```
+
+```{.text .run-output}
+-0.27499999999999997
+```
+::::
+:::
+
+The third exercise derives the null model. Jensen's eq. (8.31) is the expected number of links inside a cluster.
+
+::: {#exr-mod-null}
+#### Expected links
+
+In the configuration model, show that the expected number of links between $i$ and $j \neq i$ is about $k_ik_j/(2L)$, and that the expected number of links inside a community is about $d_c^2/(4L)$. Check the second statement
+for the officer's club of the karate club.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each of the $k_i$ stubs of $i$ is paired with a stub of $j$ with probability $k_j/(2L - 1) \approx k_j/(2L)$. Summing $k_ik_j/(2L)$ over ordered pairs in $c$ and halving gives $d_c^2/(4L)$, counting the small diagonal terms, which
+Jensen shows do not change comparisons between partitions.
+
+## Python
+
+A Monte Carlo check with the package's configuration model on the degrees of the karate club, rewired to simple networks with the same degrees: the mean number of links inside the officer's club over $100$ samples.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.systems.mathematics.networks import ConfigurationModelSystem
+K = nx.karate_club_graph()
+nx.set_edge_attributes(K, 1, "weight")
+degrees = [K.degree[v] for v in K]
+club = np.array([K.nodes[v]["club"] == "Officer" for v in K])
+inside = [sum(1 for u, v in ConfigurationModelSystem(degrees, random_state=s).prepare().system_.space.graph.edges() if club[u] and club[v]) for s in range(100)]
+print(f"mean links inside {np.mean(inside):.3f}; d_c^2 / 4L = {np.array(degrees)[club].sum() ** 2 / (4 * 78):.3f}")
+```
+
+```{.text .run-output}
+mean links inside 18.020; d_c^2 / 4L = 18.029
+```
+::::
+:::
+
+The fourth exercise derives the gain of a Louvain move. It is the elementary step of the method.
+
+::: {#exr-mod-move}
+#### Moving one node
+
+Let node $i$, currently alone, join community $c$, to which it has $k_{i, c}$ links. Show that $Q$ changes by $\Delta Q = k_{i, c}/L - k_id_c/(2L^2)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By the community form $Q = \sum_c(L_c/L - (d_c/(2L))^2)$ of @exm-mod-cliques, the new community has $L_c + k_{i, c}$ links and degree $d_c + k_i$. The change is $k_{i, c}/L - ((d_c + k_i)^2 - d_c^2 - k_i^2)/(4L^2) = k_{i, c}/L - 2d_ck_i/(4L^2)$.
+
+## Python
+
+The formula against a direct computation on the karate club.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+M = A - np.outer(k, k) / (2 * L)
+Q = lambda c: (M * (c[:, None] == c[None, :])).sum() / (2 * L)
+c = np.array([0] * 17 + [1] * 17)
+c[0] = 2
+before = Q(c)
+c[0] = 1
+members = (c == 1) & (np.arange(34) != 0)
+print(round(Q(c) - before, 6), round(A[0, members].sum() / L - k[0] * k[members].sum() / (2 * L ** 2), 6))
+```
+
+```{.text .run-output}
+-0.048652 -0.048652
+```
+::::
+:::
+
+The fifth exercise computes the modularity of disjoint cliques. It approaches $1$ with many communities.
+
+::: {#exr-mod-disjoint}
+#### Disconnected cliques
+
+For $n$ disjoint copies of the same connected network, show that the partition into copies has $Q = 1 - 1/n$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each copy has $L_c = L/n$ and $d_c = 2L/n$, so $Q = n(1/n - 1/n^2) = 1 - 1/n$.
+
+## Python
+
+The package's Louvain value for $5$ disjoint cliques of $6$ nodes.
+
+```{.python .run}
+import networkx as nx
+from skcomplex.core.analysis import network_measures
+G = nx.disjoint_union_all([nx.complete_graph(6)] * 5)
+print(round(network_measures(G, kind="communities", random_state=0).modularity[0], 4), 1 - 1 / 5)
+```
+
+```{.text .run-output}
+0.8 0.8
+```
+::::
+:::
+
+The sixth exercise shows a limit of modularity. A ring of cliques is the standard example of the resolution limit, a literature result.
+
+::: {#exr-mod-resolution}
+#### Resolution limit
+
+Take $30$ cliques of $5$ nodes in a ring, each joined to the next by one link. Compute $Q$ for the partition into cliques and for the partition into pairs of neighbouring cliques. Which is larger, and what does the package find?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$L = 30 \cdot 10 + 30 = 330$. Single cliques: $L_c = 10$, $d_c = 22$, $Q = 30(10/330 - (22/660)^2) \approx 0.876$. Pairs: $L_c = 21$, $d_c = 44$, $Q = 15(21/330 - (44/660)^2) \approx 0.888$. Merging pairs raises $Q$ although the
+cliques are the natural communities: modularity cannot resolve communities smaller than about $\sqrt{2L}$ links, which is the resolution limit of the literature. The package's Louvain partition merges some neighbouring cliques
+into pairs, communities of $5$ and $10$ nodes, and reaches a modularity between the two values.
+
+## Python
+
+The two values from the community form, and the package's partition.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import network_measures
+G = nx.ring_of_cliques(30, 5)
+L = G.number_of_edges()
+print("cliques", round(30 * (10 / L - (22 / (2 * L)) ** 2), 4), "; pairs", round(15 * (21 / L - (44 / (2 * L)) ** 2), 4))
+r = network_measures(G, kind="communities", random_state=0)
+print(f"package: modularity {r.modularity[0]:.4f}, community sizes {sorted(set(np.bincount(r.labels[0]).tolist()))}")
+```
+
+```{.text .run-output}
+cliques 0.8758 ; pairs 0.8879
+package: modularity 0.8855, community sizes [5, 10]
+```
+::::
+:::
+
+The seventh exercise looks at the agreement of partitions. The package compares its partition with a reference.
+
+::: {#exr-mod-agreement}
+#### Blurring the blocks
+
+Build two-block stochastic block models of $300$ nodes with in-block link probability $0.06$ and out-block probability $q = 0.005, 0.02, 0.04$, and report the package's agreement with the blocks. Explain the trend.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+As $q$ approaches the in-block probability the blocks become indistinguishable from a random graph, and Louvain finds other partitions of comparable modularity; the agreement falls. For the two-block model, detection by any method becomes impossible
+below a sharp threshold, a literature result.
+
+## Python
+
+The package's agreement, with the blocks stored as a node attribute of NetworkX's block model.
+
+```{.python .run}
+import networkx as nx
+from skcomplex.core.analysis import network_measures
+for q in (0.005, 0.02, 0.04):
+    G = nx.stochastic_block_model([150, 150], [[0.06, q], [q, 0.06]], seed=6)
+    nx.set_node_attributes(G, {v: int(v >= 150) for v in G}, "block")
+    r = network_measures(G, kind="communities", reference="block", random_state=6)
+    print(f"q = {q}: modularity {r.modularity[0]:.4f}, communities {len(set(r.labels[0].tolist()))}, agreement {r.agreement[0]:.3f}")
+```
+
+```{.text .run-output}
+q = 0.005: modularity 0.4214, communities 2, agreement 0.971
+q = 0.02: modularity 0.2897, communities 8, agreement 0.291
+q = 0.04: modularity 0.2323, communities 9, agreement 0.032
+```
+::::
+:::
+
+The eighth exercise proves the spectral form. It is Thurner's eq. (4.44).
+
+::: {#exr-mod-spectral-form}
+#### The quadratic form
+
+For two communities labelled by $s_i = \pm1$, show that $\delta(c_i, c_j) = (s_is_j + 1)/2$ and $Q = \mathbf s^{\mathsf T}\mathbf M\mathbf s/(4L)$, using that the rows of $\mathbf M$ sum to zero.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$s_is_j = 1$ if $i, j$ are in the same community and $-1$ otherwise, which gives the delta. Then $Q = \frac1{4L}\sum_{ij}M_{ij}(s_is_j + 1)$, and $\sum_{ij}M_{ij} = 2L - (2L)^2/(2L) = 0$.
+
+## Python
+
+Both forms for the club split of the karate club.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+M = A - np.outer(k, k) / (2 * L)
+s = np.array([1 if G.nodes[v]["club"] == "Officer" else -1 for v in G])
+print(round(s @ M @ s / (4 * L), 6), round((M * ((s[:, None] * s[None, :] + 1) / 2)).sum() / (2 * L), 6), round(abs(M.sum()), 10))
+```
+
+```{.text .run-output}
+0.358235 0.358235 0.0
+```
+::::
+:::
+
+The ninth exercise relates modularity to the triangle motif. Communities are dense in triangles.
+
+::: {#exr-mod-motif}
+#### Triangles and communities
+
+Use the package's structure system on the planted partition to report the triangle $z$-score against degree-preserving switches, and explain why it is large.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Inside a block the link density is $16/99 \approx 0.16$, eight times the overall density, so triangles inside blocks are far more common than in a switched network, which spreads the links of each node over all blocks. The $z$-score is many
+standard deviations.
+
+## Python
+
+The package's motif $z$-scores on the graph of the system.
+
+```{.python .run}
+from skcomplex.core.analysis import motifs
+from skcomplex.systems.mathematics.networks import NetworkStructureAnalysisSystem
+G = NetworkStructureAnalysisSystem(random_state=1).prepare().system_.space.graph
+r = motifs(G, kind="z-scores", samples=10, random_state=7)
+print({key: round(float(value), 2) for key, value in sorted(r.z_scores[0].items())})
+```
+
+```{.text .run-output}
+{'path': -76.05, 'triangle': 76.05}
+```
+::::
+:::
+
+The last exercise asks what modularity maximisation costs. Thurner and coauthors cite its NP-hardness [@thurnerIntroductionTheoryComplex2018, Sec. 4.6.4].
+
+::: {#exr-mod-count}
+#### How many partitions
+
+The number of partitions of $N$ nodes is the Bell number $B_N$. Compute $B_{10}$, $B_{34}$ and explain why exhaustive search is hopeless for the karate club.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$B_{10} = 115\,975$ is feasible, but $B_{34} \approx 2.1 \times 10^{28}$: at $10^9$ evaluations per second, a search would take about $10^{12}$ years. Heuristics such as Louvain find good partitions in milliseconds without a guarantee.
+
+## Python
+
+SymPy's Bell numbers.
+
+```{.python .run}
+import sympy as sp
+print(sp.bell(10), f"{float(sp.bell(34)):.3e}")
+```
+
+```{.text .run-output}
+115975 2.120e+28
+```
+::::
+:::
+::::
+
+## Properties of modularity
+
+Jensen rewrites the modularity as a sum over communities of the share of links inside minus the squared share of link ends, eq. (8.34), and concludes that good partitions have dense communities of small total degree
+[@jensenComplexityScienceStudy2023, Sec. 8.3]. This form gives the range of $Q$ and tells what merging and splitting do.
+
+:::: {.statement-box}
+::: {#prp-modularity-properties}
+#### Properties of modularity
+
+For every partition of a network with $L \geq 1$ links into communities $c$:
+
+1. $Q = \sum_c\big(L_c/L - (d_c/(2L))^2\big)$;
+2. $-\frac12 \leq Q < 1$, and the partition into a single community has $Q = 0$;
+3. merging two communities $a \neq b$ joined by $L_{ab}$ links changes $Q$ by $\Delta Q = L_{ab}/L - 2\,\frac{d_a}{2L}\frac{d_b}{2L}$; in particular a partition of maximal modularity has no community whose members fall into two groups
+with no link between them, unless a group has total degree $0$;
+4. for two communities labelled by $s_i = \pm1$, $Q = \mathbf s^{\mathsf T}\mathbf M\mathbf s/(4L)$, and $\mathbf M\mathbf 1 = \mathbf 0$.
+:::
+
+::::
+
+::: {.proof}
+(1) $\sum_{i, j \in c}A_{ij} = 2L_c$ and $\sum_{i, j \in c}k_ik_j = d_c^2$, so the terms of $c$ contribute $\frac1{2L}(2L_c - d_c^2/(2L))$.
+
+(2) Write $a_c = L_c/L$, $x_c = d_c/(2L)$ and $b = \sum_ca_c \leq 1$. The link ends in $c$ are the $2L_c$ ends of its internal links and $e_c$ ends of links leaving it, so $x_c = a_c + e_c/(2L)$, and $\sum_ce_c = 2L(1 - b)$. A link
+leaving $c$ has its other end in another community, so $e_c \leq \sum_{c' \neq c}e_{c'}$, hence $e_c \leq L(1 - b)$ and $x_c \leq a_c + (1 - b)/2$. With $\sum_cx_c = 1$ and $x_c \leq 1$,
+$$
+\sum_cx_c^2 \leq \sum_cx_c\Big(a_c + \frac{1 - b}2\Big) \leq b + \frac{1 - b}2,
+$$
+so $Q = b - \sum_cx_c^2 \geq -(1 - b)/2 \geq -\frac12$. Also $Q \leq b - \sum_cx_c^2 < b \leq 1$, since $\sum_cx_c = 1$ forces $\sum_cx_c^2 > 0$. A single community has $L_c = L$ and $d_c = 2L$, so $Q = 1 - 1 = 0$.
+
+(3) The merged community has $L_a + L_b + L_{ab}$ links and degree $d_a + d_b$; by (1) the change is $L_{ab}/L - ((d_a + d_b)^2 - d_a^2 - d_b^2)/(2L)^2 = L_{ab}/L - 2d_ad_b/(2L)^2$. If a community consists of two groups with no link between
+them and both of positive total degree, splitting it is the reverse of a merge with $L_{ab} = 0$ and raises $Q$ by $2d_ad_b/(2L)^2 > 0$, so the partition was not maximal.
+
+(4) This is @exr-mod-spectral-form: $\delta(c_i, c_j) = (1 + s_is_j)/2$, and the row sums of $\mathbf M$ are $k_i - k_i(2L)/(2L) = 0$.
+:::
+
+The lower bound $-\frac12$ is attained in the limit by bipartite networks split into their two sides; the upper bound is approached by many disconnected components, as @exr-mod-disjoint showed. Statement (3) is the step that the Louvain
+method and Girvan and Newman's agglomerative algorithm evaluate [@thurnerIntroductionTheoryComplex2018, Secs. 4.6.4.1-4.6.4.2].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks the community form against the definition. Both give the same number for any partition.
+
+::: {#exm-mp-forms}
+#### Two forms of the modularity
+
+For a random partition of the karate club into three groups, the double sum of @def-modularity and the community form agree.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+c = np.random.default_rng(0).integers(3, size=34)
+double = ((A - np.outer(k, k) / (2 * L)) * (c[:, None] == c[None, :])).sum() / (2 * L)
+community = sum(A[np.ix_(c == g, c == g)].sum() / 2 / L - (k[c == g].sum() / (2 * L)) ** 2 for g in range(3))
+print(round(double, 10), round(community, 10))
+```
+
+```{.text .run-output}
+-0.0480769231 -0.0480769231
+```
+:::
+
+A random partition has modularity near zero. Its communities hold about the share of links that the null model predicts.
+
+::: {#exm-mp-random-partition}
+#### Random labels
+
+Random partitions of the planted block model into four groups have $Q$ within about $0.01$ of $0$, of either sign, while the planted partition has $Q \approx 0.63$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.systems.mathematics.networks import NetworkStructureAnalysisSystem
+G = NetworkStructureAnalysisSystem(random_state=1).prepare().system_.space.graph
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+M = A - np.outer(k, k) / (2 * L)
+Q = lambda c: (M * (c[:, None] == c[None, :])).sum() / (2 * L)
+rng = np.random.default_rng(1)
+print("random:", [round(float(Q(rng.integers(4, size=400))), 4) for _ in range(4)], "; planted:", round(Q(np.array([G.nodes[v]["block"] for v in G])), 4))
+```
+
+```{.text .run-output}
+random: [0.0, 0.0081, -0.0058, 0.0084] ; planted: 0.6345
+```
+:::
+
+The lower bound is approached by bipartite networks. Splitting a complete bipartite network into its two sides puts no link inside any community.
+
+::: {#exm-mp-bipartite}
+#### The most negative modularity
+
+For a complete bipartite network split into its sides, $L_c = 0$ and $d_c = L$ for both sides, so $Q = -2 \cdot \frac14 = -\frac12$ exactly.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.complete_bipartite_graph(4, 6))
+k, L = A.sum(axis=1), A.sum() / 2
+c = np.array([0] * 4 + [1] * 6)
+print(((A - np.outer(k, k) / (2 * L)) * (c[:, None] == c[None, :])).sum() / (2 * L))
+```
+
+```{.text .run-output}
+-0.49999999999999994
+```
+:::
+
+Merging changes $Q$ by a simple formula. It decides the agglomerative steps.
+
+::: {#exm-mp-merge}
+#### A merge step
+
+In the two cliques of @exm-mod-cliques, merging the two cliques, joined by $L_{ab} = 1$ link with $d_a = d_b = 21$, changes $Q$ by $1/21 - 2/4 \approx -0.452$, back to $0$.
+
+```{.python .run}
+L, da, db = 21, 21, 21
+print(round(1 / L - 2 * (da / (2 * L)) * (db / (2 * L)), 4), round(-(20 / 21 - 0.5), 4))
+```
+
+```{.text .run-output}
+-0.4524 -0.4524
+```
+:::
+
+Disconnected communities are never optimal. Splitting them raises the modularity.
+
+::: {#exm-mp-split}
+#### Splitting a disconnected community
+
+Put two disjoint triangles of a network of three disjoint triangles into one community: splitting it raises $Q$ by $2 \cdot \frac13 \cdot \frac13 = \frac29$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.disjoint_union_all([nx.complete_graph(3)] * 3)
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+M = A - np.outer(k, k) / (2 * L)
+Q = lambda c: (M * (c[:, None] == c[None, :])).sum() / (2 * L)
+print(round(Q(np.array([0] * 6 + [1] * 3)), 4), round(Q(np.array([0] * 3 + [1] * 3 + [2] * 3)), 4), round(2 / 9, 4))
+```
+
+```{.text .run-output}
+0.4444 0.6667 0.2222
+```
+:::
+
+The package's Louvain communities are connected in practice. By statement (3) a disconnected community could be split to raise $Q$, but Louvain does not check this, and Jensen notes that its communities can contain disconnected parts
+[@jensenComplexityScienceStudy2023, Sec. 8.3].
+
+::: {#exm-mp-connected}
+#### Are the communities connected
+
+For the Barabási-Albert graph of @exm-mod-random, every Louvain community of the package induces a connected subnetwork in this run.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import clusters, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(1000, random_state=2), until=997, random_state=2).get_network(-1).get_graph()
+labels = network_measures(G, kind="communities", random_state=2).labels[0]
+nodes = sorted(G)
+pieces = [len(clusters(G.subgraph([v for v, l in zip(nodes, labels) if l == g]), kind="sizes").sizes) for g in set(labels.tolist())]
+print(f"{len(pieces)} communities; components per community: {sorted(set(pieces))}")
+```
+
+```{.text .run-output}
+20 communities; components per community: [1]
+```
+:::
+
+The spectral form's eigenvector condition is easy to check. The all-ones vector is in the kernel of $\mathbf M$, as it is for the Laplacian of the next section.
+
+::: {#exm-mp-kernel}
+#### The kernel of the modularity matrix
+
+$\mathbf M\mathbf 1 = \mathbf 0$ for every network; the eigenvalues of $\mathbf M$ include $0$ and, if the network has communities, some clearly positive ones.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.systems.mathematics.networks import NetworkStructureAnalysisSystem
+G = NetworkStructureAnalysisSystem(random_state=1).prepare().system_.space.graph
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+M = A - np.outer(k, k) / (2 * L)
+w = np.linalg.eigvalsh(M)
+print(f"|M 1| = {np.abs(M.sum(axis=1)).max():.1e}; largest eigenvalues {np.round(w[-5:], 2).tolist()}")
+```
+
+```{.text .run-output}
+|M 1| = 7.1e-15; largest eigenvalues [7.4, 7.7, 15.91, 16.26, 16.3]
+```
+:::
+
+The leading eigenvalues count the planted blocks. Four blocks give three large positive eigenvalues of $\mathbf M$, since the all-ones direction is removed.
+
+::: {#exm-mp-count}
+#### How many communities
+
+In the output of the previous example, three eigenvalues stand far above the rest, matching the four blocks of the package's planted partition, which Louvain recovers.
+:::
+
+Thurner and coauthors stop subdividing when a split no longer increases $Q$ [@thurnerIntroductionTheoryComplex2018, Sec. 4.6.4.4]. Statement (3) shows that this is a local test.
+
+::: {#exm-mp-stop}
+#### When to stop splitting
+
+On the two-clique network, splitting a clique into two halves of sizes $2$ and $3$ changes $Q$ by $-(L_{ab}/L - 2x_ax_b)$ with $L_{ab} = 6$; it lowers $Q$, so the bisection stops at the two cliques.
+
+```{.python .run}
+import networkx as nx
+G = nx.barbell_graph(5, 0)
+L = G.number_of_edges()
+da, db = sum(G.degree[v] for v in (0, 1)), sum(G.degree[v] for v in (2, 3, 4))
+Lab = sum(1 for u in (0, 1) for v in (2, 3, 4) if G.has_edge(u, v))
+print(Lab, da, db, round(-(Lab / L - 2 * da * db / (2 * L) ** 2), 4))
+```
+
+```{.text .run-output}
+6 8 13 -0.1678
+```
+:::
+
+The bound $Q < 1$ is not reached by connected networks of a few communities. The best partitions of real networks typically have $Q$ between $0.3$ and $0.7$, a literature range.
+
+::: {#exm-mp-range}
+#### Typical values
+
+The package's Louvain values in this section lie in this range: about $0.42$ for the karate club, $0.63$ for the planted partition and about $0.5$ for random graphs, which is why $Q$ alone does not prove community structure.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the community form for one community. It reduces to a known value.
+
+::: {#exr-mp-one}
+#### One community
+
+Show from statement (1) that the partition into one community has $Q = 0$, and that removing one node of degree $k$ into its own community changes $Q$ by $-k/L + k(2L - k)/(2L^2)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One community: $L/L - 1 = 0$. Splitting off node $i$ is the reverse of merging $a = \{i\}$ with the rest, with $L_{ab} = k$, $d_a = k$, $d_b = 2L - k$: $\Delta Q = -(k/L - 2k(2L - k)/(2L)^2) = -k/L + k(2L - k)/(2L^2)$, which is
+$-k^2/(2L^2) < 0$.
+
+## Python
+
+Direct check on the karate club for node $0$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+M = A - np.outer(k, k) / (2 * L)
+c = np.zeros(34, int)
+c[0] = 1
+print(round((M * (c[:, None] == c[None, :])).sum() / (2 * L), 6), round(-k[0] ** 2 / (2 * L ** 2), 6))
+```
+
+```{.text .run-output}
+-0.021039 -0.021039
+```
+::::
+:::
+
+The second exercise computes the maximal modularity of a ring. Arcs of the right length win.
+
+::: {#exr-mp-ring}
+#### Cutting a cycle
+
+Cut a cycle of $N$ nodes into $n$ equal arcs. Show that $Q = 1 - n/N - 1/n$, maximal near $n = \sqrt N$, and compare with the package for $N = 400$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$L = N$; an arc of $N/n$ nodes has $N/n - 1$ internal links and degree $2N/n$, so $Q = n((N/n - 1)/N - 1/n^2) = 1 - n/N - 1/n$, maximal at $n = \sqrt N$ with $Q = 1 - 2/\sqrt N$; for $N = 400$, $n = 20$ and $Q = 0.9$.
+
+## Python
+
+The package's Louvain value.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import network_measures
+r = network_measures(nx.cycle_graph(400), kind="communities", random_state=0)
+print(round(r.modularity[0], 4), len(set(r.labels[0].tolist())), 1 - 2 / 20)
+```
+
+```{.text .run-output}
+0.8973 19 0.9
+```
+::::
+:::
+
+The third exercise proves the bound $Q \leq 1 - 1/n$ for $n$ communities. It explains why many communities are needed for $Q$ near $1$.
+
+::: {#exr-mp-bound}
+#### An upper bound for $n$ communities
+
+Show that a partition into $n$ communities has $Q \leq 1 - 1/n$, with equality for $n$ disjoint copies of a network.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sum_cL_c/L \leq 1$ and, by the Cauchy-Schwarz inequality, $\sum_cx_c^2 \geq (\sum_cx_c)^2/n = 1/n$. Equality needs all links inside communities and equal degree sums, as in @exr-mod-disjoint.
+
+## Python
+
+The bound for the package's Louvain partitions of the karate club and the block model.
+
+```{.python .run}
+import networkx as nx
+from skcomplex.core.analysis import network_measures
+from skcomplex.systems.mathematics.networks import NetworkStructureAnalysisSystem
+karate = nx.karate_club_graph()
+nx.set_edge_attributes(karate, 1, "weight")
+for name, G in (("karate", karate), ("blocks", NetworkStructureAnalysisSystem(random_state=1).prepare().system_.space.graph)):
+    r = network_measures(G, kind="communities", random_state=0)
+    n = len(set(r.labels[0].tolist()))
+    print(f"{name}: Q = {r.modularity[0]:.4f} <= 1 - 1/{n} = {1 - 1 / n:.4f}")
+```
+
+```{.text .run-output}
+karate: Q = 0.4198 <= 1 - 1/4 = 0.7500
+blocks: Q = 0.6345 <= 1 - 1/4 = 0.7500
+```
+::::
+:::
+
+The fourth exercise computes the modularity of a planted partition in expectation. It explains the value $0.63$ of @exm-mod-sbm.
+
+::: {#exr-mp-planted}
+#### Expected modularity of planted blocks
+
+In a block model with $n$ equal blocks, in-block mean degree $a$ and out-block mean degree $b$, show that the planted partition has $Q \approx a/(a + b) - 1/n$. Evaluate for $n = 4$, $a = 16$, $b = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each node has about $a$ links inside its block and $b$ outside, so the share of links inside blocks is $a/(a + b)$, and each block has a share $1/n$ of the link ends: $Q \approx a/(a + b) - n \cdot 1/n^2$. Here $16/18 - 1/4 \approx 0.639$.
+
+## Python
+
+The planted partition of the package's system, from the community form.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.systems.mathematics.networks import NetworkStructureAnalysisSystem
+G = NetworkStructureAnalysisSystem(random_state=1).prepare().system_.space.graph
+block = np.array([G.nodes[v]["block"] for v in G])
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+print(round(sum(A[np.ix_(block == g, block == g)].sum() / 2 / L - (k[block == g].sum() / (2 * L)) ** 2 for g in range(4)), 4), round(16 / 18 - 0.25, 4))
+```
+
+```{.text .run-output}
+0.6345 0.6389
+```
+::::
+:::
+
+The fifth exercise asks which bipartite networks reach the lower bound. Statement (2) gives the bound.
+
+::: {#exr-mp-lower}
+#### When is $Q = -\frac12$
+
+Show that a partition has $Q = -\frac12$ only if it has two communities with no internal links and equal total degree, so that the network is bipartite with sides of equal total degree.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Equality in the proof needs $b = 0$, no internal links, and $\sum_cx_c^2 = \frac12$ with every $x_c \leq \frac12$ (since $e_c \leq L$). With $\sum x_c = 1$ this forces exactly two communities with $x_c = \frac12$. All links run between
+them: a bipartite network whose two sides carry $L$ link ends each, which is automatic for a bipartite split.
+
+## Python
+
+A path, which is bipartite, split into its two colour classes.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.path_graph(7))
+k, L = A.sum(axis=1), A.sum() / 2
+c = np.arange(7) % 2
+print(((A - np.outer(k, k) / (2 * L)) * (c[:, None] == c[None, :])).sum() / (2 * L))
+```
+
+```{.text .run-output}
+-0.49999999999999994
+```
+::::
+:::
+
+The sixth exercise implements one sweep of the Louvain method. The algorithm is the lesson; the package's result is printed as the check.
+
+::: {#exr-mp-louvain}
+#### One Louvain sweep
+
+Starting from singletons, visit the nodes of the karate club in order and move each to the neighbouring community with the largest gain $\Delta Q$ of @exr-mod-move, if positive. Repeat sweeps until nothing moves and compare $Q$ with the package.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Removing $i$ from its community and inserting it into $c$ changes $Q$ by $k_{i, c}/L - k_id_c/(2L^2)$ minus the same quantity for its old community without $i$. The local moves alone reach a modularity close to, but usually below, the full
+method, which then merges communities into supernodes and repeats.
+
+## Python
+
+The local-moving phase, then the package.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.analysis import network_measures
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+c = np.arange(34)
+moved = True
+while moved:
+    moved = False
+    for i in range(34):
+        old = c[i]
+        c[i] = -1
+        gain = lambda g: A[i, c == g].sum() / L - k[i] * k[c == g].sum() / (2 * L ** 2)
+        candidates = set(c[A[i] > 0].tolist()) | {old}
+        best = max(candidates, key=gain)
+        c[i] = best if gain(best) > gain(old) + 1e-12 else old
+        moved |= c[i] != old
+M = A - np.outer(k, k) / (2 * L)
+print(f"local moves: Q = {(M * (c[:, None] == c[None, :])).sum() / (2 * L):.4f}, {len(set(c.tolist()))} communities; package Louvain: {network_measures(G, kind='communities', random_state=0).modularity[0]:.4f}")
+```
+
+```{.text .run-output}
+local moves: Q = 0.3614, 6 communities; package Louvain: 0.4198
+```
+::::
+:::
+
+The seventh exercise compares merging gains in the resolution-limit example. It explains @exr-mod-resolution by statement (3).
+
+::: {#exr-mp-resolution}
+#### Why pairs of cliques merge
+
+In the ring of $30$ cliques of $5$, two neighbouring cliques are joined by $L_{ab} = 1$ link, with $d_a = d_b = 22$ and $L = 330$. Show that merging them raises $Q$, and find the number of cliques in the ring above which this happens in general.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\Delta Q = 1/330 - 2 \cdot 22^2/660^2 \approx 0.00303 - 0.00222 > 0$. With $n$ cliques of $10$ internal links each, $L = 11n$ and $d = 22$, so
+$\Delta Q = 1/(11n) - 2 \cdot 22^2/(22n)^2 = 1/(11n) - 2/n^2$, which is positive iff $n > 22$.
+
+## Python
+
+The gain for several ring sizes.
+
+```{.python .run}
+for n in (10, 22, 23, 30):
+    print(n, round(1 / (11 * n) - 2 / n ** 2, 6))
+```
+
+```{.text .run-output}
+10 -0.010909
+22 0.0
+23 0.000172
+30 0.000808
+```
+::::
+:::
+
+The eighth exercise checks that the spectral bisection is optimal among sign vectors on a small network. Exhaustive search is feasible for $N = 12$.
+
+::: {#exr-mp-exhaustive}
+#### Best bisection by exhaustion
+
+For two cliques of $6$ nodes joined by two links, enumerate all $2^{11}$ sign vectors with $s_0 = 1$ and compare the best $Q$ with the sign vector of the leading eigenvector of $\mathbf M$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The leading eigenvector maximises $\mathbf s^{\mathsf T}\mathbf M\mathbf s$ over real vectors of fixed length; rounding to signs is a heuristic, exact here because the two cliques are clearly separated. Both give the split into cliques.
+
+## Python
+
+Exhaustive search against the eigenvector.
+
+```{.python .run}
+import itertools
+import networkx as nx
+import numpy as np
+G = nx.disjoint_union(nx.complete_graph(6), nx.complete_graph(6))
+G.add_edges_from([(0, 6), (1, 7)])
+A = nx.to_numpy_array(G)
+k, L = A.sum(axis=1), A.sum() / 2
+M = A - np.outer(k, k) / (2 * L)
+best = max((np.array((1,) + bits) @ M @ np.array((1,) + bits) / (4 * L), bits) for bits in itertools.product((1, -1), repeat=11))
+s = np.sign(np.linalg.eigh(M)[1][:, -1])
+print(round(best[0], 4), round(s @ M @ s / (4 * L), 4))
+```
+
+```{.text .run-output}
+0.4375 0.4375
+```
+::::
+:::
+
+The ninth exercise looks at isolated nodes. They do not affect the modularity.
+
+::: {#exr-mp-isolated}
+#### Isolated nodes
+
+Show that adding isolated nodes to a network, in any community, does not change $Q$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An isolated node has $k_i = 0$ and $A_{ij} = 0$, so all terms of the double sum involving it vanish, and $L$ is unchanged.
+
+## Python
+
+The karate club with $5$ isolated nodes added to community $0$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.karate_club_graph()
+nx.set_edge_attributes(G, 1, "weight")
+c = np.array([G.nodes[v]["club"] == "Officer" for v in G], int)
+def Q(A, c):
+    k, L = A.sum(axis=1), A.sum() / 2
+    return ((A - np.outer(k, k) / (2 * L)) * (c[:, None] == c[None, :])).sum() / (2 * L)
+A = nx.to_numpy_array(G)
+B = np.zeros((39, 39))
+B[:34, :34] = A
+print(round(Q(A, c), 6), round(Q(B, np.concatenate([c, np.zeros(5, int)])), 6))
+```
+
+```{.text .run-output}
+0.358235 0.358235
+```
+::::
+:::
+
+The last exercise relates the modularity to the configuration model. Under degree-preserving switches the expected modularity of a fixed partition is near $0$.
+
+::: {#exr-mp-null}
+#### A fixed partition in random networks
+
+Keep the planted partition of @exm-mod-sbm fixed and rewire the network with the package's configuration model of the same degrees. What is the modularity of the planted labels on the rewired network, and why?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The rewired network is a sample of the null model itself, in which the expected number of links inside a community is $d_c^2/(4L)$; so $\mathbb E[L_c/L] \approx (d_c/(2L))^2$ and $Q \approx 0$, up to fluctuations of order $1/\sqrt L$.
+
+## Python
+
+The planted labels on a configuration model of the same degrees.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.systems.mathematics.networks import ConfigurationModelSystem, NetworkStructureAnalysisSystem
+G = NetworkStructureAnalysisSystem(random_state=1).prepare().system_.space.graph
+block = np.array([G.nodes[v]["block"] for v in G])
+H = ConfigurationModelSystem([G.degree[v] for v in G], random_state=8).prepare().system_.space.graph
+A = nx.to_numpy_array(H, nodelist=sorted(H))
+k, L = A.sum(axis=1), A.sum() / 2
+print(round(((A - np.outer(k, k) / (2 * L)) * (block[:, None] == block[None, :])).sum() / (2 * L), 4))
+```
+
+```{.text .run-output}
+-0.0016
+```
+::::
+:::
+::::

@@ -1,0 +1,1108 @@
+---
+pagetitle: "Atomic commitment and two-phase commit"
+---
+
+# Atomic commitment and two-phase commit {#sec-atomic-commit}
+
+When a change spans several data stores, each can commit its part or not, and atomicity means that they all do the same. Liu: "Usually, a system can
+write to multiple sources with 2-phase commit (2PC) with a prepare and a commit phase. The idea for 2PC is that once both sources decide they are ok
+with the commit, the coordinator will continue to push the 2nd phase commit until they go through" [@liuSystemDesignInterview2020, Ch. 5,
+"Distributed Transaction"]. This section defines atomic commitment and two-phase commit, and proves that two-phase commit is safe and that it can
+block.
+
+For more on this topic, see @tanAcingSystemDesign2024 [App. D, pp. 418-421], @liuSystemDesignInterview2020 [Ch. 5, "Distributed Transaction"]
+and @corbett2012spanner [Sec. 4.2.1].
+
+## Participants, votes and decisions
+
+A coordinator asks every participant whether it can commit, and decides only once all have answered. @fig-ac-2pc shows a successful run.
+
+![Two-phase commit between a coordinator and two participants. The participants prepare and vote; the coordinator logs the decision and then sends
+it.](figures/twopc_sequence.svg){#fig-ac-2pc width=75%}
+
+:::: {.statement-box}
+::: {#def-atomic-commit}
+#### Atomic commitment and two-phase commit
+
+1. A **distributed transaction** changes data at several **participants**, databases or services, each of which can commit or abort its own part.
+   An **atomic commitment protocol** lets each participant **vote** yes or no and then **decide** commit or abort, at most once, so that:
+   (**agreement**) no two participants decide differently; (**validity**) commit is decided only if every participant voted yes; (**non-triviality**)
+   if every participant votes yes and nothing fails, commit is decided.
+2. In **two-phase commit** (2PC) a **coordinator** sends a prepare request to every participant. A participant that can commit makes its part durable
+   without making it visible, logs that it is **prepared** and votes yes; otherwise it votes no and aborts. If all vote yes the coordinator logs
+   commit and sends commit to all; if any votes no or does not answer, it logs abort and sends abort. Participants apply the decision and acknowledge.
+3. A participant that has voted yes and not yet learnt the decision is **in doubt**: it may neither commit nor abort on its own, and keeps the locks
+   of its part. A protocol is **blocking** if a failure can leave a participant in doubt for as long as the failure lasts.
+:::
+
+::::
+
+Item 2 follows Tan: "The coordinator first sends a prepare request to every database ... If every database responds successfully, the coordinator then
+sends a commit request to every database. If any database does not respond or responds with an error, the coordinator sends an abort request to every
+database" [@tanAcingSystemDesign2024, App. D, p. 418]. Item 3 is Tan's remedy for inconsistency, "participating databases neither committing nor
+aborting transactions until their outcome is explicitly decided", which "has the downside that those transactions may hold locks and block other
+transactions for a long time until the coordinator comes back" [@tanAcingSystemDesign2024, App. D, p. 420]. The three properties of item 1 are the
+usual statement of the problem; none of the sources read lists them.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu's first example is a money transfer across two databases. Without atomic commitment one write can succeed alone.
+
+::: {#exm-ac-liu-transfer}
+#### A transfer between two databases
+
+Liu's code adds the amount to the receiver's database and then removes it from the sender's: "This call is problematic when add_amount is
+committed successfully and remove_amount fails to commit. Perhaps the from user no longer has enough balance, or the from_user_database is just
+unavailable now" [@liuSystemDesignInterview2020, Ch. 5, "Distributed Transaction"]. The money is created: item 1's agreement fails.
+
+```{.python .run}
+balances = {"alice": 50, "bob": 0}
+def send_money(frm, to, amount, sender_db_up):
+    balances[to] += amount                       # committed in the receiver's database
+    if not sender_db_up: return "remove failed"
+    balances[frm] -= amount
+print(send_money("alice", "bob", 30, sender_db_up=False), balances, "total", sum(balances.values()))
+```
+
+```{.text .run-output}
+remove failed {'alice': 50, 'bob': 30} total 80
+```
+:::
+
+The photo service's upload writes two stores. Liu orders the writes so that a failure leaves only harmless garbage.
+
+::: {#exm-ac-photo-upload}
+#### A photo and its row
+
+Persisting the metadata first and then the photo can leave "a metadata row with no photo blob"; persisting the blob first, then the row with its
+URL, leaves at worst "an unreferenced blob", which "a background cleanup job" can clear [@liuSystemDesignInterview2020, Ch. 5, "Blob Storage and
+Metadata Storage"]. No atomic commitment is used: the order makes the partial state invisible to readers.
+:::
+
+A run of item 2 with two participants. The coordinator decides only after both votes.
+
+::: {#exm-ac-run}
+#### Two-phase commit in code
+
+Both participants can commit, so both vote yes and the coordinator decides commit.
+
+```{.python .run}
+class Participant:
+    def __init__(self, name, can_commit): self.name, self.can, self.log = name, can_commit, []
+    def prepare(self):
+        self.log.append("prepared" if self.can else "aborted"); return self.can
+    def decide(self, d): self.log.append(d)
+parts = [Participant("photos", True), Participant("billing", True)]
+coord_log = []
+votes = [p.prepare() for p in parts]
+decision = "commit" if all(votes) else "abort"
+coord_log.append(decision)                      # logged before it is sent
+for p in parts: p.decide(decision)
+print(coord_log, [(p.name, p.log) for p in parts])
+```
+
+```{.text .run-output}
+['commit'] [('photos', ['prepared', 'commit']), ('billing', ['prepared', 'commit'])]
+```
+:::
+
+Validity in a run. A single no vote aborts everything.
+
+::: {#exm-ac-no-vote}
+#### One participant refuses
+
+The billing participant cannot commit, votes no and aborts at once; the coordinator decides abort and the photos participant, which had prepared,
+discards its prepared part.
+
+```{.python .run}
+votes = {"photos": True, "billing": False}
+decision = "commit" if all(votes.values()) else "abort"
+print("decision:", decision, "| photos keeps its change:", decision == "commit")
+```
+
+```{.text .run-output}
+decision: abort | photos keeps its change: False
+```
+:::
+
+Tan shows a coordinator crash leaving databases inconsistent. Item 3 is what prevents it.
+
+::: {#exm-ac-tan-crash}
+#### A crash during the second phase
+
+Tan's figure shows that "a coordinator crash during the commit phase may cause inconsistency, as certain databases will commit, but the rest will
+abort" [@tanAcingSystemDesign2024, App. D, p. 419]. That happens only if an in-doubt participant decides on its own, for example by timing out to
+abort; under item 3 it waits instead, and the cost is blocking.
+:::
+
+Every participant must speak the coordinator's protocol. Tan names the standard.
+
+::: {#exm-ac-xa}
+#### A standard interface
+
+"2PC requires all databases to implement a common API to interact with the coordinator. The standard is called X/Open XA (eXtended Architecture)";
+and "many modern technologies do not support 2PC. Examples include NoSQL databases, like Cassandra and MongoDB, and message brokers, like Kafka and
+RabbitMQ" [@tanAcingSystemDesign2024, App. D, pp. 420-421].
+:::
+
+Tan lists the reasons against 2PC between services. Most are about availability and ownership.
+
+::: {#exm-ac-tan-services}
+#### Why services avoid it
+
+Among them: "All databases must respond for a commit to occur ... There is no graceful degradation"; the cost of "development and maintenance of 2PC
+in every service/database involved"; and "2PC reduces availability, as all participating services must be available for commits"
+[@tanAcingSystemDesign2024, App. D, pp. 420-421]. With participants of availability $0.999$, a five-participant commit succeeds only when all five
+are up, $0.995$ of the time.
+
+```{.python .run}
+print(f"{0.999 ** 5:.4f}")
+```
+
+```{.text .run-output}
+0.9950
+```
+:::
+
+Gilbert gives scaling as the reason distributed transactions are avoided. Spanner's measurements give a more nuanced picture.
+
+::: {#exm-ac-gilbert}
+#### Fallen out of favour
+
+"Distributed transactions have fallen out of favor because the two-phase commit cycle does not scale" [@gilbertSoftwareArchitecturePatterns2024,
+Ch. 4, "Stream-first event sourcing"]. Spanner reports that "two-phase commit can scale to a reasonable number of participants ... Scaling up to 50
+participants is reasonable in both mean and 99th-percentile, and latencies start to rise noticeably at 100 participants" [@corbett2012spanner,
+Sec. 5.1].
+:::
+
+Spanner's Table 4 gives the mean latency of a two-phase commit. It grows slowly up to fifty participants.
+
+::: {#exm-ac-spanner-table}
+#### Latency against participants
+
+The means are $17.0$, $24.5$, $31.5$, $30.0$, $35.5$, $42.7$, $71.4$ and $150.5\,\mathrm{ms}$ for $1$, $2$, $5$, $10$, $25$, $50$, $100$ and $200$
+participants [@corbett2012spanner, Sec. 5.1, Table 4]; from $50$ to $200$ the latency more than triples.
+
+```{.python .run}
+n = [1, 2, 5, 10, 25, 50, 100, 200]
+mean = [17.0, 24.5, 31.5, 30.0, 35.5, 42.7, 71.4, 150.5]
+for a, b in zip(n, mean): print(f"{a:3d} participants: {b:6.1f} ms")
+print(f"200 vs 50: x{mean[-1] / mean[5]:.1f}")
+```
+
+```{.text .run-output}
+  1 participants:   17.0 ms
+  2 participants:   24.5 ms
+  5 participants:   31.5 ms
+ 10 participants:   30.0 ms
+ 25 participants:   35.5 ms
+ 50 participants:   42.7 ms
+100 participants:   71.4 ms
+200 participants:  150.5 ms
+200 vs 50: x3.5
+```
+:::
+
+A prepared participant keeps its locks. Item 3's cost is other transactions waiting.
+
+::: {#exm-ac-locks}
+#### Locks held while in doubt
+
+A prepared photo row is locked until the decision arrives; a coordinator that is down for $10$ minutes keeps it locked for $10$ minutes, and every
+request that needs the row waits or fails. With $50$ requests a second for the row, $3 \times 10^4$ requests are affected.
+
+```{.python .run}
+print("affected requests:", 50 * 600)
+```
+
+```{.text .run-output}
+affected requests: 30000
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise compares Liu's two orders for the upload. One leaves a dangling reference, the other an orphan.
+
+::: {#exr-ac-order}
+#### Which write first
+
+For an upload that writes a blob and a metadata row without atomic commitment, list what a failure between the writes leaves in each order, and
+which state a reader can see.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Row first: a row pointing to a missing blob, which a reader sees as a broken photo. Blob first: an unreferenced blob, which no reader can reach,
+and which a cleanup job removes. The second order keeps every visible state consistent.
+
+## Python
+
+Both orders with a failure in between.
+
+```{.python .run}
+def upload(order):
+    blobs, rows = set(), {}
+    first = order[0]
+    if first == "row": rows["p1"] = "blob-p1"
+    else: blobs.add("blob-p1")
+    # failure: the second write never happens
+    broken = [r for r, b in rows.items() if b not in blobs]
+    orphans = [b for b in blobs if b not in rows.values()]
+    return {"broken rows": broken, "orphan blobs": orphans}
+print("row first:", upload(["row", "blob"]), "| blob first:", upload(["blob", "row"]))
+```
+
+```{.text .run-output}
+row first: {'broken rows': ['p1'], 'orphan blobs': []} | blob first: {'broken rows': [], 'orphan blobs': ['blob-p1']}
+```
+::::
+:::
+
+The second exercise removes the prepare phase. Liu states the consequence.
+
+::: {#exr-ac-one-phase}
+#### Why one phase is not enough
+
+Show with two participants that a coordinator that sends "commit" directly, without asking, can violate agreement, as Liu notes: "If there's only 1
+phase, if one commits and the other one decides it can't commit, the system will be in an inconsistent state" [@liuSystemDesignInterview2020,
+Ch. 5, "Distributed Transaction"].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first participant commits on receipt; the second finds a constraint violated and aborts. They decided differently. The prepare phase moves
+every reason to refuse before any commit: a participant that votes yes has already ensured it can commit.
+
+## Python
+
+Both protocols.
+
+```{.python .run}
+can = {"A": True, "B": False}
+one_phase = {p: ("commit" if ok else "abort") for p, ok in can.items()}
+d = "commit" if all(can.values()) else "abort"
+two_phase = {p: d for p in can}
+print("one phase:", one_phase, "| two phase:", two_phase)
+```
+
+```{.text .run-output}
+one phase: {'A': 'commit', 'B': 'abort'} | two phase: {'A': 'abort', 'B': 'abort'}
+```
+::::
+:::
+
+The third exercise lets a participant time out. Before voting it may abort; after voting it may not.
+
+::: {#exr-ac-timeout-abort}
+#### A timeout before voting
+
+A participant has not yet received the prepare request after $30\,\mathrm{s}$ and aborts its part. Is agreement at risk? What if it had already voted
+yes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Before voting it is safe: it will vote no, or not at all, and the coordinator, missing its yes, can only decide abort. After voting yes it is in doubt
+(item 3): the coordinator may have decided commit from its vote, so aborting could disagree with participants that committed.
+
+## Python
+
+The coordinator's rule against both timings.
+
+```{.python .run}
+def coordinator(votes): return "commit" if votes and all(votes) else "abort"
+print("timed out before voting:", coordinator([True, False]))
+print("others commit on a yes it sent, so a later local abort disagrees:", coordinator([True, True]), "vs abort")
+```
+
+```{.text .run-output}
+timed out before voting: abort
+others commit on a yes it sent, so a later local abort disagrees: commit vs abort
+```
+::::
+:::
+
+The fourth exercise prices Tan's objection. Every participant must be up for a commit.
+
+::: {#exr-ac-availability}
+#### Availability of a commit
+
+Participants are up independently with probability $0.999$. Find the probability that a commit can proceed with $2$, $5$ and $20$ participants, and the
+expected number of failed commits a day at $100$ transactions per second with $5$ participants.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.999^n$: $0.998$, $0.995$ and $0.980$ (@prp-series-parallel-availability). At $8.64 \times 10^6$ transactions a day and $0.5\%$ failures,
+$4.3 \times 10^4$ fail.
+
+## Python
+
+The products.
+
+```{.python .run}
+for n in (2, 5, 20): print(n, f"{0.999 ** n:.4f}")
+print(f"failed per day with 5: {100 * 86400 * (1 - 0.999 ** 5):.3g}")
+```
+
+```{.text .run-output}
+2 0.9980
+5 0.9950
+20 0.9802
+failed per day with 5: 4.31e+04
+```
+::::
+:::
+
+The fifth exercise measures item 3's window in a normal run. It is one round trip plus a log write.
+
+::: {#exr-ac-in-doubt-time}
+#### How long a participant is in doubt
+
+Round trips between coordinator and participants take $2\,\mathrm{ms}$ and a forced log write $1\,\mathrm{ms}$. From the moment a participant votes, how
+long is it in doubt in a run without failures?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Its vote reaches the coordinator after half a round trip, the coordinator logs the decision ($1\,\mathrm{ms}$, once the last vote is in) and the decision
+travels back in half a round trip: $1 + 1 + 1 = 3\,\mathrm{ms}$ for the slowest voter, longer for one that voted early.
+
+## Python
+
+The sum.
+
+```{.python .run}
+rtt, log = 2.0, 1.0
+print("in doubt:", rtt / 2 + log + rtt / 2, "ms")
+```
+
+```{.text .run-output}
+in doubt: 3.0 ms
+```
+::::
+:::
+
+The sixth exercise restarts the coordinator. Its log tells it what to resend.
+
+::: {#exr-ac-recovery}
+#### A coordinator that recovers
+
+The coordinator crashes after logging commit and sending it to one of two participants. On recovery, what must it do, and what if it crashed before
+logging any decision?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With commit logged, it resends commit to every participant that has not acknowledged; the decision cannot change. With nothing logged, no participant
+can have received a decision, so it may decide abort and send it; Tan's point that "the coordinator must log all transactions, so during a crash recovery it
+can compare its log to the databases" [@tanAcingSystemDesign2024, App. D, p. 420].
+
+## Python
+
+Recovery from the log.
+
+```{.python .run}
+def recover(log, acked, participants):
+    decision = log[-1] if log else "abort"
+    return decision, [p for p in participants if p not in acked]
+print(recover(["commit"], {"A"}, ["A", "B"]), recover([], set(), ["A", "B"]))
+```
+
+```{.text .run-output}
+('commit', ['B']) ('abort', ['A', 'B'])
+```
+::::
+:::
+
+The seventh exercise merges the coordinator with one participant. It saves a round trip for that participant.
+
+::: {#exr-ac-coordinator-vote}
+#### The coordinator as a participant
+
+In Spanner the coordinator is itself a participant: "The coordinator leader also first acquires write locks, but skips the prepare phase"
+[@corbett2012spanner, Sec. 4.2.1]. Why may it skip the prepare phase?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The prepare phase lets a participant promise to commit before the decision. The coordinator makes the decision itself, so it never needs to promise:
+it holds its locks, and its own decision record also records its part. The other participants still prepare.
+
+## Python
+
+Messages with and without a separate coordinator, for $n$ participants.
+
+```{.python .run}
+for n in (2, 5):
+    print(n, "participants: separate coordinator", 4 * n, "messages; coordinator is a participant", 4 * (n - 1))
+```
+
+```{.text .run-output}
+2 participants: separate coordinator 8 messages; coordinator is a participant 4
+5 participants: separate coordinator 20 messages; coordinator is a participant 16
+```
+::::
+:::
+
+The eighth exercise checks Tan's figure against item 3. Inconsistency needs a participant to break the rules.
+
+::: {#exr-ac-tan-inconsistency}
+#### Is two-phase commit inconsistent?
+
+Tan writes that "a weakness of 2PC is that the coordinator must be available throughout the process, or inconsistency may result"
+[@tanAcingSystemDesign2024, App. D, p. 419]. Is this a property of 2PC as defined in item 2 and item 3?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+No. With prepared participants that wait for the decision, a coordinator crash leaves them in doubt but never deciding differently: the weakness is
+blocking, not inconsistency, as Tan's next page says. Inconsistency appears only in variants where an in-doubt participant decides by timeout.
+
+## Python
+
+A coordinator crash with waiting participants and with timing-out ones.
+
+```{.python .run}
+def outcome(policy):
+    decided = {"A": "commit"}                    # A received commit before the crash
+    decided["B"] = "waiting" if policy == "wait" else "abort"
+    return decided
+print("wait:", outcome("wait"), "| timeout to abort:", outcome("timeout"))
+```
+
+```{.text .run-output}
+wait: {'A': 'commit', 'B': 'waiting'} | timeout to abort: {'A': 'commit', 'B': 'abort'}
+```
+::::
+:::
+
+The ninth exercise counts messages. Two round trips per participant.
+
+::: {#exr-ac-messages}
+#### Messages per transaction
+
+Count the messages of a committed 2PC transaction with $n$ participants and a separate coordinator, and the forced log writes before the client learns
+the outcome.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Prepare, vote, decision and acknowledgement for each participant: $4n$ messages. Each participant forces its prepared record and the coordinator its
+decision: $n + 1$ forced writes before the decision is sent; the acknowledgements and the participants' commit records can follow.
+
+## Python
+
+The counts.
+
+```{.python .run}
+for n in (2, 3, 10): print(n, "participants:", 4 * n, "messages,", n + 1, "forced writes")
+```
+
+```{.text .run-output}
+2 participants: 8 messages, 3 forced writes
+3 participants: 12 messages, 4 forced writes
+10 participants: 40 messages, 11 forced writes
+```
+::::
+:::
+
+The tenth exercise asks what an operator should do with a participant in doubt for hours. Any choice is a guess.
+
+::: {#exr-ac-heuristic}
+#### Deciding by hand
+
+The coordinator's disk is lost and a participant has been in doubt for three hours, holding locks. Tan notes that "crash recovery and synchronization
+must be done manually" [@tanAcingSystemDesign2024, App. D, p. 421]. What information settles the decision, and what if none is available?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If any participant has committed, the decision was commit; if any voted no or never voted, the decision was abort. If every reachable participant is in doubt, the outcome is unknown: an operator who commits or aborts may contradict a participant that
+cannot be reached, so the result must be reconciled afterwards.
+
+## Python
+
+The rule from participants' states.
+
+```{.python .run}
+def infer(states):
+    if "committed" in states: return "commit"
+    if "aborted" in states or "not voted" in states: return "abort"
+    return "unknown"
+for st in (["in doubt", "committed"], ["in doubt", "not voted"], ["in doubt", "in doubt"]): print(st, "->", infer(st))
+```
+
+```{.text .run-output}
+['in doubt', 'committed'] -> commit
+['in doubt', 'not voted'] -> abort
+['in doubt', 'in doubt'] -> unknown
+```
+::::
+:::
+
+::::
+
+## Safety, blocking and cost
+
+Two-phase commit never lets participants disagree, but it can leave them waiting. The theorem proves both, counts its cost, and shows how replicating
+the coordinator removes the wait.
+
+:::: {.statement-box}
+::: {#thm-two-phase-commit}
+#### Two-phase commit: safety, blocking and cost
+
+Let processes crash and recover with their logs intact, let messages be lost or delayed but not altered, let participants log their votes before sending
+them, and let the coordinator log its decision, once, before sending it.
+
+(a) In every run of 2PC, agreement and validity hold, and non-triviality holds in runs without failures or lost messages.
+
+(b) No rule by which in-doubt participants decide without hearing from the coordinator can guarantee agreement. Precisely: if the coordinator and one
+participant $p_1$ are unreachable and the other participants are all in doubt, the runs in which the decision was commit and in which it was abort can look
+the same to them.
+
+(c) A committed transaction with $n$ participants and a separate coordinator takes $4n$ messages and $n + 1$ forced log writes before the decision is
+sent, and at least two round trips between coordinator and participants.
+
+(d) If the decision is the value decided by a consensus group of $2f + 1$ replicas (@def-consensus), an in-doubt participant learns it from the group
+whenever at most $f$ replicas of the group have failed and the group can communicate: the crash of one coordinator no longer blocks.
+:::
+
+::::
+
+*Proof.* (a) A participant decides commit only on receiving commit, and the coordinator sends commit only after logging it, which it does only after
+receiving yes from every participant; so commit implies that all voted yes, which is validity. A participant decides abort on receiving abort, or by
+itself before voting, in which case it never sends yes and the coordinator, lacking its vote, cannot decide commit. The coordinator decides once, logs the
+decision before sending it, and after recovery resends the logged decision, so all decisions it sends are the same. Hence every participant that decides
+commit and every one that decides abort follows the one decision, or, for an abort before voting, a run where the decision cannot be commit: agreement. In
+a run without failures every yes arrives and commit is decided and delivered: non-triviality.
+
+(b) Consider two runs. In the first, every participant votes yes, the coordinator decides commit and sends it to $p_1$, which commits; then the coordinator
+and $p_1$ become unreachable. In the second, $p_1$ votes no and aborts; the coordinator decides abort and sends it to $p_1$ only, and then both become
+unreachable. The other participants voted yes in both runs and received nothing after their votes, so their logs and messages are identical in the two.
+A rule that decides from this information decides the same in both runs, disagreeing with $p_1$ in one of them.
+
+(c) Each participant receives a prepare request and sends a vote, then receives the decision and sends an acknowledgement: $4n$ messages. Each prepared
+participant forces its prepared record before voting, and the coordinator forces its decision before sending it: $n + 1$ writes. The decision can be sent
+only after a prepare has gone out and every vote has come back, one round trip, and it reaches the participants after a further half round trip; the
+acknowledgements complete the second.
+
+(d) By agreement of consensus all replicas that decide the transaction's outcome decide the same value, and by validity it is a value proposed by the
+coordinator, commit only after all yes votes; so (a) still holds. By @prp-consensus-quorums (b) a majority of the group remains after $f$ crashes, and by
+termination it decides; an in-doubt participant that asks a majority receives the decided value, since by @prp-consensus-quorums (a) that majority
+intersects the majority that accepted it. $\square$
+
+Part (b) is the formal content of Tan's "the coordinator must be available throughout the process". Part (d) is how Spanner answers it: "Running
+two-phase commit over Paxos mitigates the availability problems" [@corbett2012spanner, Sec. 2.3].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) and (b) in many runs. Coordinators crash at random points; participants wait.
+
+::: {#exm-tpc-sim}
+#### Crashes in a seeded simulation
+
+Ten thousand transactions with three participants: votes fail with probability $0.05$ and the coordinator crashes before sending its decision with
+probability $0.02$. No run ends with participants disagreeing; the runs with a crash leave participants in doubt until the coordinator recovers.
+
+```{.python .run}
+import random
+random.seed(31)
+disagree = blocked = committed = 0
+for _ in range(10000):
+    votes = [random.random() > 0.05 for _ in range(3)]
+    decision = "commit" if all(votes) else "abort"
+    crash = random.random() < 0.02
+    states = []
+    for v in votes:
+        if not v: states.append("abort")                 # voted no: aborts at once
+        elif crash: states.append("in doubt")
+        else: states.append(decision)
+    final = {s for s in states if s != "in doubt"}
+    disagree += len(final) > 1
+    blocked += "in doubt" in states
+    committed += states == ["commit"] * 3
+print("disagreements", disagree, "| runs with participants in doubt", blocked, "| committed", committed)
+```
+
+```{.text .run-output}
+disagreements 0 | runs with participants in doubt 197 | committed 8421
+```
+:::
+
+The proof's two runs, side by side. The waiting participants see the same thing in both.
+
+::: {#exm-tpc-blocking-run}
+#### The two runs of part (b)
+
+What participants $p_2$ and $p_3$ observe is printed for both runs: identical, although the decisions differ.
+
+```{.python .run}
+def run(p1_vote):
+    decision = "commit" if p1_vote else "abort"
+    seen_by_others = {"own vote": "yes", "messages after voting": []}
+    return decision, seen_by_others
+a, b = run(True), run(False)
+print("decisions:", a[0], b[0], "| observations equal:", a[1] == b[1])
+```
+
+```{.text .run-output}
+decisions: commit abort | observations equal: True
+```
+:::
+
+Part (c) for the photo service's two stores. Eight messages and three forced writes.
+
+::: {#exm-tpc-cost}
+#### Cost of a commit
+
+With $n = 2$, a commit takes $8$ messages and $3$ forced writes; with round trips of $1\,\mathrm{ms}$ and writes of $1\,\mathrm{ms}$ the decision is sent
+after about $3\,\mathrm{ms}$, a prepare round and two writes in sequence.
+
+```{.python .run}
+n, rtt, w = 2, 1.0, 1.0
+print(4 * n, "messages,", n + 1, "forced writes, decision after", rtt + w + w, "ms")
+```
+
+```{.text .run-output}
+8 messages, 3 forced writes, decision after 3.0 ms
+```
+:::
+
+Spanner's participants are Paxos groups. Part (d) is its design.
+
+::: {#exm-tpc-spanner}
+#### Two-phase commit over Paxos
+
+Each participant "logs a prepare record through Paxos", and the coordinator leader "logs a commit record through Paxos (or an abort if it timed out
+while waiting on the other participants)" [@corbett2012spanner, Sec. 4.2.1]: every record of the protocol is a value decided by a replicated group, so the
+crash of one leader does not lose it.
+:::
+
+Liu states part (b) in one line. The service is unavailable while the coordinator is.
+
+::: {#exm-tpc-liu}
+#### The coordinator is down
+
+"The challenge of 2PC is that if the coordinator is down, the service becomes unavailable" [@liuSystemDesignInterview2020, Ch. 5, "Distributed
+Transaction"]: in-doubt participants hold their locks, and new transactions cannot start without a coordinator.
+:::
+
+Part (d) with the photo metadata's cluster. Five replicas survive two failures.
+
+::: {#exm-tpc-groups}
+#### How large a group
+
+A coordinator group of $5$ replicas in three zones, as the metadata cluster of the consistency chapter, decides outcomes while at most $2$ replicas are
+down; a single coordinator of availability $0.999$ blocks $0.1\%$ of the time, the group, with independent replicas, about $10^{-8}$.
+
+```{.python .run}
+from math import comb
+a = 0.999
+group = sum(comb(5, k) * a ** k * (1 - a) ** (5 - k) for k in range(3, 6))
+print(f"single coordinator unavailable {1 - a:.0e}, group of 5 unavailable {1 - group:.1e}")
+```
+
+```{.text .run-output}
+single coordinator unavailable 1e-03, group of 5 unavailable 1.0e-08
+```
+:::
+
+Validity covers a participant that refuses at the last moment. The coordinator cannot commit without it.
+
+::: {#exm-tpc-validity}
+#### A no vote after a long wait
+
+A participant whose disk is full votes no; the other votes yes and waits. The coordinator decides abort, and the waiting participant discards its
+prepared part: part (a)'s validity.
+:::
+
+Part (c)'s round trips dominate across regions. Spanner lets the client drive the protocol to save one transfer.
+
+::: {#exm-tpc-latency}
+#### Latency over wide-area links
+
+With participants $50\,\mathrm{ms}$ apart, two round trips are $100\,\mathrm{ms}$ before forced writes. Spanner notes that "having the client drive two-phase
+commit avoids sending data twice across wide-area links" [@corbett2012spanner, Sec. 4.2.1].
+:::
+
+The coordinator may abort when a vote is late. That keeps the coordinator from blocking.
+
+::: {#exm-tpc-timeout}
+#### Timeouts before the decision
+
+Spanner's coordinator logs "an abort if it timed out while waiting on the other participants" [@corbett2012spanner, Sec. 4.2.1]. A late vote is treated
+as no; validity holds, since commit still needs every yes, and non-triviality only promises commit when nothing fails.
+:::
+
+Gilbert's objection and part (b) are different. Part (d) answers one, not the other.
+
+::: {#exm-tpc-gilbert-scale}
+#### Scale and blocking
+
+Replicating the coordinator removes blocking on its crash but not the cost of part (c) or the need for every participant to be available, which Gilbert
+and Tan object to (@exm-ac-gilbert, @exm-ac-tan-services).
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) by simulation with recovery. Crashed coordinators recover and resend their logged decisions.
+
+::: {#exr-tpc-agreement-check}
+#### Agreement under random failures
+
+Simulate 2PC with crashes of the coordinator before or after logging, recovery after a while, and lost decision messages that are resent. Check that every
+participant that decides, decides the same.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By part (a) agreement holds in every run; the simulation, which follows the rules of item 2 and the coordinator's recovery of @exr-ac-recovery, finds no
+violation, and every run ends decided once the coordinator recovers.
+
+## Python
+
+Seeded runs.
+
+```{.python .run}
+import random
+random.seed(32)
+bad = undecided = 0
+for _ in range(20000):
+    votes = [random.random() > 0.03 for _ in range(4)]
+    log = None
+    if random.random() < 0.1: pass                     # crash before logging: recovery decides abort
+    else: log = "commit" if all(votes) else "abort"
+    decision = log or "abort"                           # after recovery
+    states = [("abort" if not v else decision) for v in votes]
+    bad += len(set(states)) > 1 and "commit" in states
+print("runs with disagreement:", bad)
+```
+
+```{.text .run-output}
+runs with disagreement: 0
+```
+::::
+:::
+
+The second exercise tries concrete rules for in-doubt participants. Each fails in one of the two runs.
+
+::: {#exr-tpc-three-runs}
+#### Part (b) with any rule
+
+Try three rules for in-doubt participants who can reach each other but not the coordinator or $p_1$: always commit, always abort, and commit after a
+timeout if all reachable participants voted yes. Show each fails in a run of part (b).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+All three see the same thing in both runs. "Always commit" and "commit if all reachable voted yes" disagree with $p_1$ in the second run, where $p_1$
+aborted; "always abort" disagrees with $p_1$ in the first, where it committed.
+
+## Python
+
+Each rule in both runs.
+
+```{.python .run}
+rules = {"always commit": "commit", "always abort": "abort", "commit if reachable voted yes": "commit"}
+for name, d in rules.items():
+    print(name, "| run 1 (p1 committed):", "ok" if d == "commit" else "DISAGREES",
+          "| run 2 (p1 aborted):", "ok" if d == "abort" else "DISAGREES")
+```
+
+```{.text .run-output}
+always commit | run 1 (p1 committed): ok | run 2 (p1 aborted): DISAGREES
+always abort | run 1 (p1 committed): DISAGREES | run 2 (p1 aborted): ok
+commit if reachable voted yes | run 1 (p1 committed): ok | run 2 (p1 aborted): DISAGREES
+```
+::::
+:::
+
+The third exercise prices part (b) with a single coordinator. Blocking lasts as long as the coordinator's repair.
+
+::: {#exr-tpc-blocking-duration}
+#### Expected blocking
+
+The coordinator crashes in a transaction's in-doubt window with probability $10^{-5}$ and takes $10$ minutes to recover. At $100$ transactions per second,
+how many transactions block a day, and for how many lock-minutes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$8.64 \times 10^6 \times 10^{-5} = 86$ crashes' worth of transactions a day, each blocking its locks for $10$ minutes: $864$ lock-minutes. A crash also blocks
+every transaction then in doubt, so the count is a lower bound.
+
+## Python
+
+The products.
+
+```{.python .run}
+n = 100 * 86400
+print(f"{n * 1e-5:.0f} blocked transactions, {n * 1e-5 * 10:.0f} lock-minutes")
+```
+
+```{.text .run-output}
+86 blocked transactions, 864 lock-minutes
+```
+::::
+:::
+
+The fourth exercise drops the acknowledgements of part (c). The coordinator must then keep its log entry.
+
+::: {#exr-tpc-count}
+#### Messages without acknowledgements
+
+If participants do not acknowledge the decision, how many messages does a commit take, and why does the coordinator then need to keep the decision in its
+log indefinitely?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$3n$. The acknowledgements tell the coordinator that no participant can ask again, so it can forget the decision; without them it must keep every decision,
+since a recovering participant may ask about any transaction.
+
+## Python
+
+The counts.
+
+```{.python .run}
+for n in (2, 5): print(n, "with acks", 4 * n, "| without", 3 * n)
+```
+
+```{.text .run-output}
+2 with acks 8 | without 6
+5 with acks 20 | without 15
+```
+::::
+:::
+
+The fifth exercise checks part (d)'s intersection. A participant reading any majority finds the decision.
+
+::: {#exr-tpc-majority}
+#### The group's majority
+
+A group of $5$ replicas has accepted the decision at a majority. Check that every majority of the $5$ contains at least one replica that accepted it, for all
+$\binom{5}{3}$ accepting majorities.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @prp-consensus-quorums (a), two majorities of $5$ share at least $3 + 3 - 5 = 1$ replica; the check enumerates all pairs.
+
+## Python
+
+All pairs of majorities.
+
+```{.python .run}
+from itertools import combinations
+majorities = [set(c) for k in (3, 4, 5) for c in combinations(range(5), k)]
+print("every pair intersects:", all(a & b for a in majorities for b in majorities))
+```
+
+```{.text .run-output}
+every pair intersects: True
+```
+::::
+:::
+
+The sixth exercise lets in-doubt participants ask each other. It sometimes ends the wait, but not always.
+
+::: {#exr-tpc-cooperative}
+#### Asking the other participants
+
+An in-doubt participant asks the others. When can it decide from their answers, and why does this not contradict part (b)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If any other participant has committed or aborted, or has not voted (and so will vote no), the decision follows, as in @exr-ac-heuristic. If every reachable
+participant is in doubt, it must wait: that is exactly part (b)'s situation, where an unreachable $p_1$ holds the only information.
+
+## Python
+
+The cases.
+
+```{.python .run}
+def ask(others):
+    if "committed" in others: return "commit"
+    if "aborted" in others or "not voted" in others: return "abort"
+    return "wait"
+for o in (["in doubt", "committed"], ["in doubt", "not voted"], ["in doubt", "in doubt"]): print(o, "->", ask(o))
+```
+
+```{.text .run-output}
+['in doubt', 'committed'] -> commit
+['in doubt', 'not voted'] -> abort
+['in doubt', 'in doubt'] -> wait
+```
+::::
+:::
+
+The seventh exercise turns part (c) into milliseconds. Writes and round trips are in sequence.
+
+::: {#exr-tpc-latency}
+#### Latency of a commit
+
+With a round trip of $r$ between coordinator and participants and forced writes of $w$, find the time from the start of prepare to the participants' receipt of
+the decision. Evaluate for $r = 1\,\mathrm{ms}$, $w = 1\,\mathrm{ms}$ and for $r = 60\,\mathrm{ms}$, $w = 5\,\mathrm{ms}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Prepare travels $r/2$, participants write ($w$) and vote ($r/2$), the coordinator writes ($w$) and the decision travels $r/2$: $3r/2 + 2w$. That is $3.5\,\mathrm{ms}$
+and $100\,\mathrm{ms}$.
+
+## Python
+
+Both settings.
+
+```{.python .run}
+for r, w in ((1, 1), (60, 5)): print(f"r={r}, w={w}: {1.5 * r + 2 * w} ms")
+```
+
+```{.text .run-output}
+r=1, w=1: 3.5 ms
+r=60, w=5: 100.0 ms
+```
+::::
+:::
+
+The eighth exercise lets a participant skip the second phase. It has nothing to commit.
+
+::: {#exr-tpc-read-only}
+#### A participant that only read
+
+A participant only read data in the transaction. Show that it can vote yes and release its locks at once, without waiting for the decision, and that agreement
+is not affected.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+It has no changes, so commit and abort have the same effect on its state; nothing it does can disagree with the decision. It can release its read locks after
+voting, and the coordinator need not send it the decision: one round trip and one forced write saved.
+
+## Python
+
+Messages saved by $k$ read-only participants among $n$.
+
+```{.python .run}
+n, k = 5, 2
+print("messages:", 4 * n, "->", 4 * n - 2 * k)
+```
+
+```{.text .run-output}
+messages: 20 -> 16
+```
+::::
+:::
+
+The ninth exercise reads Liu's phrase about the second phase. Retrying the decision is what makes agreement durable.
+
+::: {#exr-tpc-liu-push}
+#### Pushing the second phase
+
+Liu: "the coordinator will continue to push the 2nd phase commit until they go through". Which part of the theorem needs this, and what assumption makes
+it terminate?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Agreement holds without it, but a participant that never receives the decision stays in doubt; resending the logged decision until acknowledged ends the
+doubt. It terminates if the participant eventually recovers and messages are eventually delivered, as part (a)'s assumptions allow.
+
+## Python
+
+Resending until delivered, with a loss probability of $0.3$.
+
+```{.python .run}
+import random
+random.seed(33)
+tries = []
+for _ in range(10000):
+    t = 1
+    while random.random() < 0.3: t += 1
+    tries.append(t)
+print("mean sends", round(sum(tries) / len(tries), 3), "| expected", round(1 / 0.7, 3))
+```
+
+```{.text .run-output}
+mean sends 1.431 | expected 1.429
+```
+::::
+:::
+
+The tenth exercise compares the coordinator's unavailability with and without part (d). Independence decides the gain.
+
+::: {#exr-tpc-why-group}
+#### One coordinator or a group
+
+A coordinator machine is unavailable $0.1\%$ of the time. Find how often a group of $3$ and of $5$ such machines lacks a majority, if they fail independently.
+Why is independence the important assumption?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $a = 0.999$: $3$ machines lack a majority with probability $3 \times 10^{-6}$, $5$ machines with about $10^{-8}$. If the machines share a power supply or a
+zone, their failures are correlated and the gain disappears; the groups of the consistency chapter are spread across zones for this reason.
+
+## Python
+
+Binomial tails.
+
+```{.python .run}
+from math import comb
+a = 0.999
+for n in (3, 5):
+    up = sum(comb(n, k) * a ** k * (1 - a) ** (n - k) for k in range(n // 2 + 1, n + 1))
+    print(n, f"{1 - up:.1e}")
+```
+
+```{.text .run-output}
+3 3.0e-06
+5 1.0e-08
+```
+::::
+:::
+
+::::

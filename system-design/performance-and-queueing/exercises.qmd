@@ -1,0 +1,144 @@
+---
+pagetitle: "Performance and queueing: exercises"
+---
+
+# Exercises {#sec-performance-and-queueing-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections of the chapter. The first sizes the feed tier from a latency
+requirement.
+
+::: {#exr-performance-and-queueing-int-1}
+#### Sizing the feed tier from its requirement
+
+The feed must have $t_{0.99} \leq 10\,\mathrm{ms}$ inside the application tier at the peak of $1.74 \times 10^5$ requests per second,
+with $\mu = 2000$. (a) If each server is an M/M/1 queue fed by random assignment (@thm-mm1), what is the largest arrival rate per
+server, and how many servers are needed? (b) If the balancer sends each request to a free server, so that the tier is one M/M/c
+queue (@thm-erlang-c), find the smallest $c$ with $C(c, a) \leq 0.005$, and show that the requirement then holds. (c) How many requests per server does a load test need per step to check
+the p99 with @prp-quantile-estimate?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By part (d) of @thm-mm1, $\mu - \lambda \geq \log 100/0.01 = 461$, so $\lambda \leq 1539$ per server and $\lceil 1.74 \times
+10^5/1539\rceil = 114$ servers. (b) With one shared queue, $a = 87$ and the search below finds the smallest $c$ with $C(c, 87) \leq
+0.005$. A request exceeds $10\,\mathrm{ms}$ only if it waits or its service exceeds $10\,\mathrm{ms}$, so $\mathbb P(T > 10\,\mathrm{ms})
+\leq C(c, a) + e^{-2000 \times 0.01} \leq 0.005 + 2 \times 10^{-9} < 0.01$, and the p99 is within $10\,\mathrm{ms}$; it is in fact
+close to the service time's own p99, $4.6 \times 0.5 = 2.3\,\mathrm{ms}$. (c) At least $299$ measurements to see the p99, and a few thousand for a stable estimate
+(@exr-qest-test-length).
+
+## Python
+
+The three parts.
+
+```{.python .run}
+from math import ceil, exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+peak, mu = 1.74e5, 2000.0
+lam_max = mu - log(100) / 0.01
+print(f"(a) lambda <= {lam_max:.0f}/s per server, {ceil(peak / lam_max)} servers")
+c = next(c for c in range(88, 300) if erlang_c(c, peak / mu) <= 0.005)
+bound = erlang_c(c, peak / mu) + exp(-mu * 0.01)
+print(f"(b) shared queue: c = {c} (utilisation {peak / mu / c:.3f}); P(T > 10 ms) <= {bound:.4f}; "
+      f"p99 of service alone {log(100) / mu * 1000:.1f} ms")
+print(f"(c) at least {ceil(log(0.05) / log(0.99))} measurements per step")
+```
+
+```{.text .run-output}
+(a) lambda <= 1539/s per server, 114 servers
+(b) shared queue: c = 113 (utilisation 0.770); P(T > 10 ms) <= 0.0047; p99 of service alone 2.3 ms
+(c) at least 299 measurements per step
+```
+::::
+:::
+
+The second integrative exercise follows a slow dependency through a service. It combines Little's law, the M/M/c queue and fan-out.
+
+::: {#exr-performance-and-queueing-int-2}
+#### A slow dependency
+
+Each feed request calls $5$ shards of a ranking service in parallel and waits for all of them; each call holds a thread of the feed
+server. (a) If each shard's response time is $\operatorname{Exp}$ with mean $4\,\mathrm{ms}$, what is the p99 of the slowest of five
+(@prp-fan-out-tail)? (b) With $1192$ requests per second per feed server, how many threads are busy waiting for the ranking calls on
+average, if a request holds one thread for the slowest call's duration, whose mean is $4(1 + \frac12 + \frac13 + \frac14 +
+\frac15)\,\mathrm{ms}$ (@thm-littles-law)? (c) The shards slow down to a mean of $40\,\mathrm{ms}$; with a pool of $64$ threads, what
+throughput can a feed server sustain?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The request's p99 is a shard's $0.99^{1/5}$-quantile, $-4\log(1 - 0.99^{1/5}) = 24.8\,\mathrm{ms}$. (b) The slowest of five
+exponentials has mean $4 \times 2.283 = 9.13\,\mathrm{ms}$, so $1192 \times 0.00913 = 10.9$ threads. (c) The mean becomes
+$91.3\,\mathrm{ms}$, and $64$ threads sustain at most $64/0.0913 = 701$ requests per second, below the $1192$ that arrive: the pool,
+not the processor, limits the server, and its queue grows.
+
+## Python
+
+The three numbers.
+
+```{.python .run}
+from math import log
+mean, n, rate, pool = 4.0, 5, 1192, 64
+p99 = -mean * log(1 - 0.99 ** (1 / n))
+harmonic = sum(1 / k for k in range(1, n + 1))
+print(f"(a) p99 {p99:.1f} ms; (b) threads {rate * mean * harmonic / 1000:.1f}; "
+      f"(c) max throughput {pool / (10 * mean * harmonic / 1000):.0f}/s")
+```
+
+```{.text .run-output}
+(a) p99 24.8 ms; (b) threads 10.9; (c) max throughput 701/s
+```
+::::
+:::
+
+The third integrative exercise plans a load test and reads its result. It combines the operational bounds with the M/M/1 model.
+
+::: {#exr-performance-and-queueing-int-3}
+#### Planning and reading a load test
+
+A closed test drives one feed server and its database with think time $Z = 50\,\mathrm{ms}$ and the demands of @exm-oc-demands. (a)
+Give $M^*$ and the throughput bound (@prp-operational-bounds). (b) At $M = 60$ the test measures $X = 1150$ requests per second; give $W$
+by the response time law, and the database's utilisation. (c) If the database alone behaved as an M/M/1 queue at that utilisation,
+what would its mean response time per visit be, with a service time of $2\,\mathrm{ms}$ per query (@thm-mm1)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $M^* = (1.15 + 50)/0.6 = 85$ users, $X \leq 1667$ per second. (b) $W = 60/1150 - 0.05 = 2.17\,\mathrm{ms}$; $\rho_{\mathrm{db}} =
+1150 \times 0.0006 = 0.69$. (c) $2/(1 - 0.69) = 6.5\,\mathrm{ms}$ per query; with $30\%$ of requests querying, $1.9\,\mathrm{ms}$ per
+request on average, close to the measured $W$ minus the application's $0.5\,\mathrm{ms}$ processing, which is how a model and a test
+check each other.
+
+## Python
+
+The three parts.
+
+```{.python .run}
+D, Dmax, Z = 1.15e-3, 0.6e-3, 0.050
+M, X = 60, 1150
+W = M / X - Z
+rho_db = X * Dmax
+per_query = 2e-3 / (1 - rho_db)
+print(f"(a) M* = {(D + Z) / Dmax:.0f}, X <= {1 / Dmax:.0f}/s")
+print(f"(b) W = {W * 1000:.2f} ms, rho_db = {rho_db:.2f}")
+print(f"(c) {per_query * 1000:.1f} ms per query, {0.3 * per_query * 1000:.1f} ms per request")
+```
+
+```{.text .run-output}
+(a) M* = 85, X <= 1667/s
+(b) W = 2.17 ms, rho_db = 0.69
+(c) 6.5 ms per query, 1.9 ms per request
+```
+::::
+:::
+::::

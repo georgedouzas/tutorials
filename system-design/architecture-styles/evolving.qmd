@@ -1,0 +1,973 @@
+---
+pagetitle: "Evolving an architecture"
+---
+
+# Evolving an architecture {#sec-evolving}
+
+Architectures change while they run: a monolith is split, services are merged, data moves to new stores. Pacheco warns that a split done badly gives the worst of both: "The Distributed Monolith anti-pattern has all
+of these problems, plus all the problems that microservices have" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 3, "What is a distributed monolith?"]. This section defines distributed monoliths, the
+strangler fig, and code and data migrations, and proves which sequences of versions let a change roll forward and back safely. Technical debt and architecture fitness functions, which guide such changes, are left to
+the planned Fundamentals of Software Engineering tutorial.
+
+For more on this topic, see @pachecoPrinciplesSoftwareArchitecture2024 [Ch. 3; Ch. 9, "Code migration patterns" and "Amazon two-way doors"; Ch. 10, "Data migration patterns"] and
+@reisFundamentalsDataEngineering2022 [Ch. 4, "The Distributed Monolith Pattern"].
+
+## Distributed monoliths, the strangler fig and migrations
+
+The strangler fig moves one contract at a time from the old system to the new, behind a facade that routes each. @fig-evo-strangler shows three stages.
+
+![The strangler fig: a facade first routes everything to the monolith, then routes the extracted contracts to new services, and finally routes everything to the services, after which the monolith is removed.](figures/strangler_fig.svg){#fig-evo-strangler width=95%}
+
+:::: {.statement-box}
+::: {#def-evolution}
+#### Distributed monoliths, the strangler fig and migrations
+
+1. A **distributed monolith** is a distributed system whose services are so coupled, through shared databases, shared libraries or unstable contracts, that they cannot be changed or deployed independently. **Binary
+   coupling** arises when components share dependencies whose versions must change together; **temporal coupling** when a request needs several services to be available at the same time.
+2. The **strangler fig** migrates a system contract by contract: a **facade** (a gateway) receives all requests, routes each contract to the old system or to its new implementation, and moves consumers one contract at
+   a time until the old system receives nothing and is removed.
+3. A **code migration** changes a running system's code without breaking its consumers: by **backward-compatible** changes, by **lazy migration**, in which records are converted when they are read or written, and
+   by phases that keep every step reversible (**two-way doors**).
+4. A **data migration** moves data to a new schema or store, by export and import, replication, table diffs, triggers, change data capture or dual writes (@def-outbox).
+:::
+
+::::
+
+Item 1 follows Pacheco, for whom "the essence of the distributed monolith anti-pattern is lack of isolation" and who defines binary coupling as dependencies "entangled in such a way that attempting to upgrade a component
+or dependency creates an inherent conflict" and temporal coupling as "dependencies between one or more systems that involve time" [@pachecoPrinciplesSoftwareArchitecture2024, Chs. 2-3, "Binary coupling",
+"What is a distributed monolith?" and "Temporal coupling"], and Reis: "a distributed architecture that still suffers from many of the limitations of monolithic architecture ... services and nodes share a common set of
+dependencies or a common codebase" [@reisFundamentalsDataEngineering2022, Ch. 4, p. 142]. Items 2 to 4 are Pacheco's Chapters 9 and 10 [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 9, "Strangler Fig",
+"Lazy migrations" and "Amazon two-way doors"; Ch. 10, "Data migration patterns"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Pacheco diagnoses a distributed monolith with three questions. Each tests independence.
+
+::: {#exm-evo-questions}
+#### Three questions
+
+"Can you deploy independently, or do you need all teams (aka, a release train)? Can you safely upgrade any library or framework without breaking the world? Can you change your data stores without consulting other"
+teams? [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 3, "What is a distributed monolith?"]. A no to any is a sign of item 1.
+:::
+
+Pacheco names three traits. Isolation, independence and complexity.
+
+::: {#exm-evo-traits}
+#### The traits of a distributed monolith
+
+Lack of isolation, "typically on the shared database, internal shared libraries, and stable contracts"; lack of independence, since "no component can move alone"; and distributed complexity
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 3, "Traits of distributed monoliths"].
+:::
+
+Reis's example of a distributed monolith is a shared cluster. Every job shares the same libraries.
+
+::: {#exm-evo-hadoop}
+#### A Hadoop cluster
+
+A traditional Hadoop cluster hosts Hive, Pig and Spark with "Hadoop common libraries, HDFS, YARN, and Java. In practice, a cluster often has one version of each component installed"; "Forcing jobs to upgrade
+dependencies risks breaking them" [@reisFundamentalsDataEngineering2022, Ch. 4, p. 142]. This is binary coupling.
+:::
+
+Item 2 for the feed. The facade routes feed requests to the new service one consumer at a time.
+
+::: {#exm-evo-strangler-steps}
+#### The strangler fig for the photo service
+
+The facade starts by routing everything to the monolith; the feed contract is implemented in a new service; the web app, then the phone app, are moved to it; when no consumer calls the monolith's feed, its code is
+removed. Pacheco: "you will dry out the whole classical monolith, and you can kill it" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 9, "Strangler Fig"].
+
+```{.python .run}
+routes = {"feed": "monolith", "upload": "monolith", "search": "monolith"}
+history = [dict(routes)]
+for contract in ("feed", "search", "upload"):
+    routes[contract] = f"{contract}-svc"; history.append(dict(routes))
+print("\n".join(str(h) for h in history))
+print("monolith still used:", "monolith" in history[-1].values())
+```
+
+```{.text .run-output}
+{'feed': 'monolith', 'upload': 'monolith', 'search': 'monolith'}
+{'feed': 'feed-svc', 'upload': 'monolith', 'search': 'monolith'}
+{'feed': 'feed-svc', 'upload': 'monolith', 'search': 'search-svc'}
+{'feed': 'feed-svc', 'upload': 'upload-svc', 'search': 'search-svc'}
+monolith still used: False
+```
+:::
+
+Pacheco traces the name to a plant. It grows around its host until the host dies.
+
+::: {#exm-evo-origin}
+#### Where the name comes from
+
+The strangler fig genus are "parasitic plants which strangle other older and bigger plants"; the pattern "was ported to software and coined by Chris Stevenson and Andy Pols in an Extreme Programming (XP) conference in
+2004" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 9, "Strangler Fig"].
+:::
+
+Pacheco strangles a distributed monolith by gateway or by merging. The second rebuilds a monolith first.
+
+::: {#exm-evo-gateway-merge}
+#### Two strategies for a distributed monolith
+
+The gateway strategy wraps the services behind an API gateway and moves contracts one at a time; the merge strategy would "merge the service and re-construct the monolith", for example "5 GitHub repositories that
+would be merged into one single repository" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 9, "Converting a distributed monolith to proper SOA"].
+:::
+
+Pacheco converts identifiers when they are used. The service reads both formats and writes the new one.
+
+::: {#exm-evo-lazy}
+#### A lazy migration
+
+A profile identifier gains a country code: the service reads both patterns, routes to the matching code, and "we would read both patterns but only store pattern V2", so hot records migrate as they are used
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 9, "Lazy migrations"].
+
+```{.python .run}
+store = {"r1": "V1:REGULAR_5551234_ACTIVE", "r2": "V2:REGULAR_351_5559876_ACTIVE"}
+def read(k):
+    v = store[k]
+    if v.startswith("V1:"):
+        t, phone, status = v[3:].split("_")
+        store[k] = f"V2:{t}_351_{phone}_{status}"        # rewritten on use
+    return store[k]
+read("r1")
+print(store)
+```
+
+```{.text .run-output}
+{'r1': 'V2:REGULAR_351_5551234_ACTIVE', 'r2': 'V2:REGULAR_351_5559876_ACTIVE'}
+```
+:::
+
+Amazon's advice changes a format in phases. Each phase can be undone.
+
+::: {#exm-evo-two-way}
+#### A two-way door
+
+To change XML to JSON, "first reading both formats but writing the old one XML, then at some point reading both but just writing the new one. Eventually, just read/write the final format, JSON"
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 9, "Amazon two-way doors"].
+:::
+
+Pacheco's list of patterns spans offline and online. The online ones were met in the transactions chapter.
+
+::: {#exm-evo-data-patterns}
+#### Data migration patterns
+
+Export and import, database replication, table diff, triggers, change data capture and dual writing [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 10, "Data migration patterns"]; table diffs, CDC
+and dual writes are the reconciliation and relays of @def-outbox.
+:::
+
+Pacheco contrasts two migrations. The green one is visible, small and reversible.
+
+::: {#exm-evo-red-green}
+#### Red and green migrations
+
+A green migration "does not break all over the place, was done transparently or within a reasonable and controlled blast radius ... Rollbacks? Manageable"; a red one breaks on many fronts and makes rollbacks "Difficult,
+painful" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 9, "Red vs green migrations"].
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies Pacheco's questions. Each answer locates a coupling.
+
+::: {#exr-evo-diagnose}
+#### Diagnosing the photo service
+
+The photo services share one database, one internal client library pinned to one version, and deploy together every Thursday. Which traits of item 1 do they show?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+All three: lack of isolation (the shared database and library), lack of independence (the release train), and binary coupling through the pinned library. The first step is to give each service its own data,
+reached through interfaces.
+
+## Python
+
+A checklist.
+
+```{.python .run}
+answers = {"deploy independently": False, "upgrade a library alone": False, "change data store alone": False}
+print("distributed monolith signs:", [k for k, v in answers.items() if not v])
+```
+
+```{.text .run-output}
+distributed monolith signs: ['deploy independently', 'upgrade a library alone', 'change data store alone']
+```
+::::
+:::
+
+The second exercise prices temporal coupling. A chain needs all its links.
+
+::: {#exr-evo-temporal}
+#### Temporal coupling in numbers
+
+Pacheco's booking chain of three services, each up $99.5\%$ of the time, is synchronous. What fraction of bookings fail for availability alone, and what does an event-driven version change (@prp-service-calls)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1 - 0.995^3 = 1.5\%$ fail; with events, the request needs only the broker, and the bookings complete when each service is up, Pacheco's own remedy, "Embrace async with an Event-Driven Architecture"
+[@pachecoPrinciplesSoftwareArchitecture2024, Ch. 3].
+
+## Python
+
+The failure rate.
+
+```{.python .run}
+print(f"{1 - 0.995 ** 3:.4f}")
+```
+
+```{.text .run-output}
+0.0149
+```
+::::
+:::
+
+The third exercise routes by consumer as well as contract. Consumers move one at a time.
+
+::: {#exr-evo-facade-routing}
+#### Routing by consumer
+
+Extend the facade of @exm-evo-strangler-steps to route the feed contract by consumer, moving the web app before the phone app. Show the routing table after each step.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Key the table by (contract, consumer); each step moves one key. At every step each request has exactly one destination, so no request is lost or served twice.
+
+## Python
+
+The table.
+
+```{.python .run}
+routes = {("feed", "web"): "monolith", ("feed", "phone"): "monolith"}
+for c in ("web", "phone"):
+    routes[("feed", c)] = "feed-svc"; print(dict(routes))
+```
+
+```{.text .run-output}
+{('feed', 'web'): 'feed-svc', ('feed', 'phone'): 'monolith'}
+{('feed', 'web'): 'feed-svc', ('feed', 'phone'): 'feed-svc'}
+```
+::::
+:::
+
+The fourth exercise measures a lazy migration. Records nobody touches stay old.
+
+::: {#exr-evo-lazy-cold}
+#### Lazy migration leaves cold data
+
+Each record is read on a given day with probability $p = 0.05$, independently. What fraction is still in the old format after $30$ and $90$ days, and what finishes the job?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.95^{30} = 0.21$ and $0.95^{90} = 0.01$; records never read stay old, so a backfill job converts the rest, as Pacheco notes for cold data [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 10, "Cold data"].
+
+## Python
+
+The fractions.
+
+```{.python .run}
+for t in (30, 90): print(t, round(0.95 ** t, 3))
+```
+
+```{.text .run-output}
+30 0.215
+90 0.01
+```
+::::
+:::
+
+The fifth exercise changes the format in one step. A rollback then fails.
+
+::: {#exr-evo-one-way}
+#### A one-way door
+
+Version 2 reads and writes only JSON and replaces version 1, which reads and writes only XML. During a rolling deployment both run. What fails, and what fails after a rollback?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+During the deployment, version 1 cannot read records written by version 2. After a rollback, version 1 cannot read the JSON records written meanwhile: the door is one-way.
+
+## Python
+
+The compatibility check.
+
+```{.python .run}
+v1, v2 = ({"xml"}, "xml"), ({"json"}, "json")
+print("v1 reads v2's writes:", v2[1] in v1[0], "| v2 reads v1's writes:", v1[1] in v2[0])
+```
+
+```{.text .run-output}
+v1 reads v2's writes: False | v2 reads v1's writes: False
+```
+::::
+:::
+
+The sixth exercise moves a table out of a shared database. Readers must first switch to an interface.
+
+::: {#exr-evo-shared-db-split}
+#### Splitting a shared database
+
+Feed and Search read Upload's `photos` table directly. Order the steps to give Upload sole ownership, so that nothing breaks at any step.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Add an interface to Upload for what Feed and Search read; switch Feed, then Search, to it, one at a time; revoke their access to the table; then Upload may change or move the table. Each step is a strangler-fig move
+of a data contract.
+
+## Python
+
+The readers of the table after each step.
+
+```{.python .run}
+readers = {"Upload", "Feed", "Search"}
+for moved in ("Feed", "Search"):
+    readers.discard(moved); print(sorted(readers))
+```
+
+```{.text .run-output}
+['Search', 'Upload']
+['Upload']
+```
+::::
+:::
+
+The seventh exercise migrates the photo table to a new store by dual writes. Failures need a diff.
+
+::: {#exr-evo-dual-write-migration}
+#### Dual writes during a migration
+
+During a migration the service writes both stores; $10^{-4}$ of second writes fail. With $2 \times 10^7$ writes a day for $10$ days, how many rows differ, and what repairs them (@prp-outbox (d))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+About $2 \times 10^4$; a table diff before switching reads repairs them, and cold rows never written during the migration are copied by a backfill.
+
+## Python
+
+The count.
+
+```{.python .run}
+print(2e7 * 10 * 1e-4)
+```
+
+```{.text .run-output}
+20000.0
+```
+::::
+:::
+
+The eighth exercise removes binary coupling. A sidecar takes over the library's job.
+
+::: {#exr-evo-library-to-sidecar}
+#### Replacing a shared library
+
+Forty services link an internal logging library. Describe a migration to a logging sidecar that never needs all forty to deploy together.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Deploy the sidecar beside every instance; switch each service, at its own pace, to log to the sidecar instead of through the library; remove the library from each service in its next release. At no step do two services
+depend on each other's version, which ends the binary coupling of item 1 (@exm-ms-shared).
+
+## Python
+
+Services still using the library as the migration proceeds.
+
+```{.python .run}
+using = 40
+for week in range(1, 5):
+    using -= 10; print(f"week {week}: {using} services on the library")
+```
+
+```{.text .run-output}
+week 1: 30 services on the library
+week 2: 20 services on the library
+week 3: 10 services on the library
+week 4: 0 services on the library
+```
+::::
+:::
+
+The ninth exercise compares a big rewrite with the strangler fig. Risk is concentrated or spread.
+
+::: {#exr-evo-rewrite}
+#### Rewrite or strangle
+
+A rewrite replaces the monolith at once after a year; the strangler fig moves one of $12$ contracts a month. If each cut-over fails with probability $0.1$ and a failure costs a rollback of what was cut over, compare the
+expected work rolled back.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Rewrite: one cut-over of everything, failing with probability $0.1$, rolling back a year's work, an expected $1.2$ months. Strangler: twelve cut-overs of a month each, expected $12 \times 0.1 \times 1 = 1.2$ months too, but each
+failure is small, visible and reversible, Pacheco's green migration (@exm-evo-red-green).
+
+## Python
+
+Expected and worst losses.
+
+```{.python .run}
+print("rewrite: expected 1.2, worst 12 months | strangler: expected 1.2, worst single loss 1 month")
+```
+
+```{.text .run-output}
+rewrite: expected 1.2, worst 12 months | strangler: expected 1.2, worst single loss 1 month
+```
+::::
+:::
+
+The tenth exercise undoes a split. Merging can be the right migration.
+
+::: {#exr-evo-merge-back}
+#### Merging services back
+
+Prints and Payments call each other six times per request and always deploy together (@exr-ms-tan-boundaries). Describe a merge, and say what Tan's Prime Video example suggests about such merges.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Move Payments' code into the Prints service behind its existing interface, route the facade's payments contract to it, then retire the Payments service; the six network calls become local (@prp-coupling (d)). Tan
+cites a team that "reduced the infrastructure costs of a system by 90% by merging most (but not all) of their services ... into a monolith" [@tanAcingSystemDesign2024, App. A, Table A.1, p. 396].
+
+## Python
+
+Network calls per request before and after.
+
+```{.python .run}
+print("before 6 | after 0")
+```
+
+```{.text .run-output}
+before 6 | after 0
+```
+::::
+:::
+
+::::
+
+## Migrations that can be undone
+
+A change of format is safe to roll forward and back when every two versions that may run together can read each other's writes. The proposition finds the shortest safe schedule and proves the lazy-migration and
+strangler-fig claims.
+
+:::: {.statement-box}
+::: {#prp-phased-migration}
+#### Phased format changes, lazy migration and the strangler fig
+
+Let versions $V_0, V_1, \dots, V_n$ of a service each read a set $R_k$ of formats and write one format $w_k \in R_k$; call $V_j$ and $V_k$ **compatible** if $w_j \in R_k$ and $w_k \in R_j$, so that either can run beside, or
+roll back to, the other.
+
+(a) The schedule $(\{X\}, X)$, $(\{X, J\}, X)$, $(\{X, J\}, J)$, $(\{J\}, J)$ has every two consecutive versions compatible. The direct change $(\{X\}, X)$ to $(\{J\}, J)$ does not.
+
+(b) Any schedule from $(\{X\}, X)$ to $(\{J\}, J)$, with $X \neq J$, in which consecutive versions are compatible has $n \geq 3$.
+
+(c) If every record is rewritten in the new format when it is written, and each record is written on a given day independently with probability $p$, the expected fraction still in the old format after $t$ days is
+$(1 - p)^t$; a record that is never written is never converted.
+
+(d) If at every time the facade routes each contract to exactly one implementation, and changes the route of one contract at a time, every request is served by exactly one implementation at every time; once all contracts are
+routed to the new system, the old one receives no requests.
+:::
+
+::::
+
+*Proof.* (a) Consecutive pairs: $V_0, V_1$ both write $X$ and both read $X$; $V_1, V_2$ both read $\{X, J\}$, which contains both writes; $V_2, V_3$ both write $J$ and both read $J$. For the direct change, $X \notin \{J\}$.
+
+(b) $V_1$ must be compatible with $V_0$, so $w_1 \in R_0 = \{X\}$: $w_1 = X$. Similarly $V_{n-1}$ must be compatible with $V_n$, so $w_{n-1} \in R_n = \{J\}$: $w_{n-1} = J$. If $n = 1$, $V_0$ and $V_1$ would have to be compatible, but $X \notin
+\{J\}$. If $n = 2$, $V_1$ is both $V_1$ and $V_{n-1}$, so $w_1 = X$ and $w_1 = J$, a contradiction. So $n \geq 3$, and (a) shows $3$ suffices.
+
+(c) A record is still old after $t$ days if and only if it was written on none of them, probability $(1 - p)^t$ by independence; the expected fraction of such records is the same by linearity of expectation. A record never
+written keeps its format, since nothing else rewrites it.
+
+(d) Each request belongs to one contract, which at its time routes to exactly one implementation. A route change alters one contract's destination and no other, so the property holds after every change. When all routes point
+to the new system, no contract routes to the old one, so no request reaches it. $\square$
+
+Part (a) is the Amazon schedule of @exm-evo-two-way, and part (b) says it cannot be shortened; part (c) is why lazy migrations end with a backfill; part (d) is what makes the strangler fig safe to stop at any stage.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) by machine. Every consecutive pair is compatible.
+
+::: {#exm-mig-check}
+#### Checking the schedule
+
+The four versions of the XML-to-JSON change, checked pair by pair.
+
+```{.python .run}
+def compatible(v, w):            # v = (reads, writes): each reads what the other writes
+    return v[1] in w[0] and w[1] in v[0]
+schedule = [({"xml"}, "xml"), ({"xml", "json"}, "xml"), ({"xml", "json"}, "json"), ({"json"}, "json")]
+print([compatible(a, b) for a, b in zip(schedule, schedule[1:])], "| direct:", compatible(schedule[0], schedule[-1]))
+```
+
+```{.text .run-output}
+[True, True, True] | direct: False
+```
+:::
+
+Part (b) by exhaustive search. No schedule of two steps exists.
+
+::: {#exm-mig-search}
+#### No shorter schedule
+
+Searching all versions over the formats $\{X, J\}$ finds no compatible path from $(\{X\}, X)$ to $(\{J\}, J)$ shorter than three steps.
+
+```{.python .run}
+def compatible(v, w):            # v = (reads, writes): each reads what the other writes
+    return v[1] in w[0] and w[1] in v[0]
+from itertools import product
+fmts = ["xml", "json"]
+versions = [(frozenset(R), w) for R in ({"xml"}, {"json"}, {"xml", "json"}) for w in fmts if w in R]
+start, goal = (frozenset({"xml"}), "xml"), (frozenset({"json"}), "json")
+frontier, dist = [start], {start: 0}
+while frontier:
+    v = frontier.pop(0)
+    for u in versions:
+        if u not in dist and compatible(v, u): dist[u] = dist[v] + 1; frontier.append(u)
+print("shortest schedule:", dist[goal], "steps")
+```
+
+```{.text .run-output}
+shortest schedule: 3 steps
+```
+:::
+
+During a rolling deployment two versions run at once. Part (a) makes each step safe.
+
+::: {#exm-mig-rolling}
+#### A rolling deployment
+
+Deploying $V_1$ over $V_0$ instance by instance leaves both running for a while; since they are compatible, every request can be served by either and every record read by both.
+:::
+
+Part (c) for the photo table. Busy records convert quickly.
+
+::: {#exm-mig-lazy-curve}
+#### How fast a lazy migration converts
+
+With $p = 0.2$ a day for active photos and $p = 0.001$ for archived ones, after $30$ days $0.1\%$ of active and $97\%$ of archived photos are still old.
+
+```{.python .run}
+for name, p in (("active", 0.2), ("archived", 0.001)): print(name, f"{(1 - p) ** 30:.3f}")
+```
+
+```{.text .run-output}
+active 0.001
+archived 0.970
+```
+:::
+
+The routing table of @exm-evo-strangler-steps, checked. Every contract has exactly one route at every step.
+
+::: {#exm-mig-strangler-check}
+#### Part (d) on the photo service
+
+Each table maps every contract to one implementation, and consecutive tables differ in one contract.
+
+```{.python .run}
+routes = {"feed": "monolith", "upload": "monolith", "search": "monolith"}
+tables = [dict(routes)]
+for c in ("feed", "search", "upload"): routes[c] = f"{c}-svc"; tables.append(dict(routes))
+print(all(len(t) == 3 for t in tables), [sum(a[k] != b[k] for k in a) for a, b in zip(tables, tables[1:])])
+```
+
+```{.text .run-output}
+True [1, 1, 1]
+```
+:::
+
+Part (c)'s last claim requires a backfill. It converts what no one touched.
+
+::: {#exm-mig-backfill}
+#### Backfill after a lazy migration
+
+After the lazy phase, a job reads every record still in the old format and rewrites it; with $10^8$ photos of which $5\%$ remain, at $10^4$ rewrites a second, it takes $500\,\mathrm{s}$.
+
+```{.python .run}
+print(1e8 * 0.05 / 1e4, "s")
+```
+
+```{.text .run-output}
+500.0 s
+```
+:::
+
+Part (a) applies to interfaces as to storage. Clients and servers are the two versions.
+
+::: {#exm-mig-api}
+#### Phases for an interface change
+
+To rename a response field, the server first returns both names, then clients switch to the new one, then the server drops the old: the backward-compatible change of @def-web-api, as a schedule of part (a).
+:::
+
+A data migration can read both stores during the move. The new store is read first.
+
+::: {#exm-mig-dual-read}
+#### Reading both stores
+
+During the move of photos to a new store, a read tries the new store and falls back to the old; writes go to the new store. Like part (a)'s middle versions, every version in play can read every record.
+
+```{.python .run}
+old, new = {"p1": "a", "p2": "b"}, {"p2": "b2"}
+read = lambda k: new.get(k, old.get(k))
+print(read("p1"), read("p2"))
+```
+
+```{.text .run-output}
+a b2
+```
+:::
+
+Part (d) lets a strangler fig stop at any stage. A half-migrated system still works.
+
+::: {#exm-mig-stop}
+#### Stopping half-way
+
+If the migration is paused after the feed and search contracts, the facade still routes every request to one implementation; the system runs as a hybrid indefinitely, which Pacheco's incremental approach relies on.
+:::
+
+Pacheco's lazy migration of identifiers is version $V_2$ of part (a). It reads both and writes the new one.
+
+::: {#exm-mig-pacheco-v2}
+#### Read both, write new
+
+The profile service "would read both patterns but only store pattern V2" (@exm-evo-lazy): $R = \{V1, V2\}$, $w = V2$. It is compatible with a version that reads both and writes $V1$, and with one that reads and writes only $V2$.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise extends part (b). An intermediate format does not shorten the schedule.
+
+::: {#exr-mig-proof-b}
+#### Part (b) for three formats
+
+With three formats $X$, $Y$, $J$, search for the shortest compatible schedule from $(\{X\}, X)$ to $(\{J\}, J)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Part (b)'s argument does not use the number of formats: $w_1 = X$ and $w_{n-1} = J$ force $n \geq 3$; the search finds $3$, so an intermediate format does not help.
+
+## Python
+
+A breadth-first search over all versions.
+
+```{.python .run}
+def compatible(v, w):            # v = (reads, writes): each reads what the other writes
+    return v[1] in w[0] and w[1] in v[0]
+from itertools import combinations
+fmts = ["X", "Y", "J"]
+sets = [frozenset(c) for r in (1, 2, 3) for c in combinations(fmts, r)]
+versions = [(R, w) for R in sets for w in R]
+start, goal = (frozenset({"X"}), "X"), (frozenset({"J"}), "J")
+dist, frontier = {start: 0}, [start]
+while frontier:
+    v = frontier.pop(0)
+    for u in versions:
+        if u not in dist and compatible(v, u): dist[u] = dist[v] + 1; frontier.append(u)
+print(dist[goal])
+```
+
+```{.text .run-output}
+3
+```
+::::
+:::
+
+The second exercise deploys $V_2$ directly over $V_0$. The pair is not compatible.
+
+::: {#exr-mig-skip}
+#### Skipping a phase
+
+Show that $V_0 = (\{X\}, X)$ and $V_2 = (\{X, J\}, J)$ are not compatible, and what goes wrong in a rolling deployment between them.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$w_2 = J \notin R_0 = \{X\}$: records written by $V_2$ instances cannot be read by $V_0$ instances still running, so requests landing on them fail.
+
+## Python
+
+The check.
+
+```{.python .run}
+def compatible(v, w):            # v = (reads, writes): each reads what the other writes
+    return v[1] in w[0] and w[1] in v[0]
+print(compatible(({"xml"}, "xml"), ({"xml", "json"}, "json")))
+```
+
+```{.text .run-output}
+False
+```
+::::
+:::
+
+The third exercise rolls back two versions. Compatibility is pairwise.
+
+::: {#exr-mig-rollback-range}
+#### How far back can you roll
+
+In part (a)'s schedule, can $V_3$ be rolled back directly to $V_1$? To $V_0$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$V_3$ and $V_1$: $w_3 = J \in R_1 = \{X, J\}$, but $w_1 = X \notin R_3 = \{J\}$, so they are not compatible: instances of $V_3$ still running cannot read records that $V_1$ writes after the rollback. $V_3$ and $V_0$: neither
+reads the other's writes. Rollbacks are safe one step at a time.
+
+## Python
+
+All pairs.
+
+```{.python .run}
+def compatible(v, w):            # v = (reads, writes): each reads what the other writes
+    return v[1] in w[0] and w[1] in v[0]
+s = [({"xml"}, "xml"), ({"xml", "json"}, "xml"), ({"xml", "json"}, "json"), ({"json"}, "json")]
+print([[compatible(a, b) for b in s] for a in s])
+```
+
+```{.text .run-output}
+[[True, True, False, False], [True, True, True, False], [False, True, True, True], [False, False, True, True]]
+```
+::::
+:::
+
+The fourth exercise inverts part (c). The time to a target fraction is logarithmic.
+
+::: {#exr-mig-lazy-days}
+#### Days to convert most records
+
+How many days until $99\%$ of records written with probability $p = 0.05$ a day have been converted?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(1 - p)^t \leq 0.01$ gives $t \geq \ln 0.01/\ln 0.95 = 90$ days.
+
+## Python
+
+The bound.
+
+```{.python .run}
+import math
+print(math.ceil(math.log(0.01) / math.log(0.95)))
+```
+
+```{.text .run-output}
+90
+```
+::::
+:::
+
+The fifth exercise checks part (c) by simulation. The old fraction matches the formula.
+
+::: {#exr-mig-lazy-sim}
+#### Part (c) by simulation
+
+Simulate $10^5$ records written with probability $0.05$ a day for $30$ days and compare the old fraction with $0.95^{30}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (c)'s independence gives $(1 - p)^t$; the simulation agrees.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(118)
+written = (rng.random((100000, 30)) < 0.05).any(axis=1)
+print(f"{1 - written.mean():.4f} vs {0.95 ** 30:.4f}")
+```
+
+```{.text .run-output}
+0.2128 vs 0.2146
+```
+::::
+:::
+
+The sixth exercise breaks part (d)'s assumption. A contract served by both systems at once can diverge.
+
+::: {#exr-mig-two-routes}
+#### A facade with two routes for one contract
+
+During a canary, the facade sends $5\%$ of feed requests to the new service and the rest to the monolith. Does part (d) still hold, and what must be true of the two implementations?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each request still goes to exactly one implementation, so part (d)'s first claim holds per request; but the contract now has two implementations at once, so they must give compatible results and share or synchronise the
+data they write, or users see different feeds on different requests.
+
+## Python
+
+Routing a stream of requests.
+
+```{.python .run}
+import random
+random.seed(119)
+dest = ["feed-svc" if random.random() < 0.05 else "monolith" for _ in range(10000)]
+print(dest.count("feed-svc"), dest.count("monolith"))
+```
+
+```{.text .run-output}
+533 9467
+```
+::::
+:::
+
+The seventh exercise schedules a column rename. Readers and writers are the versions.
+
+::: {#exr-mig-schema-phases}
+#### Phases for a schema change
+
+Rename the column `caption` to `title` without downtime. Give a schedule of the form of part (a).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(1) Add `title`; write both, read `caption`. (2) Backfill `title` from `caption`. (3) Read `title`, write both. (4) Write only `title`. (5) Drop `caption`. Each consecutive pair of versions can read what the other
+writes, as in part (a), with the backfill playing part (c)'s role for old rows.
+
+## Python
+
+The phases as (reads, writes).
+
+```{.python .run}
+phases = [("caption", {"caption", "title"}), ("title", {"caption", "title"}), ("title", {"title"})]   # (reads, writes) after the backfill
+ok = all(a[0] in b[1] and b[0] in a[1] for a, b in zip(phases, phases[1:]))
+print("each reads a column the other writes:", ok)
+```
+
+```{.text .run-output}
+each reads a column the other writes: True
+```
+::::
+:::
+
+The eighth exercise prices the facade. It is one more component in series.
+
+::: {#exr-mig-facade-availability}
+#### The facade in the path
+
+The facade has availability $0.9999$. By @prp-service-calls (a), what does it cost a request that reaches the monolith of availability $0.999$, and how is the cost reduced?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.9999 \times 0.999 = 0.9989$ against $0.999$: one more component in series. Running the facade as a pool of stateless instances (@exr-svc-gateway-spof) makes its own availability near one.
+
+## Python
+
+The product.
+
+```{.python .run}
+print(f"{0.9999 * 0.999:.5f}")
+```
+
+```{.text .run-output}
+0.99890
+```
+::::
+:::
+
+The ninth exercise counts part (c)'s leftovers. Read-only records never convert.
+
+::: {#exr-mig-never-written}
+#### Records never written
+
+If $30\%$ of photos are never edited after upload, and conversion happens only on writes, what fraction remains old forever, and what changes if conversion happens on reads too?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$30\%$ remain old forever by part (c). Converting on reads, as in @exm-evo-lazy, also reaches records that are read; only records neither read nor written then remain, for the backfill.
+
+## Python
+
+The fractions.
+
+```{.python .run}
+print("write-only conversion leaves 0.30 | with reads, only untouched records remain")
+```
+
+```{.text .run-output}
+write-only conversion leaves 0.30 | with reads, only untouched records remain
+```
+::::
+:::
+
+The tenth exercise orders a strangler fig. Part (d) allows any order; risk suggests one.
+
+::: {#exr-mig-order-contracts}
+#### Which contract first
+
+Order the extraction of feed, search, upload and accounts from the monolith, using their afferent coupling in the photo graph of @sec-components.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (d) is safe in any order, but extracting components with few dependents first limits each step's blast radius (@prp-coupling (c)): Upload, on which nothing depends, first; then Feed and Search; and Accounts,
+depended on by three, last.
+
+## Python
+
+Ordering by afferent coupling.
+
+```{.python .run}
+Ca = {"Feed": 1, "Search": 1, "Upload": 0, "Accounts": 3}
+print(sorted(Ca, key=lambda k: (Ca[k], k)))
+```
+
+```{.text .run-output}
+['Upload', 'Feed', 'Search', 'Accounts']
+```
+::::
+:::
+
+::::

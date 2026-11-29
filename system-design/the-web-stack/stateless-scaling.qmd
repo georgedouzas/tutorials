@@ -1,0 +1,569 @@
+---
+pagetitle: "Stateless services and scaling"
+---
+
+# Stateless services and scaling {#sec-stateless-scaling}
+
+A load balancer can send a request to any server of its pool only if any server can answer it. Xu makes this the
+condition for scaling the web tier: "we need to move state (for instance user session data) out of the web tier"
+[@SystemDesignInterview2021, Ch. 1, "Stateless web tier"]. Tan states the same thing from the other side: "HTTP is a
+stateless protocol, so a backend service that uses it is easy to scale horizontally", while "writes to shared storage
+are the most difficult to scale" [@tanAcingSystemDesign2024, Sec. 3.1.1, p. 57]. This section defines state, stateless
+and stateful services, sticky sessions, and the two directions of scaling. It is a section of definitions; its
+quantitative consequences, the shares and capacities of pools, were proved in @sec-load-balancing and in the previous
+chapter.
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 1], @tanAcingSystemDesign2024 [Secs. 1.4.5, 3.1 and 3.1.2]
+and @sinhaSystemDesignGuide2024 [Ch. 2, "Scalability"].
+
+## State, sessions and the two ways to scale
+
+Xu defines the distinction in one sentence: "A stateful server remembers client data (state) from one request to the
+next. A stateless server keeps no state information" [@SystemDesignInterview2021, Ch. 1, "Stateful architecture"]. The
+definition below makes "remembers" precise, as a property of the pool rather than of one machine, because a stateless
+service still has state: it keeps it elsewhere.
+
+:::: {.statement-box}
+::: {#def-stateless-service}
+#### Stateless service and scaling
+
+Let a service run on a pool of servers behind a load balancer.
+
+1. The **session state** of a client is the data the service needs to answer the client's next request that is neither
+   in the request itself nor in a store reachable from every server, for example a login, a shopping cart or an open
+   connection held in one server's memory.
+2. The service is **stateless** if no client has session state: every request can be answered correctly by every
+   server of the pool, because whatever it needs is in the request or in a **shared store**. Otherwise it is
+   **stateful**, and the balancer must send each client's requests to the server that holds its state, by **sticky
+   sessions** (a cookie that names the server, or a hash of a client attribute), or the state must be copied to several
+   servers by **session replication**.
+3. **Vertical scaling** (scaling up) replaces a server by a more powerful one. **Horizontal scaling** (scaling out)
+   adds servers to the pool. **Autoscaling** sets the size of the pool from the measured load, for example to $\lceil
+   \lambda(t)/(\rho_{\max}\mu)\rceil$ servers for a measured rate $\lambda(t)$ (@def-load-estimate).
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's stateful architecture shows the constraint that session state imposes on the balancer. Each user is tied to one
+server.
+
+::: {#exm-scale-xu-stateful}
+#### Sessions in a server's memory
+
+In Xu's figure, "user A's session data and profile image are stored in Server 1. To authenticate User A, HTTP requests
+must be routed to Server 1. If a request is sent to other servers like Server 2, authentication would fail"
+[@SystemDesignInterview2021, Ch. 1, "Stateful architecture"]. The login is session state in the sense of item 1, and
+the service is stateful: of the assignment rules of @def-load-balancer only one that keeps a user on server 1 is
+correct.
+:::
+
+The stateless version moves the same data to a shared store. Any server can then answer any request.
+
+::: {#exm-scale-xu-stateless}
+#### Sessions in a shared store
+
+In Xu's stateless architecture "HTTP requests from users can be sent to any web servers, which fetch state data from a
+shared data store", which "could be a relational database, Memcached/Redis, NoSQL, etc."; "a stateless system is
+simpler, more robust, and scalable" [@SystemDesignInterview2021, Ch. 1, "Stateless architecture"]. The data is the same;
+what changed is where it lives, and with it the set of correct assignment rules, which is now all of them.
+:::
+
+Tan lists three disadvantages of vertical scaling. They are why the benchmark books mean horizontal scaling by
+"scaling".
+
+::: {#exm-scale-vertical-limits}
+#### The limits of scaling up
+
+First, "monetary cost increases faster than the upgraded hardware's performance"; second, "vertical scaling has
+technological limits"; third, "vertical scaling may require downtime", avoidable only "if the service's state is stored
+on a different machine" [@tanAcingSystemDesign2024, Sec. 3.1, p. 56]. Xu adds that it "does not have failover and
+redundancy" [@SystemDesignInterview2021, Ch. 1, "Vertical scaling vs horizontal scaling"].
+:::
+
+Vertical scaling has its advantages, and Sinha and Chopra state them. For small loads they can decide the matter.
+
+::: {#exm-scale-vertical-advantages}
+#### When scaling up is right
+
+Vertical scaling's advantages are "simplicity: it generally requires minimal changes to the existing system architecture
+or software" and "cost-effectiveness for smaller workloads", because it avoids "managing and maintaining a large number
+of nodes" [@sinhaSystemDesignGuide2024, Ch. 2, "Vertical scaling"]. Xu's example of a large single database is
+Stack Overflow, which "in 2013 had over 10 million monthly unique visitors, but it only had 1 master database"
+[@SystemDesignInterview2021, Ch. 1, "Vertical scaling"]. Stateful components such as databases are scaled up first
+because scaling them out is hard.
+:::
+
+Sticky sessions come in two kinds. Tan distinguishes who issues the cookie.
+
+::: {#exm-scale-sticky-cookies}
+#### Two kinds of sticky cookie
+
+"In a duration-based session, the load balancer issues a cookie to a client that defines a duration"; "in an
+application-controlled session, the application generates the cookie", and "the load balancer's cookie follows the
+application cookie's lifetime" [@tanAcingSystemDesign2024, Sec. 3.1.2, p. 58]. In both, the cookie names the server, so
+the assignment rule becomes "the server in the cookie, if it is healthy".
+:::
+
+Session replication keeps the state on more than one server. Tan describes a ring of hosts.
+
+::: {#exm-scale-replication-ring}
+#### A backup ring
+
+"If there are three hosts in a session, when host A receives a write, it writes to host B, which in turn writes to host
+C"; then "reads can be routed to any host with that session" [@tanAcingSystemDesign2024, Sec. 3.1.2, p. 58]. The
+session survives the loss of any two of the three hosts, at the price of three copies of every session and a write
+path through three machines.
+:::
+
+The shared store must hold every active session. Its size follows from the workload.
+
+::: {#exm-scale-session-store}
+#### Sizing the session store
+
+The photo service has $10^8$ daily active users. A session of $1\,\mathrm{kB}$ (user identifier, expiry, preferences) for
+each user active in a day is $10^{11}$ bytes, $100\,\mathrm{GB}$: a few machines' memory, replicated. Every feed request
+reads its session, so the store must serve the feed's peak of $1.74 \times 10^5$ reads per second.
+:::
+
+Autoscaling follows the daily cycle of the load. Xu describes it as "adding or removing web servers automatically based on
+the traffic load" [@SystemDesignInterview2021, Ch. 1, "Stateless architecture"].
+
+::: {#exm-scale-autoscaling}
+#### Following the load
+
+With $\mu = 2000$ and $\rho_{\max} = 0.6$, item 3 gives $146$ servers at the feed's peak and $\lceil 57\,870/1200\rceil
+= 49$ at its mean. A stateless pool can shrink at night simply by removing servers, since no server holds anything that
+is lost; a stateful pool must first move or drain its sessions.
+:::
+
+Tan calls his services idempotent where the definition would call them stateless. The two properties are different.
+
+::: {#exm-scale-idempotent-not-stateless}
+#### Idempotent is not stateless
+
+Tan writes that "our frontend and backend services are idempotent ..., thus they are horizontally scalable"
+[@tanAcingSystemDesign2024, Sec. 1.4.5, p. 10]. What makes adding servers possible is item 2, that any server can answer
+any request. Idempotence, which the previous chapter met with repeated uploads (@exr-process-idempotent), is a property of repeating
+a request, which matters for retries; a service can be stateless and
+not idempotent (a stateless server that appends a comment to a shared database every time it is asked) or idempotent and
+stateful (a server that sets a value in its own memory).
+:::
+
+Some services are stateful by nature. Xu's chat service keeps a long-lived connection per user.
+
+::: {#exm-scale-chat-stateful}
+#### A service that must stay stateful
+
+In Xu's chat design, "the only stateful service is the chat service. The service is stateful because each client
+maintains a persistent network connection to a chat server", and "a client normally does not switch to another chat
+server as long as the server is still available" [@SystemDesignInterview2021, Ch. 12, "Stateful Service"]. The open
+connection is session state that cannot be moved to a shared store; the design keeps everything else (login, profile)
+in stateless services.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise classifies the services of a design. It applies item 2 to each.
+
+::: {#exr-scale-classify}
+#### Stateless or stateful?
+
+Classify as stateless or stateful, and say where the state lives: (1) the photo service's feed servers, which read the
+session from a shared store; (2) a thumbnail worker that takes a job, resizes a photo and writes the result to object
+storage; (3) the metadata database; (4) a server that keeps each user's upload in memory until all of its parts have
+arrived; (5) a connection server that holds the open connections of a chat service.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(1) stateless: the session is in the shared store. (2) stateless: a job carries everything needed and the result goes
+to shared storage. (3) stateful by nature: it is the shared store; it is scaled by other means. (4) stateful: the partial
+upload is in one server's memory, so every part must reach that server, or the parts must be written to shared storage
+as they arrive. (5) stateful: an open connection cannot move to another server.
+
+## Python
+
+The classification as a test: a request is answerable by every server only if what it needs is in the request or in a
+shared store.
+
+```{.python .run}
+services = {"feed server": "shared store", "thumbnail worker": "request", "metadata database": "own disk",
+            "upload assembler": "own memory", "connection server": "own memory"}
+for name, where in services.items():
+    print(f"{name:18s}: needs data in {where:12s} -> {'stateless' if where in ('request', 'shared store') else 'stateful'}")
+```
+
+```{.text .run-output}
+feed server       : needs data in shared store -> stateless
+thumbnail worker  : needs data in request      -> stateless
+metadata database : needs data in own disk     -> stateful
+upload assembler  : needs data in own memory   -> stateful
+connection server : needs data in own memory   -> stateful
+```
+::::
+:::
+
+The second exercise counts what a sticky server's failure costs. Its sessions are lost with it.
+
+::: {#exr-scale-sticky-failure}
+#### Losing a sticky server
+
+A stateful pool of $n = 50$ servers holds the sessions of $2 \times 10^6$ logged-in users, spread evenly by sticky
+sessions. One server fails. How many users must log in again, and what fraction? With session replication on $r$ servers
+per session, independent failures and each server down with probability $0.01$ at a given time, what fraction of sessions
+is unavailable for $r = 1, 2, 3$ (@prp-series-parallel-availability)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The failed server held $1/n$ of the sessions: $40\,000$ users, $2\%$. With replication, a session is unavailable only
+if all $r$ of its servers are down, with probability $0.01^r$ by the parallel rule: $1\%$, $0.01\%$ and $0.0001\%$. A
+stateless service with a replicated shared store loses no session when an application server fails.
+
+## Python
+
+The counts.
+
+```{.python .run}
+n, users, down = 50, 2_000_000, 0.01
+print(f"one failure: {users // n:,} users log in again ({1 / n:.0%})")
+for r in (1, 2, 3):
+    print(f"r = {r}: unavailable fraction {down**r:.6%}")
+```
+
+```{.text .run-output}
+one failure: 40,000 users log in again (2%)
+r = 1: unavailable fraction 1.000000%
+r = 2: unavailable fraction 0.010000%
+r = 3: unavailable fraction 0.000100%
+```
+::::
+:::
+
+The third exercise compares the two directions of scaling on cost. It uses an assumed price list in which large machines
+cost more per unit of capacity, as Tan says.
+
+::: {#exr-scale-cost}
+#### Up or out?
+
+Assume machine sizes with capacities $1, 2, 4, 8, 16$ (in units of $2000$ requests per second) and monthly prices $100,
+210, 450, 1000, 2400$. For a load of $16$ units with $\rho_{\max} = 0.6$, compare the cheapest pool of identical small
+machines with one large machine (if one is large enough) and with a pool of size-$4$ machines, adding one spare machine
+to each pool so that it survives a failure.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The load needs $16/0.6 = 26.7$ units of capacity. No single machine has it, so vertical scaling alone is impossible. Size
+$1$: $27 + 1 = 28$ machines, $2800$; size $4$: $7 + 1 = 8$ machines, $3600$; size $16$: $2 + 1 = 3$ machines, $7200$. The
+small machines are cheapest because the price per unit grows with size, and the spare costs least when machines are
+small; the pool of large machines is simpler to run.
+
+## Python
+
+All sizes.
+
+```{.python .run}
+from math import ceil
+price = {1: 100, 2: 210, 4: 450, 8: 1000, 16: 2400}
+need = 16 / 0.6
+for size, p in price.items():
+    machines = ceil(need / size) + 1
+    print(f"size {size:2d}: {machines:2d} machines (one spare), {machines * p:5,} per month, {p / size:.0f} per unit")
+```
+
+```{.text .run-output}
+size  1: 28 machines (one spare), 2,800 per month, 100 per unit
+size  2: 15 machines (one spare), 3,150 per month, 105 per unit
+size  4:  8 machines (one spare), 3,600 per month, 112 per unit
+size  8:  5 machines (one spare), 5,000 per month, 125 per unit
+size 16:  3 machines (one spare), 7,200 per month, 150 per unit
+```
+::::
+:::
+
+The fourth exercise simulates autoscaling over a day. It compares the server-hours with a pool sized for the peak.
+
+::: {#exr-scale-autoscale-day}
+#### A day of autoscaling
+
+Let the feed's rate be $\lambda(t) = \bar\lambda(1 + 0.8\sin(2\pi(t - 6)/24))$ for $t$ in hours, with $\bar\lambda =
+57\,870$ requests per second, and let the pool be resized every hour to $\lceil\lambda(t)/1200\rceil$ servers at the hour's
+peak (item 3). Compare the server-hours in a day with a fixed pool for the day's peak.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The rate varies between $0.2\bar\lambda$ and $1.8\bar\lambda$. Sizing each hour for its own peak needs $1244$
+server-hours instead of $24 \times 87 = 2088$ for a fixed pool of $87$ servers for the daily peak of $1.8\bar\lambda$:
+autoscaling saves $40\%$. It is possible because the pool is stateless.
+
+## Python
+
+The hourly sizes.
+
+```{.python .run}
+import numpy as np
+from math import ceil
+mean = 57870
+def rate(t):
+    return mean * (1 + 0.8 * np.sin(2 * np.pi * (t - 6) / 24))
+hourly = [ceil(max(rate(np.linspace(h, h + 1, 61))) / 1200) for h in range(24)]
+fixed = ceil(1.8 * mean / 1200)
+print("servers per hour:", hourly)
+print(f"autoscaled {sum(hourly)} server-hours, fixed {24 * fixed}; saving {1 - sum(hourly) / (24 * fixed):.0%}")
+```
+
+```{.text .run-output}
+servers per hour: [11, 15, 21, 29, 39, 49, 59, 68, 76, 82, 86, 87, 87, 86, 82, 76, 68, 59, 49, 39, 29, 21, 15, 11]
+autoscaled 1244 server-hours, fixed 2088; saving 40%
+```
+::::
+:::
+
+The fifth exercise asks how long a new server takes to receive its share under sticky sessions. New servers get only new
+sessions.
+
+::: {#exr-scale-rebalance}
+#### Rebalancing a sticky pool
+
+A pool of $n = 10$ sticky servers holds sessions that last an exponentially distributed time of mean $L = 30$ minutes, and
+new sessions arrive at a constant rate. An eleventh server is added and receives a share $1/11$ of new sessions only by
+round robin over the eleven, while existing sessions stay where they are. Show that the fraction of all sessions on the
+new server after time $t$ is $(1 - e^{-t/L})/11$, and give the time until it holds $90\%$ of its fair share.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Sessions that existed when the server was added survive to time $t$ with probability $e^{-t/L}$ and are on the old
+servers; sessions created since then make up the fraction $1 - e^{-t/L}$ of the (constant) total in the long-run balance
+of arrivals and endings, and a share $1/11$ of them is on the new server. It reaches $90\%$ of its fair share when $1 -
+e^{-t/L} = 0.9$, $t = L\log 10 = 69$ minutes. A stateless pool rebalances instantly.
+
+## Python
+
+The time, and a seeded simulation of sessions on the new server.
+
+```{.python .run}
+import numpy as np
+from math import log
+L = 30.0
+print(f"90% of the fair share after {L * log(10):.0f} minutes")
+rng = np.random.default_rng(2)
+total = 11_000                                    # sessions present at any time
+old_end = rng.exponential(L, total)               # existing sessions, all on the old servers
+for t in (30, 69, 120):
+    new = int(total * (1 - np.exp(-t / L)))       # sessions started since the server was added, still alive
+    on_new = rng.binomial(new, 1 / 11)
+    print(f"t = {t:3d} min: share on the new server {on_new / total:.4f}, formula {(1 - np.exp(-t / L)) / 11:.4f}")
+```
+
+```{.text .run-output}
+90% of the fair share after 69 minutes
+t =  30 min: share on the new server 0.0555, formula 0.0575
+t =  69 min: share on the new server 0.0837, formula 0.0818
+t = 120 min: share on the new server 0.0950, formula 0.0892
+```
+::::
+:::
+
+The sixth exercise sizes the shared store's traffic. A stateless tier pushes its load onto the store.
+
+::: {#exr-scale-store-load}
+#### The shared store's load
+
+Each feed request reads the session once and each upload writes it once, with $694$ uploads and $1.74 \times 10^5$ feed
+requests per second at peak. A store node serves $10^5$ reads or $2 \times 10^4$ writes per second. How many nodes does the
+store need at $\rho_{\max} = 0.6$, if every write goes to all nodes (full replication) and reads are spread over them?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $c$ nodes each node receives $1.74 \times 10^5/c$ reads and all $694$ writes, using a fraction $1.74/c + 694/(2
+\times 10^4) = 1.74/c + 0.0347$ of its capacity. This is at most $0.6$ when $c \geq 1.74/0.565 = 3.08$: four nodes. The
+writes cap the benefit of more nodes: no number of nodes brings the load below $3.5\%$.
+
+## Python
+
+The smallest $c$.
+
+```{.python .run}
+reads, writes, r_cap, w_cap, rho = 1.74e5, 694, 1e5, 2e4, 0.6
+c = 1
+while reads / c / r_cap + writes / w_cap > rho:
+    c += 1
+print(f"nodes needed: {c}; load per node {reads / c / r_cap + writes / w_cap:.3f}")
+```
+
+```{.text .run-output}
+nodes needed: 4; load per node 0.470
+```
+::::
+:::
+
+The seventh exercise keeps the session in the client instead of a store. The cookie then carries it, signed.
+
+::: {#exr-scale-cookie-session}
+#### A session in a signed cookie
+
+Instead of a shared store, the server may put the session in a cookie signed with a key all servers share, so that any
+server can check it. RFC 6265 asks browsers to support "at least 4096 bytes per cookie" [@rfc6265, Sec. 6.1]. With a
+$32$-byte signature, base64 encoding (four characters per three bytes) and a name and attributes of $100$ bytes, how
+large may the session be? What does each feed request then send, compared with a $32$-byte session identifier?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The value may have $4096 - 100 = 3996$ characters, that is $\lfloor 3996/4\rfloor \times 3 = 2997$ bytes before encoding,
+of which $32$ are the signature: about $2.96\,\mathrm{kB}$ of session. The service is then stateless without a store, but
+every request carries the whole session in its `Cookie` field, up to $4\,\mathrm{kB}$ instead of $44$ characters
+for an encoded $32$-byte identifier: at the feed's peak, $0.7\,\mathrm{GB/s}$ of cookies. RFC 6265 itself advises servers
+to use "as few and as small cookies as possible" [@rfc6265, Sec. 6.1].
+
+## Python
+
+The budget and the bandwidth at peak.
+
+```{.python .run}
+limit, overhead, sig = 4096, 100, 32
+raw = (limit - overhead) // 4 * 3
+print(f"largest session {raw - sig} bytes; an encoded identifier is {(32 + 2) // 3 * 4} characters")
+print(f"cookie bandwidth at peak: {1.74e5 * limit / 1e9:.2f} GB/s against {1.74e5 * 44 / 1e9:.4f} GB/s")
+```
+
+```{.text .run-output}
+largest session 2965 bytes; an encoded identifier is 44 characters
+cookie bandwidth at peak: 0.71 GB/s against 0.0077 GB/s
+```
+::::
+:::
+
+The eighth exercise asks when a pool of stateless servers stops gaining from more servers. The shared store becomes the
+limit.
+
+::: {#exr-scale-store-bottleneck}
+#### Where scaling out stops
+
+Each request needs $1/2000$ of a server's second and $k = 3$ reads from a shared store that can do $3 \times 10^5$ reads
+per second in total and cannot grow. Give the largest request rate the service can carry and the number of servers
+beyond which adding servers does not help. What would help?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The store limits the rate to $3 \times 10^5/3 = 10^5$ requests per second, which $50$ servers can carry. Beyond $50$
+servers, more servers add capacity that the store cannot feed. Reducing the reads per request (caching the session in
+the request, for example in a signed token) or scaling the store out would help; the stateless tier is easy to scale
+because its difficulty has moved into the store, as Tan says.
+
+## Python
+
+The limits.
+
+```{.python .run}
+server_rate, reads_per_request, store = 2000, 3, 3e5
+limit = store / reads_per_request
+print(f"largest rate {limit:,.0f}/s, useful servers {limit / server_rate:.0f}")
+```
+
+```{.text .run-output}
+largest rate 100,000/s, useful servers 50
+```
+::::
+:::
+
+The ninth exercise drains a stateful server before maintenance. Tan's remark that vertical scaling "may require downtime"
+applies to any change of a stateful server.
+
+::: {#exr-scale-drain}
+#### Draining a server
+
+A stateful server holds $4000$ sessions whose remaining durations are exponential with mean $20$ minutes. The balancer
+stops sending it new sessions. How long until fewer than $40$ sessions remain, in expectation, and how many users are cut
+off if the server is restarted after $30$ minutes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By the lack of memory of the exponential law each session is still open at time $t$ with probability $e^{-t/20}$, so
+$4000e^{-t/20}$ remain in expectation; this is $40$ at $t = 20\log 100 = 92$ minutes. After $30$ minutes about $4000e^{-1.5}
+= 893$ sessions remain and would be cut off. A stateless server can be restarted at once.
+
+## Python
+
+The two numbers.
+
+```{.python .run}
+from math import exp, log
+n, mean = 4000, 20
+print(f"fewer than 40 left after {mean * log(n / 40):.0f} min; after 30 min {n * exp(-30 / mean):.0f} remain")
+```
+
+```{.text .run-output}
+fewer than 40 left after 92 min; after 30 min 893 remain
+```
+::::
+:::
+
+The tenth exercise designs a stateless upload. It removes the state of the upload assembler of @exr-scale-classify.
+
+::: {#exr-scale-stateless-upload}
+#### A stateless upload in parts
+
+A $20\,\mathrm{MB}$ photo is uploaded in parts of $5\,\mathrm{MB}$. Design the upload so that every part can go to any
+server: say what the client sends with each part, where each part is stored, and how the last request knows that the
+photo is complete. Check the design by assigning the parts to random servers and reassembling.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The first request creates an upload identifier in the shared store. Each part carries the identifier and its index, and
+the server that receives it writes it to object storage under (identifier, index) and records the index in the shared
+store. The completing request lists the parts and their hashes; whichever server receives it checks that all are
+recorded, assembles them from object storage and creates the photo. No server keeps anything between requests.
+
+## Python
+
+Parts sent to random servers, with a dictionary as the shared store.
+
+```{.python .run}
+import hashlib, random
+random.seed(4)
+photo = bytes(random.getrandbits(8) for _ in range(20_000))
+parts = [photo[i:i + 5000] for i in range(0, len(photo), 5000)]
+store = {}                                            # shared: (upload id, index) -> bytes
+def handle_part(server, upload, index, data):
+    store[(upload, index)] = data
+    return server
+servers = [handle_part(random.randrange(146), "u1", i, p) for i, p in enumerate(parts)]
+assembled = b"".join(store[("u1", i)] for i in range(len(parts)))
+print("servers used:", servers, "| complete and identical:", hashlib.sha256(assembled).digest() == hashlib.sha256(photo).digest())
+```
+
+```{.text .run-output}
+servers used: [90, 26, 136, 136] | complete and identical: True
+```
+::::
+:::
+::::

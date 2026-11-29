@@ -1,0 +1,1197 @@
+---
+pagetitle: "Content delivery networks"
+---
+
+# Content delivery networks {#sec-cdn}
+
+The photo service sends out $17.4\,\mathrm{GB/s}$ of thumbnails on average (@exm-load-photoshare-bandwidth), mostly the
+same files to many users. Serving them from one region costs bandwidth and, for distant users, the round trips of
+@prp-net-round-trips. Xu's answer is to move them to "a network of geographically dispersed servers used to deliver
+static content" [@SystemDesignInterview2021, Ch. 1, "Content delivery network (CDN)"], and Tan lists "lower latency",
+"scalability", "lower unit costs", "higher throughput" and "higher availability" among the reasons
+[@tanAcingSystemDesign2024, Sec. 13.1.1, p. 288]. This section defines a content delivery network as a set of shared
+caches governed by the freshness rules of HTTP, and then proves the hit ratio of one cached object as a function of its
+popularity and of its freshness lifetime, which is the trade-off Xu describes as an expiry "neither too long nor too
+short".
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 1], @tanAcingSystemDesign2024 [Sec. 1.4.4 and Ch. 13],
+@liuSystemDesignInterview2020 [Ch. 5, "Content Delivery Network"] and @reisFundamentalsDataEngineering2022 [App. B,
+"CDNs"].
+
+## Edge servers and freshness
+
+Xu's six steps describe the mechanism: the user requests an image by a URL whose domain belongs to the CDN; the CDN
+server, if it does not have the image, "requests the file from the origin"; the origin returns it with a header that
+"describes how long the image is cached"; the CDN caches it and returns it; later requests are served "from the cache as
+long as the TTL has not expired" [@SystemDesignInterview2021, Ch. 1, "Content delivery network (CDN)"]. The definition
+states the same mechanism with the vocabulary of the HTTP caching standard, which decides how long "how long" is.
+
+:::: {.statement-box}
+::: {#def-cdn}
+#### Content delivery network
+
+A **content delivery network** (CDN) for an **origin** server is a set of **edge servers** at several locations, each a
+shared cache of the origin's responses, together with a way of routing each client to a nearby edge.
+
+1. (**Routing**) A client's request for a URL of the CDN's domain is directed to an edge server near the client, by
+   the answer of DNS or by anycast (@exm-net-geodns, @exm-net-anycast).
+2. (**Cache key and freshness**) An edge stores a response under a **cache key** (the URL and any request fields that
+   select the response). A stored response is **fresh** while its age, the time since the origin generated or last
+   validated it, is less than its **freshness lifetime** $\Delta$ (its TTL), which the origin sets with the
+   `Cache-Control` directives `max-age` or, for shared caches, `s-maxage`; the directive `private` forbids shared caches
+   to store it [@rfc9111, Secs. 4.2, 5.2.2.1, 5.2.2.7 and 5.2.2.10].
+3. (**Hits and misses**) A request answered from a fresh stored response is a **hit**. Any other request is a **miss**:
+   the edge forwards it to the origin (or revalidates its stale copy there), stores the response, and returns it. The
+   **hit ratio** $h$ is the long-run fraction of requests that are hits, and $1 - h$ is the fraction that reaches the
+   origin.
+4. (**Population and invalidation**) A **pull** CDN fills its caches on misses; a **push** CDN receives the content
+   from the origin in advance. A stored response is removed before it expires by a **purge** request to the CDN, or made
+   unreachable by **versioning**: changing the URL whenever the content changes.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Xu's workflow is the definition run twice, once for a miss and once for a hit. The two users see different latencies.
+
+::: {#exm-cdn-xu-workflow}
+#### Xu's two users
+
+User A requests `image.png` from an edge that does not have it: a miss, so the edge fetches it from the origin, "which
+can be a web server or online storage like Amazon S3", and stores it with the origin's TTL. User B then requests the same
+image and receives it "from the cache as long as the TTL has not expired" [@SystemDesignInterview2021, Ch. 1,
+"Content delivery network (CDN)"]: a hit. A waits for the edge and the origin, B only for the edge.
+:::
+
+Tan's prelude moves the static files of the app to a CDN. It is the simplest use: content that is "displayed the same to
+any user and unaffected by user input".
+
+::: {#exm-cdn-tan-static}
+#### Moving static files
+
+Tan's team "uploaded our files onto our CDN instance, rewrote our code to fetch the files from the URLs of the CDN, and
+removed the files from our source code repository"; the CDN "stores copies of the static files in various data centers
+across the world, so a user can download these files from the data center that can provide them the lowest latency"
+[@tanAcingSystemDesign2024, Sec. 1.4.4, pp. 9-10]. Uploading the files in advance is push population (item 4).
+:::
+
+The latency gain follows from the round trips of @prp-net-round-trips. A nearby edge shortens every one of them.
+
+::: {#exm-cdn-latency}
+#### What a nearby edge saves
+
+A user in Europe fetches a thumbnail from an origin in California at $\mathrm{RTT} = 150\,\mathrm{ms}$ on a new connection:
+$3 \times 150 = 450\,\mathrm{ms}$ plus the server's time. From an edge at $\mathrm{RTT} = 15\,\mathrm{ms}$ a hit costs
+$45\,\mathrm{ms}$; a miss costs $45\,\mathrm{ms}$ plus the edge's request over its persistent connection to the origin,
+about $150\,\mathrm{ms}$ more (@exm-rtt-intermediary). With $h = 0.95$ the mean is $45 + 0.05 \times 150 =
+52.5\,\mathrm{ms}$.
+:::
+
+Liu lists the questions a design must answer about a CDN. They are the items of the definition.
+
+::: {#exm-cdn-liu-considerations}
+#### Liu's questions
+
+Liu asks "What should we store?", "What happens if there's a CDN cache miss?", "How do you prepopulate the static content
+in a CDN?", "If a CDN node fails, what should happen?" and "what are the cache considerations we should think about?"
+[@liuSystemDesignInterview2020, Ch. 5, "CDN Considerations"]. The first is the choice of cache keys and of what may be
+cached at all (item 2), the second is item 3, the third is push population (item 4), the fourth is routing around a
+failed edge (item 1), and the last is the freshness lifetime, which the proposition of this section quantifies.
+:::
+
+The cost of a CDN is bandwidth. Reis and Housley give the prices that make it attractive for public delivery.
+
+::: {#exm-cdn-cost}
+#### Egress prices
+
+CDNs "can offer dramatic performance enhancements and discounts for delivering data assets to the public", and in the
+cloud "AWS egress charges drop from 9 cents per gigabyte over the public internet to 2 cents per gigabyte over direct
+connect" [@reisFundamentalsDataEngineering2022, App. B, pp. 401-402]. At $17.4\,\mathrm{GB/s}$, a month of thumbnails is
+$4.5 \times 10^7\,\mathrm{GB}$; at $0.09$ per gigabyte it would cost $4.1 \times 10^6$ a month from the origin, against
+$0.9 \times 10^6$ at the $0.02$ per gigabyte that the previous chapter assumed for the CDN (@exm-cost-xu-cdn).
+:::
+
+Versioning makes long lifetimes safe. Xu describes it as a way to remove a file "before it expires".
+
+::: {#exm-cdn-versioning}
+#### Versioned URLs
+
+To replace an object one can "use object versioning to serve a different version of the object", for example
+`image.png?v=2` [@SystemDesignInterview2021, Ch. 1, "Considerations of using a CDN"]; Tan fingerprints files for the same
+purpose [@tanAcingSystemDesign2024, Sec. 13.7, p. 306]. The old URL is never requested again, so its copies expire unseen,
+and the new URL starts with a miss. With versioning, a thumbnail can have $\Delta = 1$ year: a given URL's content never
+changes.
+:::
+
+The feed page itself must not be shared. The `Cache-Control` header of @exm-net-http-message says so.
+
+::: {#exm-cdn-private}
+#### A response for one user
+
+The feed page is different for every user, so its response carries `Cache-Control: private, max-age=0`. By RFC 9111 "a
+shared cache MUST NOT store the response" when `private` is present [@rfc9111, Sec. 5.2.2.7], so an edge passes the
+request to the origin every time; the thumbnails it links to, the same for every viewer, carry `Cache-Control: public,
+max-age=31536000` and are served by the edge.
+:::
+
+A cache key that includes too much splits one object into many. Tan describes a CDN that varies images by the
+`User-Agent` field.
+
+::: {#exm-cdn-tan-webp}
+#### An unexpected variant
+
+A CDN "may read a GET request's User-Agent ... header to determine if the request is from a web browser, and if so,
+return images in WebP ... format instead of the format it was uploaded in" [@tanAcingSystemDesign2024, Sec. 13.1.3,
+p. 290]. The response then depends on a request field, which must become part of the cache key (item 2), so each image is
+stored once per variant; the applications that wanted the original format had to work around the configuration.
+:::
+
+A CDN can protect content as well as serve it. Tan's design signs URLs with an expiring token.
+
+::: {#exm-cdn-signed-url}
+#### Signed URLs
+
+Tan's CDN issues each customer a secret key; the customer's app generates "an access token" from the key, the URL and an
+"expiry timestamp", and a request "should be signed with the access token. This is called URL signing"; the CDN "verifies
+that the user's token is valid and that the asset can be downloaded with that token" [@tanAcingSystemDesign2024,
+Sec. 13.3.1, pp. 292-293]. The signature makes the URL unguessable and the expiry limits how long a leaked link works.
+:::
+
+The running example puts its thumbnails behind a CDN. The origin then serves only the misses.
+
+::: {#exm-cdn-photoshare}
+#### The photo service's thumbnails
+
+The feed's thumbnails leave at $17.4\,\mathrm{GB/s}$ on average and $52\,\mathrm{GB/s}$ at peak. With a hit ratio of
+$h = 0.98$ at the edges, the origin sends $(1 - h) \times 52 = 1.0\,\mathrm{GB/s}$ at peak, about $8\,\mathrm{Gb/s}$: one
+or two network cards of Liu's $10$ to $25\,\mathrm{Gb/s}$ [@liuSystemDesignInterview2020, App. 2] instead of many machines'
+worth.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the origin's bandwidth from the hit ratio. It is item 3 of the definition applied to bytes.
+
+::: {#exr-cdn-offload}
+#### Bandwidth at the origin
+
+Show that if every object has the same size, the origin sends a fraction $1 - h$ of the bytes the clients receive. For
+the photo service at peak ($52\,\mathrm{GB/s}$), give the origin's bandwidth for $h = 0.9, 0.95, 0.99, 0.999$, and the
+number of $25\,\mathrm{Gb/s}$ cards it needs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each miss causes the origin to send one object, and each request delivers one object to a client; with equal sizes the
+ratio of bytes equals the ratio of counts, $1 - h$. At peak the origin sends $5.2$, $2.6$, $0.52$ and
+$0.052\,\mathrm{GB/s}$, that is $41.8$, $20.9$, $4.2$ and $0.42\,\mathrm{Gb/s}$, which need $2$, $1$, $1$ and $1$ cards.
+The step from $0.9$ to $0.99$ divides the origin's traffic by ten.
+
+## Python
+
+The bandwidths and cards.
+
+```{.python .run}
+from math import ceil
+peak_gb_s = 3 * 17.4
+for h in (0.9, 0.95, 0.99, 0.999):
+    gbit = (1 - h) * peak_gb_s * 8
+    print(f"h = {h}: origin {(1 - h) * peak_gb_s:.3f} GB/s = {gbit:.1f} Gb/s, cards {ceil(gbit / 25)}")
+```
+
+```{.text .run-output}
+h = 0.9: origin 5.220 GB/s = 41.8 Gb/s, cards 2
+h = 0.95: origin 2.610 GB/s = 20.9 Gb/s, cards 1
+h = 0.99: origin 0.522 GB/s = 4.2 Gb/s, cards 1
+h = 0.999: origin 0.052 GB/s = 0.4 Gb/s, cards 1
+```
+::::
+:::
+
+The second exercise implements the rules of item 2 for a shared cache. They decide whether an edge may store a response
+and for how long.
+
+::: {#exr-cdn-cache-control}
+#### Reading Cache-Control
+
+Write a function that, given a response's `Cache-Control` value, returns whether a shared cache may store it and its
+freshness lifetime for a shared cache: `no-store` and `private` forbid storing [@rfc9111, Secs. 5.2.2.5 and 5.2.2.7],
+`s-maxage` overrides `max-age` for shared caches [@rfc9111, Sec. 5.2.2.10], and a missing lifetime gives $0$. Apply it to
+`public, max-age=31536000`, `private, max-age=0`, `max-age=60, s-maxage=600`, `no-store` and `public`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The directives are comma-separated, with an optional `=value`. The thumbnail is stored for a year, the feed page not at
+all, the third response for $600\,\mathrm{s}$ at the edge (and $60\,\mathrm{s}$ in a browser), `no-store` not at all, and
+`public` alone is storable with no explicit lifetime, which here gives $0$ (a real cache may use a heuristic lifetime
+[@rfc9111, Sec. 4.2]).
+
+## Python
+
+The parser and the five cases.
+
+```{.python .run}
+def shared_cache_policy(value):
+    d = {}
+    for part in value.split(","):
+        name, _, arg = part.strip().partition("=")
+        d[name.lower()] = arg.strip('"') if arg else True
+    if "no-store" in d or "private" in d:
+        return False, 0
+    lifetime = d.get("s-maxage", d.get("max-age", 0))
+    return True, int(lifetime)
+for value in ("public, max-age=31536000", "private, max-age=0", "max-age=60, s-maxage=600", "no-store", "public"):
+    print(f"{value:26s} -> store, lifetime = {shared_cache_policy(value)}")
+```
+
+```{.text .run-output}
+public, max-age=31536000   -> store, lifetime = (True, 31536000)
+private, max-age=0         -> store, lifetime = (False, 0)
+max-age=60, s-maxage=600   -> store, lifetime = (True, 600)
+no-store                   -> store, lifetime = (False, 0)
+public                     -> store, lifetime = (True, 0)
+```
+::::
+:::
+
+The third exercise compares the bandwidth bill with and without a CDN. It uses the prices of @exm-cdn-cost.
+
+::: {#exr-cdn-bill}
+#### The bandwidth bill
+
+Thumbnails leave at $17.4\,\mathrm{GB/s}$ on average. Compare the monthly cost of serving them all from the origin at
+$0.09$ per gigabyte with a CDN at $0.02$ per gigabyte delivered plus the origin's egress for the misses at $0.09$, for
+$h = 0.9$ and $h = 0.99$. Above what CDN price does the CDN stop paying for itself at $h = 0.99$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A month carries $17.4 \times 2.592 \times 10^6 = 4.51 \times 10^7\,\mathrm{GB}$. From the origin: $4.06 \times 10^6$. With
+the CDN: $0.02 \times 4.51 \times 10^7 + 0.09(1 - h) \times 4.51 \times 10^7$, that is $1.31 \times 10^6$ at $h = 0.9$ and
+$0.94 \times 10^6$ at $h = 0.99$. The CDN pays while $c + 0.09(1 - h) < 0.09$, that is $c < 0.0891$ per gigabyte at $h =
+0.99$.
+
+## Python
+
+The three bills and the break-even price.
+
+```{.python .run}
+gb = 17.4 * 30 * 86400
+origin = 0.09 * gb
+print(f"origin only: {origin:,.0f} per month")
+for h in (0.9, 0.99):
+    print(f"CDN, h = {h}: {(0.02 + 0.09 * (1 - h)) * gb:,.0f} per month")
+print(f"break-even CDN price at h = 0.99: {0.09 * 0.99:.4f} per GB")
+```
+
+```{.text .run-output}
+origin only: 4,059,072 per month
+CDN, h = 0.9: 1,307,923 per month
+CDN, h = 0.99: 942,607 per month
+break-even CDN price at h = 0.99: 0.0891 per GB
+```
+::::
+:::
+
+The fourth exercise makes versioned URLs from the content itself. A fingerprint changes exactly when the content does.
+
+::: {#exr-cdn-fingerprint}
+#### Fingerprinted URLs
+
+Derive a URL for a thumbnail from the first $16$ hexadecimal digits of the SHA-256 of its bytes. Show that the URL
+changes when one byte changes, and give the probability that two different thumbnails among $10^{10}$ receive the same
+fingerprint, using the birthday bound $\binom N2 2^{-b}$ for $N$ objects and $b$ bits.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Sixteen hexadecimal digits are $64$ bits. Changing a byte changes the hash and hence, with overwhelming probability, the
+first $64$ bits. Among $N = 10^{10}$ thumbnails the probability of some shared fingerprint is at most $\binom N2 2^{-64}
+\approx 5 \times 10^{19}/1.8 \times 10^{19} \approx 2.7$: no guarantee at all. Sixteen digits suffice per photo for
+thousands of versions, not for the whole collection; the URL should include the photo's identifier, with the fingerprint
+only distinguishing its versions, or use $128$ bits.
+
+## Python
+
+Two fingerprints and the bound for $64$ and $128$ bits.
+
+```{.python .run}
+import hashlib
+from math import comb
+data = bytes(range(256)) * 100
+changed = bytearray(data); changed[5000] ^= 1
+for name, blob in (("original", data), ("one byte changed", bytes(changed))):
+    print(f"{name:16s}: /thumbs/{hashlib.sha256(blob).hexdigest()[:16]}.jpg")
+for bits in (64, 128):
+    print(f"{bits} bits: collision bound {comb(10**10, 2) / 2**bits:.2e}")
+```
+
+```{.text .run-output}
+original        : /thumbs/22c27b0217525961.jpg
+one byte changed: /thumbs/1050303aaa0ca283.jpg
+64 bits: collision bound 2.71e+00
+128 bits: collision bound 1.47e-19
+```
+::::
+:::
+
+The fifth exercise computes the mean latency from the hit ratio. It extends @exm-cdn-latency to a range of ratios.
+
+::: {#exr-cdn-mean-latency}
+#### Latency as a function of the hit ratio
+
+A hit costs $t_e = 45\,\mathrm{ms}$ and a miss $t_e + t_o$ with $t_o = 150\,\mathrm{ms}$. Show that the mean is $t_e +
+(1 - h)t_o$ and give it for $h = 0.5, 0.9, 0.99$. What is the $99$th percentile when $h = 0.995$, and when $h = 0.985$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A request is a hit with probability $h$ and a miss with probability $1 - h$, so the mean is $ht_e + (1 - h)(t_e + t_o) =
+t_e + (1 - h)t_o$: $120$, $60$ and $46.5\,\mathrm{ms}$. The $99$th percentile is $t_e = 45\,\mathrm{ms}$ when misses
+are fewer than $1\%$ ($h = 0.995$) and $t_e + t_o = 195\,\mathrm{ms}$ when they are more ($h = 0.985$): the tail is set by
+the misses long before the mean is.
+
+## Python
+
+The means and the two percentiles from the two-point distribution.
+
+```{.python .run}
+t_e, t_o = 45, 150
+for h in (0.5, 0.9, 0.99):
+    print(f"h = {h}: mean {t_e + (1 - h) * t_o:.1f} ms")
+for h in (0.995, 0.985):
+    print(f"h = {h}: p99 = {t_e if 1 - h < 0.01 else t_e + t_o} ms")
+```
+
+```{.text .run-output}
+h = 0.5: mean 120.0 ms
+h = 0.9: mean 60.0 ms
+h = 0.99: mean 46.5 ms
+h = 0.995: p99 = 45 ms
+h = 0.985: p99 = 195 ms
+```
+::::
+:::
+
+The sixth exercise turns the origin's capacity into a requirement on the hit ratio. It is @exr-process-cache-hit-ratio
+for a CDN.
+
+::: {#exr-cdn-required-ratio}
+#### The hit ratio the origin needs
+
+The thumbnail origin can serve $20\,000$ requests per second, and thumbnails are requested at ten per feed page, $1.74
+\times 10^6$ per second at peak. What hit ratio must the CDN reach? If the edges' hit ratio drops to $0.97$ during a
+purge of all thumbnails, by what factor is the origin overloaded?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The origin receives $(1 - h) \times 1.74 \times 10^6$ per second, at most $2 \times 10^4$: $h \geq 0.9885$. At $h = 0.97$
+it receives $52\,200$ per second, $2.6$ times its capacity. A global purge is therefore an outage of the origin unless
+it is done gradually.
+
+## Python
+
+The threshold and the overload.
+
+```{.python .run}
+rate, capacity = 1.74e6, 2e4
+print(f"required h >= {1 - capacity / rate:.4f}; at h = 0.97 the origin gets {0.03 * rate:,.0f}/s "
+      f"= {0.03 * rate / capacity:.1f} x capacity")
+```
+
+```{.text .run-output}
+required h >= 0.9885; at h = 0.97 the origin gets 52,200/s = 2.6 x capacity
+```
+::::
+:::
+
+The seventh exercise measures the cost of the variants of @exm-cdn-tan-webp. A cache key that includes a field with many
+values divides every object's requests among its variants.
+
+::: {#exr-cdn-variants}
+#### Variants split the requests
+
+An object is requested $\lambda = 2$ times per second at an edge and has freshness lifetime $\Delta = 60\,\mathrm{s}$.
+Each lifetime begins with a miss, after which every request within the lifetime is a hit (item 3). If requests arrive
+evenly, give the hit ratio when the cache key is the URL alone, and when it also includes a field that splits the requests
+evenly into $50$ variants.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With requests evenly spaced $1/\lambda$ apart, a miss at time $t$ is followed by hits at $t + j/\lambda$ for $j/\lambda
+\leq \Delta$, so a cycle has $\lfloor\lambda\Delta\rfloor + 1$ requests and one miss. With one key, $\lambda\Delta =
+120$ and $h = 120/121 = 0.992$. Each of $50$ variants receives $\lambda/50 = 0.04$ requests per second, one every
+$25\,\mathrm{s}$, $\lambda\Delta = 2.4$, and $h = 2/3$. The origin receives one request per $121$ with one key and one per
+$3$ with the variants, forty times more.
+
+## Python
+
+The two ratios, with requests exactly evenly spaced.
+
+```{.python .run}
+from math import floor
+def even_hit_ratio(rate, ttl):
+    per_cycle = floor(rate * ttl) + 1            # the miss and the hits within its lifetime
+    return 1 - 1 / per_cycle
+print(f"one key: h = {even_hit_ratio(2, 60):.3f}; fifty variants: h = {even_hit_ratio(2 / 50, 60):.3f}")
+```
+
+```{.text .run-output}
+one key: h = 0.992; fifty variants: h = 0.667
+```
+::::
+:::
+
+The eighth exercise compares the two ways of removing content in item 4. The question is how stale a user's view can be.
+
+::: {#exr-cdn-purge-vs-ttl}
+#### Purge or expire?
+
+A photo is deleted by its owner. With expiry alone, how long may edges keep serving it, for $\Delta = 1$ day and $\Delta =
+5\,\mathrm{min}$? With a purge request that reaches all $300$ edges within $p = 10\,\mathrm{s}$, how long? What does the
+short lifetime cost the origin if the photo is requested once per second at each of the $300$ edges?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A copy fetched just before the deletion stays fresh for $\Delta$: up to a day, or five minutes. A purge bounds the
+staleness by $p = 10\,\mathrm{s}$ whatever $\Delta$ is. With $\Delta = 5\,\mathrm{min}$ each edge misses about once per
+$301\,\mathrm{s}$ (a lifetime and the wait for the next request), so the origin receives about $300/301 \approx 1$
+request per second for this photo, against $300/86\,401$ per second with a day.
+
+## Python
+
+The staleness bounds and the origin's request rate, one miss per lifetime and edge.
+
+```{.python .run}
+edges, rate = 300, 1.0
+for ttl in (86400, 300):
+    print(f"TTL {ttl:6d} s: stale for up to {ttl} s; origin {edges / (ttl + 1 / rate):.4f} requests/s for this photo")
+print("with a purge: stale for up to 10 s")
+```
+
+```{.text .run-output}
+TTL  86400 s: stale for up to 86400 s; origin 0.0035 requests/s for this photo
+TTL    300 s: stale for up to 300 s; origin 0.9967 requests/s for this photo
+with a purge: stale for up to 10 s
+```
+::::
+:::
+
+The ninth exercise implements the signed URLs of @exm-cdn-signed-url. The signature binds the path and the expiry.
+
+::: {#exr-cdn-sign-url}
+#### Signing a URL
+
+With a secret key $K$, sign a path and an expiry time by appending `expires=<t>&sig=<s>`, where $s$ is the
+hexadecimal HMAC-SHA256 of `path|t` under $K$. Write the verification an edge performs, and show that it rejects an
+expired URL, a changed path and a changed expiry.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The edge recomputes the HMAC of the path and the expiry it received and compares it with the signature in constant time,
+then checks that the current time is before the expiry. Changing the path or the expiry changes the HMAC, which an
+attacker without $K$ cannot recompute; an unchanged but old URL fails the time check.
+
+## Python
+
+Signing and the four checks, at a fixed current time.
+
+```{.python .run}
+import hmac, hashlib
+from urllib.parse import urlsplit, parse_qs
+KEY = b"customer-secret-key"
+def sign(path, expires):
+    sig = hmac.new(KEY, f"{path}|{expires}".encode(), hashlib.sha256).hexdigest()
+    return f"{path}?expires={expires}&sig={sig}"
+def verify(url, now):
+    u = urlsplit(url); q = parse_qs(u.query)
+    expires, sig = int(q["expires"][0]), q["sig"][0]
+    good = hmac.new(KEY, f"{u.path}|{expires}".encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, good) and now < expires
+now = 1_800_000_000
+url = sign("/thumbs/123.jpg", now + 3600)
+print("valid:         ", verify(url, now))
+print("expired:       ", verify(url, now + 7200))
+print("changed path:  ", verify(url.replace("123", "124"), now))
+print("changed expiry:", verify(url.replace(str(now + 3600), str(now + 99999)), now))
+```
+
+```{.text .run-output}
+valid:          True
+expired:        False
+changed path:   False
+changed expiry: False
+```
+::::
+:::
+
+The tenth exercise adds a second level of cache between the edges and the origin. Liu's question about misses has this
+answer in many CDNs.
+
+::: {#exr-cdn-tiered}
+#### A regional tier
+
+Misses at the edges go to a regional cache, and only its misses reach the origin. If the edges have hit ratio $h_1$ and
+the regional cache has hit ratio $h_2$ on the requests it receives, show that the origin receives a fraction $(1 -
+h_1)(1 - h_2)$ of all requests, and evaluate it for $h_1 = 0.9$ and $h_2 = 0.8$. Why can $h_2$ be high even though the
+regional cache sees only the edges' misses?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A request reaches the regional cache with probability $1 - h_1$ and passes it with probability $1 - h_2$, so the origin
+receives $(1 - h_1)(1 - h_2) = 0.1 \times 0.2 = 0.02$ of all requests, as if a single tier had $h = 0.98$. The regional
+cache receives the misses of many edges for the same objects, so it sees each object much more often than one edge does,
+and its hit ratio is correspondingly higher.
+
+## Python
+
+The fraction for a few pairs.
+
+```{.python .run}
+for h1, h2 in ((0.9, 0.8), (0.9, 0.5), (0.98, 0.8)):
+    print(f"h1 = {h1}, h2 = {h2}: origin fraction {(1 - h1) * (1 - h2):.4f}, equivalent single tier {1 - (1 - h1) * (1 - h2):.4f}")
+```
+
+```{.text .run-output}
+h1 = 0.9, h2 = 0.8: origin fraction 0.0200, equivalent single tier 0.9800
+h1 = 0.9, h2 = 0.5: origin fraction 0.0500, equivalent single tier 0.9500
+h1 = 0.98, h2 = 0.8: origin fraction 0.0040, equivalent single tier 0.9960
+```
+::::
+:::
+::::
+
+## The hit ratio of an expiring cache
+
+The examples above treated the hit ratio as given. For one object at one edge it follows from two numbers: how often the
+object is requested and how long a copy stays fresh. After every miss the copy is fresh for $\Delta$, and every request
+in that window is a hit; the next request after the window is a miss again. The proposition makes this exact. Part (a)
+needs no model of the requests at all and bounds the origin's load; part (b) assumes requests that arrive independently
+in short time slots, a model of requests at a constant average rate, and gives the hit ratio. It uses the binomial and
+geometric distributions and the strong law of large numbers from
+[Probability and statistics](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-strong-law-large-numbers).
+
+:::: {.statement-box}
+::: {#prp-cdn-ttl-hit-ratio}
+#### Hit ratio and origin load of an expiring cache
+
+Consider one object at one edge. When a request is a miss at time $t$, the edge obtains a copy that is fresh for requests
+up to time $t + \Delta$, and no copy is fresh before the first request. Fetching takes no time.
+
+(a) For any sequence of request times, two misses are more than $\Delta$ apart, so the edge sends at most $T/\Delta + 1$
+requests to the origin in any interval of length $T$. With $E$ edges, the origin receives at most $E(T/\Delta + 1)$
+requests for the object in such an interval, however often it is requested.
+
+(b) Let time be divided into slots of length $\delta$ with $\Delta = k\delta$ for an integer $k \geq 1$, let each slot
+independently contain one request with probability $p \in (0, 1]$ and none otherwise, and let a copy obtained at a miss in
+slot $s$ be fresh for the requests in slots $s + 1, \dots, s + k$. Then, with probability one, the fraction of hits among
+the requests before the $(N + 1)$-th miss tends, as $N \to \infty$, to
+$$
+h = \frac{kp}{1 + kp} = \frac{\lambda\Delta}{1 + \lambda\Delta},
+$$
+where $\lambda = p/\delta$ is the request rate, and the number of misses per unit time between the first and the $(N + 1)$-th
+miss tends to $\lambda/(1 + \lambda\Delta)$, which is less than both $\lambda$ and $1/\Delta$.
+:::
+
+::::
+
+*Proof.* (a) Let $t$ be the time of a miss. The copy obtained then is fresh for every request up to $t + \Delta$, so the
+next miss is a request later than $t + \Delta$. Misses are therefore more than $\Delta$ apart, and an interval of length
+$T$ contains at most $\lfloor T/\Delta\rfloor + 1 \leq T/\Delta + 1$ of them. Each miss is one request to the origin, and
+the edges' bounds add.
+
+(b) Call the slots from the slot of one miss up to the slot before the next miss a *cycle*. A cycle that starts with a
+miss in slot $s$ consists of that slot, of the window $s + 1, \dots, s + k$, whose requests are all hits, and of the slots
+after the window up to the slot before the next request, which is the next miss. Let $H_i$ be the number of hits and
+$L_i$ the number of slots of the $i$-th cycle. The window's slots are $k$ independent Bernoulli trials, so $H_i \sim
+\operatorname{Bin}(k, p)$. The next request after the window falls in slot $s + k + G_i$, where $G_i$, the number of trials
+up to the first success, is geometric with parameter $p$, so $L_i = k + G_i$
+([binomial and geometric distributions](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-binomial-distribution)).
+Different cycles use disjoint blocks of slots, each block starting where the previous one ends, so the pairs $(H_i, G_i)$
+are independent and identically distributed. They are discrete with finite fourth moments ($H_i \leq k$, and a geometric
+variable has moments of every order), so by the
+[strong law of large numbers](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-strong-law-large-numbers),
+with probability one, $\frac1N\sum_{i \leq N}H_i \to \mathbb E[H_1] = kp$ and $\frac1N\sum_{i \leq N}L_i \to k + 1/p$.
+The first $N$ cycles contain $N$ misses and $\sum_{i \leq N}H_i$ hits, so their fraction of hits is
+$$
+\frac{\frac1N\sum_{i \leq N}H_i}{1 + \frac1N\sum_{i \leq N}H_i} \to \frac{kp}{1 + kp},
+$$
+and $kp = (p/\delta)(k\delta) = \lambda\Delta$. The cycles last $\delta\sum_{i \leq N}L_i$ in time, so the misses per
+unit time are
+$$
+\frac{N}{\delta\sum_{i \leq N}L_i} \to \frac1{\delta k + \delta/p} = \frac1{\Delta + 1/\lambda} =
+\frac{\lambda}{1 + \lambda\Delta},
+$$
+which is less than $\lambda$ because $\lambda\Delta > 0$, and less than $1/\Delta$ because $\Delta + 1/\lambda > \Delta$.
+$\square$
+
+
+Part (a) is a guarantee for the origin: however popular an object becomes, each edge asks for it at most about once per
+lifetime. Part (b) is the hit ratio, and it depends only on the product $\lambda\Delta$, the mean number of requests per
+lifetime: an object requested once per lifetime is a hit half of the time, ten times per lifetime $91\%$ of the time. The
+copy obtained at a miss is "fresh" in the sense of @def-cdn: the lifetime is counted from the miss, as for a response that
+the origin generates when asked.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A popular object is almost always a hit. The origin then sees about one request per lifetime from each edge.
+
+::: {#exm-ttl-popular}
+#### A popular thumbnail
+
+A thumbnail requested $\lambda = 100$ times per second at an edge with $\Delta = 60\,\mathrm{s}$ has $\lambda\Delta =
+6000$ and $h = 6000/6001 = 0.99983$. The edge misses $100/6001 = 0.0167$ times per second, once a minute, as part (a)
+allows.
+:::
+
+An unpopular object is almost always a miss. Its lifetime expires before anyone asks again.
+
+::: {#exm-ttl-unpopular}
+#### An old photo
+
+A photo from years ago requested once an hour at an edge, with $\Delta = 60\,\mathrm{s}$, has $\lambda\Delta = 1/60$ and
+$h = 0.0164$: practically every request goes to the origin. Xu's advice that "caching infrequently used assets provides no
+significant benefits" [@SystemDesignInterview2021, Ch. 1, "Considerations of using a CDN"] is part (b) for small
+$\lambda\Delta$.
+:::
+
+Part (a) protects the origin from a sudden burst of popularity. The bound does not depend on the burst.
+
+::: {#exm-ttl-celebrity}
+#### A photo that goes viral
+
+A photo becomes viral and is requested $10^5$ times per second across $300$ edges. With $\Delta = 300\,\mathrm{s}$, part
+(a) bounds the origin's load for this photo by $300/300 = 1$ request per second in the long run, plus at most one request
+per edge at the start, whatever the rate. The origin's risk is many moderately popular objects, not one very popular one.
+:::
+
+Xu's trade-off for the expiry time can now be quantified. Longer lifetimes raise the hit ratio and the staleness
+together.
+
+::: {#exm-ttl-xu-trade-off}
+#### Neither too long nor too short
+
+Xu warns that an expiry "too long" lets content become stale and one "too short" can "cause repeat reloading of content
+from origin servers" [@SystemDesignInterview2021, Ch. 1, "Considerations of using a CDN"]. For $\lambda = 1$ request per
+second, $\Delta = 10$, $60$ and $600\,\mathrm{s}$ give $h = 0.909$, $0.984$ and $0.998$, while the worst-case staleness
+grows from ten seconds to ten minutes. Beyond $\lambda\Delta \approx 100$, longer lifetimes buy almost nothing.
+:::
+
+@fig-ttl-hit-ratio plots part (b) against $\lambda\Delta$, with seeded simulations of the slot model. The points lie on
+the curve.
+
+::: {#exm-ttl-figure}
+#### The curve and the simulation
+
+The curve $\lambda\Delta/(1 + \lambda\Delta)$ rises from $0$ to $1$ around $\lambda\Delta = 1$; the simulated hit ratios,
+with $k = 100$ slots per lifetime and two million slots per point, match it to within the sampling error.
+
+![Hit ratio of one object at one edge against the mean number of requests per freshness lifetime, from the formula
+(line) and from simulations (points).](figures/ttl_hit_ratio.svg){#fig-ttl-hit-ratio width=60%}
+:::
+
+Many edges divide the requests among themselves. Each then sees a smaller $\lambda$ and a lower hit ratio.
+
+::: {#exm-ttl-edges}
+#### More edges, lower hit ratio
+
+An object requested $10$ times per second in total, with $\Delta = 60\,\mathrm{s}$, has $h = 600/601 = 0.998$ if one
+edge serves all requests. Spread evenly over $300$ edges, each edge sees $\lambda = 1/30$ per second, $\lambda\Delta = 2$,
+and $h = 2/3$. More locations bring the edges closer to users and their hit ratios lower; the regional tier of
+@exr-cdn-tiered recovers part of the difference.
+:::
+
+A catalogue is a mixture of popularities. Its hit ratio is the average of the objects' hit ratios weighted by their
+request rates.
+
+::: {#exm-ttl-catalogue}
+#### A catalogue with skewed popularity
+
+Let an edge receive $100$ requests per second for $10^4$ objects, the $i$-th most popular with a rate proportional to
+$1/i$, and let $\Delta = 300\,\mathrm{s}$. The overall hit ratio $\sum_i\lambda_ih_i/\sum_i\lambda_i$, computed below, is
+about $0.85$: the head of the catalogue is almost always a hit and the long tail mostly a miss.
+
+```{.python .run}
+import numpy as np
+i = np.arange(1, 10_001)
+lam = 100 * (1 / i) / np.sum(1 / i)
+delta = 300
+h = lam * delta / (1 + lam * delta)
+print(f"overall hit ratio {np.sum(lam * h) / lam.sum():.3f}; top 100 objects {np.sum(lam[:100] * h[:100]) / lam[:100].sum():.4f}; "
+      f"last 5000 {np.sum(lam[5000:] * h[5000:]) / lam[5000:].sum():.3f}")
+```
+
+```{.text .run-output}
+overall hit ratio 0.852; top 100 objects 0.9938; last 5000 0.304
+```
+:::
+
+The proposition is not specific to CDNs. A DNS resolver is an expiring cache of records.
+
+::: {#exm-ttl-dns}
+#### A resolver as an expiring cache
+
+A resolver that caches a record for its TTL is an edge whose object is the record and whose origin is the authoritative
+server. Part (a) is the bound of @exr-net-dns-load, and part (b) gives the resolver's hit ratio: with $\Delta =
+300\,\mathrm{s}$ and clients asking $\lambda = 0.5$ times per second, $h = 150/151 = 0.993$.
+:::
+
+Versioned URLs (@exm-cdn-versioning) allow very long lifetimes. The hit ratio then approaches one for every object that
+is requested at all.
+
+::: {#exm-ttl-versioned}
+#### A year of freshness
+
+With $\Delta = 1$ year, $3.15 \times 10^7\,\mathrm{s}$, even an object requested once a day at an edge has $\lambda\Delta =
+365$ and $h = 0.997$. The only misses left are the first request at each edge and requests after the edge evicts the
+copy for lack of space, which the proposition does not model.
+:::
+
+The slot model can be checked by simulation directly. The run below repeats a point of @fig-ttl-hit-ratio and also checks
+the rate of misses.
+
+::: {#exm-ttl-simulation}
+#### Checking both limits
+
+With $k = 50$ slots of $\delta = 0.1\,\mathrm{s}$ (so $\Delta = 5\,\mathrm{s}$) and $p = 0.04$ ($\lambda =
+0.4$ per second), part (b) predicts $h = 2/3$ and $0.4/3 = 0.133$ misses per second.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(21)
+k, p, delta, slots = 50, 0.04, 0.1, 5_000_000
+requests = np.flatnonzero(rng.random(slots) < p)
+hits = misses = 0
+fresh_until = -1
+for s in requests:
+    if s <= fresh_until:
+        hits += 1
+    else:
+        misses += 1
+        fresh_until = s + k
+lam, Delta = p / delta, k * delta
+print(f"hit ratio {hits / (hits + misses):.4f} (predicted {lam * Delta / (1 + lam * Delta):.4f})")
+print(f"misses per second {misses / (slots * delta):.4f} (predicted {lam / (1 + lam * Delta):.4f})")
+```
+
+```{.text .run-output}
+hit ratio 0.6653 (predicted 0.6667)
+misses per second 0.1332 (predicted 0.1333)
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise tabulates part (b). It shows the two regimes on either side of $\lambda\Delta = 1$.
+
+::: {#exr-ttl-table}
+#### A table of hit ratios
+
+Tabulate $h$ for $\lambda = 0.01, 0.1, 1, 10$ requests per second and $\Delta = 10, 60, 600\,\mathrm{s}$, and say which
+entries are below one half.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$h < 1/2$ exactly when $\lambda\Delta < 1$: here for $\lambda = 0.01$ with $\Delta = 10$ and $60$, and for $\lambda =
+0.1$ with $\Delta = 10$ ($\lambda\Delta = 1$ gives exactly one half). The table follows.
+
+## Python
+
+The table of $\lambda\Delta/(1 + \lambda\Delta)$.
+
+```{.python .run}
+print("lambda   D=10    D=60    D=600")
+for lam in (0.01, 0.1, 1, 10):
+    print(f"{lam:6g} " + " ".join(f"{lam * d / (1 + lam * d):7.4f}" for d in (10, 60, 600)))
+```
+
+```{.text .run-output}
+lambda   D=10    D=60    D=600
+  0.01  0.0909  0.3750  0.8571
+   0.1  0.5000  0.8571  0.9836
+     1  0.9091  0.9836  0.9983
+    10  0.9901  0.9983  0.9998
+```
+::::
+:::
+
+The second exercise inverts part (b). It gives the lifetime that reaches a target hit ratio.
+
+::: {#exr-ttl-choose-lifetime}
+#### The lifetime for a target
+
+Show that $h \geq h^*$ if and only if $\Delta \geq h^*/((1 - h^*)\lambda)$. Give the lifetime that reaches $h^* = 0.95$ and
+$0.99$ for $\lambda = 0.1$ and $\lambda = 5$ requests per second.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$x/(1 + x)$ is increasing in $x \geq 0$, and $x/(1 + x) \geq h^*$ is equivalent to $x \geq h^*/(1 - h^*)$; with $x =
+\lambda\Delta$ the claim follows. For $h^* = 0.95$, $\lambda\Delta \geq 19$: $\Delta = 190\,\mathrm{s}$ at $\lambda =
+0.1$ and $3.8\,\mathrm{s}$ at $\lambda = 5$. For $0.99$, $\lambda\Delta \geq 99$: $990\,\mathrm{s}$ and $19.8\,\mathrm{s}$.
+
+## Python
+
+The four lifetimes.
+
+```{.python .run}
+for target in (0.95, 0.99):
+    for lam in (0.1, 5):
+        print(f"h* = {target}, lambda = {lam}: Delta >= {target / ((1 - target) * lam):.1f} s")
+```
+
+```{.text .run-output}
+h* = 0.95, lambda = 0.1: Delta >= 190.0 s
+h* = 0.95, lambda = 5: Delta >= 3.8 s
+h* = 0.99, lambda = 0.1: Delta >= 990.0 s
+h* = 0.99, lambda = 5: Delta >= 19.8 s
+```
+::::
+:::
+
+The third exercise shows that part (a) cannot be improved without assumptions on the requests. An adversarial sequence
+attains it.
+
+::: {#exr-ttl-a-sharp}
+#### Part (a) is sharp
+
+Prove that for every $T$ and $\Delta$ there is a sequence of request times in $[0, T]$ with $\lfloor T/\Delta\rfloor + 1$
+misses at one edge if requests can be arbitrarily close, and compute the hit ratio of the sequence that sends one request
+just after each expiry, $\Delta + \epsilon$ apart.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\epsilon > 0$ be small and request at times $t_j = j(\Delta + \epsilon)$ for $j = 0, 1, \dots$ while $t_j \leq T$.
+Each copy is fresh only up to $t_j + \Delta < t_{j+1}$, so every request is a miss: the hit ratio is $0$, and the number of
+misses is $\lfloor T/(\Delta + \epsilon)\rfloor + 1$, which equals $\lfloor T/\Delta\rfloor + 1$ for $\epsilon$ small
+enough when $T/\Delta$ is not an integer (and differs from it by one otherwise, approaching it as $\epsilon \to 0$).
+Requests at rate $1/\Delta$ that are badly timed thus get no benefit from the cache at all, while part (b) gives $h = 1/2$
+to requests at the same mean rate that arrive at random.
+
+## Python
+
+The count for $T = 1000$, $\Delta = 60$ and a small $\epsilon$.
+
+```{.python .run}
+T, Delta, eps = 1000.0, 60.0, 1e-6
+times, misses, fresh_until = [], 0, -1.0
+t = 0.0
+while t <= T:
+    if t > fresh_until:
+        misses, fresh_until = misses + 1, t + Delta
+    times.append(t); t += Delta + eps
+print(f"requests {len(times)}, misses {misses}, floor(T/Delta) + 1 = {int(T // Delta) + 1}")
+```
+
+```{.text .run-output}
+requests 17, misses 17, floor(T/Delta) + 1 = 17
+```
+::::
+:::
+
+The fourth exercise checks part (b) for several slot widths. The limit should not depend on $k$ once $\lambda$ and
+$\Delta$ are fixed.
+
+::: {#exr-ttl-slots}
+#### The width of the slots
+
+For $\lambda = 0.5$ per second and $\Delta = 4\,\mathrm{s}$, simulate the slot model with $k = 4, 40, 400$ (so $p = 0.5,
+0.05, 0.005$) and compare the hit ratios with $\lambda\Delta/(1 + \lambda\Delta)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The formula $kp/(1 + kp)$ depends on $k$ and $p$ only through $kp = \lambda\Delta = 2$, so all three give $h = 2/3$; the
+simulations agree to the sampling error. The slot width matters only when it is large enough that two requests in one
+slot would be likely, which the model excludes.
+
+## Python
+
+Three seeded simulations.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(8)
+for k in (4, 40, 400):
+    p = 2 / k
+    requests = np.flatnonzero(rng.random(2_000_000) < p)
+    hits, fresh = 0, -1
+    for s in requests:
+        if s <= fresh:
+            hits += 1
+        else:
+            fresh = s + k
+    print(f"k = {k:3d}, p = {p:.3f}: simulated h = {hits / len(requests):.4f}, predicted {2 / 3:.4f}")
+```
+
+```{.text .run-output}
+k =   4, p = 0.500: simulated h = 0.6668, predicted 0.6667
+k =  40, p = 0.050: simulated h = 0.6657, predicted 0.6667
+k = 400, p = 0.005: simulated h = 0.6697, predicted 0.6667
+```
+::::
+:::
+
+The fifth exercise computes the origin's load for a catalogue. It applies the miss rate of part (b) to every object at
+every edge.
+
+::: {#exr-ttl-origin-catalogue}
+#### The origin's load
+
+The catalogue of @exm-ttl-catalogue is served by $E = 300$ edges, each receiving the same $100$ requests per second, with
+$\Delta = 300\,\mathrm{s}$. Give the origin's request rate from part (b) and the bound of part (a). Why is the bound so
+much larger?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (b) each edge sends $\sum_i\lambda_i/(1 + \lambda_i\Delta)$ requests per second to the origin, about $15$, so the
+origin receives about $4400$ per second, $15\%$ of the $3 \times 10^4$ requests the edges receive. Part (a) bounds each
+object's contribution by $E/\Delta = 1$ per second, $10^4$ in all, which ignores that most objects are requested far less
+often than once per lifetime.
+
+## Python
+
+Both numbers.
+
+```{.python .run}
+import numpy as np
+i = np.arange(1, 10_001)
+lam = 100 * (1 / i) / np.sum(1 / i)
+E, delta = 300, 300
+per_edge = np.sum(lam / (1 + lam * delta))
+print(f"per edge {per_edge:.2f}/s, origin {E * per_edge:,.0f}/s of {E * 100:,}; bound of (a): {E / delta * len(i):,.0f}/s")
+```
+
+```{.text .run-output}
+per edge 14.81/s, origin 4,444/s of 30,000; bound of (a): 10,000/s
+```
+::::
+:::
+
+The sixth exercise replaces random requests by perfectly regular ones. The hit ratio then follows from counting.
+
+::: {#exr-ttl-periodic}
+#### Regular requests
+
+Requests arrive exactly every $1/\lambda$ seconds. Prove that each cycle contains $\lfloor\lambda\Delta\rfloor + 1$
+requests, one of them a miss, so that $h = \lfloor\lambda\Delta\rfloor/(\lfloor\lambda\Delta\rfloor + 1)$. Compare with
+part (b) for $\lambda\Delta = 0.5, 1, 2.5, 10$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+After a miss at $t$ the requests at $t + j/\lambda$ are hits while $j/\lambda \leq \Delta$, that is for $j = 1, \dots,
+\lfloor\lambda\Delta\rfloor$, and the request at $j = \lfloor\lambda\Delta\rfloor + 1$ is the next miss. Each cycle has
+$\lfloor\lambda\Delta\rfloor + 1$ requests and one miss, which gives $h$. For $\lambda\Delta = 0.5, 1, 2.5, 10$ regular
+requests give $0$, $0.5$, $0.667$, $0.909$ and random ones $0.333$, $0.5$, $0.714$, $0.909$: randomness helps a little at
+non-integer $\lambda\Delta$ because some requests cluster.
+
+## Python
+
+The two formulas.
+
+```{.python .run}
+from math import floor
+for x in (0.5, 1, 2.5, 10):
+    print(f"lambda*Delta = {x:4}: regular {floor(x) / (floor(x) + 1):.3f}, random {x / (1 + x):.3f}")
+```
+
+```{.text .run-output}
+lambda*Delta =  0.5: regular 0.000, random 0.333
+lambda*Delta =    1: regular 0.500, random 0.500
+lambda*Delta =  2.5: regular 0.667, random 0.714
+lambda*Delta =   10: regular 0.909, random 0.909
+```
+::::
+:::
+
+The seventh exercise lets the slots shrink. The hits per cycle then become a Poisson count.
+
+::: {#exr-ttl-poisson-limit}
+#### Hits per lifetime in the limit
+
+With $\lambda$ and $\Delta$ fixed, let $k \to \infty$ and $p = \lambda\Delta/k$. Prove that the number of hits in a cycle
+converges in distribution to $\operatorname{Poisson}(\lambda\Delta)$, using the
+[Poisson limit](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-poisson-limit), and give the
+probability that a cycle has no hit for $\lambda\Delta = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The hits of a cycle are $H \sim \operatorname{Bin}(k, \lambda\Delta/k)$, and $k \cdot \lambda\Delta/k = \lambda\Delta$ for
+every $k$, so by the Poisson limit theorem $H$ converges in distribution to $\operatorname{Poisson}(\lambda\Delta)$, with
+Le Cam's error at most $\sum_i p^2 = (\lambda\Delta)^2/k$ for every event. The probability of no hit tends to
+$e^{-\lambda\Delta} = e^{-2} = 0.135$. The hit ratio $\mathbb E[H]/(1 + \mathbb E[H])$ is the same for every $k$.
+
+## Python
+
+The binomial probability of no hit for growing $k$, against the limit.
+
+```{.python .run}
+from math import exp
+x = 2.0
+for k in (4, 40, 400, 4000):
+    print(f"k = {k:5d}: P(H = 0) = {(1 - x / k)**k:.5f}")
+print(f"limit e^-2 = {exp(-x):.5f}")
+```
+
+```{.text .run-output}
+k =     4: P(H = 0) = 0.06250
+k =    40: P(H = 0) = 0.12851
+k =   400: P(H = 0) = 0.13466
+k =  4000: P(H = 0) = 0.13527
+limit e^-2 = 0.13534
+```
+::::
+:::
+
+The eighth exercise trades staleness against the origin's load. A product decides the worst staleness it accepts; the
+proposition then fixes the load.
+
+::: {#exr-ttl-staleness-load}
+#### Staleness against load
+
+Show that for one object and one edge, the worst-case staleness $\Delta$ and the long-run miss rate $m = \lambda/(1 +
+\lambda\Delta)$ satisfy $m\Delta < 1$. For $\lambda = 2$ per second, which $\Delta$ keeps the miss rate below $0.05$ per
+second, and what staleness does that imply?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$m\Delta = \lambda\Delta/(1 + \lambda\Delta) = h < 1$, so the product of staleness and miss rate is the hit ratio itself.
+$\lambda/(1 + \lambda\Delta) \leq 0.05$ means $1 + 2\Delta \geq 40$, $\Delta \geq 19.5\,\mathrm{s}$: the content may be up
+to $19.5$ seconds stale.
+
+## Python
+
+The threshold and the product.
+
+```{.python .run}
+lam, m_max = 2.0, 0.05
+delta = (lam / m_max - 1) / lam
+print(f"Delta >= {delta:.1f} s; check m = {lam / (1 + lam * delta):.3f}/s, m * Delta = {lam * delta / (1 + lam * delta):.3f}")
+```
+
+```{.text .run-output}
+Delta >= 19.5 s; check m = 0.050/s, m * Delta = 0.975
+```
+::::
+:::
+
+The ninth exercise applies part (a) to the regional tier of @exr-cdn-tiered. Its bound does not need to know how the
+edges' misses arrive.
+
+::: {#exr-ttl-regional-bound}
+#### The regional tier's guarantee
+
+$E$ edges send their misses for an object to one regional cache with the same lifetime $\Delta$, and the regional cache
+sends its misses to the origin. Prove that the origin receives at most $T/\Delta + 1$ requests for the object in any
+interval of length $T$, against $E(T/\Delta + 1)$ without the regional tier. For $E = 300$ and $\Delta = 300\,\mathrm{s}$,
+compare the long-run bounds.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The regional cache is an edge in the sense of the proposition whose requests are the edges' misses. Part (a) holds for
+any sequence of request times, in particular for that one, so the regional cache's misses, which are the origin's
+requests, are more than $\Delta$ apart. Without the tier part (a) gives $E(T/\Delta + 1)$. In the long run the bounds are
+$1/300$ and $1$ request per second per object.
+
+## Python
+
+The two long-run bounds.
+
+```{.python .run}
+E, delta = 300, 300
+print(f"without the regional tier: {E / delta:.4f}/s per object; with it: {1 / delta:.4f}/s per object")
+```
+
+```{.text .run-output}
+without the regional tier: 1.0000/s per object; with it: 0.0033/s per object
+```
+::::
+:::
+
+The tenth exercise refines what a miss costs. When the content has not changed, the edge can revalidate its stale copy
+instead of fetching it again.
+
+::: {#exr-ttl-revalidation}
+#### Revalidating instead of refetching
+
+When a stored response is stale the edge can send a conditional request, which the origin answers with a short "not
+modified" response if the content is unchanged [@rfc9111, Sec. 4.3]. For a thumbnail of $30\,\mathrm{kB}$ whose
+revalidation costs $300$ bytes, requested $0.1$ times per second at each of $300$ edges with $\Delta = 60\,\mathrm{s}$,
+give the origin's bandwidth for the object with full refetches and with revalidation, assuming the thumbnail never changes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each edge misses $\lambda/(1 + \lambda\Delta) = 0.1/7 = 0.0143$ times per second by part (b), so the origin receives $300
+\times 0.0143 = 4.3$ requests per second for the object. With refetches it sends $4.3 \times 30\,\mathrm{kB} =
+129\,\mathrm{kB/s}$, with revalidation $4.3 \times 300 = 1.3\,\mathrm{kB/s}$, a hundredth: revalidation keeps the
+origin's request rate but removes almost all of its bandwidth.
+
+## Python
+
+The two bandwidths.
+
+```{.python .run}
+lam, delta, edges = 0.1, 60, 300
+misses = edges * lam / (1 + lam * delta)
+print(f"origin requests {misses:.2f}/s; refetch {misses * 30:.0f} kB/s; revalidate {misses * 0.3:.2f} kB/s")
+```
+
+```{.text .run-output}
+origin requests 4.29/s; refetch 129 kB/s; revalidate 1.29 kB/s
+```
+::::
+:::
+::::

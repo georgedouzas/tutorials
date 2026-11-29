@@ -1,0 +1,1823 @@
+---
+pagetitle: "Indexes and storage engines"
+---
+
+# Indexes and storage engines {#sec-storage-engines}
+
+A table without an index can only be searched by reading it: the SQLite documentation calls this "a full table scan" and notes that
+for 7 million rows it "might read megabytes of content in order to find each 8-byte number" [@sqliteQueryPlanner, Sec. 1.1]. An
+index keeps a sorted copy of some columns, so that a lookup becomes a search. Two structures dominate: the B-tree, which updates
+sorted pages in place, and the log-structured merge (LSM) tree, which writes sorted immutable files and merges them later; Reis and
+Housley list "B-tree and log-structured merge-trees (LSM)" as the "major types of indexes" a data engineer should know
+[@reisFundamentalsDataEngineering2022, Ch. 5, p. 166]. An LSM tree pays for its fast writes with reads that must consult several
+files, and a Bloom filter makes most of those reads unnecessary. This section defines the four structures and proves the height of
+a B-tree and the false-positive rate of a Bloom filter.
+
+For more on this topic, see @sqliteQueryPlanner, @liuSystemDesignInterview2020 [Ch. 5, "Indexing Strategies"],
+@SystemDesignInterview2021 [Ch. 6, "Write path" and "Read path"], @chang2006bigtable [Secs. 4, 5.3, 5.4 and 6],
+@sinhaSystemDesignGuide2024 [Ch. 3, "Bloom filters"] and @broder2004network [Sec. 2.1].
+
+## Indexes, B-trees, LSM trees and Bloom filters
+
+A database stores rows in pages of a few kilobytes and reads whole pages. An index is useful when it lets a lookup read few pages,
+and the two engines below achieve that in different ways.
+
+:::: {.statement-box}
+::: {#def-storage-engine}
+#### Index, B-tree, LSM tree and Bloom filter
+
+1. An **index** on columns $A$ of a table is a structure, kept up to date with the table, that stores the values of $A$ in sorted order
+   with a reference to each row, so that the rows with given values of $A$, or with values in a range or with a given prefix, are found
+   without reading the table. It is **covering** for a query if it contains every column the query uses.
+2. A **B-tree** of **minimum degree** $t \geq 2$ is a rooted tree of nodes (pages) holding sorted keys in which every node other than the
+   root holds between $t - 1$ and $2t - 1$ keys, the root holds between $1$ and $2t - 1$ (if the tree is not empty), an internal node with
+   $q$ keys has $q + 1$ children, the keys of a node separate the key ranges of its children, and all leaves have the same depth $H$, the
+   **height**. A lookup descends from the root, reading one node per level.
+3. A **log-structured merge (LSM) tree** stores a key-value map as an append-only **commit log**, an in-memory sorted **memtable** and a
+   sequence of **SSTables**, immutable files of key-value pairs sorted by key. A write is appended to the log and inserted into the
+   memtable; a full memtable is written out as a new SSTable. A read consults the memtable and then the SSTables from newest to oldest
+   and returns the first value found. A deletion writes a **tombstone**, a marker that hides older values. **Compaction** merges several
+   SSTables into one, keeping the newest value of each key; a **major compaction** merges all of them and drops the tombstones.
+4. A **Bloom filter** for a set $S$ of $n$ keys is an array of $m$ bits with $k$ hash functions $h_1, \dots, h_k$ onto the positions
+   $\{1, \dots, m\}$: inserting $x$ sets the bits $h_1(x), \dots, h_k(x)$ to $1$, and a query for $y$ answers "possibly in $S$" if all of
+   $h_1(y), \dots, h_k(y)$ are $1$ and "not in $S$" otherwise. A **false positive** is the answer "possibly in $S$" for some $y \notin S$.
+:::
+
+::::
+
+Inserting into a B-tree keeps the conditions of item 2 by splitting a full node into two around its median key and moving the median up;
+when the root splits, a new root is created and the height grows by one. Items 3 and 4 follow the Bigtable paper, where "an SSTable
+provides a persistent, ordered immutable map from keys to values" [@chang2006bigtable, Sec. 4, p. 3], and the survey of Broder and
+Mitzenmacher, whose hash functions "map each item in the universe to a random number uniform over the range"
+[@broder2004network, Sec. 2.1, p. 487].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+SQLite's documentation explains why an index helps with a table of fruit prices. The cost of a lookup is a binary search instead of a scan.
+
+::: {#exm-se-fruits}
+#### The price of peaches
+
+For a table `FruitsForSale(Fruit, State, Price)` with an index `Idx1` on `fruit`, the query for the price of peaches "starts by doing a
+binary search on the Idx1 index", extracts the rowid, and does "a second binary search on the original FruitsForSale table"
+[@sqliteQueryPlanner, Sec. 1.3]. In general, "if the number of rows of output is K and the number of rows in the table is N, then ...
+the cost of doing the query is proportional to (K+1)*logN" [@sqliteQueryPlanner, Sec. 1.4].
+:::
+
+SQLite reports whether a query scans or searches. Its query plan shows the index at work.
+
+::: {#exm-se-scan-search}
+#### Scan or search
+
+In `EXPLAIN QUERY PLAN` output, "'SCAN' is used for a full-table scan ... 'SEARCH' indicates that only a subset of the table rows are
+visited" [@sqliteEQP, Sec. 1.1]. The run below shows the plan for a lookup of photos by owner before and after the index.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, owner_id INT, created_at INT, caption TEXT)")
+q = "SELECT caption FROM photos WHERE owner_id = 42"
+print("before:", [r[-1] for r in db.execute("EXPLAIN QUERY PLAN " + q)])
+db.execute("CREATE INDEX photos_owner ON photos(owner_id)")
+print("after: ", [r[-1] for r in db.execute("EXPLAIN QUERY PLAN " + q)])
+```
+
+```{.text .run-output}
+before: ['SCAN photos']
+after:  ['SEARCH photos USING INDEX photos_owner (owner_id=?)']
+```
+:::
+
+An index that holds every column of a query saves the second search. SQLite calls it covering.
+
+::: {#exm-se-covering}
+#### A covering index
+
+With `CREATE INDEX Idx4 ON FruitsForSale(fruit, state, price)`, "all of the information needed is in the covering index", so "SQLite never
+needs to consult the original table", which halves the binary searches, "a constant-factor improvement in performance"
+[@sqliteQueryPlanner, Sec. 1.7]. The run shows SQLite choosing it.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE FruitsForSale(fruit TEXT, state TEXT, price REAL)")
+db.execute("CREATE INDEX Idx4 ON FruitsForSale(fruit, state, price)")
+q = "SELECT price FROM FruitsForSale WHERE fruit = 'Orange' AND state = 'CA'"
+print([r[-1] for r in db.execute("EXPLAIN QUERY PLAN " + q)])
+```
+
+```{.text .run-output}
+['SEARCH FruitsForSale USING COVERING INDEX Idx4 (fruit=? AND state=?)']
+```
+:::
+
+Liu stresses that a database index is a sorted structure, not a hash table. Sorting is what allows ranges and prefixes.
+
+::: {#exm-se-liu-sorted}
+#### Sorted, not hashed
+
+"Abstractly, an index is just a sorted table that allows the search to be O(Log N) using binary searching", it "can be implemented using
+B-Tree or LSM", and "database indexes are not hashmaps" [@liuSystemDesignInterview2020, Ch. 5, "Indexing Strategies"]. Liu's uses, "Range
+Lookup" for the 20 most recent posts and "Prefix Search" for type-ahead terms, are exactly the lookups of item 1 that a hash table cannot
+answer.
+:::
+
+A small B-tree shows the conditions of item 2. Minimum degree $2$ allows one to three keys per node.
+
+::: {#exm-se-small-btree}
+#### A B-tree of minimum degree two
+
+With $t = 2$ the root `[20]` with leaves `[5 10]` and `[30 40 50]` is a B-tree of height $1$: each leaf holds between $t - 1 = 1$ and
+$2t - 1 = 3$ keys, the root has one key and two children, and $20$ separates the leaves. Inserting $60$ fills the right leaf beyond three
+keys, so it splits around its median $40$, which moves up: the root becomes `[20 40]` with three leaves, and the height is unchanged.
+:::
+
+Bigtable's SSTables are read with one disk access. A block index in memory locates the block.
+
+::: {#exm-se-bigtable-sstable}
+#### An SSTable lookup
+
+"Each SSTable contains a sequence of blocks (typically each block is 64KB in size ...). A block index (stored at the end of the SSTable)
+is used to locate blocks; the index is loaded into memory when the SSTable is opened. A lookup can be performed with a single disk seek"
+[@chang2006bigtable, Sec. 4, pp. 3-4]. Sortedness makes the index small: one key per block instead of one per pair.
+:::
+
+Xu describes the two paths of an LSM store, based on Cassandra. @fig-se-lsm-paths draws them.
+
+::: {#exm-se-xu-paths}
+#### Write and read paths
+
+Xu's write path: "The write request is persisted on a commit log file. Data is saved in the memory cache. When the memory cache is full
+or reaches a predefined threshold, data is flushed to SSTable"; the read path checks memory first and, if the key is not there, "the
+system checks the bloom filter", which is "used to figure out which SSTables might contain the key" [@SystemDesignInterview2021, Ch. 6,
+"Write path" and "Read path"]. Bigtable's tablet servers work the same way: a write goes to "a commit log that stores redo records" and then
+to the memtable, and "a valid read operation is executed on a merged view of the sequence of SSTables and the memtable"
+[@chang2006bigtable, Sec. 5.3, p. 6].
+:::
+
+![The write path of an LSM tree (log, memtable, flush to SSTables) and its read path, which consults the memtable and then each SSTable,
+newest first, after asking that SSTable's Bloom filter.](figures/lsm_paths.svg){#fig-se-lsm-paths width=90%}
+
+A few lines of Python behave as item 3 says. Newer values hide older ones, and a tombstone hides the key.
+
+::: {#exm-se-toy-lsm}
+#### A toy LSM tree
+
+The run keeps a memtable of capacity $2$ and a list of SSTables; reading `b` after its deletion finds the tombstone in the memtable
+before the older value in an SSTable.
+
+```{.python .run}
+TOMB = object()
+mem, sstables = {}, []                                   # sstables: newest last, each a sorted list of pairs
+def put(k, v):
+    mem[k] = v
+    if len(mem) == 2:
+        sstables.append(sorted(mem.items())); mem.clear()
+def get(k):
+    for table in [mem] + [dict(t) for t in reversed(sstables)]:
+        if k in table:
+            return None if table[k] is TOMB else table[k]
+    return None
+put("a", 1); put("b", 2); put("a", 3); put("c", 4); put("b", TOMB)
+print("SSTables:", [[(k, "TOMB" if v is TOMB else v) for k, v in t] for t in sstables], "| memtable keys:", list(mem))
+print("a =", get("a"), "| b =", get("b"), "| c =", get("c"))
+```
+
+```{.text .run-output}
+SSTables: [[('a', 1), ('b', 2)], [('a', 3), ('c', 4)]] | memtable keys: ['b']
+a = 3 | b = None | c = 4
+```
+:::
+
+Sinha's username example is a Bloom filter with ten bits. It produces a false positive.
+
+::: {#exm-se-sinha-bloom}
+#### Sinha's usernames
+
+With $m = 10$ bits, $k = 2$ and the hashes $h_1(\text{john}) = 5$, $h_2(\text{john}) = 8$, $h(\text{dave}) = (3, 5)$, $h(\text{peter}) = (2,
+9)$, the array becomes `[0, 0, 1, 1, 0, 1, 0, 0, 1, 1]`; "donald", hashed to $(3, 7)$, is "for sure not in the existing set", while "sarah",
+hashed to $(3, 8)$, "was actually available, but bloom filter said that it's not available (a false positive)"
+[@sinhaSystemDesignGuide2024, Ch. 3, "Bloom filters"].
+
+```{.python .run}
+bits = [0] * 10
+for name, (h1, h2) in {"john": (5, 8), "dave": (3, 5), "peter": (2, 9)}.items():
+    bits[h1] = bits[h2] = 1
+print(bits)
+for name, (h1, h2) in {"donald": (3, 7), "sarah": (3, 8)}.items():
+    print(name, "possibly in S" if bits[h1] and bits[h2] else "not in S")
+```
+
+```{.text .run-output}
+[0, 0, 1, 1, 0, 1, 0, 0, 1, 1]
+donald not in S
+sarah possibly in S
+```
+:::
+
+Bigtable attaches a Bloom filter to each SSTable. Lookups of missing keys then rarely touch disk.
+
+::: {#exm-se-bigtable-bloom}
+#### Bloom filters in Bigtable
+
+Because "a read operation has to read from all SSTables that make up the state of a tablet", Bigtable lets clients ask for Bloom filters
+on SSTables, which "drastically reduces the number of disk seeks required for read operations" and means that "most lookups for
+non-existent rows or columns do not need to touch disk" [@chang2006bigtable, Sec. 6, p. 6]. A filter answers "not in S" with certainty, so
+an SSTable whose filter says so is skipped.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise designs an index for the photo service's profile page. The order of the columns matters.
+
+::: {#exr-se-composite-order}
+#### The profile page
+
+The profile page shows a user's $20$ latest photos: `SELECT photo_id FROM photos WHERE owner_id = ? ORDER BY created_at DESC LIMIT 20`.
+Which index serves it without sorting, and what plan does SQLite report with an index on `owner_id` alone?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+An index on `(owner_id, created_at)` stores each owner's photos contiguously in time order, so the query reads the last $20$ entries of
+one range. With an index on `owner_id` alone the matching rows are found but must be sorted, which SQLite reports as "USE TEMP B-TREE FOR
+ORDER BY" [@sqliteEQP, Sec. 1.2].
+
+## Python
+
+Both plans.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, owner_id INT, created_at INT)")
+q = "SELECT photo_id FROM photos WHERE owner_id = 7 ORDER BY created_at DESC LIMIT 20"
+db.execute("CREATE INDEX by_owner ON photos(owner_id)")
+print("owner only: ", [r[-1] for r in db.execute("EXPLAIN QUERY PLAN " + q)])
+db.execute("DROP INDEX by_owner"); db.execute("CREATE INDEX by_owner_time ON photos(owner_id, created_at)")
+print("owner, time:", [r[-1] for r in db.execute("EXPLAIN QUERY PLAN " + q)])
+```
+
+```{.text .run-output}
+owner only:  ['SEARCH photos USING INDEX by_owner (owner_id=?)', 'USE TEMP B-TREE FOR ORDER BY']
+owner, time: ['SEARCH photos USING COVERING INDEX by_owner_time (owner_id=?)']
+```
+::::
+:::
+
+The second exercise shows that a composite index serves only its prefixes. A sorted order on $(a, b)$ is not sorted on $b$.
+
+::: {#exr-se-prefix-only}
+#### Only the prefixes
+
+Explain why an index on `(owner_id, created_at)` cannot find the photos with a given `created_at`, and confirm with the query plan.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Entries are sorted by `owner_id` first, so the entries with a given `created_at` are scattered across all owners' ranges and no binary search
+finds them; the database must read every entry. Liu's composite-index advice says the same for driver status and location
+[@liuSystemDesignInterview2020, Ch. 5, "Composite Index"]. SQLite scans, using the index only because it is smaller than the table.
+
+## Python
+
+The plan.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, owner_id INT, created_at INT)")
+db.execute("CREATE INDEX by_owner_time ON photos(owner_id, created_at)")
+print([r[-1] for r in db.execute("EXPLAIN QUERY PLAN SELECT photo_id FROM photos WHERE created_at = 100")])
+```
+
+```{.text .run-output}
+['SCAN photos']
+```
+::::
+:::
+
+The third exercise measures what indexes cost writers. Liu states the trade-off; the run times it.
+
+::: {#exr-se-write-cost}
+#### Indexes slow writes
+
+Liu says a secondary index's "disadvantage is the write will be slower with more tables to update" [@liuSystemDesignInterview2020, Ch. 5,
+"Secondary Index"]. Insert $2 \times 10^5$ random rows into `photos` with zero, one and three secondary indexes, and count the B-trees each
+insert updates and the pages they occupy.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each index is another B-tree to update, at a random position for random keys: an insert changes $1 + i$ B-trees with $i$ indexes, and the
+pages to keep, write and cache grow with them, so the insert cost grows roughly linearly in the number of indexes. The read-to-write ratio decides
+whether an index pays.
+
+## Python
+
+The B-trees and their pages, from `dbstat`.
+
+```{.python .run}
+import sqlite3, random
+random.seed(1)
+rows = [(i, random.randrange(10**6), random.randrange(10**9), random.randrange(10**4)) for i in range(200_000)]
+for idx in (0, 1, 3):
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, owner_id INT, created_at INT, place INT)")
+    for col in ("owner_id", "created_at", "place")[:idx]:
+        db.execute(f"CREATE INDEX i_{col} ON photos({col})")
+    db.executemany("INSERT INTO photos VALUES (?, ?, ?, ?)", rows); db.commit()
+    trees, pages = db.execute("SELECT COUNT(DISTINCT name), COUNT(*) FROM dbstat WHERE name <> 'sqlite_schema'").fetchone()
+    print(f"{idx} secondary indexes: {trees} B-trees updated per insert, {pages} pages")
+```
+
+```{.text .run-output}
+0 secondary indexes: 1 B-trees updated per insert, 979 pages
+1 secondary indexes: 2 B-trees updated per insert, 1612 pages
+3 secondary indexes: 4 B-trees updated per insert, 2886 pages
+```
+::::
+:::
+
+The fourth exercise sizes Bigtable's block index. It explains why it fits in memory.
+
+::: {#exr-se-block-index}
+#### The size of a block index
+
+An SSTable of $1\,\mathrm{GB}$ has blocks of $64\,\mathrm{kB}$ and keys of $100\,\mathrm{B}$. How many entries has its block index, how much
+memory does it need with an $8$-byte offset per entry, and how many comparisons does a binary search in it take?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+There are $10^9 / (6.4 \times 10^4) \approx 1.6 \times 10^4$ blocks, so the index has as many entries and takes about $1.7\,\mathrm{MB}$,
+about $0.2\%$ of the file; a binary search takes $\lceil\log_2 15\,625\rceil = 14$ comparisons, all in memory, before the single disk read
+of @exm-se-bigtable-sstable.
+
+## Python
+
+The three numbers.
+
+```{.python .run}
+import math
+blocks = 1e9 / 64e3
+print(f"entries {blocks:.0f}, index {blocks * 108 / 1e6:.2f} MB ({blocks * 108 / 1e9:.2%} of the file), "
+      f"comparisons {math.ceil(math.log2(blocks))}")
+```
+
+```{.text .run-output}
+entries 15625, index 1.69 MB (0.17% of the file), comparisons 14
+```
+::::
+:::
+
+The fifth exercise implements compaction. Tombstones must survive a partial merge.
+
+::: {#exr-se-compaction}
+#### Merging SSTables
+
+Write a merge of SSTables (newest first) that keeps the newest value of each key, and show that dropping tombstones is correct in a major
+compaction but wrong when an older SSTable is left out of the merge.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A tombstone in SSTable $j$ hides the key's values in all older SSTables. If the merge includes them all (a major compaction), the newest
+entry for the key is the tombstone, nothing older survives, and both can be dropped. If an older SSTable with a value for the key is left
+out, dropping the tombstone makes that value visible again: a deleted key comes back. This is why Bigtable's non-major compactions "can
+contain special deletion entries that suppress deleted data in older SSTables that are still live" [@chang2006bigtable, Sec. 5.4, p. 6].
+
+## Python
+
+The merge, and the resurrection that a wrong drop causes.
+
+```{.python .run}
+import heapq
+TOMB = "TOMB"
+def merge(tables, drop_tombstones):                 # tables: newest first, each a sorted list of (key, value)
+    entries = heapq.merge(*[[(k, age, v) for k, v in t] for age, t in enumerate(tables)])
+    out, last = [], None
+    for k, age, v in entries:
+        if k != last:
+            last = k
+            if not (drop_tombstones and v == TOMB):
+                out.append((k, v))
+    return out
+def read(tables, k):
+    for t in tables:
+        d = dict(t)
+        if k in d:
+            return None if d[k] == TOMB else d[k]
+s3, s2, s1 = [("b", TOMB)], [("a", 3), ("c", 4)], [("a", 1), ("b", 2)]   # s3 newest
+print("major compaction:", merge([s3, s2, s1], True))
+wrong = [merge([s3, s2], True), s1]
+print("partial merge dropping tombstones, read b ->", read(wrong, "b"), "| keeping them ->", read([merge([s3, s2], False), s1], "b"))
+```
+
+```{.text .run-output}
+major compaction: [('a', 3), ('c', 4)]
+partial merge dropping tombstones, read b -> 2 | keeping them -> None
+```
+::::
+:::
+
+The sixth exercise proves that a Bloom filter has no false negatives. It is the property that makes skipping safe.
+
+::: {#exr-se-no-false-negatives}
+#### No false negatives
+
+Prove that a Bloom filter never answers "not in $S$" for an element of $S$, and test it on $10^4$ inserted keys.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Bits are only ever set, never cleared. When $x \in S$ was inserted, its bits $h_1(x), \dots, h_k(x)$ were set to $1$, and they are still $1$
+at query time, so the query answers "possibly in $S$".
+
+## Python
+
+A filter with salted SHA-256 hashes.
+
+```{.python .run}
+import hashlib
+m, k = 100_000, 5
+bits = bytearray(m)
+def positions(key):
+    return [int.from_bytes(hashlib.sha256(f"{i}:{key}".encode()).digest()[:8], "big") % m for i in range(k)]
+keys = [f"user{i}" for i in range(10_000)]
+for key in keys:
+    for p in positions(key):
+        bits[p] = 1
+print("false negatives:", sum(not all(bits[p] for p in positions(key)) for key in keys))
+```
+
+```{.text .run-output}
+false negatives: 0
+```
+::::
+:::
+
+The seventh exercise counts SSTable reads with and without filters. Read amplification is the price of LSM writes.
+
+::: {#exr-se-read-amplification}
+#### Reads of a missing key
+
+A key is looked up in an LSM tree with $10$ SSTables, and the key is in none of them. How many SSTable block reads does the lookup take
+without Bloom filters, and how many on average with a filter of false-positive rate $1\%$ on each?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without filters every SSTable must be read, $10$ block reads. With filters each SSTable is read only on a false positive, so by linearity of
+[expectation](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-expectation) the mean is $10 \times 0.01 = 0.1$.
+
+## Python
+
+A simulation of $10^5$ lookups.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2)
+reads = (rng.random((100_000, 10)) < 0.01).sum(axis=1)
+print(f"mean reads with filters {reads.mean():.3f}; without 10")
+```
+
+```{.text .run-output}
+mean reads with filters 0.099; without 10
+```
+::::
+:::
+
+The eighth exercise shows why a hash index cannot answer a range query. It is Liu's warning made precise.
+
+::: {#exr-se-hash-range}
+#### Hashing destroys order
+
+A hash index maps each key to a bucket $h(x)$. Explain why the posts created in a time range cannot be found from it without reading
+every bucket, and compare with a sorted list and `bisect`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A good hash function spreads nearby keys over unrelated buckets, so the keys of a range may be in any bucket; only an exhaustive read finds
+them all. In a sorted list the keys of a range are contiguous, found by two binary searches and a read of the run between them.
+
+## Python
+
+The range of a sorted list, and how many buckets the same keys fall into.
+
+```{.python .run}
+import bisect, random
+random.seed(4)
+times = sorted(random.sample(range(10**6), 10_000))
+lo, hi = bisect.bisect_left(times, 500_000), bisect.bisect_right(times, 501_000)
+hits = times[lo:hi]
+print(f"{len(hits)} keys in range, found with 2 binary searches; they fall into {len({hash(t) % 1024 for t in hits})} of 1024 buckets")
+```
+
+```{.text .run-output}
+8 keys in range, found with 2 binary searches; they fall into 8 of 1024 buckets
+```
+::::
+:::
+
+The ninth exercise maps the photo service's queries to indexes. Each index must earn its write cost.
+
+::: {#exr-se-photo-indexes}
+#### Indexes for the photo service
+
+For the tables of @exm-dm-photoshare-tables, choose indexes for: the profile page; "who liked photo $p$"; "has user $u$ liked photo $p$"; and
+"whom does $u$ follow". Check that each query is a SEARCH in SQLite.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+`photos(owner_id, created_at)` for the profile page; the primary key `likes(photo_id, user_id)` answers both like queries, the second as a
+point lookup; `follows(follower_id, followee_id)` as primary key answers the last. The reverse question, "who follows $u$", would need a
+second index on `follows(followee_id)`.
+
+## Python
+
+The four plans.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, owner_id INT, created_at INT);
+CREATE INDEX photos_owner_time ON photos(owner_id, created_at);
+CREATE TABLE likes(photo_id INT, user_id INT, PRIMARY KEY (photo_id, user_id)) WITHOUT ROWID;
+CREATE TABLE follows(follower_id INT, followee_id INT, PRIMARY KEY (follower_id, followee_id)) WITHOUT ROWID;
+""")
+for q in ("SELECT photo_id FROM photos WHERE owner_id = 1 ORDER BY created_at DESC LIMIT 20",
+          "SELECT user_id FROM likes WHERE photo_id = 9", "SELECT 1 FROM likes WHERE photo_id = 9 AND user_id = 1",
+          "SELECT followee_id FROM follows WHERE follower_id = 1"):
+    print([r[-1] for r in db.execute("EXPLAIN QUERY PLAN " + q)])
+```
+
+```{.text .run-output}
+['SEARCH photos USING COVERING INDEX photos_owner_time (owner_id=?)']
+['SEARCH likes USING PRIMARY KEY (photo_id=?)']
+['SEARCH likes USING PRIMARY KEY (photo_id=? AND user_id=?)']
+['SEARCH follows USING PRIMARY KEY (follower_id=?)']
+```
+::::
+:::
+
+The tenth exercise implements B-tree insertion. The invariants of item 2 are checked after every insertion.
+
+::: {#exr-se-btree-insert}
+#### Inserting into a B-tree
+
+Implement insertion into a B-tree of minimum degree $t$ by splitting full nodes on the way down, insert $2000$ random keys with $t = 3$,
+and check after each insertion that the keys are in order, every non-root node has between $t - 1$ and $2t - 1$ keys and all leaves have
+the same depth.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Splitting a full node (with $2t - 1$ keys) before descending into it guarantees that its parent has room for the median. The two halves get
+$t - 1$ keys each, so the lower bound holds; the median joins the parent; a split of the root makes a new root with one key and two children,
+which is the only way the depth of the leaves changes, and it changes for all leaves at once.
+
+## Python
+
+The insertion with top-down splits, and the invariant check.
+
+```{.python .run}
+import random
+class Node:
+    def __init__(self, keys=None, kids=None):
+        self.keys, self.kids = keys or [], kids or []
+def split(parent, i, t):
+    full = parent.kids[i]
+    right = Node(full.keys[t:], full.kids[t:])
+    parent.keys.insert(i, full.keys[t - 1]); parent.kids.insert(i + 1, right)
+    full.keys, full.kids = full.keys[:t - 1], full.kids[:t]
+def insert(root, key, t):
+    if len(root.keys) == 2 * t - 1:
+        root = Node([], [root]); split(root, 0, t)
+    node = root
+    while node.kids:
+        i = sum(k < key for k in node.keys)
+        if len(node.kids[i].keys) == 2 * t - 1:
+            split(node, i, t); i += key > node.keys[i]
+        node = node.kids[i]
+    node.keys.insert(sum(k < key for k in node.keys), key)
+    return root
+def check(node, t, is_root, depth, depths, out):
+    assert (1 if is_root else t - 1) <= len(node.keys) <= 2 * t - 1
+    if not node.kids:
+        depths.add(depth); out.extend(node.keys); return
+    assert len(node.kids) == len(node.keys) + 1
+    for j, kid in enumerate(node.kids):
+        check(kid, t, False, depth + 1, depths, out)
+        if j < len(node.keys):
+            out.append(node.keys[j])
+random.seed(7)
+root, t = Node(), 3
+keys = random.sample(range(10**6), 2000)
+for n, key in enumerate(keys, 1):
+    root = insert(root, key, t)
+    depths, out = set(), []
+    check(root, t, True, 0, depths, out)
+    assert out == sorted(keys[:n]) and len(depths) == 1
+print(f"invariants held after each of {len(keys)} insertions; height {depths.pop()}")
+```
+
+```{.text .run-output}
+invariants held after each of 2000 insertions; height 5
+```
+::::
+:::
+::::
+
+## The height of a B-tree
+
+A B-tree lookup reads one node per level, so its cost in page reads is the height plus one. The minimum degree forces every node except the
+root to be at least half full, which makes the tree wide and shallow; the proposition turns this into a logarithmic bound.
+
+:::: {.statement-box}
+::: {#prp-btree-height}
+#### The height of a B-tree
+
+Let a B-tree of minimum degree $t \geq 2$ hold $n \geq 1$ keys and have height $H$. Then
+$$
+2t^H - 1 \;\leq\; n \;\leq\; (2t)^{H+1} - 1, \qquad\text{so}\qquad \log_{2t}(n + 1) - 1 \;\leq\; H \;\leq\; \log_t\frac{n + 1}{2},
+$$
+and a lookup reads at most $H + 1 \leq 1 + \log_t((n+1)/2)$ nodes. Both bounds on $n$ are attained.
+:::
+
+::::
+
+*Proof.* For the lower bound, count the nodes at each depth. If $H \geq 1$ the root has at least $2$ children, and every internal node other
+than the root has at least $t$ children, so there are at least $2t^{d-1}$ nodes at depth $d$ for $1 \leq d \leq H$. The root holds at least
+$1$ key and every other node at least $t - 1$, hence
+$$
+n \;\geq\; 1 + (t - 1)\sum_{d=1}^{H}2t^{d-1} \;=\; 1 + 2(t - 1)\frac{t^H - 1}{t - 1} \;=\; 2t^H - 1,
+$$
+which also holds for $H = 0$. For the upper bound, every node has at most $2t$ children, so there are at most $(2t)^d$ nodes at depth $d$,
+each with at most $2t - 1$ keys:
+$$
+n \;\leq\; (2t - 1)\sum_{d=0}^{H}(2t)^d \;=\; (2t)^{H+1} - 1.
+$$
+Taking logarithms gives the bounds on $H$, and a lookup reads one node at each of the $H + 1$ depths. The lower bound is attained by the tree
+whose root has one key and every other node $t - 1$ keys, the upper bound by the tree all of whose nodes have $2t - 1$ keys; both satisfy
+item 2 of @def-storage-engine. $\square$
+
+The bound is the reason databases use pages of many keys: with $t$ in the hundreds, $\log_t$ of a billion is about $4$, and the top levels
+fit in memory.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+A billion keys need few levels. The minimum degree is what matters.
+
+::: {#exm-bt-billion}
+#### A billion keys
+
+With $t = 100$ and $n = 10^9$, $H \leq \log_{100}(5 \times 10^8) = 4.35$, so $H \leq 4$ and a lookup reads at most $5$ nodes; with $t = 2$ the
+bound is $28.9$, so $H \leq 28$.
+
+```{.python .run}
+import math
+for t in (2, 100):
+    print(f"t = {t:3d}: H <= {math.log((1e9 + 1) / 2, t):.2f}")
+```
+
+```{.text .run-output}
+t =   2: H <= 28.90
+t = 100: H <= 4.35
+```
+:::
+
+The minimum degree comes from the page size. A node is one page.
+
+::: {#exm-bt-page-fanout}
+#### Degree from the page size
+
+A page of $4096\,\mathrm{B}$ holding keys of $8\,\mathrm{B}$ and child pointers of $8\,\mathrm{B}$ fits about $4096/16 = 256$ keys, so
+$2t - 1 \approx 255$ and $t = 128$; then $10^9$ keys give $H \leq \log_{128}(5 \times 10^8) = 4.1$.
+:::
+
+SQLite stores its tables and indexes as B-trees, and its `dbstat` table reports the path of each page. The depth comes out small.
+
+::: {#exm-bt-sqlite-depth}
+#### The depth of a SQLite table
+
+The `dbstat` virtual table gives for each page "the path taken from the root node of the btree structure", the root's path being "/"
+[@sqliteDbstat, Sec. 2]. SQLite's tables keep the rows in the leaves and only keys in the internal pages, a variant of item 2 in which the
+internal nodes have hundreds of children; the run counts the levels for $10^6$ rows.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, caption TEXT)")
+db.executemany("INSERT INTO photos VALUES (?, ?)", ((i, f"caption {i}") for i in range(10**6)))
+depth, pages, fan = db.execute("""SELECT MAX(LENGTH(path) - LENGTH(REPLACE(path, '/', ''))) - 1, COUNT(*),
+    AVG(CASE WHEN pagetype = 'internal' THEN ncell END) FROM dbstat WHERE name = 'photos'""").fetchone()
+print(f"height {depth}, pages {pages}, mean keys per internal page {fan:.0f}")
+```
+
+```{.text .run-output}
+height 2, pages 5634, mean keys per internal page 375
+```
+:::
+
+With $t = 2$ the bounds are tight and easy to list. They show how wide the range of sizes for one height is.
+
+::: {#exm-bt-t2-table}
+#### Sizes for each height
+
+For $t = 2$ the proposition gives $2^{H+1} - 1 \leq n \leq 4^{H+1} - 1$: height $0$ holds $1$ to $3$ keys, height $1$ holds $3$ to $15$,
+height $2$ holds $7$ to $63$.
+
+```{.python .run}
+t = 2
+for H in range(5):
+    print(f"H = {H}: {2 * t**H - 1} <= n <= {(2 * t)**(H + 1) - 1}")
+```
+
+```{.text .run-output}
+H = 0: 1 <= n <= 3
+H = 1: 3 <= n <= 15
+H = 2: 7 <= n <= 63
+H = 3: 15 <= n <= 255
+H = 4: 31 <= n <= 1023
+```
+:::
+
+A B-tree beats binary search on disk. Binary search reads one page per comparison.
+
+::: {#exm-bt-vs-binary}
+#### Against binary search on pages
+
+Binary search over $10^9$ sorted keys stored on disk makes $\lceil\log_2 10^9\rceil = 30$ comparisons, most on different pages; a B-tree with
+$t = 128$ reads at most $5$ pages and does its comparisons within each page in memory. The ratio is about $\log_2 t$.
+:::
+
+The top levels are few and small. Caching them removes most reads.
+
+::: {#exm-bt-cached-levels}
+#### Caching the top levels
+
+With $t = 128$ and up to $255$ keys per node, depths $0$ to $2$ hold at most $1 + 256 + 256^2 \approx 6.6 \times 10^4$ pages, about
+$270\,\mathrm{MB}$ at $4\,\mathrm{kB}$ each; with them in memory a lookup among $10^9$ keys reads at most two pages from disk.
+:::
+
+The height grows only when the root splits. Growth is therefore slow.
+
+::: {#exm-bt-growth}
+#### Height grows at the root
+
+By the proposition, doubling $n$ raises the upper bound on $H$ by $\log_t 2$, which is $1/7$ for $t = 128$: the tree must grow by a factor of
+$t$ before its maximal height grows by one level. The insertion algorithm grows the tree only by splitting the root, which keeps all
+leaves at the same depth.
+:::
+
+The minimal tree attains the lower bound. It is the sparsest tree item 2 allows.
+
+::: {#exm-bt-minimal}
+#### The sparsest tree
+
+For $t = 3$ and $H = 2$ the sparsest tree has a root with $1$ key, $2$ children with $2$ keys each and $6$ leaves with $2$ keys each:
+$1 + 4 + 12 = 17 = 2 \cdot 3^2 - 1$ keys.
+:::
+
+The full tree attains the upper bound. Every node has $2t - 1$ keys.
+
+::: {#exm-bt-full}
+#### The fullest tree
+
+For $t = 3$ and $H = 2$ the full tree has $1 + 6 + 36 = 43$ nodes of $5$ keys, $215 = 6^3 - 1$ keys.
+:::
+
+The bound applies to the insertion code of @exr-se-btree-insert. Random insertion lands between the two bounds.
+
+::: {#exm-bt-random-insert}
+#### Random insertion
+
+Inserting $2000$ random keys with $t = 3$ gave a tree of height $5$ in @exr-se-btree-insert; the proposition allows
+$\log_6 2001 - 1 = 3.24 \leq H \leq \log_3 1000.5 = 6.29$, so $H \in \{4, 5, 6\}$.
+
+```{.python .run}
+import math
+print(f"{math.log(2001, 6) - 1:.2f} <= H <= {math.log(2001 / 2, 3):.2f}")
+```
+
+```{.text .run-output}
+3.24 <= H <= 6.29
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise inverts the bound. Given a height, how many keys are guaranteed?
+
+::: {#exr-bt-guarantee}
+#### Keys per height
+
+A storage engine wants every lookup to read at most $4$ pages, that is $H \leq 3$. With $t = 64$, how many keys can it always store, and how
+many can it store at best?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Any tree with $n \leq 2t^4 - 2$ keys has height at most $3$, because height $4$ would need $n \geq 2t^4 - 1$; that is about $3.4 \times 10^7$
+keys. At best, full nodes give $(2t)^4 - 1 \approx 2.7 \times 10^8$ keys at height $3$.
+
+## Python
+
+The two numbers.
+
+```{.python .run}
+t = 64
+print(f"always {2 * t**4 - 2:.3e}, at best {(2 * t)**4 - 1:.3e}")
+```
+
+```{.text .run-output}
+always 3.355e+07, at best 2.684e+08
+```
+::::
+:::
+
+The second exercise proves that the minimal tree is the only tree attaining the lower bound. Equality forces each count.
+
+::: {#exr-bt-equality}
+#### When the lower bound is attained
+
+Prove that $n = 2t^H - 1$ holds only if the root has one key and every other node has exactly $t - 1$ keys.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The proof of the proposition bounds $n$ below by a sum of per-node minima over a minimal number of nodes. If any node had more keys than
+its minimum, or any depth more nodes than the minimum (which happens if an internal node has more children than its minimum), the sum would be
+strictly larger. So equality forces the root to hold one key with two children and every other node $t - 1$ keys.
+
+## Python
+
+The count for the sparsest trees, built level by level.
+
+```{.python .run}
+for t in (2, 3, 5):
+    for H in range(4):
+        nodes, keys = 1, 1
+        for d in range(1, H + 1):
+            nodes = 2 if d == 1 else nodes * t
+            keys += nodes * (t - 1)
+        assert keys == 2 * t**H - 1
+print("sparsest trees have 2 t^H - 1 keys for t in (2, 3, 5), H < 4")
+```
+
+```{.text .run-output}
+sparsest trees have 2 t^H - 1 keys for t in (2, 3, 5), H < 4
+```
+::::
+:::
+
+The third exercise measures how full random insertion leaves the nodes. The answer sits between the bounds.
+
+::: {#exr-bt-fill}
+#### How full are the nodes?
+
+Using the insertion of @exr-se-btree-insert with $t = 16$, insert $2 \times 10^4$ random keys and $2 \times 10^4$ increasing keys, and report the
+height and the mean number of keys per node in each case.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Random keys fill nodes to roughly two thirds of their capacity of $31$. Increasing keys always go into the rightmost leaf, which splits into a
+left half that is never touched again, so nodes are left with about $t - 1 = 15$ keys, at the sparse end allowed by item 2. Both heights lie in
+the range the proposition allows for $n = 2 \times 10^4$ and $t = 16$, printed on the last line.
+
+## Python
+
+The two insertion orders.
+
+```{.python .run}
+import random, math
+class Node:
+    def __init__(self, keys=None, kids=None):
+        self.keys, self.kids = keys or [], kids or []
+def split(parent, i, t):
+    full = parent.kids[i]
+    right = Node(full.keys[t:], full.kids[t:])
+    parent.keys.insert(i, full.keys[t - 1]); parent.kids.insert(i + 1, right)
+    full.keys, full.kids = full.keys[:t - 1], full.kids[:t]
+def insert(root, key, t):
+    if len(root.keys) == 2 * t - 1:
+        root = Node([], [root]); split(root, 0, t)
+    node = root
+    while node.kids:
+        i = sum(k < key for k in node.keys)
+        if len(node.kids[i].keys) == 2 * t - 1:
+            split(node, i, t); i += key > node.keys[i]
+        node = node.kids[i]
+    node.keys.insert(sum(k < key for k in node.keys), key)
+    return root
+def stats(root):
+    nodes, height, level = 0, 0, [root]
+    while level:
+        nodes += len(level); height += 1
+        level = [k for n in level for k in n.kids]
+    return height - 1, nodes
+random.seed(8)
+t, n = 16, 20_000
+for name, keys in (("random", random.sample(range(10**7), n)), ("increasing", range(n))):
+    root = Node()
+    for key in keys:
+        root = insert(root, key, t)
+    H, nodes = stats(root)
+    print(f"{name:10s}: height {H}, mean keys per node {n / nodes:.1f} of at most {2 * t - 1}")
+print(f"proposition: {math.log(n + 1, 2 * t) - 1:.2f} <= H <= {math.log((n + 1) / 2, t):.2f}")
+```
+
+```{.text .run-output}
+random    : height 3, mean keys per node 21.5 of at most 31
+increasing: height 3, mean keys per node 15.0 of at most 31
+proposition: 1.86 <= H <= 3.32
+```
+::::
+:::
+
+The fourth exercise counts the pages read by a range query. The leaves of the range are read in order.
+
+::: {#exr-bt-range}
+#### Range queries
+
+Prove that an in-order traversal returning the $K$ keys of a range $[\ell, u]$ from a B-tree of height $H$ and minimum degree $t$ reads at most
+$(H + 1)(K/(t - 1) + 2)$ nodes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The traversal reads the nodes whose subtree's key interval meets $[\ell, u]$. At a fixed depth these intervals are disjoint and ordered from
+left to right, so the nodes read form a contiguous run. Every node of the run other than the first and the last lies between them in key order,
+so all its keys are in $[\ell, u]$; it is not the root, so it holds at least $t - 1$ keys of the result. Hence the run has at most
+$K/(t - 1) + 2$ nodes, and summing over the $H + 1$ depths gives the bound. The leaves dominate: about one page per $t - 1$ results, which is why
+the SQLite documentation counts advancing to the next row as nearly free [@sqliteQueryPlanner, Sec. 1.4].
+
+## Python
+
+The leaf pages a range of $K$ keys touches with $t - 1$ to $2t - 1$ keys per leaf.
+
+```{.python .run}
+import math
+t = 64
+for K in (10, 1000, 100_000):
+    print(f"K = {K:6d}: between {math.ceil(K / (2 * t - 1))} and {math.ceil(K / (t - 1)) + 1} leaves")
+```
+
+```{.text .run-output}
+K =     10: between 1 and 2 leaves
+K =   1000: between 8 and 17 leaves
+K = 100000: between 788 and 1589 leaves
+```
+::::
+:::
+
+The fifth exercise compares a B-tree of degree two with a balanced binary tree. A 2-3-4 tree is the case $t = 2$.
+
+::: {#exr-bt-vs-bst}
+#### Degree two
+
+Show that for $t = 2$ the height bound is $H \leq \log_2(n+1) - 1$, compare it with the height of the shortest binary search tree with $n$
+keys, and say why a B-tree with large $t$ reads fewer pages when nodes are pages.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $t = 2$, $\log_t((n+1)/2) = \log_2(n+1) - 1$, which never exceeds $\lceil\log_2(n+1)\rceil - 1$, the height of the shortest binary search tree
+with $n$ keys: even the sparsest 2-3-4 tree is no taller than a perfectly balanced binary tree, and fuller nodes make it shallower. A larger $t$
+divides the height by about $\log_2 t$, and with one node per page that is the number of pages read.
+
+## Python
+
+The bounds for a million keys.
+
+```{.python .run}
+import math
+n = 10**6
+print(f"t = 2: H <= {math.log2((n + 1) / 2):.2f}; perfect binary tree {math.ceil(math.log2(n + 1)) - 1}; t = 128: H <= {math.log((n + 1) / 2, 128):.2f}")
+```
+
+```{.text .run-output}
+t = 2: H <= 18.93; perfect binary tree 19; t = 128: H <= 2.70
+```
+::::
+:::
+
+The sixth exercise estimates lookup throughput from the height. Uncached levels cost disk reads.
+
+::: {#exr-bt-throughput}
+#### Lookups per second
+
+A disk serves $10^4$ random page reads per second. A B-tree of $10^9$ keys with $t = 128$ has its top two levels cached. How many lookups per
+second does it sustain at most?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$H \leq 4$, so a lookup reads at most $5$ nodes, of which $2$ are cached and at most $3$ come from disk: at least
+$10^4 / 3 \approx 3300$ lookups per second, more when the tree is fuller than the worst case.
+
+## Python
+
+The count.
+
+```{.python .run}
+import math
+H = math.floor(math.log((1e9 + 1) / 2, 128))
+print(f"H <= {H}, disk reads per lookup <= {H + 1 - 2}, lookups/s >= {1e4 / (H + 1 - 2):.0f}")
+```
+
+```{.text .run-output}
+H <= 4, disk reads per lookup <= 3, lookups/s >= 3333
+```
+::::
+:::
+
+The seventh exercise checks the bound against SQLite for growing tables. The run reports the measured height.
+
+::: {#exr-bt-sqlite-growth}
+#### Height of SQLite indexes
+
+Build an index on a text column of $10^3$, $10^4$, $10^5$ and $10^6$ random rows and report the height of the index B-tree with `dbstat`, together
+with the mean number of keys per internal page.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The height grows by one each time the size grows by a factor comparable to the fan-out, as the proposition says: with about a hundred keys per
+internal page, the index has height $1$ up to about ten thousand rows and $2$ at a million.
+
+## Python
+
+The heights.
+
+```{.python .run}
+import sqlite3, random
+random.seed(9)
+for n in (10**3, 10**4, 10**5, 10**6):
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT)"); db.execute("CREATE INDEX t_s ON t(s)")
+    db.executemany("INSERT INTO t VALUES (?, ?)", ((i, f"{random.getrandbits(48):012x}") for i in range(n)))
+    h, fan = db.execute("""SELECT MAX(LENGTH(path) - LENGTH(REPLACE(path, '/', ''))) - 1,
+        AVG(CASE WHEN pagetype = 'internal' THEN ncell END) FROM dbstat WHERE name = 't_s'""").fetchone()
+    print(f"n = {n:8d}: height {h}, keys per internal page {fan if fan is None else round(fan)}")
+```
+
+```{.text .run-output}
+n =     1000: height 1, keys per internal page 5
+n =    10000: height 1, keys per internal page 53
+n =   100000: height 2, keys per internal page 110
+n =  1000000: height 2, keys per internal page 145
+```
+::::
+:::
+
+The eighth exercise proves that a lookup needs at most $H + 1$ node reads. It is the descent of item 2.
+
+::: {#exr-bt-search-correct}
+#### Correctness of the descent
+
+Prove that searching for a key $x$ by choosing, at each node, the child between the two keys that bracket $x$ finds $x$ if it is in the tree, after
+reading at most $H + 1$ nodes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By the separation property, the keys in the subtree of the $i$-th child lie strictly between the node's $(i-1)$-th and $i$-th keys. If $x$ is
+in the subtree of a node and not among its keys, it is in the subtree of the child chosen, so the invariant "$x$ is in the current subtree, if it
+is in the tree" holds at every step. Each step goes one level down, and the leaves are at depth $H$, so at most $H + 1$ nodes are read.
+
+## Python
+
+A search on a hand-built tree of height $2$, counting nodes read.
+
+```{.python .run}
+import bisect
+tree = ([30], [([10, 20], [([5], []), ([15], []), ([25], [])]), ([40], [([35], []), ([45, 50], [])])])
+def search(node, x, reads=1):
+    keys, kids = node
+    i = bisect.bisect_left(keys, x)
+    if i < len(keys) and keys[i] == x:
+        return True, reads
+    return (False, reads) if not kids else search(kids[i], x, reads + 1)
+print({x: search(tree, x) for x in (30, 15, 50, 12)})
+```
+
+```{.text .run-output}
+{30: (True, 1), 15: (True, 3), 50: (True, 3), 12: (False, 3)}
+```
+::::
+:::
+
+The ninth exercise relates the height bound to the size of the keys. Long keys mean small fan-out.
+
+::: {#exr-bt-key-size}
+#### Long keys
+
+With $4096$-byte pages and $8$-byte pointers, compare the height bound for $10^9$ keys of $8$ bytes and of $120$ bytes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keys of $8$ bytes give about $256$ keys per page, $t = 128$ and $H \leq 4$; keys of $120$ bytes give $32$ per page, $t = 16$ and
+$H \leq \log_{16}(5 \times 10^8) = 7.2$, so $H \leq 7$. Short keys, or prefixes of keys in internal nodes, keep the tree shallow.
+
+## Python
+
+Both bounds.
+
+```{.python .run}
+import math
+for key in (8, 120):
+    t = (4096 // (key + 8) + 1) // 2
+    print(f"key {key:3d} B: t = {t}, H <= {math.floor(math.log((1e9 + 1) / 2, t))}")
+```
+
+```{.text .run-output}
+key   8 B: t = 128, H <= 4
+key 120 B: t = 16, H <= 7
+```
+::::
+:::
+
+The tenth exercise checks both bounds of the proposition on random trees. The insertion of @exr-se-btree-insert supplies them.
+
+::: {#exr-bt-check-bounds}
+#### The bounds on random trees
+
+For $t \in \{2, 3, 5\}$ and $n$ from $1$ to $500$, build trees by random insertion and check $2t^H - 1 \leq n \leq (2t)^{H+1} - 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The insertion maintains item 2 of @def-storage-engine, and the proposition holds for every tree satisfying it, so the check must pass; it tests
+the implementation as much as the bound.
+
+## Python
+
+The check after each insertion.
+
+```{.python .run}
+import random
+class Node:
+    def __init__(self, keys=None, kids=None):
+        self.keys, self.kids = keys or [], kids or []
+def split(parent, i, t):
+    full = parent.kids[i]
+    right = Node(full.keys[t:], full.kids[t:])
+    parent.keys.insert(i, full.keys[t - 1]); parent.kids.insert(i + 1, right)
+    full.keys, full.kids = full.keys[:t - 1], full.kids[:t]
+def insert(root, key, t):
+    if len(root.keys) == 2 * t - 1:
+        root = Node([], [root]); split(root, 0, t)
+    node = root
+    while node.kids:
+        i = sum(k < key for k in node.keys)
+        if len(node.kids[i].keys) == 2 * t - 1:
+            split(node, i, t); i += key > node.keys[i]
+        node = node.kids[i]
+    node.keys.insert(sum(k < key for k in node.keys), key)
+    return root
+random.seed(10)
+for t in (2, 3, 5):
+    root, heights = Node(), set()
+    for n, key in enumerate(random.sample(range(10**6), 500), 1):
+        root = insert(root, key, t)
+        H, node = 0, root
+        while node.kids:
+            node, H = node.kids[0], H + 1
+        assert 2 * t**H - 1 <= n <= (2 * t)**(H + 1) - 1
+        heights.add(H)
+    print(f"t = {t}: bounds held for n = 1..500, heights seen {sorted(heights)}")
+```
+
+```{.text .run-output}
+t = 2: bounds held for n = 1..500, heights seen [0, 1, 2, 3, 4, 5, 6]
+t = 3: bounds held for n = 1..500, heights seen [0, 1, 2, 3, 4]
+t = 5: bounds held for n = 1..500, heights seen [0, 1, 2, 3]
+```
+::::
+:::
+::::
+
+## The false-positive rate of a Bloom filter
+
+A Bloom filter trades a small probability of a wrong "possibly" for memory: it stores no keys, only $m$ bits. How small depends on the bits per
+key $m/n$ and on $k$. The analysis below follows Broder and Mitzenmacher and uses the
+[Bernoulli](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-binomial-distribution) and
+[independence](../../fundamentals-of-mathematics-for-physicists/probability/probability-spaces.qmd#def-independence) rules of probability; we write $\zeta$
+for the fraction of bits still $0$ after the $n$ insertions.
+
+:::: {.statement-box}
+::: {#prp-bloom-false-positive}
+#### False positives of a Bloom filter
+
+Let a Bloom filter with $m$ bits and $k$ hash functions hold $n$ keys, where the $kn$ hash values of the keys and the $k$ hash values of a
+queried $y \notin S$ are independent and uniform on $\{1, \dots, m\}$.
+
+(a) Each bit is $0$ with probability $p' = (1 - 1/m)^{kn}$, and $p' \leq p = e^{-kn/m}$; so $\mathbb E\,\zeta = p'$.
+
+(b) Given the filter, the probability that $y$ is a false positive is $(1 - \zeta)^k$; unconditionally it is
+$\mathbb E(1 - \zeta)^k \geq (1 - p')^k$.
+
+(c) As a function of real $k > 0$, the approximation $f(k) = (1 - e^{-kn/m})^k$ is minimised at $k = (m/n)\ln 2$, where $p = 1/2$ and
+$f = 2^{-k} = (2^{-\ln 2})^{m/n} \approx 0.6185^{m/n}$.
+
+(d) (Quoted from @broder2004network [Sec. 2.1, p. 489].) If $X = m\zeta$ is the number of $0$ bits, then for any $\varepsilon > 0$,
+$\mathbb P(|X - p'm| \geq \varepsilon m) \leq 2e^{-2\varepsilon^2m^2/(nk)}$.
+:::
+
+::::
+
+*Proof.* (a) A fixed bit stays $0$ if none of the $kn$ independent hash values hits it; each misses it with probability $1 - 1/m$, so by
+independence $\mathbb P(\text{bit is } 0) = (1 - 1/m)^{kn}$. Since $1 - x \leq e^{-x}$, $p' \leq e^{-kn/m}$. The expectation of $\zeta$, the
+mean of the $m$ indicator variables of the bits being $0$, is $p'$ by linearity.
+
+(b) Given the filter, the set of $1$ bits is fixed and has $(1 - \zeta)m$ elements. The $k$ hash values of $y$ are independent of the filter and
+uniform, so each lands on a $1$ bit with probability $1 - \zeta$, and all $k$ do with probability $(1 - \zeta)^k$. Averaging over filters gives
+$\mathbb E(1 - \zeta)^k$, and since $x \mapsto (1 - x)^k$ is convex on $[0, 1]$ for $k \geq 1$, Jensen's inequality gives
+$\mathbb E(1 - \zeta)^k \geq (1 - \mathbb E\zeta)^k = (1 - p')^k$.
+
+(c) Put $p = e^{-kn/m}$, which decreases from $1$ to $0$ as $k$ runs over $(0, \infty)$, so that $k = -(m/n)\ln p$ and
+$$
+\ln f = k\ln(1 - p) = -\frac{m}{n}\,\ln p\,\ln(1 - p).
+$$
+Minimising $f$ is maximising $\varphi(p) = \ln p\,\ln(1 - p)$ on $(0, 1)$. It is symmetric, $\varphi(p) = \varphi(1 - p)$, and
+$$
+\varphi'(p) = \frac{\ln(1 - p)}{p} - \frac{\ln p}{1 - p} = \frac{(1 - p)\ln(1 - p) - p\ln p}{p(1 - p)}.
+$$
+Let $\theta(x) = x\ln x - (1 - x)\ln(1 - x)$ on $(0, 1/2]$. Then $\theta(x) \to 0$ as $x \to 0$, $\theta(1/2) = 0$ and
+$\theta''(x) = 1/x - 1/(1 - x) > 0$ on $(0, 1/2)$, so $\theta$ is strictly convex with zero limits at both ends and $\theta < 0$ inside. Hence
+$\varphi'(p) = -\theta(p)/(p(1 - p)) > 0$ on $(0, 1/2)$: $\varphi$ increases up to $1/2$ and, by symmetry, decreases after it. Its maximum is at
+$p = 1/2$, that is $e^{-kn/m} = 1/2$, $k = (m/n)\ln 2$, and there $f = (1/2)^k = 2^{-(m/n)\ln 2} = (e^{-(\ln 2)^2})^{m/n}$, with
+$e^{-(\ln 2)^2} = 0.6185\ldots$ $\square$
+
+Part (d) needs a martingale tail inequality, which Broder and Mitzenmacher cite rather than prove; it says that the fraction of zero bits is
+within a small $\varepsilon$ of $p'$ except with exponentially small probability, so $(1 - \zeta)^k$, the rate of a given filter, is close to
+$(1 - p')^k$ and, since $p'$ is within $O(1/m)$ of $p$ [@broder2004network, Sec. 2.1, p. 487], to the approximation $f$.
+@fig-bf-false-positive compares $f$ at the optimal $k$ with simulated filters.
+
+![False-positive rate of a Bloom filter against bits per key, at the best integer number of hash functions: the approximation
+$(1 - e^{-kn/m})^k$ (line) and simulated filters (points).](figures/bloom_fp.svg){#fig-bf-false-positive width=65%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Sinha's ten-bit filter of @exm-se-sinha-bloom is tiny. The proposition rates it.
+
+::: {#exm-bf-sinha}
+#### Sinha's filter
+
+With $m = 10$, $k = 2$ and $n = 3$, $p' = 0.9^6 = 0.531$ and $(1 - p')^2 = 0.220$: about one available username in five is reported taken.
+The actual filter has $5$ zero bits, $\zeta = 0.5$, so its rate given the filter is $(1 - 0.5)^2 = 0.25$.
+
+```{.python .run}
+p1 = 0.9**6
+print(f"p' = {p1:.3f}, (1 - p')^2 = {(1 - p1)**2:.3f}, given the filter {(1 - 0.5)**2:.2f}")
+```
+
+```{.text .run-output}
+p' = 0.531, (1 - p')^2 = 0.220, given the filter 0.25
+```
+:::
+
+Ten bits per key is a common budget. Part (c) gives its best rate.
+
+::: {#exm-bf-ten-bits}
+#### Ten bits per key
+
+With $m/n = 10$, the optimum is $k = 10\ln 2 = 6.93$, so $k = 7$, and $f = (1 - e^{-0.7})^7 = 0.0082$: under one false positive in a hundred
+queries for $1.25$ bytes per key.
+
+```{.python .run}
+import math
+print(f"k* = {10 * math.log(2):.2f}; f(7) = {(1 - math.exp(-0.7))**7:.4f}; 0.6185^10 = {0.6185**10:.4f}")
+```
+
+```{.text .run-output}
+k* = 6.93; f(7) = 0.0082; 0.6185^10 = 0.0082
+```
+:::
+
+The bound can be inverted to size a filter. One percent needs under ten bits per key.
+
+::: {#exm-bf-one-percent}
+#### Sizing for one percent
+
+At the optimum $f = 2^{-(m/n)\ln 2}$, so $f = \varepsilon$ needs $m/n = -\ln\varepsilon/(\ln 2)^2$: $9.59$ bits per key for $1\%$ and $14.4$ for
+$0.1\%$. For the $2 \times 10^7$ photos uploaded a day, a filter at $1\%$ takes $24\,\mathrm{MB}$.
+
+```{.python .run}
+import math
+for eps in (0.01, 0.001):
+    print(f"eps = {eps}: {-math.log(eps) / math.log(2)**2:.2f} bits per key")
+print(f"one day of photos at 1%: {2e7 * -math.log(0.01) / math.log(2)**2 / 8 / 1e6:.0f} MB")
+```
+
+```{.text .run-output}
+eps = 0.01: 9.59 bits per key
+eps = 0.001: 14.38 bits per key
+one day of photos at 1%: 24 MB
+```
+:::
+
+The exact and approximate probabilities differ little. Part (a) bounds the difference's direction.
+
+::: {#exm-bf-exact-vs-approx}
+#### Exact against approximate
+
+For $m = 1000$, $n = 100$, $k = 7$: $p' = 0.999^{700} = 0.49641$ and $p = e^{-0.7} = 0.49659$, so $p' \leq p$ as part (a) says, and the rates
+$(1 - p')^7$ and $(1 - p)^7$ differ by under $0.5\%$.
+
+```{.python .run}
+import math
+p1, p = 0.999**700, math.exp(-0.7)
+print(f"p' = {p1:.5f}, p = {p:.5f}, (1-p')^7 = {(1 - p1)**7:.6f}, (1-p)^7 = {(1 - p)**7:.6f}")
+```
+
+```{.text .run-output}
+p' = 0.49641, p = 0.49659, (1-p')^7 = 0.008214, (1-p)^7 = 0.008194
+```
+:::
+
+Part (b) rates a given filter from its bits. Counting zeros is enough.
+
+::: {#exm-bf-given-filter}
+#### Rating a given filter
+
+A filter with $m = 10^5$ bits whose bit count shows $\zeta = 0.52$ has false-positive rate $(0.48)^k$ for every future query, by part (b): for
+$k = 7$ that is $0.0059$, whatever keys produced it.
+:::
+
+Bigtable and Xu put a filter on each SSTable. Part (c) prices the reads saved.
+
+::: {#exm-bf-sstables}
+#### A filter per SSTable
+
+With $10$ bits per key and $k = 7$ on each of $10$ SSTables, a lookup of a missing key reads $10 \times 0.0082 = 0.08$ SSTables on average, by
+linearity of expectation, instead of $10$.
+:::
+
+The number of hash functions must be an integer. The loss from rounding is small.
+
+::: {#exm-bf-integer-k}
+#### Integer $k$
+
+For $m/n = 8$, $k^* = 5.55$; $f(5) = 0.0217$ and $f(6) = 0.0216$, while the real optimum is $0.6185^8 = 0.0214$. Broder and Mitzenmacher note
+that "a smaller, suboptimal k might be preferred since this reduces the number of hash functions" [@broder2004network, Sec. 2.1, p. 489].
+
+```{.python .run}
+import math
+f = lambda k, r: (1 - math.exp(-k / r))**k
+print(f"k* = {8 * math.log(2):.2f}; f(4) = {f(4, 8):.4f}, f(5) = {f(5, 8):.4f}, f(6) = {f(6, 8):.4f}, optimum {0.5**(8 * math.log(2)):.4f}")
+```
+
+```{.text .run-output}
+k* = 5.55; f(4) = 0.0240, f(5) = 0.0217, f(6) = 0.0216, optimum 0.0214
+```
+:::
+
+An optimal filter is half zeros. A filter can be checked by counting.
+
+::: {#exm-bf-half-full}
+#### Half full at the optimum
+
+Part (c) says that the best filter has $p = 1/2$: half the bits set. A filter with many more ones than zeros holds more keys than it was sized for
+and has a higher rate than planned, by part (b).
+:::
+
+Part (d) is a strong guarantee for large filters. The numbers show how strong.
+
+::: {#exm-bf-concentration}
+#### How concentrated?
+
+For $m = 10^6$, $n = 10^5$, $k = 7$ and $\varepsilon = 0.01$, part (d) bounds the probability that the zero fraction is off by $0.01$ by
+$2e^{-2 \cdot 10^{-4} \cdot 10^{12}/(7 \times 10^5)} = 2e^{-285.7}$, effectively zero.
+
+```{.python .run}
+import math
+m, n, k, eps = 1e6, 1e5, 7, 0.01
+print(f"exponent {-2 * eps**2 * m**2 / (n * k):.1f}")
+```
+
+```{.text .run-output}
+exponent -285.7
+```
+:::
+
+A simulation shows the formula and the measured rate agreeing. It is the data of @fig-bf-false-positive at one point.
+
+::: {#exm-bf-simulation}
+#### A simulated filter
+
+A filter with $m = 10^5$, $n = 10^4$, $k = 7$ built from random positions, queried with $10^5$ random non-members, has a measured rate close to
+$(1 - \zeta)^7$ and to $f = 0.0082$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(11)
+m, n, k = 100_000, 10_000, 7
+bits = np.zeros(m, bool); bits[rng.integers(0, m, n * k)] = True
+zeta = 1 - bits.mean()
+measured = bits[rng.integers(0, m, (100_000, k))].all(axis=1).mean()
+print(f"zeta = {zeta:.4f}, (1 - zeta)^7 = {(1 - zeta)**7:.4f}, measured {measured:.4f}, f = {(1 - np.exp(-0.7))**7:.4f}")
+```
+
+```{.text .run-output}
+zeta = 0.4969, (1 - zeta)^7 = 0.0082, measured 0.0086, f = 0.0082
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise sizes a filter for the photo service's usernames. It applies @exm-bf-one-percent.
+
+::: {#exr-bf-usernames}
+#### Usernames
+
+The photo service checks username availability with a Bloom filter over $5 \times 10^8$ registered names and accepts a $0.1\%$ rate of "taken" for
+free names. Find $m$, $k$ and the memory.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$m/n = -\ln 0.001/(\ln 2)^2 = 14.4$, so $m = 7.2 \times 10^9$ bits, $0.9\,\mathrm{GB}$, and $k = 14.4\ln 2 = 9.97$, so $k = 10$. A false positive
+only sends the check to the database, so the filter never wrongly accepts a taken name, by @exr-se-no-false-negatives.
+
+## Python
+
+The parameters.
+
+```{.python .run}
+import math
+n, eps = 5e8, 1e-3
+r = -math.log(eps) / math.log(2)**2
+print(f"bits per key {r:.1f}, m = {r * n:.2e} bits = {r * n / 8 / 1e9:.2f} GB, k = {r * math.log(2):.2f}")
+```
+
+```{.text .run-output}
+bits per key 14.4, m = 7.19e+09 bits = 0.90 GB, k = 9.97
+```
+::::
+:::
+
+The second exercise checks the calculus behind part (c). Broder and Mitzenmacher give the derivative.
+
+::: {#exr-bf-derivative}
+#### The derivative
+
+With $g(k) = k\ln(1 - e^{-kn/m})$, Broder and Mitzenmacher state $\partial g/\partial k = \ln(1 - e^{-kn/m}) + \frac{kn}{m}\frac{e^{-kn/m}}{1 -
+e^{-kn/m}}$ [@broder2004network, Sec. 2.1, p. 489]. Verify the formula and that it vanishes at $k = (m/n)\ln 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By the product and chain rules, $g' = \ln(1 - e^{-kn/m}) + k \cdot \frac{(n/m)e^{-kn/m}}{1 - e^{-kn/m}}$, which is the formula. At
+$e^{-kn/m} = 1/2$ it is $\ln\frac12 + \ln 2 \cdot \frac{1/2}{1/2} = 0$.
+
+## Python
+
+A finite-difference check.
+
+```{.python .run}
+import math
+m, n = 1000, 100
+g = lambda k: k * math.log(1 - math.exp(-k * n / m))
+dg = lambda k: math.log(1 - math.exp(-k * n / m)) + k * n / m * math.exp(-k * n / m) / (1 - math.exp(-k * n / m))
+k0, h = 5.0, 1e-6
+print(f"formula {dg(k0):.6f}, finite difference {(g(k0 + h) - g(k0 - h)) / (2 * h):.6f}, at k* {dg(m / n * math.log(2)):.2e}")
+```
+
+```{.text .run-output}
+formula -0.162005, finite difference -0.162005, at k* 0.00e+00
+```
+::::
+:::
+
+The third exercise is the partitioned variant that Broder and Mitzenmacher discuss. Each hash function gets its own slice.
+
+::: {#exr-bf-partitioned}
+#### A partitioned filter
+
+If each hash function has its own range of $m/k$ bits, a bit is $0$ with probability $(1 - k/m)^n$. Prove that $(1 - k/m)^n \leq (1 - 1/m)^{kn}$ for
+$k \geq 1$, so the partitioned filter's zero fraction is smaller and its false-positive rate at least as large [@broder2004network, Sec. 2.1,
+p. 488].
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A bit in slice $i$ is hit only by $h_i$, once per key, with probability $k/m$; so it stays $0$ with probability $(1 - k/m)^n$. By Bernoulli's
+inequality $(1 - 1/m)^k \geq 1 - k/m$ for $k \geq 1$ and $1/m \leq 1$, and raising both sides to the power $n$ gives the claim. Fewer zeros mean a
+larger $(1 - \zeta)^k$.
+
+## Python
+
+Both probabilities for $m = 1000$, $n = 100$.
+
+```{.python .run}
+m, n = 1000, 100
+for k in (1, 3, 7):
+    print(f"k = {k}: partitioned {(1 - k / m)**n:.5f} <= shared {(1 - 1 / m)**(k * n):.5f}")
+```
+
+```{.text .run-output}
+k = 1: partitioned 0.90479 <= shared 0.90479
+k = 3: partitioned 0.74048 <= shared 0.74071
+k = 7: partitioned 0.49536 <= shared 0.49641
+```
+::::
+:::
+
+The fourth exercise proves that filters with the same parameters can be merged. A bitwise OR is the filter of the union.
+
+::: {#exr-bf-union}
+#### Union by OR
+
+Prove that the bitwise OR of the filters of $S_1$ and $S_2$, built with the same $m$ and hash functions, is the filter of $S_1 \cup S_2$, and use it
+to merge the filters of two SSTables during compaction.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Bit $j$ of the filter of $S_1 \cup S_2$ is $1$ if and only if $h_i(x) = j$ for some $i$ and some $x \in S_1 \cup S_2$, that is, if and only if
+it is $1$ in the filter of $S_1$ or in that of $S_2$. A compaction that keeps all keys of both inputs can OR their filters; one that drops keys
+(tombstones, old versions) must rebuild, since bits cannot be cleared safely.
+
+## Python
+
+The two constructions agree.
+
+```{.python .run}
+import hashlib
+m, k = 4096, 4
+def filt(keys):
+    b = 0
+    for x in keys:
+        for i in range(k):
+            b |= 1 << (int.from_bytes(hashlib.sha256(f"{i}:{x}".encode()).digest()[:4], "big") % m)
+    return b
+s1, s2 = {f"a{i}" for i in range(200)}, {f"b{i}" for i in range(150)}
+print("OR equals filter of union:", filt(s1) | filt(s2) == filt(s1 | s2))
+```
+
+```{.text .run-output}
+OR equals filter of union: True
+```
+::::
+:::
+
+The fifth exercise shows that a Bloom filter cannot delete. Clearing a bit can create a false negative.
+
+::: {#exr-bf-no-delete}
+#### No deletion
+
+Show with Sinha's filter of @exm-se-sinha-bloom that clearing the bits of "dave" to delete it makes the filter answer "not in $S$" for "john".
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+"dave" set bits $3$ and $5$, and "john" also uses bit $5$. Clearing both makes john's bit $5$ zero, so the filter reports john absent although he is
+in $S$, contradicting @exr-se-no-false-negatives. In an LSM tree deletions are therefore tombstones, and filters are rebuilt when SSTables are.
+
+## Python
+
+The false negative.
+
+```{.python .run}
+bits = [0] * 10
+names = {"john": (5, 8), "dave": (3, 5), "peter": (2, 9)}
+for h in names.values():
+    for p in h:
+        bits[p] = 1
+for p in names["dave"]:
+    bits[p] = 0
+print("john:", "possibly in S" if all(bits[p] for p in names["john"]) else "not in S (a false negative)")
+```
+
+```{.text .run-output}
+john: not in S (a false negative)
+```
+::::
+:::
+
+The sixth exercise shows what too many hash functions do. The rate has an interior minimum.
+
+::: {#exr-bf-too-many-k}
+#### Too many hash functions
+
+For $m/n = 10$, tabulate $f(k)$ for $k = 1, \dots, 15$ and explain the shape with the two competing forces Broder and Mitzenmacher name: "using
+more hash functions gives us more chances to find a 0 bit ... but using fewer hash functions increases the fraction of 0 bits"
+[@broder2004network, Sec. 2.1, p. 488].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$f$ falls until $k = 7$ and rises after it: for small $k$, few probes of a mostly empty array; for large $k$, many probes of an array that is
+mostly ones. Part (c) locates the minimum at $6.93$.
+
+## Python
+
+The table.
+
+```{.python .run}
+import math
+print(" ".join(f"{k}:{(1 - math.exp(-k / 10))**k:.4f}" for k in range(1, 16)))
+```
+
+```{.text .run-output}
+1:0.0952 2:0.0329 3:0.0174 4:0.0118 5:0.0094 6:0.0084 7:0.0082 8:0.0085 9:0.0091 10:0.0102 11:0.0116 12:0.0136 13:0.0160 14:0.0190 15:0.0227
+```
+::::
+:::
+
+The seventh exercise checks part (b)'s inequality by simulation. Small filters make the gap visible.
+
+::: {#exr-bf-jensen-gap}
+#### The Jensen gap
+
+For $m = 20$, $n = 4$, $k = 3$, estimate $\mathbb E(1 - \zeta)^k$ by simulating $10^5$ filters and compare with $(1 - p')^k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean of $(1 - \zeta)^3$ over filters exceeds $(1 - p')^3$, as Jensen's inequality says, because the zero fraction varies from filter to filter
+when $m$ is small; part (d) says the gap vanishes as $m$ grows.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(12)
+m, n, k, runs = 20, 4, 3, 100_000
+hits = rng.integers(0, m, (runs, n * k))
+ones = np.zeros((runs, m), bool); np.put_along_axis(ones, hits, True, axis=1)
+zeta = 1 - ones.mean(axis=1)
+p1 = (1 - 1 / m)**(n * k)
+print(f"E(1-zeta)^k = {((1 - zeta)**k).mean():.4f} >= (1-p')^k = {(1 - p1)**k:.4f}; mean zeta {zeta.mean():.4f}, p' {p1:.4f}")
+```
+
+```{.text .run-output}
+E(1-zeta)^k = 0.1018 >= (1-p')^k = 0.0971; mean zeta 0.5403, p' 0.5404
+```
+::::
+:::
+
+The eighth exercise asks how many keys a sized filter can take. Overfilling degrades the rate quickly.
+
+::: {#exr-bf-overfill}
+#### Overfilling
+
+A filter sized for $n_0$ keys at $1\%$ with the optimal $k = 7$ receives $2n_0$ keys. What is its rate?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$m/n_0 = 9.59$, so with $2n_0$ keys $m/n = 4.79$ and $f = (1 - e^{-7/4.79})^7 = 0.16$: sixteen times the planned rate. Part (c)'s optimum
+assumes the planned $n$; filters on SSTables avoid the problem because an SSTable's keys are known when it is written.
+
+## Python
+
+The two rates.
+
+```{.python .run}
+import math
+r = -math.log(0.01) / math.log(2)**2
+for load in (1, 2):
+    print(f"{load} x n0: f = {(1 - math.exp(-7 * load / r))**7:.4f}")
+```
+
+```{.text .run-output}
+1 x n0: f = 0.0100
+2 x n0: f = 0.1575
+```
+::::
+:::
+
+The ninth exercise proves that $p'$ and $p$ are close. Broder and Mitzenmacher state it as "within $O(1/m)$".
+
+::: {#exr-bf-p-close}
+#### $p'$ is close to $p$
+
+Prove that $0 \leq p - p' \leq p\,kn/m^2 \cdot(1 + O(1/m))$, and in particular $p - p' \leq e^{-1}/m \cdot (1 + O(1/m))$ when $kn = m$, using
+$\ln(1 - x) \geq -x - x^2$ for $0 \leq x \leq 1/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $x = 1/m$, $kn\ln(1 - x) \geq -kn/m - kn/m^2$, so $p' \geq p\,e^{-kn/m^2} \geq p(1 - kn/m^2)$ and $p - p' \leq p\,kn/m^2$; with $p'
+\leq p$ from part (a), $0 \leq p - p' \leq p\,kn/m^2$. Writing $a = kn/m$, the bound is $a e^{-a}/m \leq e^{-1}/m$, since $ae^{-a}$ has maximum
+$e^{-1}$ at $a = 1$: the difference is at most $0.37/m$ whatever $k$ and $n$ are, which is the $O(1/m)$ of the source.
+
+## Python
+
+The worst difference over $a$ for several $m$.
+
+```{.python .run}
+import numpy as np
+for m in (100, 10_000, 1_000_000):
+    a = np.linspace(0.01, 10, 2000)
+    diff = np.exp(-a) - (1 - 1 / m)**(a * m)
+    print(f"m = {m:8d}: max (p - p') * m = {(diff * m).max():.4f} (bound e^-1 = {np.exp(-1):.4f})")
+```
+
+```{.text .run-output}
+m =      100: max (p - p') * m = 0.1847 (bound e^-1 = 0.3679)
+m =    10000: max (p - p') * m = 0.1839 (bound e^-1 = 0.3679)
+m =  1000000: max (p - p') * m = 0.1840 (bound e^-1 = 0.3679)
+```
+::::
+:::
+
+The tenth exercise puts the filter in front of a database. The saving depends on the share of missing keys.
+
+::: {#exr-bf-database-reads}
+#### Reads saved
+
+A service looks up $10^4$ keys per second, $70\%$ of which are absent, in a database that costs $5\,\mathrm{ms}$ of disk per lookup. With a filter
+at $1\%$ in front, how much disk time per second is saved?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Present keys still go to the database ($3000$ lookups), absent keys go only on a false positive ($7000 \times 0.01 = 70$): $3070$ lookups instead of
+$10^4$, saving $6930 \times 5\,\mathrm{ms} = 34.65$ disk-seconds per second, the work of about $35$ disks. This is Liu's use of a Bloom filter to
+avoid expensive disk seeks [@liuSystemDesignInterview2020, App. 5, "Bloom Filter"].
+
+## Python
+
+The counts.
+
+```{.python .run}
+rate, absent, fp, cost = 1e4, 0.7, 0.01, 0.005
+with_filter = rate * (1 - absent) + rate * absent * fp
+print(f"lookups {with_filter:.0f} instead of {rate:.0f}; disk-seconds saved per second {(rate - with_filter) * cost:.2f}")
+```
+
+```{.text .run-output}
+lookups 3070 instead of 10000; disk-seconds saved per second 34.65
+```
+::::
+:::
+::::

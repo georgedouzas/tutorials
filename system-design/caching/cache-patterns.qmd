@@ -1,0 +1,921 @@
+---
+pagetitle: "Where caches sit and how they are used"
+---
+
+# Where caches sit and how they are used {#sec-cache-patterns}
+
+A cache sits between an application and a slower store, and a pattern says who reads and writes which of the two. Tan lists what a cache improves,
+performance first, and warns that "caches are designed for high performance and low latency, not for high availability", so "we must not rely on the
+cache for our service's availability" [@tanAcingSystemDesign2024, Sec. 4.8, pp. 99-100]. This section defines the hit ratio and the five usual
+patterns, and proves how the hit ratio sets the store's load and the mean latency.
+
+For more on this topic, see @tanAcingSystemDesign2024 [Secs. 4.8-4.9], @liuSystemDesignInterview2020 [Ch. 5, "Cache Strategies"],
+@SystemDesignInterview2021 [Ch. 1, "Cache"] and @sinhaSystemDesignGuide2024 [Ch. 6].
+
+## Hits, misses and the five patterns
+
+Reads follow one of two patterns and writes one of three. @fig-cp-flows draws the two most common.
+
+![Cache-aside and write-through: in cache-aside the application reads the cache, and on a miss reads the store and fills the cache; in write-through every
+write goes to the cache, which writes it to the store before acknowledging.](figures/cache_flows.svg){#fig-cp-flows width=90%}
+
+:::: {.statement-box}
+::: {#def-cache-patterns}
+#### Caches and their patterns
+
+1. A **cache** stores copies of values of a **store** under keys. A read answered from the cache is a **hit**, any other read a **miss**; the **hit ratio**
+   $h$ is the long-run fraction of reads that are hits.
+2. **Cache-aside** (lazy loading): the application reads the cache; on a miss it reads the store and puts the value into the cache. **Read-through**: the
+   application reads only the cache, which on a miss reads the store itself.
+3. **Write-through**: a write goes to the cache, which writes it to the store before acknowledging. **Write-back** (write-behind): the cache acknowledges the
+   write and writes it to the store later. **Write-around**: the write goes to the store only, and the cached copy is deleted or left to expire.
+4. A cached value is **stale** if the store holds a newer value for its key; a cache entry may carry a **time to live** (TTL) $\Delta$ after which it is
+   removed.
+:::
+
+::::
+
+Item 2 follows Tan: in cache-aside "the application first makes a read request to the cache ... On a cache miss, the application makes a read request to the
+database, then writes the data to the cache", while "in read-through, write-through, or write-back caching, the application makes requests to the cache, which
+may make requests to the database if necessary" [@tanAcingSystemDesign2024, Sec. 4.8.1, pp. 100-101].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu defines the hit ratio as a fraction. It is item 1.
+
+::: {#exm-cp-liu-ratio}
+#### Hit rate
+
+"Cache Hit Rate = Cache Hit / (Cache Hit + Cache Miss)", and "if your cache hit rate is low, it might not be worth it" [@liuSystemDesignInterview2020, Ch. 5,
+"Cache Hit Rate"].
+:::
+
+Cache-aside in a few lines. A dictionary stands for the cache.
+
+::: {#exm-cp-aside}
+#### Cache-aside in code
+
+The run reads three keys twice from a cache in front of a slow store and counts hits.
+
+```{.python .run}
+store = {f"photo:{i}": f"meta {i}" for i in range(3)}
+cache, hits, misses = {}, 0, 0
+def get(k):
+    global hits, misses
+    if k in cache: hits += 1; return cache[k]
+    misses += 1; v = store[k]; cache[k] = v; return v
+for k in list(store) * 2: get(k)
+print(f"hits {hits}, misses {misses}, hit ratio {hits / (hits + misses):.2f}")
+```
+
+```{.text .run-output}
+hits 3, misses 3, hit ratio 0.50
+```
+:::
+
+Xu calls cache-aside read-through. The names are used loosely.
+
+::: {#exm-cp-xu-name}
+#### Names
+
+Xu: "a web server first checks if the cache has the available response. If it has, it sends data back to the client. If not, it queries the database, stores the
+response in cache ... This caching strategy is called a read-through cache" [@SystemDesignInterview2021, Ch. 1, "Cache tier"]. In item 2's terms the web server, not the
+cache, reads the database: cache-aside.
+:::
+
+Write-through keeps the cache fresh. Writes pay for both.
+
+::: {#exm-cp-write-through}
+#### Write-through
+
+"It is consistent. The cache is never stale since cache data is updated with every database write", but writes are slower and "most data is never read, so we incur
+unnecessary cost" [@tanAcingSystemDesign2024, Sec. 4.8.2, p. 102].
+:::
+
+Write-back acknowledges before the store has the data. A crash can lose it.
+
+::: {#exm-cp-write-back}
+#### Write-back
+
+"The latency is lower because you only need to write to cache", but "the data on the cache could be lost before the system persists data on the database"
+[@liuSystemDesignInterview2020, Ch. 5, "Write-Back"].
+:::
+
+Write-around writes the store and deletes the cached copy. Liu explains why delete beats update.
+
+::: {#exm-cp-write-around}
+#### Delete rather than update
+
+"Upon updating the key from the database, the system invokes a delete operation onto the cache. Update to the cache is also possible but is not idempotent. For example,
+if there are two updates (A and B) to the database, it doesn't guarantee A will hit before B in the cache" [@liuSystemDesignInterview2020, Ch. 5, "Write-Around"].
+:::
+
+A cache can hide the store's outage only for cached keys. Tan says not to count on it.
+
+::: {#exm-cp-availability}
+#### Not an availability device
+
+"If the database is unavailable, the service is still available so applications can retrieve data from the cache. This only applies to data that is cached"
+[@tanAcingSystemDesign2024, Sec. 4.8, p. 99]. With $h = 0.95$, a store outage still fails $5\%$ of reads at once, and more as entries expire.
+:::
+
+What to cache is a design decision. Liu's search example compares two keys.
+
+::: {#exm-cp-what}
+#### Caching queries or tokens
+
+Caching whole free-text queries is a single lookup "but option 1 will have a much worse hit rate because end-users are less likely to search for the same free form text",
+while caching tokens needs several lookups and a merge [@liuSystemDesignInterview2020, Ch. 5, "What Are You Caching?"].
+:::
+
+Memory is much faster than disk. Liu's factor is a hundred.
+
+::: {#exm-cp-latency}
+#### Why memory
+
+"Reading 1 MB of disk compared to memory is almost 100 times slower" [@liuSystemDesignInterview2020, Ch. 5, "Improve Latency"]; a cache hit in memory over the network
+costs about a round trip, a store read adds disk and query time.
+:::
+
+Clients can cache too. Tan lists the layers.
+
+::: {#exm-cp-layers}
+#### Caches in every layer
+
+"We cache in every layer (client/browser, load balancer, frontend/API Gateway/sidecar, and in our backend) so requests pass through as few services as possible"
+[@tanAcingSystemDesign2024, Sec. 4.10, p. 104]. Each layer has its own hit ratio, and the store sees only what all layers miss.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise runs read-through. The cache owns the store access.
+
+::: {#exr-cp-read-through}
+#### Read-through
+
+Rewrite @exm-cp-aside so that the application calls only `cache.get`, and the cache reads the store on a miss. What changes for the application, and what trade-off does Tan
+name?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The application no longer contains store access; the cache does. Tan's trade-off: "unlike cache-aside, a read-through cache cannot group multiple database requests as a
+single cache value" [@tanAcingSystemDesign2024, Sec. 4.8.1, p. 101].
+
+## Python
+
+A read-through cache class.
+
+```{.python .run}
+class ReadThrough:
+    def __init__(self, loader): self.loader, self.data, self.misses = loader, {}, 0
+    def get(self, k):
+        if k not in self.data: self.misses += 1; self.data[k] = self.loader(k)
+        return self.data[k]
+c = ReadThrough(lambda k: f"meta {k}")
+for k in [1, 2, 1, 3, 1]: c.get(k)
+print("misses", c.misses)
+```
+
+```{.text .run-output}
+misses 3
+```
+::::
+:::
+
+The second exercise loses writes with write-back. A crash before flushing.
+
+::: {#exr-cp-write-back-loss}
+#### Losing dirty entries
+
+A write-back cache receives $1000$ writes per second and flushes every $2\,\mathrm{s}$. How many acknowledged writes does a crash lose on average, and at most?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The unflushed writes at a random crash time: on average half a flush interval, $1000$; at most a full interval, $2000$, as in @exr-lf-async-loss.
+
+## Python
+
+A simulation of crash times.
+
+```{.python .run}
+import numpy as np
+t = np.random.default_rng(1).uniform(0, 2, 10**5)
+print(f"mean lost {1000 * t.mean():.0f}, max {1000 * t.max():.0f}")
+```
+
+```{.text .run-output}
+mean lost 1000, max 2000
+```
+::::
+:::
+
+The third exercise breaks update-on-write with reordering. Delete is idempotent.
+
+::: {#exr-cp-reorder}
+#### Two updates out of order
+
+Two writes set $x$ to $A$ then $B$ in the store and send "set $x$" to the cache, delivered in the order $B$, $A$. Compare the cache with "delete $x$" messages.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Updates leave $A$ in the cache although the store holds $B$; deletes leave the key absent in either order, and the next read loads $B$.
+
+## Python
+
+Both protocols.
+
+```{.python .run}
+store = "B"
+cache = {}
+for v in ("B", "A"): cache["x"] = v
+print("updates:", cache["x"], "| store:", store)
+cache = {"x": "old"}
+for _ in ("B", "A"): cache.pop("x", None)
+print("deletes then read:", cache.get("x", store))
+```
+
+```{.text .run-output}
+updates: A | store: B
+deletes then read: B
+```
+::::
+:::
+
+The fourth exercise finds the race in cache-aside with delete. A slow reader puts back an old value.
+
+::: {#exr-cp-race}
+#### The read-write race
+
+Reader R misses on $x$ and reads $x = 1$ from the store; writer W sets $x = 2$ in the store and deletes $x$ from the cache; R then puts $x = 1$ into the cache. What does the cache
+hold, and for how long?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The stale $x = 1$, until it is evicted, deleted by a later write, or expires: with a TTL $\Delta$, for at most $\Delta$. The TTL bounds staleness in every pattern that loads values
+from the store.
+
+## Python
+
+The interleaving.
+
+```{.python .run}
+store, cache = {"x": 1}, {}
+r_value = store["x"]                 # R misses and reads 1
+store["x"] = 2; cache.pop("x", None) # W writes 2 and deletes
+cache["x"] = r_value                 # R puts 1
+print("cache", cache, "| store", store)
+```
+
+```{.text .run-output}
+cache {'x': 1} | store {'x': 2}
+```
+::::
+:::
+
+The fifth exercise prices the cache-aside miss. It is slower than no cache.
+
+::: {#exr-cp-miss-cost}
+#### A miss costs more than no cache
+
+Tan notes that "a request with a cache miss is slower than a request directly to the database" [@tanAcingSystemDesign2024, Sec. 4.8.1, p. 101]. With a cache round trip of $0.5\,\mathrm{ms}$
+and a store read of $5\,\mathrm{ms}$, compare a miss with a direct read.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A miss is a cache read, a store read and a cache write: $6\,\mathrm{ms}$ if the write is waited for, against $5\,\mathrm{ms}$ direct. With hit ratio $h$ the mean is $0.5 + (1 - h)5.5$,
+below $5$ once $h > 0.18$.
+
+## Python
+
+The break-even hit ratio.
+
+```{.python .run}
+c, s = 0.5, 5.0
+print(f"miss {c + s + c} ms; mean below direct for h > {1 - (s - c) / (s + c):.3f}")
+```
+
+```{.text .run-output}
+miss 6.0 ms; mean below direct for h > 0.182
+```
+::::
+:::
+
+The sixth exercise measures the hit ratio of the photo feed under a simple workload. A trace replay.
+
+::: {#exr-cp-feed}
+#### Replaying a feed trace
+
+Feed pages of $10^4$ users are requested at random, with $20\%$ of users making $80\%$ of requests. Replay $10^5$ requests through an unbounded cache-aside cache with a TTL of $5000$
+requests, and report the hit ratio.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Popular users' pages are requested many times within a TTL and hit; unpopular ones are often requested once per TTL and miss. The run gives the ratio.
+
+## Python
+
+The replay.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(2)
+hot = rng.random(10**5) < 0.8
+users = np.where(hot, rng.integers(0, 2000, 10**5), rng.integers(2000, 10**4, 10**5))
+loaded, hits = {}, 0
+for t, u in enumerate(users):
+    if u in loaded and t - loaded[u] < 5000: hits += 1
+    else: loaded[u] = t
+print(f"hit ratio {hits / len(users):.3f}")
+```
+
+```{.text .run-output}
+hit ratio 0.550
+```
+::::
+:::
+
+The seventh exercise sizes the cache for the feed. Memory per entry times entries.
+
+::: {#exr-cp-size}
+#### How much memory
+
+A feed page entry is $3\,\mathrm{kB}$ and $10^8$ users are active daily. What does caching every active user's first page cost in memory, and what does caching the $20\%$ who make
+most requests cost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$3 \times 10^{11}\,\mathrm{B} = 300\,\mathrm{GB}$ for all, $60\,\mathrm{GB}$ for the busiest fifth, a handful of cache servers.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+print(f"all {1e8 * 3e3 / 1e9:.0f} GB, busiest 20% {0.2 * 1e8 * 3e3 / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+all 300 GB, busiest 20% 60 GB
+```
+::::
+:::
+
+The eighth exercise compares write patterns by write latency and staleness. Three patterns, two measures.
+
+::: {#exr-cp-write-compare}
+#### Three write patterns
+
+With a cache write of $0.5\,\mathrm{ms}$ and a store write of $5\,\mathrm{ms}$, give the write latency and whether a following read can be stale for write-through, write-back and write-around
+with cache-aside reads.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Write-through $5.5\,\mathrm{ms}$, reads fresh; write-back $0.5\,\mathrm{ms}$, reads fresh from the cache but the write can be lost; write-around $5\,\mathrm{ms}$ plus a delete, reads fresh
+except in the race of @exr-cp-race.
+
+## Python
+
+The table.
+
+```{.python .run}
+for p, lat, note in (("write-through", 5.5, "fresh"), ("write-back", 0.5, "fresh, may lose writes"), ("write-around", 5.5, "fresh except the race")):
+    print(f"{p:14s} {lat} ms  {note}")
+```
+
+```{.text .run-output}
+write-through  5.5 ms  fresh
+write-back     0.5 ms  fresh, may lose writes
+write-around   5.5 ms  fresh except the race
+```
+::::
+:::
+
+The ninth exercise treats a cache failure. Tan wants the store to survive it.
+
+::: {#exr-cp-cache-down}
+#### The cache goes down
+
+The feed store can serve $2 \times 10^4$ reads per second and the cache absorbs a hit ratio of $0.95$ at $1.74 \times 10^5$ reads per second. What happens when the cache fails, and what
+should the service do?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The store's load jumps from $8700$ to $1.74 \times 10^5$ per second, nine times its capacity; it collapses unless the service sheds load. Tan: "the backend service should have rate limiting,
+adjusted to the capacity of the backend and database" [@tanAcingSystemDesign2024, Sec. 4.8, p. 99].
+
+## Python
+
+The two loads.
+
+```{.python .run}
+lam, h = 1.74e5, 0.95
+print(f"with cache {(1 - h) * lam:.0f}/s, without {lam:.0f}/s, capacity 20000/s")
+```
+
+```{.text .run-output}
+with cache 8700/s, without 174000/s, capacity 20000/s
+```
+::::
+:::
+
+The tenth exercise checks Xu's advice on when to cache. Read-mostly data.
+
+::: {#exr-cp-when}
+#### When to cache
+
+Xu: "consider using cache when data is read frequently but modified infrequently" [@SystemDesignInterview2021, Ch. 1]. For a key read $r$ times and written $w$ times per TTL, with every
+write invalidating, estimate the hit ratio, and evaluate for $(r, w) = (100, 1)$ and $(2, 1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each write causes at most one later miss, so at most $w + 1$ of the $r$ reads miss: $h \geq 1 - (w + 1)/r$, $0.98$ for $(100, 1)$ and nothing useful for $(2, 1)$.
+
+## Python
+
+The bound.
+
+```{.python .run}
+for r, w in ((100, 1), (2, 1)):
+    print(r, w, f"h >= {max(0, 1 - (w + 1) / r):.2f}")
+```
+
+```{.text .run-output}
+100 1 h >= 0.98
+2 1 h >= 0.00
+```
+::::
+:::
+::::
+
+## Load and latency from the hit ratio
+
+The hit ratio is the one number that decides whether a cache pays. The proposition turns it into the store's load, the mean latency and a bound on staleness.
+
+:::: {.statement-box}
+::: {#prp-cache-load}
+#### Load, latency and staleness of a cache-aside cache
+
+Let reads arrive at rate $\lambda$, let a hit take $t_c$ and a miss $t_c + t_s + t_w$ (a cache read, a store read and a cache write), and let the long-run hit ratio be $h$.
+
+(a) The store receives reads at rate $(1 - h)\lambda$, and the mean read latency is $t_c + (1 - h)(t_s + t_w)$.
+
+(b) Raising the hit ratio from $h_1$ to $h_2$ divides the store's read load by $(1 - h_1)/(1 - h_2)$; in particular, the store's read capacity is multiplied by $1/(1 - h)$.
+
+(c) If values are only ever loaded from the store and every cache entry expires $\Delta$ after the store read that produced it, a value served from the cache was the store's value at some instant less than $\Delta$ before.
+:::
+
+::::
+
+*Proof.* (a) Of the reads in a long interval of length $T$, a fraction tending to $h$ hit and the rest miss; each miss sends one read to the store, so the store's read rate tends to $(1 - h)\lambda$.
+The mean latency is $h t_c + (1 - h)(t_c + t_s + t_w)$, which rearranges to the formula.
+
+(b) The ratio of the two loads $(1 - h_1)\lambda$ and $(1 - h_2)\lambda$. A store of capacity $\mu$ can support $\lambda$ up to $\mu/(1 - h)$.
+
+(c) A cached value was read from the store at some time $t'$ and expires at $t' + \Delta$. It is served only before then, so at a serving time $\tau < t' + \Delta$ it is the store's value at
+$t' > \tau - \Delta$. $\square$
+
+Part (c) is the guarantee cache-aside gives without any invalidation: bounded staleness, the "Delayed-$t$" style of consistency of @exm-capt-delayed-t with $t = \Delta$. The race of
+@exr-cp-race is within it.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The feed at the peak. A $0.95$ hit ratio leaves $8700$ reads per second.
+
+::: {#exm-cl-feed}
+#### The feed's store load
+
+With $\lambda = 1.74 \times 10^5$ and $h = 0.95$, part (a) gives $8700$ store reads per second, and with $t_c = 0.5$, $t_s = 5$, $t_w = 0.5\,\mathrm{ms}$ a mean latency of $0.78\,\mathrm{ms}$.
+
+```{.python .run}
+lam, h, tc, ts, tw = 1.74e5, 0.95, 0.5, 5.0, 0.5
+print(f"store {(1 - h) * lam:.0f}/s, mean latency {tc + (1 - h) * (ts + tw):.2f} ms")
+```
+
+```{.text .run-output}
+store 8700/s, mean latency 0.78 ms
+```
+:::
+
+Part (b) rewards the last percent. Ninety-nine halves the load of ninety-eight.
+
+::: {#exm-cl-last-percent}
+#### The last percent
+
+From $h = 0.98$ to $0.99$ the store's load halves, although the hit ratio rose by one point; from $0.5$ to $0.51$ it falls by $2\%$.
+:::
+
+Part (a) also gives the tail. Misses are the slow requests.
+
+::: {#exm-cl-tail}
+#### The tail is the misses
+
+If $5\%$ of reads miss and a miss takes $6\,\mathrm{ms}$ while a hit takes $0.5\,\mathrm{ms}$, the p99 is a miss: the cache improves the mean by a factor of seven and the p99 not at all.
+:::
+
+Part (c) gives Xu's expiration advice its meaning. The TTL is the staleness bound.
+
+::: {#exm-cl-xu-ttl}
+#### Choosing the TTL
+
+"It is advisable not to make the expiration date too short as this will cause the system to reload data from the database too frequently. Meanwhile, it is advisable not to make the expiration date
+too long as the data can become stale" [@SystemDesignInterview2021, Ch. 1]. Part (c) bounds the staleness by $\Delta$, and @prp-cdn-ttl-hit-ratio gives the hit ratio $\lambda\Delta/(1 + \lambda\Delta)$ for
+a key requested at rate $\lambda$.
+:::
+
+The two effects of a TTL in one table. Hit ratio rises with it, freshness falls.
+
+::: {#exm-cl-ttl-table}
+#### TTL against hit ratio
+
+For a key read $10$ times per second, @prp-cdn-ttl-hit-ratio's formula gives the hit ratio; part (c) gives the staleness bound.
+
+```{.python .run}
+lam = 10
+for d in (0.1, 1, 10, 60):
+    print(f"TTL {d:5.1f} s: hit ratio {lam * d / (1 + lam * d):.3f}, staleness <= {d} s")
+```
+
+```{.text .run-output}
+TTL   0.1 s: hit ratio 0.500, staleness <= 0.1 s
+TTL   1.0 s: hit ratio 0.909, staleness <= 1 s
+TTL  10.0 s: hit ratio 0.990, staleness <= 10 s
+TTL  60.0 s: hit ratio 0.998, staleness <= 60 s
+```
+:::
+
+Layers multiply misses. The store sees the product.
+
+::: {#exm-cl-layers}
+#### Two layers
+
+A client cache with $h_1 = 0.5$ in front of a service cache with $h_2 = 0.9$ (on the client's misses) sends $0.5 \times 0.1 = 5\%$ of reads to the store, by part (a) applied twice.
+:::
+
+Part (b) explains why caches scale stores. Twenty times the capacity.
+
+::: {#exm-cl-scale}
+#### A cache as capacity
+
+With $h = 0.95$ the store supports $1/(1 - h) = 20$ times the read rate it could alone; Liu's caution is that "you might consider caching as a possible solution" only after computing such a rate
+[@liuSystemDesignInterview2020, Ch. 5, "Improve Throughput"].
+:::
+
+Part (a) needs a stable hit ratio. A cold cache has none.
+
+::: {#exm-cl-cold}
+#### A cold start
+
+A freshly started cache has $h = 0$ until it fills, so the store sees the full load, the "cold start problem" Tan lists for write-through [@tanAcingSystemDesign2024, Sec. 4.8.2, p. 102].
+:::
+
+Part (c) does not hold for write-back. The store lags the cache instead.
+
+::: {#exm-cl-write-back}
+#### Write-back reverses the roles
+
+Under write-back the cache holds values the store does not yet have; part (c)'s hypothesis that values come from the store fails, and it is the store that is stale, by up to the flush interval.
+:::
+
+Read-through obeys the same arithmetic. Only who issues the store read changes.
+
+::: {#exm-cl-read-through}
+#### Read-through
+
+The formulas of parts (a) and (b) hold for read-through as well, with the cache's store read in place of the application's.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) by simulation. Exponential latencies.
+
+::: {#exr-cl-simulate}
+#### Checking part (a)
+
+Simulate $10^5$ reads with hit probability $0.9$, hits of mean $0.5\,\mathrm{ms}$ and store reads of mean $5\,\mathrm{ms}$, exponential, and compare the mean latency with part (a) ($t_w = 0.5$).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Part (a) gives $0.5 + 0.1 \times 5.5 = 1.05\,\mathrm{ms}$; the simulation agrees.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(3)
+n = 10**5; hit = rng.random(n) < 0.9
+lat = rng.exponential(0.5, n) + ~hit * (rng.exponential(5, n) + rng.exponential(0.5, n))
+print(f"simulated {lat.mean():.3f} ms, formula {0.5 + 0.1 * 5.5:.3f} ms")
+```
+
+```{.text .run-output}
+simulated 1.048 ms, formula 1.050 ms
+```
+::::
+:::
+
+The second exercise inverts part (b). What hit ratio does the store need?
+
+::: {#exr-cl-needed}
+#### The hit ratio the store needs
+
+The store serves $2 \times 10^4$ reads per second. What hit ratio keeps it under $70\%$ utilisation at $1.74 \times 10^5$ reads per second?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(1 - h) \times 1.74 \times 10^5 \leq 1.4 \times 10^4$, so $h \geq 0.92$.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print(f"h >= {1 - 0.7 * 2e4 / 1.74e5:.3f}")
+```
+
+```{.text .run-output}
+h >= 0.920
+```
+::::
+:::
+
+The third exercise checks part (c) on a trace with writes. Staleness never exceeds the TTL.
+
+::: {#exr-cl-staleness}
+#### Measuring staleness
+
+A key is written at random times (rate $1$ per second) and read at rate $20$ per second through cache-aside with TTL $\Delta = 2\,\mathrm{s}$ and no invalidation. Measure the largest age of the value
+served, defined as the time since the store last held it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A served value was loaded less than $\Delta$ ago and was then current, so its staleness, the time since the store replaced it, is below $\Delta$; the simulation confirms a maximum just under $2\,\mathrm{s}$.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(4)
+writes = np.cumsum(rng.exponential(1.0, 2000)); reads = np.sort(rng.uniform(0, writes[-1], 40_000))
+loaded_at, worst = -1e9, 0.0
+for t in reads:
+    if t - loaded_at >= 2.0: loaded_at = t
+    nxt = writes[np.searchsorted(writes, loaded_at, side="right")]   # first write after the load
+    worst = max(worst, t - nxt) if nxt < t else worst
+print(f"largest staleness {worst:.3f} s (TTL 2 s)")
+```
+
+```{.text .run-output}
+largest staleness 1.987 s (TTL 2 s)
+```
+::::
+:::
+
+The fourth exercise compares two caches by cost. Memory against store capacity.
+
+::: {#exr-cl-cost}
+#### Is the cache worth it
+
+A cache server costs as much as $0.2$ of a store server and holds enough to give $h = 0.9$; a store server serves $2 \times 10^4$ reads per second. For $1.74 \times 10^5$ reads per second, compare store servers
+alone with store servers plus four cache servers.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Alone: $9$ store servers. With the cache: $1.74 \times 10^4$ reads reach the store, $1$ server, plus $4 \times 0.2 = 0.8$: $1.8$ server-equivalents instead of $9$.
+
+## Python
+
+The counts.
+
+```{.python .run}
+import math
+lam, cap = 1.74e5, 2e4
+print("alone", math.ceil(lam / cap), "| with cache", math.ceil(0.1 * lam / cap) + 4 * 0.2)
+```
+
+```{.text .run-output}
+alone 9 | with cache 1.8
+```
+::::
+:::
+
+The fifth exercise asks how much of the mean latency the hit ratio buys. Part (a) differentiated.
+
+::: {#exr-cl-derivative}
+#### Latency per point of hit ratio
+
+Using part (a), how much does the mean latency fall per percentage point of hit ratio with $t_s + t_w = 5.5\,\mathrm{ms}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The latency is linear in $h$ with slope $-(t_s + t_w)$: $0.055\,\mathrm{ms}$ per point, the same at every $h$, while the store's load falls by a factor that grows as $h \to 1$ (part (b)).
+
+## Python
+
+The slope.
+
+```{.python .run}
+print(5.5 / 100, "ms per point")
+```
+
+```{.text .run-output}
+0.055 ms per point
+```
+::::
+:::
+
+The sixth exercise generalises part (a) to two layers. Products of miss ratios.
+
+::: {#exr-cl-two-layers}
+#### Two layers
+
+Prove that two layers with hit ratios $h_1$ and $h_2$ (the second measured on the first's misses) send a fraction $(1 - h_1)(1 - h_2)$ of reads to the store.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A fraction $1 - h_1$ of reads reaches the second layer, by part (a), and of those a fraction $1 - h_2$ reaches the store.
+
+## Python
+
+A simulation with independent hits.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(5)
+m1 = rng.random(10**6) > 0.5; m2 = rng.random(10**6) > 0.9
+print(f"{np.mean(m1 & m2):.4f} vs {0.5 * 0.1}")
+```
+
+```{.text .run-output}
+0.0499 vs 0.05
+```
+::::
+:::
+
+The seventh exercise checks part (c) against the race of @exr-cp-race. The bound holds.
+
+::: {#exr-cl-race-bound}
+#### The race within the bound
+
+In @exr-cp-race, let R read at time $t'$ and put at $t > t'$. Show that part (c) holds when the TTL is counted from $t'$, and what happens when it is counted from $t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If the TTL is counted from R's store read, part (c) holds as stated: the stale value is served for less than $\Delta$ after that read. If, as many caches do, the TTL is counted from the put,
+a reader that stalls for $s$ between reading and putting extends the bound to $\Delta + s$; this is why part (c) counts from the read.
+
+## Python
+
+The two measurements.
+
+```{.python .run}
+t_read, t_put, ttl = 0.0, 3.0, 2.0
+print(f"served until {t_put + ttl} s; staleness measured from the read up to {t_put + ttl - t_read} s")
+```
+
+```{.text .run-output}
+served until 5.0 s; staleness measured from the read up to 5.0 s
+```
+::::
+:::
+
+The eighth exercise uses part (b) to argue for a cache over a replica. Read replicas scale linearly.
+
+::: {#exr-cl-vs-replicas}
+#### A cache or replicas
+
+To serve $10^5$ reads per second with store servers of $2 \times 10^4$, compare five read replicas with one store and a cache of $h = 0.8$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Five replicas, each a full copy. With $h = 0.8$, $2 \times 10^4$ reads reach one store server. The cache needs memory only for the hot keys; replicas need full copies but serve every key equally.
+
+## Python
+
+The counts.
+
+```{.python .run}
+print("replicas", 1e5 / 2e4, "| store reads with cache", 0.2 * 1e5)
+```
+
+```{.text .run-output}
+replicas 5.0 | store reads with cache 20000.0
+```
+::::
+:::
+
+The ninth exercise asks what part (a) says about writes. They are not cached reads.
+
+::: {#exr-cl-writes}
+#### Writes and the store
+
+With write-around, writes at rate $w$ all reach the store and each invalidation causes at most one extra miss. Bound the store's total load.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$w$ writes plus $(1 - h)\lambda$ reads, where $h$ already counts the misses caused by invalidations; if invalidations are the only misses after warm-up, the read misses are at most $w$, so the store's load is at
+most $2w$ plus cold misses.
+
+## Python
+
+For $w = 2000$ and $\lambda = 1.74 \times 10^5$.
+
+```{.python .run}
+w, lam = 2000, 1.74e5
+print(f"store load <= {2 * w} plus cold misses; hit ratio >= {1 - w / lam:.4f}")
+```
+
+```{.text .run-output}
+store load <= 4000 plus cold misses; hit ratio >= 0.9885
+```
+::::
+:::
+
+The tenth exercise sets the feed's TTL with part (c). Freshness is a requirement.
+
+::: {#exr-cl-feed-ttl}
+#### The feed's TTL
+
+The feed must show a new photo within $5\,\mathrm{s}$ (@exm-req-photoshare's freshness requirement). Using part (c), what TTL may the feed cache use, and what hit ratio does @prp-cdn-ttl-hit-ratio give for a
+user who refreshes once every $10\,\mathrm{s}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\Delta \leq 5\,\mathrm{s}$; with $\lambda = 0.1$ per second, $h = 0.5/1.5 = 0.33$: a per-user feed cache helps little, so feeds are cached per photo or invalidated on upload instead.
+
+## Python
+
+The hit ratio.
+
+```{.python .run}
+lam, d = 0.1, 5
+print(f"h = {lam * d / (1 + lam * d):.2f}")
+```
+
+```{.text .run-output}
+h = 0.33
+```
+::::
+:::
+::::

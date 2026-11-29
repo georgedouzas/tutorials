@@ -1,0 +1,376 @@
+---
+pagetitle: "Transformers and Foundation Models"
+---
+
+# Transformers and Foundation Models {#sec-sup-transformers}
+
+Transformers revolutionized not just sequence modeling, but the entire paradigm of machine learning. Introduced in "Attention is
+All You Need" [@vaswani2017attention, Secs. 1, 4], Transformers replaced recurrence with attention mechanisms, enabling parallel computation
+and better modeling of long-range dependencies. This architectural innovation has led to the era of foundation models—large-scale
+pre-trained models that serve as starting points for diverse downstream tasks, from natural language processing to computer vision
+and beyond.
+
+For more on this topic, see @bishop2024deeplearning [Secs. 12.1, 12.3], @theodoridis2025ml [Sec. 19.3] and @aggarwalNeuralNetworksDeep2023 [Sec. 12.2.5].
+
+The impact cannot be overstated: Transformers power modern language models like GPT-4 and Claude, vision models like CLIP and
+Stable Diffusion, and multimodal systems that understand both text and images. They have achieved human-level or superhuman
+performance on numerous benchmarks and enabled capabilities previously thought impossible, such as few-shot learning and emergent
+reasoning abilities.
+
+**Motivation:** Recurrent Neural Networks (RNNs) have fundamental limitations that Transformers address:
+
+1. **Sequential computation:** RNNs process tokens one at a time, preventing parallelization across the sequence. For a sequence
+of length $n$, we must perform $n$ sequential steps, making training slow even with powerful GPUs.
+
+2. **Long-range dependencies:** Information must pass through many recurrent steps to connect distant tokens. For a dependency
+spanning 100 tokens, the gradient must backpropagate through 100 steps, leading to vanishing gradients despite LSTM/GRU
+improvements.
+
+3. **Fixed computation per token:** Each token gets the same amount of computation regardless of complexity. Some tokens (like
+"the") need less processing than others (like "antidisestablishmentarianism").
+
+4. **Limited context:** RNNs struggle with sequences longer than a few hundred tokens due to the information bottleneck of the
+hidden state.
+
+Transformers address all these issues through self-attention, which directly models relationships between all positions in
+parallel, with computation that scales with sequence length squared rather than being sequential.
+
+## Attention Mechanism
+
+**Core Idea:** Attention allows the model to dynamically focus on relevant parts of the input when producing each output. Instead
+of compressing the entire sequence into a fixed-size vector (as RNNs do), attention computes a weighted combination of all inputs,
+where the weights are learned based on relevance.
+
+:::: {.statement-box}
+::: {#def-sup-scaled-dot-product-attention}
+#### Scaled dot-product attention
+
+**Scaled Dot-Product Attention:** The fundamental building block. Given queries $\mathbf{Q} \in \mathbb{R}^{n \times d_k}$, keys
+$\mathbf{K} \in \mathbb{R}^{m \times d_k}$, and values $\mathbf{V} \in \mathbb{R}^{m \times d_v}$:
+
+$$\text{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) =
+\text{softmax}\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}}\right)\mathbf{V}$$
+
+:::
+
+::::
+
+**Step-by-step computation:**
+
+1. **Compute similarity scores:** $\mathbf{S} = \mathbf{Q}\mathbf{K}^\top \in \mathbb{R}^{n \times m}$ where $S_{ij} =
+\mathbf{q}_i^\top\mathbf{k}_j$ measures how much query $i$ should attend to key $j$
+
+2. **Scale:** Divide by $\sqrt{d_k}$ to prevent large magnitudes that push softmax into saturation regions with vanishing
+gradients
+
+3. **Normalize:** Apply softmax row-wise to get attention weights: $$\alpha_{ij} = \frac{\exp(S_{ij}/\sqrt{d_k})}{\sum_{j'=1}^m
+   \exp(S_{ij'}/\sqrt{d_k})}$$
+   
+   Now $\sum_j \alpha_{ij} = 1$ and $\alpha_{ij} \in [0,1]$
+
+4. **Weighted sum:** Output is weighted combination of values: $$\mathbf{o}_i = \sum_{j=1}^m \alpha_{ij} \mathbf{v}_j$$
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is qualitative and shows what queries, keys and values stand for in translation. The second puts
+numbers into the formula of @def-sup-scaled-dot-product-attention.
+
+::: {#exm-sup-attention-translation}
+#### Attention in translation
+
+**Intuition with Example:** Consider translating "The cat sat on the mat" to French. When generating "chat" (cat), the model
+should attend strongly to "cat" but also somewhat to "The" (for gender agreement in French). The attention mechanism learns these
+relationships: - **Queries:** "What am I trying to generate?" (current decoder state) - **Keys:** "What information is available?"
+(encoder representations) - **Values:** "What is that information?" (encoder representations) - **Attention weights:**
+$\alpha_{ij}$ indicates how much the $i$-th output position attends to the $j$-th input position
+:::
+
+A single query and two keys in two dimensions are enough to follow the four steps. The scaling and the softmax can be
+checked by hand.
+
+::: {#exm-sup-attention-numbers}
+#### One query, two keys
+
+Let $\mathbf{q} = (1, 0)$, $\mathbf{k}_1 = (1, 0)$, $\mathbf{k}_2 = (0, 1)$, $d_k = 2$, and scalar values $v_1 = 10$,
+$v_2 = 0$. The scores are $1$ and $0$, scaled to $0.707$ and $0$; the softmax gives weights $0.670$ and $0.330$, and the
+output is $6.70$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The scaling by $\sqrt{d_k}$ is justified above by a variance computation for random queries and keys. The exercise asks
+for that computation.
+
+::: {#exr-sup-attention-scaling}
+#### Variance of a dot product
+
+Let $\mathbf{q}, \mathbf{k} \in \mathbb{R}^{d_k}$ have independent components with mean $0$ and variance $1$. Show that
+$\operatorname{Var}(\mathbf{q}^\top\mathbf{k}) = d_k$, so that $\mathbf{q}^\top\mathbf{k}/\sqrt{d_k}$ has variance $1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+Each product $q_ik_i$ has mean $0$ and variance $\mathbb{E}[q_i^2]\mathbb{E}[k_i^2] = 1$, and the $d_k$ products are
+independent, so the variance of their sum is $d_k$. Dividing by $\sqrt{d_k}$ divides the variance by $d_k$.
+:::
+::::
+
+**Why Scaling by $\sqrt{d_k}$?** For large $d_k$, dot products $\mathbf{q}^\top\mathbf{k}$ have variance $d_k$ (assuming unit
+variance inputs). Without scaling, softmax receives inputs with large magnitudes, pushing it into regions where gradients are
+extremely small. Dividing by $\sqrt{d_k}$ keeps variance at 1, maintaining healthy gradients. This is similar to the
+initialization strategies discussed in @sec-neural-networks.
+
+**Self-Attention:** When queries, keys, and values all come from the same sequence, we have self-attention:
+
+$$\mathbf{Q} = \mathbf{X}\mathbf{W}_Q, \quad \mathbf{K} = \mathbf{X}\mathbf{W}_K, \quad \mathbf{V} = \mathbf{X}\mathbf{W}_V$$
+
+where $\mathbf{X} \in \mathbb{R}^{n \times d}$ is the input sequence and $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V \in
+\mathbb{R}^{d \times d_k}$ are learned projection matrices. Each token attends to all other tokens (including itself) to build a
+contextualized representation.
+
+**Computational Complexity:** - **Self-attention:** $O(n^2 d)$ where $n$ is sequence length, $d$ is dimension - Computing
+$\mathbf{QK}^\top$: $O(n^2 d)$
+- Softmax: $O(n^2)$
+- Multiplying by $\mathbf{V}$: $O(n^2 d)$
+- **RNN:** $O(nd^2)$ but must be
+  computed sequentially - **Trade-off:** For $n < d$ (typical: $n \approx 512$, $d \approx 768$), self-attention is faster and
+  fully parallelizable
+
+The quadratic complexity in sequence length is the main limitation of Transformers, motivating efficient variants discussed later.
+
+## Multi-Head Attention
+
+One attention function computes one weighting of the values; several in parallel can capture several kinds of
+relationship at once.
+
+Instead of performing a single attention function, multi-head attention projects queries, keys, and values $h$ times with
+different learned projections, performs attention in parallel, then concatenates:
+
+:::: {.statement-box}
+::: {#def-sup-multi-head-attention}
+#### Multi-head attention
+
+$$\text{MultiHead}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{Concat}(\text{head}_1, \ldots, \text{head}_h)\mathbf{W}_O$$
+
+where each head computes:
+
+$$\text{head}_i = \text{Attention}(\mathbf{Q}\mathbf{W}_i^Q, \mathbf{K}\mathbf{W}_i^K, \mathbf{V}\mathbf{W}_i^V)$$
+
+with projection matrices $\mathbf{W}_i^Q, \mathbf{W}_i^K, \mathbf{W}_i^V \in \mathbb{R}^{d \times d_k}$ where typically $d_k =
+d/h$, and output projection $\mathbf{W}_O \in \mathbb{R}^{hd_v \times d}$.
+
+:::
+
+::::
+
+**Why Multiple Heads?** Different heads can specialize in different types of relationships: - **Head 1:** Might learn syntactic
+dependencies (subject-verb agreement) - **Head 2:** Might learn semantic relationships (co-reference resolution) - **Head 3:**
+Might learn positional patterns (adjacent words)
+
+Empirically, different heads in trained models do learn different attention patterns. This is analogous to how different
+convolutional filters learn different features in CNNs (@sec-neural-networks).
+
+**Parameter Count:** For $h$ heads with model dimension $d$ and $d_k = d_v = d/h$: $$\text{Parameters} = 3hd_k d + hd_v d = 4hd_k
+d = 4d^2$$
+
+The total parameter count is the same as a single large attention head, but splitting across multiple subspaces provides better
+representational capacity. Typical configuration: $h=8$ or $h=16$ heads with $d_k = d_v = 64$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The parameter count $4d^2$ is independent of the number of heads. The example evaluates it for the configuration of the
+original Transformer.
+
+::: {#exm-sup-multi-head-size}
+#### The original configuration
+
+With $d = 512$ and $h = 8$ heads, each head has $d_k = d_v = 64$, and the projections hold $4 \cdot 512^2 =
+1{,}048{,}576$ weights, the same as one head of dimension $512$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+Splitting into heads also leaves the cost of the score matrices unchanged. The exercise counts the multiplications needed
+for $\mathbf{Q}\mathbf{K}^\top$ in both cases.
+
+::: {#exr-sup-multi-head-cost}
+#### Cost of the scores
+
+Show that computing $\mathbf{Q}\mathbf{K}^\top$ for all $h$ heads with $d_k = d/h$ costs the same number of multiplications
+as for a single head of dimension $d$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+One head costs $n^2 d_k$ multiplications for an $n \times d_k$ by $d_k \times n$ product, so $h$ heads cost $h n^2 d/h =
+n^2 d$, the cost of one head with $d_k = d$.
+:::
+::::
+
+## Positional Encoding
+
+A critical challenge: attention is permutation-invariant! The operation $\text{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V})$
+produces the same output regardless of the order of rows in $\mathbf{K}$ and $\mathbf{V}$. But order matters in sequences: "dog
+bites man" ≠ "man bites dog".
+
+**Solution:** Inject positional information into the input embeddings.
+
+:::: {.statement-box}
+::: {#def-sup-sinusoidal-positional-encoding}
+#### Sinusoidal positional encoding
+
+**Sinusoidal Positional Encoding:** Add position-dependent signals to embeddings:
+
+$$\text{PE}_{(pos, 2i)} = \sin\left(\frac{pos}{10000^{2i/d}}\right)$$ $$\text{PE}_{(pos, 2i+1)} =
+\cos\left(\frac{pos}{10000^{2i/d}}\right)$$
+
+where $pos \in \{0, 1, \ldots, n-1\}$ is the position and $i \in \{0, 1, \ldots, d/2-1\}$ is the dimension index.
+
+:::
+
+::::
+
+**Properties:** - Each dimension has a different frequency: dimension 0 oscillates every $2\pi$ positions, dimension $d-1$
+oscillates every $2\pi \cdot 10000$ positions - For any fixed offset $k$, $\text{PE}_{pos+k}$ can be represented as a linear
+function of $\text{PE}_{pos}$, allowing the model to learn relative positions - Can extrapolate to longer sequences than seen
+during training (though performance degrades)
+
+**Learned Positional Embeddings:** Modern models (GPT, BERT) often use learned position embeddings: a lookup table $\mathbf{P} \in
+\mathbb{R}^{n_{\max} \times d}$ where $n_{\max}$ is the maximum sequence length. Works well in practice but cannot extrapolate
+beyond $n_{\max}$.
+
+**Rotary Position Embeddings (RoPE):** Used in modern LLMs (LLaMA, PaLM), RoPE applies rotation matrices to queries and keys based
+on position, providing better extrapolation to longer sequences than seen during training.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+For a tiny model dimension the encoding of one position can be written out in full. The example does it for $d = 4$.
+
+::: {#exm-sup-positional-encoding-small}
+#### Encoding position 1 with $d = 4$
+
+The two frequencies are $1$ and $1/10000^{2/4} = 0.01$, so $\text{PE}_1 = (\sin 1, \cos 1, \sin 0.01, \cos 0.01) \approx
+(0.841, 0.540, 0.010, 1.000)$. The first pair turns fast with position, the second slowly.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The claim that $\text{PE}_{pos+k}$ is a linear function of $\text{PE}_{pos}$ follows from the addition formulas. The
+exercise proves it for one frequency.
+
+::: {#exr-sup-positional-encoding-shift}
+#### Shifts are rotations
+
+For one frequency $\omega$, show that $(\sin\omega(p + k), \cos\omega(p + k))$ is obtained from $(\sin\omega p,
+\cos\omega p)$ by a matrix that depends on $k$ only.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+By the addition formulas,
+$$\begin{pmatrix} \sin\omega(p + k) \\ \cos\omega(p + k) \end{pmatrix} = \begin{pmatrix} \cos\omega k & \sin\omega k \\
+-\sin\omega k & \cos\omega k \end{pmatrix}\begin{pmatrix} \sin\omega p \\ \cos\omega p \end{pmatrix},$$
+a rotation by $\omega k$, independent of $p$. Stacking these blocks over all frequencies gives the linear map.
+:::
+::::
+
+## Transformer Architecture
+
+**Encoder Block:** Repeated $N$ times (typically $N=6$):
+
+1. **Multi-Head Self-Attention:** $$\mathbf{Z} = \text{MultiHead}(\mathbf{X}, \mathbf{X}, \mathbf{X})$$
+
+2. **Add & Norm:** Residual connection + layer normalization: $$\mathbf{X}' = \text{LayerNorm}(\mathbf{X} + \mathbf{Z})$$
+
+3. **Feed-Forward Network:** Applied position-wise: $$\text{FFN}(\mathbf{x}) = \text{ReLU}(\mathbf{x}\mathbf{W}_1 +
+   \mathbf{b}_1)\mathbf{W}_2 + \mathbf{b}_2$$
+   
+   Typically $d_{\text{ff}} = 4d$ (e.g., 2048 for $d=512$)
+
+4. **Add & Norm:** $$\mathbf{X}'' = \text{LayerNorm}(\mathbf{X}' + \text{FFN}(\mathbf{X}'))$$
+
+**Decoder Block:** Repeated $N$ times:
+
+1. **Masked Multi-Head Self-Attention:** Prevents attending to future positions: $$\text{Mask}_{ij} = \begin{cases} 0 & \text{if }
+   i \geq j \\ -\infty & \text{if } i < j \end{cases}$$
+   
+   Applied before softmax to zero out future positions
+
+2. **Add & Norm**
+
+3. **Cross-Attention:** Attend to encoder output: $$\mathbf{Z} = \text{MultiHead}(\mathbf{X}_{\text{dec}},
+   \mathbf{X}_{\text{enc}}, \mathbf{X}_{\text{enc}})$$
+   
+   Queries from decoder, keys and values from encoder
+
+4. **Add & Norm**
+
+5. **Feed-Forward Network**
+
+6. **Add & Norm**
+
+**Full Architecture:** ``` Input Embedding + Positional Encoding ↓ Encoder Stack (N layers) ↓ Decoder Stack (N layers) ↓ Linear +
+Softmax ↓ Output Probabilities ```
+
+## Training Details
+
+**Layer Normalization:** Applied before each sub-layer (Pre-LN) or after (Post-LN):
+
+$$\text{LayerNorm}(\mathbf{x}) = \frac{\mathbf{x} - \mu}{\sqrt{\sigma^2 + \varepsilon}} \odot \boldsymbol{\gamma} +
+\boldsymbol{\beta}$$
+
+where $\mu, \sigma^2$ computed across features (not batch).
+
+**Residual Connections:** Enable training very deep networks (similar to ResNets, see @sec-neural-networks).
+
+**Dropout:** Applied to: - Attention weights - Output of each sub-layer - Embeddings
+
+Typical rate: 0.1
+
+**Label Smoothing:** Regularization technique for classification: $$\tilde{y}_k = (1-\varepsilon)y_k + \varepsilon/K$$
+
+Prevents overconfident predictions.
+
+**Warmup Learning Rate Schedule:** $$\eta_t = d^{-0.5} \cdot \min(t^{-0.5}, t \cdot \text{warmup}^{-1.5})$$
+
+Increase learning rate linearly for warmup steps, then decay.
+
+## Modern Transformer Variants
+
+**BERT (Bidirectional Encoder Representations from Transformers):** - Encoder-only architecture - Pre-trained on masked language
+modeling and next sentence prediction - Fine-tuned for downstream tasks - Revolutionized NLP transfer learning
+
+**GPT (Generative Pre-trained Transformer):** - Decoder-only architecture - Pre-trained on language modeling (predict next token)
+- Scaled to billions of parameters (GPT-3: 175B) - Few-shot and zero-shot learning capabilities
+
+**Vision Transformer (ViT):** - Apply Transformers to images - Split image into patches, treat as sequence - Competitive with CNNs
+on large datasets - Shows Transformers are not limited to sequences
+
+**Efficient Transformers:** Address $O(n^2)$ complexity: - **Linformer:** Linear attention through low-rank approximation -
+**Performer:** Kernel-based attention approximation - **Longformer:** Sparse attention patterns - **BigBird:** Combination of
+global, local, and random attention
+
+## Advantages of Transformers
+
+1. **Parallelization:** All positions processed simultaneously 2. **Long-range dependencies:** Direct connections between all
+positions 3. **Interpretability:** Attention weights show what model focuses on 4. **Transfer learning:** Pre-trained models work
+across tasks 5. **Scalability:** Performance improves with scale (data, parameters, compute)
+
+## Limitations
+
+1. **Quadratic complexity:** $O(n^2)$ memory and computation in sequence length 2. **Data hungry:** Requires large datasets for
+training from scratch 3. **Positional encoding:** Not as natural as RNN's inherent sequentiality 4. **Interpretability:** Despite
+attention weights, still largely black box 5. **Computational cost:** Large models require significant resources
+
+## Practical Considerations
+
+**Memory Requirements:** For sequence length $n$, batch size $b$, dimension $d$: - Attention scores: $O(bhn^2)$ where $h$ is
+number of heads - Activations: $O(bnd)$
+- Dominates for long sequences
+
+**Inference:** Autoregressive generation (one token at a time) is slow. Caching key-value pairs speeds up.
+
+**Fine-tuning:** Pre-trained Transformers can be fine-tuned with small datasets: 1. Use pre-trained weights (BERT, GPT, etc.) 2.
+Add task-specific head 3. Fine-tune with low learning rate
+
+**Applications:** - **NLP:** Translation, summarization, question answering, text generation - **Vision:** Image classification,
+object detection, segmentation - **Speech:** Speech recognition, synthesis - **Multimodal:** Image captioning, visual question
+answering - **Protein folding:** AlphaFold uses Transformer-based architecture - **Code generation:** GitHub Copilot, CodeX
+
+Transformers represent a paradigm shift in deep learning, demonstrating that attention mechanisms can replace recurrence entirely.
+Their success has led to the "foundation model" era, where large pre-trained Transformers serve as starting points for diverse
+downstream tasks [@bishop2024deeplearning, Sec. 12.3.5; @theodoridis2025ml, Secs. 19.4, 19.5].

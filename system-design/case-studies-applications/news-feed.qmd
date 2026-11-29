@@ -1,0 +1,522 @@
+---
+pagetitle: "A news feed"
+---
+
+# A news feed {#sec-news-feed}
+
+A news feed shows each user the recent posts of the people they follow. Xu's interviewer sets "10 million DAU" and up to "5000" friends, with the feed "sorted by reverse chronological order" [@SystemDesignInterview2021, Ch. 11].
+This section designs it from caches (@def-cache-patterns), queues (@def-message-queue) and partitioning (@def-partitioning).
+
+For more on this topic, see @SystemDesignInterview2021 [Ch. 11], @tanAcingSystemDesign2024 [Ch. 16, pp. 354-373] and @sinhaSystemDesignGuide2024 [Ch. 11].
+
+## The design
+
+@fig-nfd-arch shows the two flows: publishing through a fan-out service, retrieval from a feed cache.
+
+![The news feed: a post is stored and handed to a fan-out service, which reads the author's followers and appends the post's identifier to each follower's feed cache through a queue; a feed request reads identifiers from the feed cache, merges celebrities' recent posts, and hydrates them from the post and user caches.](figures/news_feed.svg){#fig-nfd-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-news-feed}
+#### News feed
+
+1. **Publishing** stores a post and hands it to a **fan-out service**; **retrieval** returns a user's feed, the recent posts of the accounts the user follows, ranked by time or by a score.
+2. Under **fan-out on write** (push) the fan-out service appends the post's identifier to the **feed cache** of each follower when the post is published; under **fan-out on read** (pull) a user's feed is assembled when it is
+   requested, from the recent posts of each followee. A **hybrid** pushes the posts of accounts with at most $F$ followers and pulls those of accounts with more.
+3. The feed cache holds, per user, a bounded list of post identifiers; retrieval **hydrates** them from post and user caches; media are served from a CDN.
+4. A **ranking** score may replace time order, for example by the affinity between viewer and author, the post's weight and its age.
+:::
+
+::::
+
+Items 1 and 2 are Xu's: "Fanout on write. With this approach, news feed is pre-computed during write time", "Fanout on read. The news feed is generated during read time", and the hybrid: "we use a push model for the majority of users.
+For celebrities or users who have many friends/followers, we let followers pull news content on-demand to avoid system overload" [@SystemDesignInterview2021, Ch. 11, "Fanout service"]. Item 3 is Xu's: "only IDs are stored. To keep the
+memory size small, we set a configurable limit", and "the news feed service fetches the complete user and post objects from caches (user cache and post cache) to construct the fully hydrated news feed"
+[@SystemDesignInterview2021, Ch. 11, "Fanout service" and "Newsfeed retrieval deep dive"]. Item 4 follows Liu's EdgeRank: "Facebook's feed ranking algorithm functions by looking at user affinity, content weight, and time-based decay"
+[@liuSystemDesignInterview2020, App. 5, "EdgeRank"].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+@def-load-estimate for Xu's feed. Reads dominate, and fan-out multiplies writes.
+
+::: {#exm-nfd-estimate}
+#### The estimate
+
+$10^7$ users loading the feed $10$ times a day make $1157$ reads a second; posting $0.5$ times a day with $200$ followers each, $58$ posts a second become $1.2 \times 10^4$ feed-cache inserts a second under push. Feed caches of $500$
+identifiers of $8$ bytes are $40\,\mathrm{GB}$ for all users.
+
+```{.python .run}
+U = 1e7
+print(round(U * 10 / 86400), round(U * 0.5 / 86400), round(U * 0.5 * 200 / 86400), U * 500 * 8 / 1e9, "GB")
+```
+
+```{.text .run-output}
+1157 58 11574 40.0 GB
+```
+:::
+
+The algorithmic core: a cost model on a seeded heavy-tailed follower graph. The threshold $F$ trades writes and the largest fan-out against work at read time.
+
+::: {#exm-nfd-cost-model}
+#### Push against pull
+
+$10^5$ users with Zipf follower counts posting $0.5$ times a day; for thresholds $F$, the feed-cache inserts a day, the celebrity timelines merged per feed load, and the largest fan-out of a single post. Pushing everything
+minimises total work, because feeds are loaded more often than posts are written, but a single post then fans out to half the users; pulling everything makes each load merge about ten timelines:
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1501)
+U = 10**5
+followers = np.minimum(rng.zipf(1.9, U), U - 1)                 # heavy-tailed follower counts
+posts = rng.poisson(0.5, U)                                      # posts per user per day
+def costs(F):
+    """Hybrid with threshold F: feed-cache inserts a day, timelines pulled per feed load, largest single fan-out."""
+    push = followers <= F
+    writes = int((posts * followers)[push].sum())
+    pulled = round(float(followers[~push].sum() / U), 2)         # celebrities followed by a user, on average
+    biggest = int(followers[push].max())
+    return writes, pulled, biggest
+for F in (10, 100, 1000, 10**4, 10**5): print(F, costs(F))
+```
+
+```{.text .run-output}
+10 (91478, 10.44, 10)
+100 (183010, 8.6, 100)
+1000 (301249, 6.29, 1000)
+10000 (431894, 3.63, 8778)
+100000 (488127, 0.0, 54238)
+```
+:::
+
+Item 2's push for an account with ten million followers. The write takes long and wastes work on inactive followers.
+
+::: {#exm-nfd-celebrity}
+#### A celebrity's post
+
+Pushing one post to $10^7$ followers at $10^5$ inserts a second per worker pool takes $100\,\mathrm{s}$; Xu calls this the "hotkey problem", and with $30\%$ of followers active today, $70\%$ of the inserts are never read.
+
+```{.python .run}
+print(1e7 / 1e5, "s;", 0.7 * 1e7, "wasted inserts")
+```
+
+```{.text .run-output}
+100.0 s; 7000000.0 wasted inserts
+```
+:::
+
+Item 3's hydration. Identifiers first, objects from caches second.
+
+::: {#exm-nfd-retrieval}
+#### Retrieval in code
+
+Illustrative service code:
+
+```{.python .illustrative}
+def get_feed(user_id, limit=20):
+    ids = feed_cache.lrange(f"feed:{user_id}", 0, limit - 1)          # pushed posts
+    for celeb in celebrities_followed(user_id):                         # pulled posts (hybrid)
+        ids += post_cache.recent(celeb, limit)
+    ids = sorted(set(ids), key=post_time, reverse=True)[:limit]
+    posts = post_cache.mget(ids)                                        # hydrate
+    users = user_cache.mget({p.author for p in posts})
+    return render(posts, users)
+```
+
+:::
+
+Item 3 uses several caches. Each holds a different kind of data.
+
+::: {#exm-nfd-cache-layers}
+#### Xu's cache layers
+
+Xu's five layers: "News Feed", "Content", "Social Graph", "Action" and "Counters" [@SystemDesignInterview2021, Ch. 11, "Cache architecture"]; a feed request touches the first three, likes and counts touch the
+last two.
+:::
+
+Item 4's three factors in a stub score. Affinity, weight and decay multiply.
+
+::: {#exm-nfd-edgerank}
+#### A ranking score
+
+A score $a \cdot w \cdot e^{-t/T}$ with affinity $a$, weight $w$ and age $t$:
+
+```{.python .run}
+import math
+posts = [("close friend, old", 0.9, 1.0, 20), ("acquaintance, new", 0.2, 1.0, 1), ("close friend, photo", 0.9, 2.0, 5)]
+print(sorted(((round(a * w * math.exp(-t / 10), 3), name) for name, a, w, t in posts), reverse=True))
+```
+
+```{.text .run-output}
+[(1.092, 'close friend, photo'), (0.181, 'acquaintance, new'), (0.122, 'close friend, old')]
+```
+:::
+
+Item 2's writes go through a queue. Bursts are absorbed and drained (@prp-backlog).
+
+::: {#exm-nfd-queue}
+#### Fan-out through a queue
+
+If a news event triggers $10^6$ posts in ten minutes with $200$ followers each, $3.3 \times 10^5$ inserts a second arrive against a fan-out capacity of $10^5$: the backlog peaks at $1.4 \times 10^8$ and drains in about half an hour at
+the normal rate; feeds lag but nothing is lost.
+
+```{.python .run}
+lam1, cap, D = 1e6 * 200 / 600, 1e5, 600
+peak = (lam1 - cap) * D; print(f"{lam1:.1e} {peak:.1e}", round(peak / (cap - 1.2e4) / 60), "min")
+```
+
+```{.text .run-output}
+3.3e+05 1.4e+08 27 min
+```
+:::
+
+Tan's storage estimate for prepared feeds. Precomputing for everyone is large.
+
+::: {#exm-nfd-tan-storage}
+#### Tan's precomputed feeds
+
+Tan: storing up to $10^5$ post identifiers for each of $10^9$ users "is up to 800 TB, which may be beyond the capacity of a Redis cluster", or $16\,\mathrm{TB}$ per data centre for $2 \times 10^7$ users
+[@tanAcingSystemDesign2024, Sec. 16.3, p. 360]; Xu's bounded list per user is the remedy.
+
+```{.python .run}
+print(1e9 * 1e5 * 8 / 1e12, 2e7 * 1e5 * 8 / 1e12, "TB")
+```
+
+```{.text .run-output}
+800.0 16.0 TB
+```
+:::
+
+Xu's fan-out filters followers by settings. Muted followers receive nothing.
+
+::: {#exm-nfd-mute}
+#### Filtering before fan-out
+
+The fan-out service reads the follower list from the graph store and drops followers who muted the author: "if you mute someone, her posts will not show up on your news feed even though you are still friends"
+[@SystemDesignInterview2021, Ch. 11].
+
+```{.python .run}
+followers, muted = {"b", "c", "d"}, {"c"}
+print(sorted(followers - muted))
+```
+
+```{.text .run-output}
+['b', 'd']
+```
+:::
+
+Item 3's caches partitioned by user. Every user's feed is on one node.
+
+::: {#exm-nfd-partition}
+#### Partitioning feed caches
+
+Hashing the user identifier onto $40$ cache nodes spreads the $40\,\mathrm{GB}$ evenly, $1\,\mathrm{GB}$ each; a feed read touches one node for identifiers and a few for hydration (@prp-fan-out-tail).
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise picks item 2's $F$ from the core. A latency bound on fan-out caps it.
+
+::: {#exr-nfd-threshold}
+#### Choosing the threshold
+
+Every post must reach all feed caches within $10\,\mathrm{s}$, and the fan-out of one post proceeds at $10^3$ inserts a second. Which threshold among $10$, $10^2$, $10^3$, $10^4$, $10^5$ is the largest that meets this, and what does
+it cost at read time?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One post may fan out to at most $10^4$ followers, so $F = 10^4$, whose largest pushed account has $8778$ followers; each feed load then merges $3.6$ celebrity timelines on average, against $10.4$ with $F = 10$, and the
+daily inserts are $88\%$ of full push.
+
+## Python
+
+The largest admissible threshold.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1501)
+U = 10**5
+followers = np.minimum(rng.zipf(1.9, U), U - 1)                 # heavy-tailed follower counts
+posts = rng.poisson(0.5, U)                                      # posts per user per day
+def costs(F):
+    """Hybrid with threshold F: feed-cache inserts a day, timelines pulled per feed load, largest single fan-out."""
+    push = followers <= F
+    writes = int((posts * followers)[push].sum())
+    pulled = round(float(followers[~push].sum() / U), 2)         # celebrities followed by a user, on average
+    biggest = int(followers[push].max())
+    return writes, pulled, biggest
+ok = [F for F in (10, 100, 1000, 10**4, 10**5) if costs(F)[2] <= 10 * 1000]
+F = max(ok); print(F, costs(F), round(costs(F)[0] / costs(10**5)[0], 2))
+```
+
+```{.text .run-output}
+10000 (431894, 3.63, 8778) 0.88
+```
+::::
+:::
+
+The second exercise prices push for inactive followers. Their feeds are written and never read.
+
+::: {#exr-nfd-inactive}
+#### Inactive users
+
+If $60\%$ of users are inactive on a given day, what fraction of push inserts are wasted, and how can the waste be avoided?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+About $60\%$, if followers are like other users. Skip pushing to users inactive for more than a few days and build their feed by pull when they return; Xu lists "For inactive users or those rarely log in, pre-computing news feeds
+waste computing resources" [@SystemDesignInterview2021, Ch. 11].
+
+## Python
+
+Inserts saved per day at the estimate's rate.
+
+```{.python .run}
+print(round(0.6 * 1.2e4 * 86400))
+```
+
+```{.text .run-output}
+622080000
+```
+::::
+:::
+
+The third exercise sizes item 3's list. Users rarely scroll far.
+
+::: {#exr-nfd-cache-size}
+#### Bounding the feed list
+
+If $99\%$ of feed sessions read at most $200$ posts, what list length should the cache keep, and what happens past it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keep about $200$ to $500$ identifiers; past the end, the service falls back to pull from followees' timelines, slower but rare. Xu: "The chance of a user scrolling through thousands of posts in news feed is slim"
+[@SystemDesignInterview2021, Ch. 11].
+
+## Python
+
+Memory at two lengths.
+
+```{.python .run}
+for n in (200, 500): print(n, 1e7 * n * 8 / 1e9, "GB")
+```
+
+```{.text .run-output}
+200 16.0 GB
+500 40.0 GB
+```
+::::
+:::
+
+The fourth exercise asks what the feed promises. Eventual consistency suffices.
+
+::: {#exr-nfd-consistency}
+#### Feed consistency
+
+After posting, should the author see the post in their own feed at once, and which session guarantee is that (@def-consistency-models)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Yes: read-your-writes for the author, by inserting into their own feed synchronously or merging their own recent posts at read time; followers may see it seconds later, eventual consistency.
+
+## Python
+
+Merging the author's own post.
+
+```{.python .run}
+feed, own = [("p1", 100), ("p0", 90)], [("p2", 105)]
+print([p for p, t in sorted(feed + own, key=lambda x: -x[1])])
+```
+
+```{.text .run-output}
+['p2', 'p1', 'p0']
+```
+::::
+:::
+
+The fifth exercise removes a pushed post. Identifiers in feeds must be filtered.
+
+::: {#exr-nfd-delete}
+#### Deleting a post
+
+A post pushed to $10^4$ feeds is deleted. Must all feeds be rewritten?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+No: hydration finds the post deleted and drops it; a background job may remove the identifier from feeds lazily. Rewriting $10^4$ lists at once is the fan-out problem again.
+
+## Python
+
+Hydration skipping a deleted post.
+
+```{.python .run}
+posts = {"p1": "ok", "p2": None}
+print([p for p in ["p2", "p1"] if posts.get(p)])
+```
+
+```{.text .run-output}
+['p1']
+```
+::::
+:::
+
+The sixth exercise prices item 4. Ranking reads more candidates than it shows.
+
+::: {#exr-nfd-ranking-cost}
+#### The cost of ranking
+
+Ranking $500$ candidates to show $20$ costs a model call per candidate of $0.05\,\mathrm{ms}$. What does it add per feed load and per second at the estimate's rate?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$25\,\mathrm{ms}$ of compute per load, $29$ CPU-seconds per second at $1157$ loads a second: $42$ cores at $70\%$, plus feature lookups (@prp-dynamic-batching applies if the model is batched).
+
+## Python
+
+The numbers.
+
+```{.python .run}
+import math
+t = 500 * 0.05e-3; print(t, round(1157 * t), math.ceil(1157 * t / 0.7))
+```
+
+```{.text .run-output}
+0.025 29 42
+```
+::::
+:::
+
+The seventh exercise chooses item 2's follower store. Reads by author dominate.
+
+::: {#exr-nfd-graph-store}
+#### Where the graph lives
+
+The fan-out service reads an author's followers; the pull path reads a user's followees. Which index does each need, and how large are they for $10^7$ users with $200$ edges each?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Two adjacency lists, by author and by follower, each $2 \times 10^9$ edges of $16$ bytes, $32\,\mathrm{GB}$; partitioned by the list's owner. Xu suggests a graph database [@SystemDesignInterview2021, Ch. 11], though two key-value
+lists suffice for these two queries.
+
+## Python
+
+The size.
+
+```{.python .run}
+print(1e7 * 200 * 16 / 1e9, "GB per direction")
+```
+
+```{.text .run-output}
+32.0 GB per direction
+```
+::::
+:::
+
+The eighth exercise adds images. The CDN carries the bytes (@def-cdn).
+
+::: {#exr-nfd-media}
+#### Media in the feed
+
+If each feed load shows $10$ images of $80\,\mathrm{kB}$, what egress does the feed generate, and where does it go?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1157 \times 10 \times 80\,\mathrm{kB} = 926\,\mathrm{MB/s}$, $7.4\,\mathrm{Gbit/s}$, from the CDN; the feed service returns only URLs.
+
+## Python
+
+The bandwidth.
+
+```{.python .run}
+b = 1157 * 10 * 80e3; print(round(b / 1e6), "MB/s", round(b * 8 / 1e9, 1), "Gbit/s")
+```
+
+```{.text .run-output}
+926 MB/s 7.4 Gbit/s
+```
+::::
+:::
+
+The ninth exercise checks Sinha's Twitter-like estimate. One label is off.
+
+::: {#exr-nfd-sinha-check}
+#### Sinha's timeline estimate
+
+Sinha estimates "Peak tweets per second: 20 million users × 5 tweets/user/day ÷ 86400 seconds/day ≈ 1,200 tweets/second" and "Fanout requests for timeline generation: 100 followers/user × 1200 tweets/second ≈ 120,000
+requests/second" [@sinhaSystemDesignGuide2024, Ch. 11]. Check both.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The quotient is $1157$, so $1200$ is right as a rounding, but it is the daily average, not the peak; with a peak factor of $2$ (@def-load-estimate) the peak is about $2300$ tweets and $2.3 \times 10^5$ fan-out inserts a second.
+The fan-out product $100 \times 1200 = 1.2 \times 10^5$ is right for the average.
+
+## Python
+
+Average and peak.
+
+```{.python .run}
+avg = 20e6 * 5 / 86400
+print(round(avg), round(100 * avg), round(2 * avg), round(200 * avg))
+```
+
+```{.text .run-output}
+1157 115741 2315 231481
+```
+::::
+:::
+
+The tenth exercise summarises the feed. Estimate, fan-out, caches, ranking.
+
+::: {#exr-nfd-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$1157$ feed loads and $58$ posts a second; hybrid fan-out with $F$ near the core's optimum, through a queue; per-user lists of $500$ identifiers, $40\,\mathrm{GB}$ partitioned by user; post, user and graph caches for hydration; read-your-writes
+for authors; images from the CDN; optional ranking by affinity, weight and decay.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"loads/s": 1157, "posts/s": 58, "fanout": "hybrid", "feed_cache_GB": 40, "media": "CDN"})
+```
+
+```{.text .run-output}
+{'loads/s': 1157, 'posts/s': 58, 'fanout': 'hybrid', 'feed_cache_GB': 40, 'media': 'CDN'}
+```
+::::
+:::
+
+::::

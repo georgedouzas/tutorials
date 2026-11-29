@@ -179,6 +179,13 @@ GitHub Actions YAML. This follows System Design's rule for live services.
   DORA metrics.
 - Clashes are recorded in the conventions section of the tutorial's notation page.
 
+### Chapter pages (2026-11-29, from `site-performance`)
+
+Every chapter is a folder of pages, not one `index.qmd`: the chapter page from `openspec/templates/chapter.qmd`, one
+page per section from `openspec/templates/section.qmd`, and `exercises.qmd` from `openspec/templates/exercises.qmd`.
+The chapter is a section entry of the sidebar listing its pages in reading order. The content rules are unchanged;
+units are `##` headings on a section page. `check_content.py` reads the pages of a chapter as one chapter.
+
 ## Risks / Trade-offs
 
 - **[Fast-moving tools]** CI services, cloud products and orchestrators change yearly.

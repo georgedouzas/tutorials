@@ -1,0 +1,459 @@
+---
+pagetitle: "Lambda and Kappa architectures"
+---
+
+# Lambda and Kappa architectures {#sec-lambda-kappa}
+
+Batch jobs are accurate but late; stream processors are fresh but harder to make exact. The Lambda architecture runs both and merges their results; the Kappa architecture runs only
+the stream and replays the log when it must recompute. Reis: "In a Lambda architecture ... you have systems operating independently of each other—batch, streaming, and serving"
+[@reisFundamentalsDataEngineering2022, Ch. 3, p. 104]. This section defines both and compares them.
+
+For more on this topic, see @reisFundamentalsDataEngineering2022 [Ch. 3, pp. 104-106], @tanAcingSystemDesign2024 [Sec. 4.6.4, pp. 97-98, and Secs. 17.8-17.9, pp. 390-392] and
+@liuSystemDesignInterview2020 [Ch. 5, "Lambda Architecture"].
+
+## Batch, speed and serving layers
+
+The two architectures differ in how many code paths compute a result. @fig-lk-layers draws them.
+
+![The Lambda architecture feeds every event to a batch layer and a speed layer and merges their views when serving; the Kappa architecture keeps one stream processor and replays the
+log to recompute.](figures/lambda_kappa.svg){#fig-lk-layers width=95%}
+
+:::: {.statement-box}
+::: {#def-lambda-kappa}
+#### Lambda and Kappa architectures
+
+1. In the **Lambda architecture**, an immutable, append-only source feeds a **batch layer**, which periodically recomputes views from all data, and a **speed layer**, which updates views
+   from recent data with low latency; a **serving layer** answers queries by combining the batch view, covering data up to the last batch's cut-off, with the speed view of the data after it.
+2. In the **Kappa architecture**, a retained log is the single source; one stream processor computes all views, and a recomputation, after a change of logic, replays the log through a new
+   instance of the processor whose output replaces the old once it has caught up.
+:::
+
+::::
+
+Item 1 follows Reis, where the serving layer "provides a combined view by aggregating query results from the two layers" [@reisFundamentalsDataEngineering2022, Ch. 3, p. 104], and Tan, for
+whom "the fast pipeline trades off consistency and accuracy for lower latency ... and vice versa for the slow pipeline" [@tanAcingSystemDesign2024, Sec. 4.6.4, pp. 97-98]. Item 2 is Reis's
+account of Kreps's proposal: "why not just use a stream-processing platform as the backbone for all data handling ... Real-time and batch processing can be applied seamlessly to the same data by
+reading the live event stream directly and replaying large chunks of data for batch processing" [@reisFundamentalsDataEngineering2022, Ch. 3, p. 105]. The replacement of the old output after
+catch-up is this chapter's description; Kreps's article itself was not read.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Liu describes Lambda as two lanes. The slow lane corrects the fast one.
+
+::: {#exm-lk-liu}
+#### Fast lane and slow lane
+
+"There's lambda architecture with a fast lane and a slow lane. Fast lane tries to minimize latency at the sacrifice of completeness and accuracy like stream processing. Slow lane will have
+most, if not all the data available to compute a more accurate result for the end-user like batch processing. In practice, there's operational complexity to managing two similar systems"
+[@liuSystemDesignInterview2020, Ch. 5, "Lambda Architecture"].
+:::
+
+Item 1's serving layer in code. Views before the cut-off come from the batch view.
+
+::: {#exm-lk-merge}
+#### Serving a merged view
+
+The batch view has exact counts up to midnight; the speed view counts views since. A query adds them.
+
+```{.python .run}
+batch_view = {"p1": 1000, "p2": 400}           # up to the last batch cut-off
+speed_view = {"p1": 37, "p3": 5}               # since the cut-off
+merged = {k: batch_view.get(k, 0) + speed_view.get(k, 0) for k in sorted(set(batch_view) | set(speed_view))}
+print(merged)
+```
+
+```{.text .run-output}
+{'p1': 1037, 'p2': 400, 'p3': 5}
+```
+:::
+
+Tan's dashboard reads two tables. It fills gaps in the batch table from the speed table.
+
+::: {#exm-lk-tan-dashboard}
+#### Tan's top-products dashboard
+
+The backend "can query this view to obtain as much data from the batch table as possible and fill in the blanks with the speed table" [@tanAcingSystemDesign2024, Sec. 17.8, p. 390]: the
+serving layer of item 1 for top-$K$ lists.
+:::
+
+Tan lists the shortcuts of the speed layer. Each is corrected by the next batch.
+
+::: {#exm-lk-tan-fast}
+#### What the fast pipeline gives up
+
+The fast pipeline uses "approximation algorithms", "in-memory databases like Redis" and nodes that "may not replicate the data that they process so there may be some data loss and lower
+accuracy from node outages" [@tanAcingSystemDesign2024, Sec. 4.6.4, pp. 97-98]. In the photo service the speed layer may count approximately, or lose a few events in a crash; the nightly batch
+replaces its counts with exact ones.
+:::
+
+Reis's criticism of Lambda is maintenance. The same logic is written twice.
+
+::: {#exm-lk-reis-criticism}
+#### Two code bases
+
+"Managing multiple systems with different codebases is as difficult as it sounds, creating error-prone systems with code and data that are extremely difficult to reconcile"
+[@reisFundamentalsDataEngineering2022, Ch. 3, p. 105].
+:::
+
+Reis reports little adoption of Kappa. Streaming storage is expensive at scale.
+
+::: {#exm-lk-kappa-cost}
+#### Why Kappa is rare
+
+"Kappa architecture turns out to be complicated and expensive in practice. While some streaming systems can scale to huge data volumes, they are complex and expensive; batch storage and
+processing remain much more efficient and cost-effective for enormous historical datasets" [@reisFundamentalsDataEngineering2022, Ch. 3, p. 105]; Tan adds that Kafka storage is "not scalable
+beyond a few PBs, unlike HDFS" [@tanAcingSystemDesign2024, Sec. 17.9.1, p. 392].
+:::
+
+Tan argues that streaming errors are cheaper. A bug affects one event instead of a whole job.
+
+::: {#exm-lk-tan-errors}
+#### Errors in batch and in streams
+
+"In batch jobs, a single bug crashes an entire batch job. In streaming, a single bug only affects processing of that specific event" [@tanAcingSystemDesign2024, Sec. 17.9.1, p. 391]; the
+dead-letter queue of @def-failure-handling is what makes that true.
+:::
+
+Reis describes the Dataflow model's unification. Batches are bounded streams.
+
+::: {#exm-lk-dataflow}
+#### One model for both
+
+In the Dataflow model "all data [is viewed] as events, as the aggregation is performed over various types of windows ... Real-time and batch processing happens in the same system using
+nearly identical code" [@reisFundamentalsDataEngineering2022, Ch. 3, p. 106]: the windows of @def-stream-processing, with part (c) of @prp-windows as the bridge.
+:::
+
+Tan mentions keeping a Kafka topic indefinitely with compaction. Only the latest value per key survives.
+
+::: {#exm-lk-compaction}
+#### Log compaction
+
+Kafka "provides infinite retention with log compaction ... a Kafka topic saves storage by only storing the latest value for each message key" [@tanAcingSystemDesign2024, Sec. 17.9.1, p. 392];
+a compacted log can rebuild a table of latest values, but not counts of past events, which need every event.
+
+```{.python .run}
+log = [("p1", "sea"), ("p2", "cat"), ("p1", "sky"), ("p1", "sun")]
+compacted = {}
+for k, v in log: compacted[k] = v
+print("compacted", compacted, "| events lost for counting:", len(log) - len(compacted))
+```
+
+```{.text .run-output}
+compacted {'p1': 'sun', 'p2': 'cat'} | events lost for counting: 2
+```
+:::
+
+The running example in Lambda form. Nightly exact counts, live approximate ones.
+
+::: {#exm-lk-photo}
+#### Lambda for view counts
+
+The batch layer recomputes views per photo each night from the day's logs (@sec-mapreduce); the speed layer counts today's views in a stream with one-minute windows
+(@sec-stream-processing); the serving layer adds the nightly total and today's count.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise breaks item 1's cut-off. Events counted by both layers, or by neither, make the merge wrong.
+
+::: {#exr-lk-gap-overlap}
+#### Gaps and overlaps in the merge
+
+The batch layer covers events up to its cut-off $c$, the speed layer events after $c'$. What does the merged count give if $c' < c$ and if $c' > c$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If $c' < c$ the events in $(c', c]$ are counted twice; if $c' > c$, those in $(c, c']$ are missed. The speed view must be reset to start exactly at the batch cut-off, by event time, each
+time a batch view is published.
+
+## Python
+
+Counts with an overlap and with a gap.
+
+```{.python .run}
+events = list(range(100))                       # event times
+def merged(c, c2): return sum(1 for e in events if e <= c) + sum(1 for e in events if e > c2)
+print("exact", merged(50, 50), "| overlap", merged(50, 40), "| gap", merged(50, 60))
+```
+
+```{.text .run-output}
+exact 100 | overlap 110 | gap 90
+```
+::::
+:::
+
+The second exercise bounds the merged error. Only the speed layer errs, and only since the cut-off.
+
+::: {#exr-lk-error-bound}
+#### Error of the merged view
+
+The batch view is exact and the speed layer's count of the $n$ events since the cut-off has error at most $\varepsilon n$. Bound the merged count's error, and evaluate for a photo with $10^6$
+total views and $2 \times 10^4$ today with $\varepsilon = 0.01$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The error is the speed layer's, at most $\varepsilon n = 200$ views, $0.02\%$ of the total: the batch layer confines approximation to the most recent data.
+
+## Python
+
+The bound.
+
+```{.python .run}
+eps, n, total = 0.01, 2e4, 1e6
+print(eps * n, f"{eps * n / total:.2%}")
+```
+
+```{.text .run-output}
+200.0 0.02%
+```
+::::
+:::
+
+The third exercise times item 2's recomputation. The new processor must catch up with a moving end.
+
+::: {#exr-lk-replay-time}
+#### How long a Kappa replay takes
+
+A log holds $H = 30$ days of views at $\lambda = 5.8 \times 10^4$ per second, and the new processor reads at $r = 10^6$ per second. When does it catch up?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By @prp-backlog (b) with backlog $H\lambda$ and spare rate $r - \lambda$: $30 \times 86400 \times 5.8 \times 10^4/(10^6 - 5.8 \times 10^4) = 1.6 \times 10^5\,\mathrm{s}$, about $1.8$ days.
+
+## Python
+
+The time.
+
+```{.python .run}
+lam, r, H = 5.8e4, 1e6, 30 * 86400
+t = H * lam / (r - lam)
+print(f"{t:.3g} s = {t / 86400:.1f} days")
+```
+
+```{.text .run-output}
+1.6e+05 s = 1.8 days
+```
+::::
+:::
+
+The fourth exercise sizes Kappa's log. To recompute anything, the log must keep everything.
+
+::: {#exr-lk-retention-need}
+#### Retention for Kappa
+
+View events are $50$ bytes. How much log must Kappa keep to allow recomputing a year of view counts, with three replicas, and how does it compare with Tan's "a few PBs"?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 \times 10^9 \times 50 \times 365 = 91\,\mathrm{TB}$, $274\,\mathrm{TB}$ with replicas: within a few petabytes, so Kafka could hold it, but object storage would hold it more cheaply, as Tan suggests.
+
+## Python
+
+The size.
+
+```{.python .run}
+s = 5e9 * 50 * 365
+print(f"{s / 1e12:.0f} TB, replicated {3 * s / 1e12:.0f} TB")
+```
+
+```{.text .run-output}
+91 TB, replicated 274 TB
+```
+::::
+:::
+
+The fifth exercise shows a divergence between layers. A change in one layer only shifts the totals.
+
+::: {#exr-lk-two-codebases}
+#### The same logic twice
+
+A bot filter is added to the speed layer but not yet to the batch layer. What does the merged view show around each nightly batch?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+During the day the speed layer excludes bots; at night the batch recount includes them, so counts jump up after each batch and grow slowly during the day: Reis's code and data that are
+"extremely difficult to reconcile".
+
+## Python
+
+Counts across a batch.
+
+```{.python .run}
+human, bots = 100, 20
+print("before batch (batch total + filtered today):", 1000 + human, "| after batch (unfiltered recount):", 1000 + human + bots)
+```
+
+```{.text .run-output}
+before batch (batch total + filtered today): 1100 | after batch (unfiltered recount): 1120
+```
+::::
+:::
+
+The sixth exercise switches readers to a new Kappa instance. The switch must wait for catch-up.
+
+::: {#exr-lk-switch-over}
+#### Switching to the replayed output
+
+During a recomputation, two processor instances write two output tables. When is it safe to point readers at the new table, and how is the switch made atomic?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+When the new instance's lag is as small as the old one's, so readers see no older data; the switch changes a view or an alias in one step, as the atomic rename of @exm-mrp-rename. The old
+instance and table are removed afterwards.
+
+## Python
+
+Lags at the switch.
+
+```{.python .run}
+old_lag, new_lag = 5, 4000
+print("switch now:", new_lag <= old_lag)
+```
+
+```{.text .run-output}
+switch now: False
+```
+::::
+:::
+
+The seventh exercise compares running costs. Lambda pays twice for compute, Kappa for retained streams.
+
+::: {#exr-lk-cost-compare}
+#### Two pipelines or one
+
+Assume a batch job costs $100$ a night, a stream processor $150$ a day, and stream storage of a year $300$ a month more than object storage. Compare the monthly cost of Lambda and Kappa.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Lambda: $30 \times 100 + 30 \times 150 = 7500$; Kappa: $4500 + 300 = 4800$, before engineering costs, where Lambda's two code bases weigh most. With these assumed prices Kappa is cheaper; a
+large history or rare recomputations shift the balance.
+
+## Python
+
+The sums.
+
+```{.python .run}
+print("Lambda", 30 * 100 + 30 * 150, "| Kappa", 30 * 150 + 300)
+```
+
+```{.text .run-output}
+Lambda 7500 | Kappa 4800
+```
+::::
+:::
+
+The eighth exercise follows Tan's billing example. A stream spreads the month's work.
+
+::: {#exr-lk-tan-monthly}
+#### Monthly bills as a stream
+
+Tan suggests that if all data for monthly bills is produced internally, "we can consider Kappa architecture ... and implement a streaming job that processes each piece of data as soon as it
+is available" [@tanAcingSystemDesign2024, Sec. 4.6, p. 93]. What does it gain and what must it still do at month end?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Bills are ready as soon as the month closes, and the work is spread over the month. At month end it must still close the month's window, which by @prp-windows (c) needs the watermark
+to pass midnight plus the lateness bound, and render the bills.
+
+## Python
+
+Work per day.
+
+```{.python .run}
+print("batch: 30 days of work on day 1 | stream: 1 day of work each day")
+```
+
+```{.text .run-output}
+batch: 30 days of work on day 1 | stream: 1 day of work each day
+```
+::::
+:::
+
+The ninth exercise sizes the speed layer's state. It holds only the data since the last batch.
+
+::: {#exr-lk-speed-memory}
+#### Memory of the speed layer
+
+The speed layer keeps a counter per photo viewed since midnight. With $3 \times 10^7$ distinct photos viewed in a day and $16$-byte entries, how much memory does it need at the end of the day,
+and how much would a counter for every photo of a year of uploads need?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$3 \times 10^7 \times 16 = 0.48\,\mathrm{GB}$ at most, reset at each batch cut-off; a counter for each of $7.3 \times 10^9$ photos would need $117\,\mathrm{GB}$. The batch layer lets the speed
+layer forget everything before the cut-off.
+
+## Python
+
+The sizes.
+
+```{.python .run}
+print(f"{3e7 * 16 / 1e9:.2f} GB vs {7.3e9 * 16 / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+0.48 GB vs 117 GB
+```
+::::
+:::
+
+The tenth exercise chooses for the photo service. The requirements decide.
+
+::: {#exr-lk-which}
+#### Which architecture
+
+The product needs live view counts within a minute, exact counts for creators' payouts monthly, and occasional recomputation after fixes to the bot filter. Choose and justify.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Either works; the requirement of exact monthly payouts is met by a batch layer or by a Kappa replay over a month of retained log. If the team can run one streaming code path reliably, Kappa avoids
+two code bases (@exr-lk-two-codebases); if history is large and recomputations frequent, batch storage is cheaper (@exm-lk-kappa-cost). Reis's own advice leans to neither, toward the unified
+Dataflow model.
+
+## Python
+
+The decision table.
+
+```{.python .run}
+needs = {"live within a minute": "stream", "exact monthly": "batch or replay", "recompute after fixes": "batch or replay"}
+for k, v in needs.items(): print(f"{k:24s} {v}")
+```
+
+```{.text .run-output}
+live within a minute     stream
+exact monthly            batch or replay
+recompute after fixes    batch or replay
+```
+::::
+:::
+
+::::

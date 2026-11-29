@@ -1,0 +1,136 @@
+---
+pagetitle: "Messaging and event streams: exercises"
+---
+
+# Exercises {#sec-messaging-and-event-streams-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the sections of the chapter. The first sizes the thumbnail pipeline from its rates.
+
+::: {#exr-messaging-and-event-streams-int-1}
+#### The thumbnail pipeline
+
+Thumbnails are made by a consumer group on the upload topic, at $\mu = 5$ per second per consumer, with transient failures at $q = 0.05$, $n_a = 4$ and a DLQ.
+(a) Using @prp-retry-dlq (a), find each consumer's effective rate. (b) With $150$ consumers, which of $N_p = 150$, $200$, $300$ keeps up in the busiest
+hour (@prp-consumer-group (a))? (c) With $N_p = 300$ and only $130$ consumers, find the backlog at the end of the busiest hour, assuming the partitions'
+backlogs add like one queue (@prp-backlog). (d) How many messages a day enter the DLQ if one upload in $10^4$ is corrupt?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A message costs $(1 - 0.05^4)/0.95 = 1.053$ attempts, so a consumer completes $4.75$ messages per second. (b) The busiest consumer receives
+$\lceil N_p/150 \rceil \cdot 694/N_p$: $4.63$, $6.94$ and $4.63$; with $4.75$ available, $150$ and $300$ partitions keep up and $200$ does not. (c) With $130$
+consumers on $300$ partitions, $40$ own three and $90$ own two; the first receive $6.94$ per second and fall behind at $2.19$ per second each, about
+$3.2 \times 10^5$ messages in all after an hour. The others keep up; the total capacity, $618$, is below $694$ anyway. (d) About $2000$ corrupt images and
+$125$ unlucky transients (@exr-fh-dlq-inflow).
+
+## Python
+
+The numbers.
+
+```{.python .run}
+import math
+lam, mu, q, na = 3 * 2e7 / 86400, 5, 0.05, 4
+eff = mu / ((1 - q ** na) / (1 - q))
+print(f"(a) effective rate {eff:.2f}/s")
+for Np in (150, 200, 300):
+    load = math.ceil(Np / 150) * lam / Np
+    print(f"(b) Np={Np}: busiest {load:.2f}/s", "keeps up" if load <= eff else "falls behind")
+Np, Nc = 300, 130
+qq, r = divmod(Np, Nc)
+heavy = r; load = (qq + 1) * lam / Np
+print(f"(c) {heavy} consumers at {load:.2f}/s, backlog after an hour {heavy * (load - eff) * 3600:.3g}")
+print(f"(d) DLQ per day {2e7 * 1e-4 + 2e7 * q ** na:.0f}")
+```
+
+```{.text .run-output}
+(a) effective rate 4.75/s
+(b) Np=150: busiest 4.63/s keeps up
+(b) Np=200: busiest 6.94/s falls behind
+(b) Np=300: busiest 4.63/s keeps up
+(c) 40 consumers at 6.94/s, backlog after an hour 3.16e+05
+(d) DLQ per day 2125
+```
+::::
+:::
+
+The second exercise builds likes from a log. It combines delivery semantics, consumer groups and replay.
+
+::: {#exr-messaging-and-event-streams-int-2}
+#### An event-sourced like counter
+
+Likes are appended to a topic partitioned by photo, $10^9$ a day. A consumer group maintains the count per photo. (a) Which effect makes at-least-once
+delivery harmless (@prp-idempotent-consumer)? (b) With commits every $100$ events, how many events does a crash repeat at most
+(@prp-consumer-group (c)), and does it matter with (a)'s effect? (c) A bug undercounted likes for a day; how is it repaired (@prp-replay), and how long
+does a rebuild of a year take at $10^6$ events per second, with and without daily snapshots?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Adding the pair (user, photo) to a set: idempotent and commuting (@prp-idempotent-consumer (c)); the count is the set's size. An unlike is the
+removal of the pair; adds and removes of one pair do not commute, but they are in one partition, in order (@prp-consumer-group (b)), and part (c) of
+@prp-replay applies with offsets. (b) At most $100$; with set additions they change nothing. (c) Fix the code and replay the day from the log, or rebuild
+from the last good snapshot: a year is $3.65 \times 10^{11}$ events, $4.2$ days from scratch, at most $1000\,\mathrm{s}$ from a daily snapshot.
+
+## Python
+
+Duplicates after a crash, and the rebuild times.
+
+```{.python .run}
+events = [("u1", "x"), ("u2", "x"), ("u3", "x")] * 1
+likes = set()
+for e in events + events[:2]: likes.add(e)          # two repeated after a crash
+print("count", len(likes))
+n, r, k = 1e9 * 365, 1e6, 1e9
+print(f"rebuild: {n / r / 86400:.1f} days from scratch, at most {k / r:.0f} s from a daily snapshot")
+```
+
+```{.text .run-output}
+count 3
+rebuild: 4.2 days from scratch, at most 1000 s from a daily snapshot
+```
+::::
+:::
+
+The third exercise publishes uploads to the feed. It combines the outbox, topics, failure handling and freshness.
+
+::: {#exr-messaging-and-event-streams-int-3}
+#### The feed from the upload service
+
+The upload service commits the photo row and an outbox row in one transaction; a relay polls the outbox every second and publishes to the upload
+topic, whose feed subscription updates the followers' feeds. The feed must show a photo within $5\,\mathrm{s}$. (a) Why not a dual write
+(@def-event-sourcing)? (b) The relay may publish twice; what must the feed consumer do (@prp-idempotent-consumer)? (c) With a feed
+consumer whose partitions' lag stays under $20$ events at $10.8$ events per second, is the requirement met? (d) What happens to freshness if a
+poison event without a DLQ sits at the head of a feed partition (@prp-retry-dlq (c))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A failed or reordered publish would leave a photo out of the feed for ever, about $2000$ a day at a failure rate of $10^{-4}$ (@exr-es-pacheco-dual).
+(b) Deduplicate by the outbox row's identifier, or make the feed update an idempotent set insertion. (c) The worst delay is the relay's $1\,\mathrm{s}$ plus
+$20/10.8 = 1.9\,\mathrm{s}$ of lag, under $5\,\mathrm{s}$ if processing adds less than $2.1\,\mathrm{s}$. (d) Every later photo of that partition misses the
+requirement until the poison event is removed; with a DLQ the delay is bounded by part (c) of @prp-retry-dlq.
+
+## Python
+
+The delay budget.
+
+```{.python .run}
+poll, lag, rate, budget = 1.0, 20, 10.8, 5.0
+used = poll + lag / rate
+print(f"relay + lag = {used:.2f} s, left for processing {budget - used:.2f} s")
+```
+
+```{.text .run-output}
+relay + lag = 2.85 s, left for processing 2.15 s
+```
+::::
+:::
+
+::::

@@ -1,0 +1,959 @@
+---
+pagetitle: "Serverless and managed services"
+---
+
+# Serverless and managed services {#sec-serverless}
+
+Serverless deployment hands servers to the provider: code runs when called, and the bill follows use. Reis: "Instead of paying the cost of a server, why not just pay when your code is evoked?"
+[@reisFundamentalsDataEngineering2022, Ch. 4, p. 143]. This section defines functions as a service, managed services and containers, and proves how often a function starts cold and when it is cheaper than a
+server.
+
+For more on this topic, see @tanAcingSystemDesign2024 [Sec. 1.4.10, pp. 22-23] and @reisFundamentalsDataEngineering2022 [Ch. 4, pp. 143-145].
+
+## Functions, managed services and containers
+
+A gateway receives requests and starts functions on demand; the functions use managed storage. @fig-sls-flow shows the thumbnail step as a function.
+
+![A serverless thumbnail step: the upload event triggers a function, which reads the photo from object storage and writes the thumbnail back. No server runs between invocations.](figures/serverless.svg){#fig-sls-flow width=85%}
+
+:::: {.statement-box}
+::: {#def-serverless}
+#### Serverless functions, managed services and containers
+
+1. In **function as a service** (FaaS) the provider runs a function only when it is invoked, by a request through a gateway or by an event, scales the number of running copies with demand, down to zero, and
+   bills per invocation and per unit of execution time. An invocation that finds no running copy must start one: a **cold start**.
+2. A **managed** (serverless) service, such as a query engine or object storage, scales automatically and bills by consumption and storage.
+3. A **container** packages a service with its dependencies in an isolated user space on a shared operating system; an orchestrator such as Kubernetes places containers on machines.
+:::
+
+::::
+
+Item 1 follows Tan: "Running a function only when needed means that there does not need to be hosts continuously waiting for requests", "an API gateway service receives incoming requests and triggers the
+corresponding FaaS functions", and starting a container and a runtime for a run "is commonly referred to as cold start" [@tanAcingSystemDesign2024, Sec. 1.4.10, p. 22]; item 2 Reis: BigQuery "scales to
+zero and scales up automatically", and "You pay for the amount of data your query consumes and a small cost to store your data" [@reisFundamentalsDataEngineering2022, Ch. 4, p. 143]; item 3 Reis: "a
+container packages an isolated user space (such as a filesystem and a few processes); many such containers can coexist on a single host operating system" [@reisFundamentalsDataEngineering2022, Ch. 4,
+p. 144].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The running example's thumbnail step suits FaaS. It is triggered by an event and short.
+
+::: {#exm-sls-thumbnail}
+#### Thumbnails as a function
+
+Each upload event invokes a function that resizes the photo in $0.2\,\mathrm{s}$; at night, with few uploads, nothing runs and nothing is billed. Tan's criterion: an endpoint that "is infrequently used or does not
+have strict latency requirements" [@tanAcingSystemDesign2024, Sec. 1.4.10, p. 22].
+:::
+
+Functions have a time limit. Long jobs do not fit.
+
+::: {#exm-sls-limits}
+#### Limits of functions
+
+"Lambda functions have a timeout of 15 minutes. FaaS is intended to process requests that can complete within this time" [@tanAcingSystemDesign2024, Sec. 1.4.10, p. 22]; transcoding a long video does
+not fit, a thumbnail does.
+:::
+
+A cold start adds the time to start a container and a runtime. Some runtimes take long.
+
+::: {#exm-sls-cold-start}
+#### What a cold start costs
+
+Frameworks "that take minutes to start, such as certain Java frameworks, may be unsuitable for FaaS. This spurred the development of JDKs with fast startups" [@tanAcingSystemDesign2024,
+Sec. 1.4.10, p. 22]. A $2\,\mathrm{s}$ cold start before a $0.2\,\mathrm{s}$ resize is ten times the work.
+:::
+
+Reis warns about high event rates. Per-call overhead adds up.
+
+::: {#exm-sls-reis-cost}
+#### When serverless is expensive
+
+"Serverless functions suffer from an inherent overhead inefficiency. Handling one event per function call at a high event rate can be catastrophically expensive, especially when simpler approaches like
+multithreading or multiprocessing are great alternatives" [@reisFundamentalsDataEngineering2022, Ch. 4, p. 143]; "serverless makes less sense when the usage and cost exceed the ongoing cost of running and
+maintaining a server" [@reisFundamentalsDataEngineering2022, Ch. 4, p. 145].
+:::
+
+Tan discusses portability. A function can be split into a portable core and a vendor shell.
+
+::: {#exm-sls-portability}
+#### Lock-in
+
+A function "can be written in two layers: an inner layer/function that contains the main logic of the function, wrapped by an outer layer/function that contains vendor-specific configurations. To switch
+vendors for any function, one only needs to change the outer function" [@tanAcingSystemDesign2024, Sec. 1.4.10, p. 23].
+
+```{.python .illustrative}
+def make_thumbnail(photo_bytes: bytes, width: int) -> bytes:       # inner layer: portable logic
+    return resize(photo_bytes, width)
+
+def handler(event, context):                                       # outer layer: one vendor's signature
+    key = event["Records"][0]["s3"]["object"]["key"]
+    put_object(f"thumbs/{key}", make_thumbnail(get_object(key), 320))
+```
+:::
+
+Containers share a kernel. Reis notes the limit of their isolation.
+
+::: {#exm-sls-containers}
+#### Containers and their isolation
+
+"Container clusters do not provide the same security and isolation that full VMs offer"; a Kubernetes cluster "should host code only within an environment of mutual trust (e.g., inside the walls of a single
+company)" [@reisFundamentalsDataEngineering2022, Ch. 4, p. 144].
+
+```{.yaml .illustrative}
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: feed}
+spec:
+  replicas: 6
+  selector: {matchLabels: {app: feed}}
+  template:
+    metadata: {labels: {app: feed}}
+    spec:
+      containers:
+        - name: feed
+          image: registry.example/feed:1.4.2
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /health, port: 8080}}
+```
+:::
+
+Item 2's managed services replace servers the team would run. Storage and queries scale on their own.
+
+::: {#exm-sls-managed}
+#### Managed services for the photo service
+
+Object storage for photos, a managed queue for events and a serverless warehouse for analytics: the team runs none of their servers and pays for bytes stored and scanned, the cost model of
+@prp-columnar's scans.
+:::
+
+The number of running copies follows Little's law. Rate times duration.
+
+::: {#exm-sls-concurrency}
+#### Copies running at once
+
+At $694$ uploads a second and $0.2\,\mathrm{s}$ per thumbnail, about $139$ copies run at once on average (@thm-littles-law), the same as the worker pool of @exm-wq-photo-rates, without provisioning it.
+
+```{.python .run}
+print(round(3 * 2e7 / 86400 * 0.2))
+```
+
+```{.text .run-output}
+139
+```
+:::
+
+Functions need something always listening. Tan places a gateway there.
+
+::: {#exm-sls-gateway}
+#### A gateway in front
+
+"The API gateway is necessary because there needs to be a continuously running service that waits for requests" [@tanAcingSystemDesign2024, Sec. 1.4.10, p. 22]; for event-triggered functions the
+broker plays that role.
+:::
+
+Many small functions can still be one tangled system. Pacheco lists serverless among the types of distributed monolith.
+
+::: {#exm-sls-distributed-monolith}
+#### Serverless distributed monoliths
+
+Pacheco lists "Serverless" among the "Types of distributed monoliths", with "Complexity in serverless architectures" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 3, "Types of distributed
+monoliths"]: functions that share a database and call each other synchronously inherit all of @prp-service-calls's costs.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise picks the photo service's functions. Short, spiky and event-driven work fits.
+
+::: {#exr-sls-fit}
+#### Which steps suit functions
+
+Which of these suit FaaS: thumbnails, the feed read path at $1.74 \times 10^5$ requests a second, a nightly report, video transcoding of one hour?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Thumbnails and the nightly report fit: short or rare, event or schedule triggered. The feed read path is steady and huge, so servers cost less per request,
+and it is latency-sensitive to cold starts; hour-long transcoding exceeds the $15$-minute limit.
+
+## Python
+
+The checks.
+
+```{.python .run}
+steps = {"thumbnails": (0.2, "event"), "feed reads": (0.01, "steady"), "nightly report": (300, "schedule"), "transcode": (3600, "event")}
+for k, (dur, kind) in steps.items():
+    print(f"{k:15s}", "fits" if dur <= 900 and kind != "steady" else "does not fit")
+```
+
+```{.text .run-output}
+thumbnails      fits
+feed reads      does not fit
+nightly report  fits
+transcode       does not fit
+```
+::::
+:::
+
+The second exercise puts cold starts into a latency distribution. A few slow starts dominate the p99.
+
+::: {#exr-sls-cold-latency}
+#### Cold starts in the tail
+
+If $3\%$ of invocations start cold, adding $1.5\,\mathrm{s}$ to a $50\,\mathrm{ms}$ function, what are the p50 and p99 latencies?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The p50 is $50\,\mathrm{ms}$; since more than $1\%$ start cold, the p99 is $1.55\,\mathrm{s}$: cold starts are a tail problem, invisible in the mean of $95\,\mathrm{ms}$.
+
+## Python
+
+The quantiles.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(114)
+lat = 50 + 1500 * (rng.random(100000) < 0.03)
+print(np.percentile(lat, [50, 99]), lat.mean())
+```
+
+```{.text .run-output}
+[  50. 1550.] 94.865
+```
+::::
+:::
+
+The third exercise counts the code to change. Tan's two layers confine it.
+
+::: {#exr-sls-vendor}
+#### Switching vendors
+
+Thirty functions are written in Tan's two layers. How much code changes to move them to another provider, and what stays the same?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Only the thirty outer handlers, which parse each vendor's event format and call the inner function; the logic, and its tests, stay the same. Managed services used inside the logic, such as a vendor's queue, still
+need an adapter.
+
+## Python
+
+Changed and unchanged layers.
+
+```{.python .run}
+print("changed: 30 outer handlers | unchanged: 30 inner functions")
+```
+
+```{.text .run-output}
+changed: 30 outer handlers | unchanged: 30 inner functions
+```
+::::
+:::
+
+The fourth exercise follows Reis's worst case. Serverless scales the bill with the attack.
+
+::: {#exr-sls-bot-swarm}
+#### A bot swarm
+
+Reis asks "what happens if my site gets hit by a bot swarm or DDoS attack?" [@reisFundamentalsDataEngineering2022, Ch. 4, p. 144]. If a function costs $2 \times 10^{-6}$ per invocation and
+$10^5$ junk requests a second arrive for a day, what does it cost, and what limits it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$8.64 \times 10^9$ invocations, $17\,280$ in a day; a rate limit at the gateway, or a concurrency cap on the function, bounds the bill at the price of refusing some requests.
+
+## Python
+
+The cost.
+
+```{.python .run}
+print(1e5 * 86400 * 2e-6)
+```
+
+```{.text .run-output}
+17280.0
+```
+::::
+:::
+
+The fifth exercise compares a container service and a function for a steady load. Utilisation decides.
+
+::: {#exr-sls-container-or-function}
+#### Container or function
+
+A container costs $0.05$ an hour and serves $200$ requests a second; a function costs $2 \times 10^{-7}$ per request plus $10^{-5}$ per second of execution at $20\,\mathrm{ms}$ each. Compare at $10$ and $1000$
+requests a second.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Function: $(2 \times 10^{-7} + 2 \times 10^{-7}) = 4 \times 10^{-7}$ per request, $0.0144$ an hour at $10$ per second and $1.44$ at $1000$; containers: one at $0.05$, and five at $0.25$. The function wins
+at low rates, containers at high ones, the crossover of Reis's Figure 4-6.
+
+## Python
+
+Both costs.
+
+```{.python .run}
+import math
+per_req = 2e-7 + 1e-5 * 0.02
+for lam in (10, 1000):
+    print(lam, f"function {lam * 3600 * per_req:.4f}/h, containers {math.ceil(lam / 200) * 0.05:.2f}/h")
+```
+
+```{.text .run-output}
+10 function 0.0144/h, containers 0.05/h
+1000 function 1.4400/h, containers 0.25/h
+```
+::::
+:::
+
+The sixth exercise stores state in a function. Copies come and go, so local state is lost.
+
+::: {#exr-sls-state}
+#### State in functions
+
+A function counts views in a global variable. Why is the count wrong, and where should it be kept?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each running copy has its own variable, copies start and stop, and a cold start resets it; the count must live in a managed store, updated idempotently (@prp-idempotent-consumer), as for any stateless service.
+
+## Python
+
+Two copies counting separately.
+
+```{.python .run}
+copies = [0, 0]
+for i in range(10): copies[i % 2] += 1
+print("copies see", copies, "| true count", 10)
+```
+
+```{.text .run-output}
+copies see [5, 5] | true count 10
+```
+::::
+:::
+
+The seventh exercise pays to avoid cold starts. Pre-started copies cost time even when idle.
+
+::: {#exr-sls-warm-pool}
+#### Keeping copies warm
+
+Keeping $10$ copies always warm costs $10 \times 3600$ copy-seconds an hour at $10^{-5}$ each. What does it cost a day, and when does it pay?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$8.64$ a day. It pays when cold starts would hurt users enough, for instance a latency SLO at the p99 (@exr-sls-cold-latency); for event-driven thumbnails, no one waits, and cold starts are free.
+
+## Python
+
+The cost.
+
+```{.python .run}
+print(10 * 86400 * 1e-5)
+```
+
+```{.text .run-output}
+8.64
+```
+::::
+:::
+
+The eighth exercise prices a managed warehouse query. The bill follows the bytes.
+
+::: {#exr-sls-managed-query}
+#### Paying per scan
+
+A managed warehouse charges $5$ per TB scanned. A dashboard runs a query scanning $2\,\mathrm{GB}$ every minute. What does it cost a month, and what reduces it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2 \times 10^9 \times 1440 \times 30 = 86\,\mathrm{TB}$, $432$ a month. Partitioning and columns (@prp-columnar), or caching the result between runs (@def-cache-patterns), cut it.
+
+## Python
+
+The cost.
+
+```{.python .run}
+tb = 2e9 * 1440 * 30 / 1e12
+print(f"{tb:.0f} TB, {5 * tb:.0f}")
+```
+
+```{.text .run-output}
+86 TB, 432
+```
+::::
+:::
+
+The ninth exercise fits a long job into functions. Stages chain through events.
+
+::: {#exr-sls-timeout-split}
+#### Splitting a long job
+
+Transcoding a one-hour video takes $40$ minutes. How can it run on functions limited to $15$ minutes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Split the video into segments, each transcoded by one invocation in a few minutes, and a final step that joins them, a MapReduce of segments (@def-mapreduce); or run it as a container job instead.
+
+## Python
+
+Segments needed.
+
+```{.python .run}
+import math
+print("segments of 5 minutes:", math.ceil(60 / 5), "| each takes about", round(40 / 12, 1), "minutes")
+```
+
+```{.text .run-output}
+segments of 5 minutes: 12 | each takes about 3.3 minutes
+```
+::::
+:::
+
+The tenth exercise reads Reis's remark on Kubernetes. Developers stop managing machines, not servers.
+
+::: {#exr-sls-kubernetes}
+#### Kubernetes as serverless
+
+Reis calls Kubernetes "a kind of serverless environment because it allows developers and ops teams to deploy microservices without worrying about the details of the machines" [@reisFundamentalsDataEngineering2022,
+Ch. 4, p. 144]. What does a Kubernetes service still require that FaaS does not?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A cluster to run, sized and paid for whether busy or idle, and replicas configured, as in the manifest of @exm-sls-containers; FaaS also scales to zero and bills per invocation.
+
+## Python
+
+Idle cost per day of a three-node cluster at an assumed $0.1$ an hour each.
+
+```{.python .run}
+print(round(3 * 0.1 * 24, 2))
+```
+
+```{.text .run-output}
+7.2
+```
+::::
+:::
+
+::::
+
+## Cold starts and cost
+
+When invocations are random, how often a function starts cold depends on how long the platform keeps it warm; whether it is cheaper than a server depends on the rate. The proposition gives both.
+
+:::: {.statement-box}
+::: {#prp-cold-start}
+#### Cold starts, concurrency and the cost crossover
+
+Let invocations of a function arrive as a Poisson process of rate $\lambda$ (@def-poisson-process), take a time $s$ each, and let the platform keep a copy warm for a time $\tau$ after each invocation.
+
+(a) If $s$ is negligible and one copy serves the function, the long-run fraction of invocations that start cold is $e^{-\lambda\tau}$.
+
+(b) Under the same assumptions, the mean time a copy stays warm after an invocation is $(1 - e^{-\lambda\tau})/\lambda$.
+
+(c) The mean number of invocations running at once is $\lambda s$.
+
+(d) If an invocation costs $c_r$ plus $c_e$ per unit of execution time, and a server that can carry the load costs $C$ per unit time, the function is cheaper if and only if $\lambda < C/(c_r + c_es)$.
+:::
+
+::::
+
+*Proof.* (a) An invocation starts cold if and only if the previous one ended more than $\tau$ earlier, that is, the gap between their arrivals exceeds $\tau$. The gaps are independent and $\operatorname{Exp}(\lambda)$, so each
+exceeds $\tau$ with probability $e^{-\lambda\tau}$, and by the strong law of large numbers
+([Probability and statistics](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-strong-law-large-numbers)) the fraction of gaps that do tends to $e^{-\lambda\tau}$.
+
+(b) After an invocation the copy stays warm until the next one or for $\tau$, whichever comes first: $\min(Y, \tau)$ with $Y \sim \operatorname{Exp}(\lambda)$. Its mean is $\int_0^\tau\mathbb P(Y > y)\,dy = \int_0^\tau
+e^{-\lambda y}\,dy = (1 - e^{-\lambda\tau})/\lambda$.
+
+(c) By Little's law (@thm-littles-law) applied to running invocations, with arrival rate $\lambda$ and time $s$ in the system.
+
+(d) Per unit time the function costs $\lambda(c_r + c_es)$, which is below $C$ exactly when $\lambda < C/(c_r + c_es)$. $\square$
+
+Part (a) explains why rarely used functions start cold almost every time and busy ones almost never; part (d) is Reis's crossover, "serverless makes less sense when the usage and cost exceed the ongoing
+cost of running and maintaining a server" [@reisFundamentalsDataEngineering2022, Ch. 4, p. 145].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) for three functions with a ten-minute warm period. Busy functions rarely start cold.
+
+::: {#exm-cold-rates}
+#### Cold starts by traffic
+
+With $\tau = 600\,\mathrm{s}$: one call an hour starts cold $85\%$ of the time, one a minute $0.005\%$, ten a second never in practice.
+
+```{.python .run}
+import math
+for lam in (1 / 3600, 1 / 60, 10):
+    print(f"lambda {lam:.4g}/s: cold {math.exp(-lam * 600):.2e}")
+```
+
+```{.text .run-output}
+lambda 0.0002778/s: cold 8.46e-01
+lambda 0.01667/s: cold 4.54e-05
+lambda 10/s: cold 0.00e+00
+```
+:::
+
+A seeded Poisson stream confirms part (a). The fraction of long gaps is $e^{-\lambda\tau}$.
+
+::: {#exm-cold-sim}
+#### Part (a) by simulation
+
+For $\lambda = 1/120$ per second and $\tau = 300\,\mathrm{s}$, the simulated fraction of cold starts is close to $e^{-2.5} = 0.082$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(115)
+gaps = rng.exponential(120, 200000)
+print(f"simulated {np.mean(gaps > 300):.4f}, formula {np.exp(-300 / 120):.4f}")
+```
+
+```{.text .run-output}
+simulated 0.0826, formula 0.0821
+```
+:::
+
+Part (b) gives the idle time the platform pays for. It is at most $\tau$ and at most $1/\lambda$.
+
+::: {#exm-cold-warm-time}
+#### Warm time per invocation
+
+For $\lambda = 1/60$ and $\tau = 600$, a copy stays warm on average $60(1 - e^{-10}) \approx 60\,\mathrm{s}$ after each call; for $\lambda = 1/3600$, about $553\,\mathrm{s}$.
+
+```{.python .run}
+import math
+for lam in (1 / 60, 1 / 3600): print(round((1 - math.exp(-lam * 600)) / lam, 1))
+```
+
+```{.text .run-output}
+60.0
+552.7
+```
+:::
+
+Part (c) for the busiest hour. Rate times duration.
+
+::: {#exm-cold-concurrency}
+#### Copies for the thumbnail function
+
+$694 \times 0.2 = 139$ invocations run at once on average, so the provider's concurrency limit must exceed it with headroom for bursts.
+:::
+
+Part (d) with assumed prices. Above the crossover a server is cheaper.
+
+::: {#exm-cold-crossover}
+#### Crossover for the thumbnail function
+
+With $c_r = 2 \times 10^{-7}$, $c_e = 1.7 \times 10^{-5}$ per second, $s = 0.2\,\mathrm{s}$ and a server of capacity $200$ per second at $C = 1.4 \times 10^{-5}$ per second ($0.05$ an hour), the crossover for one server's
+load is about $4$ invocations a second, far below the thumbnail rate: at $694$ a second, servers, sized by @exm-wq-photo-rates, would be cheaper.
+
+```{.python .run}
+c_r, c_e, s, C = 2e-7, 1.7e-5, 0.2, 0.05 / 3600
+print(f"crossover {C / (c_r + c_e * s):.2f} invocations/s per server")
+```
+
+```{.text .run-output}
+crossover 3.86 invocations/s per server
+```
+:::
+
+Reis's Figure 4-6 plots serverless cost rising with use. Part (d) is its crossing point.
+
+::: {#exm-cold-reis-fig}
+#### Reis's cost figure
+
+Reis's figure compares the "cost of serverless versus utilizing a server" [@reisFundamentalsDataEngineering2022, Ch. 4, p. 145]: a line through the origin with slope $c_r + c_es$ against a flat cost $C$; they
+cross at part (d)'s rate.
+:::
+
+The provider chooses $\tau$. Part (a) and (b) give its trade-off.
+
+::: {#exm-cold-keepalive}
+#### Choosing the warm period
+
+Doubling $\tau$ from $300$ to $600\,\mathrm{s}$ for a function called every $5$ minutes on average cuts cold starts from $37\%$ to $14\%$ and raises warm time per call from $190$ to $260\,\mathrm{s}$.
+
+```{.python .run}
+import math
+lam = 1 / 300
+for tau in (300, 600):
+    print(tau, f"cold {math.exp(-lam * tau):.2f}, warm {(1 - math.exp(-lam * tau)) / lam:.0f} s")
+```
+
+```{.text .run-output}
+300 cold 0.37, warm 190 s
+600 cold 0.14, warm 259 s
+```
+:::
+
+Part (a) assumes one copy. Bursts start new copies cold.
+
+::: {#exm-cold-bursts}
+#### Bursts and many copies
+
+When $50$ invocations arrive at once, $49$ find the one warm copy busy and $49$ new copies start cold; part (a) counts only the cold starts of an idle function.
+:::
+
+Tan asks why frequently used functions are not kept on hosts. Part (b) is the cost of keeping them.
+
+::: {#exm-cold-tan-expiry}
+#### Tan's question about expiry
+
+Tan asks: "Why not have a frequently-used function deployed to certain hosts for a certain amount of time, (i.e., with an expiry)? Such a system is similar to auto-scaling microservices"
+[@tanAcingSystemDesign2024, Sec. 1.4.10, p. 22]; the warm period $\tau$ is that expiry, and part (b) its average idle time.
+:::
+
+A function called once a day starts cold every time. Part (a) with $\lambda\tau$ near zero.
+
+::: {#exm-cold-nightly}
+#### A nightly job
+
+$\lambda = 1/86400$, $\tau = 600$: $e^{-0.007} = 0.993$; the cold start, a second or two, is irrelevant to a job that runs for minutes.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the mean warm time. It is the mean of a truncated exponential.
+
+::: {#exr-cold-proof-b}
+#### Part (b) by simulation
+
+Simulate $\min(Y, \tau)$ for $\lambda = 1/100$, $\tau = 150$ and compare its mean with $(1 - e^{-\lambda\tau})/\lambda$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The formula is part (b)'s integral of the survival function; the simulation agrees.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(116)
+y = rng.exponential(100, 200000)
+print(f"simulated {np.minimum(y, 150).mean():.2f}, formula {100 * (1 - np.exp(-1.5)):.2f}")
+```
+
+```{.text .run-output}
+simulated 77.85, formula 77.69
+```
+::::
+:::
+
+The second exercise sets $\tau$ for a cold-start target. Part (a) inverts.
+
+::: {#exr-cold-target}
+#### A warm period for a target
+
+What warm period keeps cold starts below $1\%$ for a function called on average every $2$ minutes?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$e^{-\lambda\tau} \leq 0.01$ gives $\tau \geq \ln 100/\lambda = 4.6 \times 120 = 553\,\mathrm{s}$, about nine minutes.
+
+## Python
+
+The bound.
+
+```{.python .run}
+import math
+print(round(math.log(100) * 120))
+```
+
+```{.text .run-output}
+553
+```
+::::
+:::
+
+The third exercise drops the Poisson assumption. A cron call every ten minutes is never cold or always cold.
+
+::: {#exr-cold-not-poisson}
+#### Periodic calls
+
+A health check calls the function exactly every $10$ minutes. What fraction starts cold with $\tau = 9$ and $\tau = 11$ minutes, and why does part (a) not apply?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+All with $\tau = 9$, none with $\tau = 11$: the gaps are constant, not exponential, so the fraction is $\mathbb P(\text{gap} > \tau)$ for a constant gap, $1$ or $0$. Part (a) needs memoryless gaps.
+
+## Python
+
+Both.
+
+```{.python .run}
+gap = 10
+for tau in (9, 11): print(tau, "cold" if gap > tau else "warm")
+```
+
+```{.text .run-output}
+9 cold
+11 warm
+```
+::::
+:::
+
+The fourth exercise computes part (d)'s crossover for the feed function. Short calls make functions cheap.
+
+::: {#exr-cold-crossover-calc}
+#### Where the lines cross
+
+For a feed function of $s = 20\,\mathrm{ms}$ with $c_r = 2 \times 10^{-7}$ and $c_e = 1.7 \times 10^{-5}$ per second, and a server at $0.05$ an hour handling $500$ requests a second, find the crossover rate and compare with
+the feed's $1.74 \times 10^5$ requests a second.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$C/(c_r + c_es) = 1.39 \times 10^{-5}/(5.4 \times 10^{-7}) = 26$ requests a second per server; at $1.74 \times 10^5$, about $350$ servers of $500$ requests each cost $17.4$ an hour, against $338$ an hour for functions.
+
+## Python
+
+The numbers.
+
+```{.python .run}
+import math
+c_r, c_e, s, C = 2e-7, 1.7e-5, 0.02, 0.05 / 3600
+lam = 1.74e5
+print(f"crossover {C / (c_r + c_e * s):.0f}/s | servers {math.ceil(lam / 500) * 0.05:.1f}/h | functions {lam * (c_r + c_e * s) * 3600:.0f}/h")
+```
+
+```{.text .run-output}
+crossover 26/s | servers 17.4/h | functions 338/h
+```
+::::
+:::
+
+The fifth exercise checks a provider's limit against part (c). Bursts exceed the mean.
+
+::: {#exr-cold-concurrency-limit}
+#### A concurrency limit
+
+The account's concurrency limit is $1000$. With Poisson arrivals at $694$ a second and $s = 0.2$, the number running is about Poisson with mean $139$. How likely is it to exceed the limit, and at what rate
+would the mean reach it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Essentially never at $694$ a second, since $1000$ is far in the tail of a mean of $139$; the mean reaches $1000$ at $5000$ invocations a second by part (c).
+
+## Python
+
+The tail and the rate.
+
+```{.python .run}
+import math
+mean = 139
+logp = -mean + 1001 * math.log(mean) - math.lgamma(1002)        # log P(N = 1001), dominant term of the tail
+print(f"probability about 10^{logp / math.log(10):.0f} | rate for mean 1000: {1000 / 0.2:.0f}/s")
+```
+
+```{.text .run-output}
+probability about 10^-486 | rate for mean 1000: 5000/s
+```
+::::
+:::
+
+The sixth exercise averages cold starts into latency. Part (a) weights the cold time.
+
+::: {#exr-cold-mean-latency}
+#### Mean latency with cold starts
+
+A function takes $30\,\mathrm{ms}$ warm and $1.2\,\mathrm{s}$ more when cold. With $\lambda = 1/30$ per second and $\tau = 300$, what is the mean latency?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Cold fraction $e^{-10} = 4.5 \times 10^{-5}$, so the mean is $30 + 1200 \times 4.5 \times 10^{-5} = 30.05\,\mathrm{ms}$; at $\lambda = 1/600$, $e^{-0.5} = 0.61$ and the mean is $760\,\mathrm{ms}$.
+
+## Python
+
+Both rates.
+
+```{.python .run}
+import math
+for lam in (1 / 30, 1 / 600): print(round(30 + 1200 * math.exp(-lam * 300), 2))
+```
+
+```{.text .run-output}
+30.05
+757.84
+```
+::::
+:::
+
+The seventh exercise simulates a platform that keeps a copy warm. It counts cold starts directly.
+
+::: {#exr-cold-proof-a}
+#### Part (a) with a simulated platform
+
+Simulate arrivals at $\lambda = 1/60$, a copy warm for $\tau = 120$ after each invocation, and count cold starts.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+An invocation is cold exactly when it arrives more than $\tau$ after the previous one, as in the proof; the count matches $e^{-2} = 0.135$.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(117)
+t = np.cumsum(rng.exponential(60, 100000))
+warm_until, cold = -1.0, 0
+for x in t:
+    cold += x > warm_until; warm_until = x + 120
+print(f"{cold / len(t):.4f} vs {np.exp(-2):.4f}")
+```
+
+```{.text .run-output}
+0.1339 vs 0.1353
+```
+::::
+:::
+
+The eighth exercise batches events per invocation. Per-request costs fall by the batch size.
+
+::: {#exr-cold-batching}
+#### Batching events into one invocation
+
+Reis warns about "handling one event per function call at a high event rate". With batches of $100$ events per invocation, how does part (d)'s crossover move for the thumbnail function?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The per-request charge $c_r$ is paid once per $100$ events, so the cost per event is $c_r/100 + c_es$ and the crossover rises; with execution time dominating, as here, it changes little, since $c_es$ is most of the cost.
+
+## Python
+
+Crossover with and without batching.
+
+```{.python .run}
+c_r, c_e, s, C = 2e-7, 1.7e-5, 0.2, 0.05 / 3600
+print(f"{C / (c_r + c_e * s):.3f} vs {C / (c_r / 100 + c_e * s):.3f} events/s")
+```
+
+```{.text .run-output}
+3.858 vs 4.083 events/s
+```
+::::
+:::
+
+The ninth exercise keeps $k$ copies always warm. Cold starts happen only when more than $k$ run.
+
+::: {#exr-cold-provisioned}
+#### Provisioned copies
+
+With $k$ provisioned copies, a cold start occurs only when more than $k$ invocations are running. For Poisson arrivals at $\lambda = 50$ a second and $s = 0.1$, find $k$ so that this happens less than $1\%$ of
+the time, using part (c)'s mean.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The number running is about Poisson with mean $\lambda s = 5$; $\mathbb P(N > k) < 0.01$ first at $k = 11$. Eleven provisioned copies, against a mean of five.
+
+## Python
+
+The search.
+
+```{.python .run}
+import math
+mean = 5
+def sf(k): return 1 - sum(math.exp(-mean) * mean ** j / math.factorial(j) for j in range(k + 1))
+k = 0
+while sf(k) >= 0.01: k += 1
+print(k)
+```
+
+```{.text .run-output}
+11
+```
+::::
+:::
+
+The tenth exercise applies the proposition to the running example. Each step goes where it is cheapest.
+
+::: {#exr-cold-summary}
+#### Choosing for the photo service
+
+Using parts (a) and (d), place the photo service's thumbnail step, nightly report and feed reads on functions or servers, with the prices of @exm-cold-crossover.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Feed reads and, at the peak, thumbnails are far above the crossover: servers or containers. The nightly report is far below and tolerates cold starts: a function. Thumbnails at night fall below the crossover, so a
+mixed design, servers by day and functions at night, is possible but rarely worth its complexity.
+
+## Python
+
+The placements.
+
+```{.python .run}
+cross = 3.9
+for name, lam in (("feed reads", 1.74e5), ("thumbnails, peak", 694), ("nightly report", 1 / 86400)):
+    print(f"{name:17s}", "servers" if lam > cross else "function")
+```
+
+```{.text .run-output}
+feed reads        servers
+thumbnails, peak  servers
+nightly report    function
+```
+::::
+:::
+
+::::

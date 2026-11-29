@@ -1,0 +1,575 @@
+---
+pagetitle: "Booking and inventory"
+---
+
+# Booking and inventory {#sec-booking}
+
+A booking service sells units of limited inventory, such as rooms for nights, and must never sell one unit twice. Tan's guidance: "If multiple users attempt to book the same room with overlapping dates, the first user's booking should be
+granted" [@tanAcingSystemDesign2024, Sec. 15.2.3, p. 335]. This section designs it from transactions (@def-transaction-isolation), the reservations of @def-cross-service-concurrency and @prp-reservation, and sagas
+(@def-saga).
+
+For more on this topic, see @tanAcingSystemDesign2024 [Ch. 15, pp. 329-353; Ch. 7, pp. 147-166].
+
+## The design
+
+@fig-bkg-arch shows search, hold and booking.
+
+![Booking: guests search an availability service fed from replicas and caches; choosing a room places a short hold; booking runs one transaction on the leader that takes the room's nights under a uniqueness constraint, then a saga takes payment and confirms or releases.](figures/booking.svg){#fig-bkg-arch width=95%}
+
+:::: {.statement-box}
+::: {#def-booking-service}
+#### Booking service
+
+1. Inventory is a set of **units** (rooms) and **slots** (nights). Availability is stored either as one row per (unit, slot) taken, or as one row per booking (unit, check-in, check-out), in which case a booking must check for
+   **overlap** with existing ones.
+2. A **booking** takes all slots of its stay in one transaction on the leader database: inserting the slot rows under a uniqueness constraint on (unit, slot), or checking overlap and inserting under row locks or serialisable
+   isolation. A conflict fails the booking, which the client sees as "no longer available".
+3. While a guest completes a booking, a **hold** removes the unit from other guests' results for a few minutes.
+4. **Search** reads replicas and caches and may show units that have just been taken; payment and confirmation follow as a saga that releases the slots if payment fails.
+:::
+
+::::
+
+Item 1 is Tan's two data models: "(room_id, date, guest_id) table—This is conceptually simple ... if room 1 is booked by guest 1 for the whole of January, there will be 31 rows" and "(room_id, guest_id, check_in, check_out) table—This is
+more compact ... we require an algorithm to determine if there are overlapping dates" [@tanAcingSystemDesign2024, Sec. 15.2.2, p. 334]. Item 2 is Tan's: "We can use SQL row locking to prevent overlapping bookings ... The backend
+service must use an SQL transaction on the leader host" [@tanAcingSystemDesign2024, Sec. 15.8, p. 350], with the uniqueness constraint of @prp-reservation (b). Item 3 is Tan's: "we can lock these dates for the room for a few minutes.
+During this time, searches by other users with overlapping dates will not return this room" [@tanAcingSystemDesign2024, Sec. 15.2.5, p. 335]. Item 4's stale search is Tan's: "a search result may contain unavailable listings. If a
+guest attempts to book an unavailable listing, the booking service can return a 409 response" [@tanAcingSystemDesign2024, Sec. 15.8, p. 350].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Tan's numbers by @def-load-estimate. Search dominates, bookings are few.
+
+::: {#exm-bkg-estimate}
+#### The estimate
+
+Tan: "10 million daily requests for search, filtering, and listing details. Even assuming that these 10 million requests are concentrated in a single hour of the day, this works out to less than 3,000 queries per second"
+[@tanAcingSystemDesign2024, Sec. 15.7, p. 345]; exactly $2778$. If $1\%$ of requests become bookings, they are $10^5$ a day, $28$ a second in the same hour.
+
+```{.python .run}
+print(round(1e7 / 3600), round(1e5 / 3600))
+```
+
+```{.text .run-output}
+2778 28
+```
+:::
+
+The algorithmic core: item 2 in `sqlite3`. Overlapping stays fail on the primary key.
+
+::: {#exm-bkg-sqlite}
+#### Booking without double booking
+
+Two connections to one database book room $7$; Ben's first stay overlaps Ana's by one night and is refused, his second starts on her check-out day and succeeds:
+
+```{.python .run}
+import sqlite3, datetime, os, tempfile
+def open_db(path):
+    db = sqlite3.connect(path, isolation_level=None, timeout=0)
+    db.execute("CREATE TABLE IF NOT EXISTS night (room INTEGER, day TEXT, booking TEXT, PRIMARY KEY (room, day))")
+    return db
+def nights(check_in, check_out):
+    d0, d1 = datetime.date.fromisoformat(check_in), datetime.date.fromisoformat(check_out)
+    return [(d0 + datetime.timedelta(k)).isoformat() for k in range((d1 - d0).days)]
+def book(db, room, check_in, check_out, booking):
+    """Insert one row per night in one transaction; the primary key refuses a night already taken."""
+    try:
+        db.execute("BEGIN")
+        db.executemany("INSERT INTO night VALUES (?, ?, ?)", [(room, d, booking) for d in nights(check_in, check_out)])
+        db.execute("COMMIT"); return True
+    except sqlite3.IntegrityError:
+        db.execute("ROLLBACK"); return False
+path = os.path.join(tempfile.mkdtemp(), "b.db")
+a, b = open_db(path), open_db(path)
+print(book(a, 7, "2026-01-10", "2026-01-13", "ana"), book(b, 7, "2026-01-12", "2026-01-15", "ben"), book(b, 7, "2026-01-13", "2026-01-15", "ben"))
+print(a.execute("SELECT day, booking FROM night ORDER BY day").fetchall())
+```
+
+```{.text .run-output}
+True False True
+[('2026-01-10', 'ana'), ('2026-01-11', 'ana'), ('2026-01-12', 'ana'), ('2026-01-13', 'ben'), ('2026-01-14', 'ben')]
+```
+:::
+
+Item 2 under concurrency. SQLite serialises writers, so the second waits or fails.
+
+::: {#exm-bkg-concurrent}
+#### Two transactions at once
+
+Ana's transaction has inserted but not committed when Ben's starts; with no busy timeout Ben's write fails at once, and his retry after Ana commits fails on the key:
+
+```{.python .run}
+import sqlite3, datetime, os, tempfile
+def open_db(path):
+    db = sqlite3.connect(path, isolation_level=None, timeout=0)
+    db.execute("CREATE TABLE IF NOT EXISTS night (room INTEGER, day TEXT, booking TEXT, PRIMARY KEY (room, day))")
+    return db
+def nights(check_in, check_out):
+    d0, d1 = datetime.date.fromisoformat(check_in), datetime.date.fromisoformat(check_out)
+    return [(d0 + datetime.timedelta(k)).isoformat() for k in range((d1 - d0).days)]
+def book(db, room, check_in, check_out, booking):
+    """Insert one row per night in one transaction; the primary key refuses a night already taken."""
+    try:
+        db.execute("BEGIN")
+        db.executemany("INSERT INTO night VALUES (?, ?, ?)", [(room, d, booking) for d in nights(check_in, check_out)])
+        db.execute("COMMIT"); return True
+    except sqlite3.IntegrityError:
+        db.execute("ROLLBACK"); return False
+path = os.path.join(tempfile.mkdtemp(), "b.db")
+a, b = open_db(path), open_db(path)
+a.execute("BEGIN"); a.execute("INSERT INTO night VALUES (7, '2026-01-12', 'ana')")
+try:
+    b.execute("BEGIN"); b.execute("INSERT INTO night VALUES (7, '2026-01-12', 'ben')")
+except sqlite3.OperationalError as e: print("ben:", e); b.execute("ROLLBACK")
+a.execute("COMMIT"); print("retry:", book(b, 7, "2026-01-12", "2026-01-13", "ben"))
+```
+
+```{.text .run-output}
+ben: database is locked
+retry: False
+```
+:::
+
+Item 1's range model. Two half-open stays overlap when each starts before the other ends.
+
+::: {#exm-bkg-overlap}
+#### The overlap check
+
+Stays $[s_1, e_1)$ and $[s_2, e_2)$ overlap if and only if $s_1 < e_2$ and $s_2 < e_1$; in SQL, `SELECT 1 FROM booking WHERE room = ? AND check_in < :out AND :in < check_out`:
+
+```{.python .run}
+def overlap(a, b): return a[0] < b[1] and b[0] < a[1]
+print(overlap(("01-10", "01-13"), ("01-12", "01-15")), overlap(("01-10", "01-13"), ("01-13", "01-15")))
+```
+
+```{.text .run-output}
+True False
+```
+:::
+
+Item 1's slot model costs rows. Tan's January example.
+
+::: {#exm-bkg-rows}
+#### Rows for a month
+
+A room booked for January takes $31$ slot rows or $1$ range row; $10^6$ rooms at $60\%$ occupancy take $2.2 \times 10^8$ slot rows a year, about $7\,\mathrm{GB}$ at $32$ bytes, small for the guarantee the constraint gives.
+
+```{.python .run}
+print(31, round(1e6 * 0.6 * 365), round(1e6 * 0.6 * 365 * 32 / 1e9, 1), "GB")
+```
+
+```{.text .run-output}
+31 219000000 7.0 GB
+```
+:::
+
+Item 3 by @prp-reservation (c). Holds hide inventory.
+
+::: {#exm-bkg-holds}
+#### Held rooms
+
+At $10$ holds a second of $6$ minutes, $20\%$ confirmed, the mean number of rooms held by unconfirmed holds is $10 \times 0.8 \times 360 = 2880$; Tan's client timer runs "slightly longer" than the backend's [@tanAcingSystemDesign2024, Sec.
+15.8, p. 350].
+
+```{.python .run}
+print(10 * 0.8 * 360)
+```
+
+```{.text .run-output}
+2880.0
+```
+:::
+
+Tan's mitigation before booking. Fewer guests chase the same room.
+
+::: {#exm-bkg-randomise}
+#### Randomising results
+
+Tan: "We can randomize the order of the search results to reduce such occurrences" [@tanAcingSystemDesign2024, Sec. 15.2.4, p. 335]; if $20$ guests pick the top result of $50$, all collide, while with shuffled results the expected
+number of pairs choosing the same room is $\binom{20}{2}/50 = 3.8$.
+
+```{.python .run}
+from math import comb
+print(comb(20, 2) / 50)
+```
+
+```{.text .run-output}
+3.8
+```
+:::
+
+Item 4 by @def-saga. The booking is the first step, payment the second.
+
+::: {#exm-bkg-saga}
+#### Payment as a saga
+
+Steps: take the nights (compensation: delete them), charge the card (compensation: refund), confirm to host and guest; a failed charge runs the first compensation, freeing the nights (@prp-saga).
+
+```{.python .run}
+steps = [("take nights", True), ("charge card", False)]
+done = []
+for s, ok in steps:
+    if not ok: print("failed at", s, "-> compensate", list(reversed(done))); break
+    done.append(s)
+```
+
+```{.text .run-output}
+failed at charge card -> compensate ['take nights']
+```
+:::
+
+Tan's Craigslist has listings but nothing to double-book. The contrast shows what booking adds.
+
+::: {#exm-bkg-craigslist}
+#### A warm-up without inventory
+
+A Craigslist post is created, viewed and expires: "A poster can renew their post every seven days" [@tanAcingSystemDesign2024, Sec. 7.1, p. 148], and old posts are removed by "a cron job or Airflow" [@tanAcingSystemDesign2024,
+Sec. 7.16, p. 162]. Two viewers contacting one poster conflict with nobody; a booking service adds the unit-and-slot constraint of item 2.
+:::
+
+Item 2 as service code. A refused booking is a 409.
+
+::: {#exm-bkg-api}
+#### The booking endpoint
+
+Illustrative service code:
+
+```{.python .illustrative}
+@app.post("/bookings")
+def create_booking(req: BookingRequest, user=Depends(auth)):
+    with db.leader().transaction():
+        try:
+            db.insert_many("night", [(req.room, d, user.id) for d in nights(req.check_in, req.check_out)])
+        except UniqueViolation:
+            raise HTTPException(409, "no longer available")
+    saga.start("payment", booking=req, user=user)
+    return {"status": "pending_payment"}
+```
+
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise recalls @prp-reservation (b) for the core. The primary key is the constraint.
+
+::: {#exr-bkg-proof}
+#### Why the core cannot double-book
+
+Prove that the core never stores two bookings of one room for one night, whatever the interleaving of transactions.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each booking inserts one row per night of its stay in one transaction, and the table's primary key is (room, day). Two committed bookings sharing a night of a room would both have inserted a row with that key, which the constraint
+forbids; a transaction whose insert violates it rolls back, inserting none of its rows. This is @prp-reservation (b). $\square$
+
+## Python
+
+Many random bookings, then a check.
+
+```{.python .run}
+import sqlite3, datetime, os, tempfile
+def open_db(path):
+    db = sqlite3.connect(path, isolation_level=None, timeout=0)
+    db.execute("CREATE TABLE IF NOT EXISTS night (room INTEGER, day TEXT, booking TEXT, PRIMARY KEY (room, day))")
+    return db
+def nights(check_in, check_out):
+    d0, d1 = datetime.date.fromisoformat(check_in), datetime.date.fromisoformat(check_out)
+    return [(d0 + datetime.timedelta(k)).isoformat() for k in range((d1 - d0).days)]
+def book(db, room, check_in, check_out, booking):
+    """Insert one row per night in one transaction; the primary key refuses a night already taken."""
+    try:
+        db.execute("BEGIN")
+        db.executemany("INSERT INTO night VALUES (?, ?, ?)", [(room, d, booking) for d in nights(check_in, check_out)])
+        db.execute("COMMIT"); return True
+    except sqlite3.IntegrityError:
+        db.execute("ROLLBACK"); return False
+import random
+rng = random.Random(1507); path = os.path.join(tempfile.mkdtemp(), "b.db"); db = open_db(path); ok = 0
+for k in range(300):
+    d = rng.randrange(60); n = rng.randrange(1, 6); start = datetime.date(2026, 1, 1) + datetime.timedelta(d)
+    ok += book(db, rng.randrange(5), start.isoformat(), (start + datetime.timedelta(n)).isoformat(), f"g{k}")
+dups = db.execute("SELECT COUNT(*) FROM (SELECT room, day FROM night GROUP BY room, day HAVING COUNT(*) > 1)").fetchone()[0]
+print(ok, dups)
+```
+
+```{.text .run-output}
+84 0
+```
+::::
+:::
+
+The second exercise breaks item 1's range model under weak isolation. Check then insert is a write skew.
+
+::: {#exr-bkg-range-race}
+#### A race in the range model
+
+Two transactions each run "no overlapping booking exists" and then insert a booking for the same room and night, under snapshot isolation. What can happen, and what prevents it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both checks see no overlap in their snapshots and both inserts commit: a double booking, the write skew of @def-transaction-isolation. Serialisable isolation (@prp-serializability), a lock on the room's row taken before the check, or the
+slot model's constraint prevents it.
+
+## Python
+
+Two snapshots that both pass the check.
+
+```{.python .run}
+committed = []
+snap_a, snap_b = list(committed), list(committed)
+if not snap_a: committed.append(("ana", 7, "01-12"))
+if not snap_b: committed.append(("ben", 7, "01-12"))
+print(committed)
+```
+
+```{.text .run-output}
+[('ana', 7, '01-12'), ('ben', 7, '01-12')]
+```
+::::
+:::
+
+The third exercise prices item 3. Hidden rooms are lost sales.
+
+::: {#exr-bkg-hold-loss}
+#### What holds cost
+
+Tan notes "we will lose some bookings" [@tanAcingSystemDesign2024, Sec. 15.2.5, p. 335]. With $2880$ rooms held on average out of $10^6$, what fraction of inventory is hidden, and when does it matter?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$0.29\%$ on average, negligible overall; it matters for scarce inventory, such as the last rooms in a city on a festival weekend, where holds should be shorter or limited per guest.
+
+## Python
+
+The fraction.
+
+```{.python .run}
+print(round(2880 / 1e6 * 100, 2), "%")
+```
+
+```{.text .run-output}
+0.29 %
+```
+::::
+:::
+
+The fourth exercise changes the inventory. Seats for one event are slots of one night.
+
+::: {#exr-bkg-tickets}
+#### Seats instead of rooms
+
+Model a concert of $5 \times 10^4$ seats going on sale to $10^6$ users at once. What is the unit and slot, and what limits throughput?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Units are seats and the slot is the event; each booking inserts (seat, event) rows under the constraint. All writes hit one event's rows at once, so a waiting room admits users at the rate the database sustains, and seats are
+held briefly as in item 3.
+
+## Python
+
+Time to sell out at $500$ bookings a second.
+
+```{.python .run}
+print(5e4 / 500, "s")
+```
+
+```{.text .run-output}
+100.0 s
+```
+::::
+:::
+
+The fifth exercise uses a count instead of rows. Hotels sell room types.
+
+::: {#exr-bkg-inventory-count}
+#### Counting identical units
+
+A hotel has $40$ identical rooms of a type. Design a booking that never sells $41$ for a night, with one row per (type, night).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Keep a row (type, night, booked) and run, for each night of the stay in one transaction, a conditional update "booked = booked + 1 where booked < 40"; if any night's update changes no row, roll back. Each update is atomic, so the
+count never exceeds $40$ (@prp-reservation (a)).
+
+## Python
+
+The conditional update in `sqlite3`.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:"); db.execute("CREATE TABLE inv (night TEXT PRIMARY KEY, booked INTEGER)"); db.execute("INSERT INTO inv VALUES ('01-12', 39)")
+for guest in ("ana", "ben"):
+    n = db.execute("UPDATE inv SET booked = booked + 1 WHERE night = '01-12' AND booked < 40").rowcount
+    print(guest, "ok" if n else "full")
+```
+
+```{.text .run-output}
+ana ok
+ben full
+```
+::::
+:::
+
+The sixth exercise sizes item 4's cache. Stale results are tolerable.
+
+::: {#exr-bkg-search-cache}
+#### Caching search
+
+With $2778$ searches a second at the peak and a cache hit ratio of $80\%$, how many reach the database, and what does a stale entry cost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$556$ a second; a stale entry shows a room that is gone, and the booking returns 409, Tan's accepted trade-off.
+
+## Python
+
+The misses.
+
+```{.python .run}
+print(round(2778 * 0.2))
+```
+
+```{.text .run-output}
+556
+```
+::::
+:::
+
+The seventh exercise scales item 2 with @def-partitioning. Bookings touch one room.
+
+::: {#exr-bkg-partition}
+#### Partitioning by city
+
+Why does partitioning by city, as Tan suggests, keep bookings single-partition?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A booking concerns one room, which belongs to one city, so its transaction touches one partition and needs no distributed commit; Tan: "we can functionally partition listings by city" [@tanAcingSystemDesign2024, Sec. 15.7, p.
+345].
+
+## Python
+
+One partition per booking.
+
+```{.python .run}
+room_city = {7: "lisbon", 9: "porto"}
+print({room_city[7]})
+```
+
+```{.text .run-output}
+{'lisbon'}
+```
+::::
+:::
+
+The eighth exercise adds a host's decision. A hold becomes a request.
+
+::: {#exr-bkg-host-accept}
+#### Host approval
+
+Some listings require the host to accept. How do items 2 and 3 change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The booking takes the nights as "requested", a hold lasting until the host answers or a deadline; acceptance confirms, refusal or timeout deletes the rows; payment is escrowed or taken after acceptance, as Tan discusses.
+
+## Python
+
+States of a request.
+
+```{.python .run}
+print({"requested": ["accepted", "refused", "expired"], "accepted": ["paid"]})
+```
+
+```{.text .run-output}
+{'requested': ['accepted', 'refused', 'expired'], 'accepted': ['paid']}
+```
+::::
+:::
+
+The ninth exercise makes item 2 idempotent. A client retry must not book twice.
+
+::: {#exr-bkg-idempotent}
+#### Retrying a booking
+
+A client times out and retries the booking. How does the service avoid a second booking, and why does the constraint alone not suffice for the guest?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The retry would fail on the constraint, but the guest would see "no longer available" for their own booking. An idempotency key stored with the booking makes the retry return the first result (@prp-idempotent-consumer).
+
+## Python
+
+An idempotency table.
+
+```{.python .run}
+done = {}
+def booking(key):
+    if key in done: return done[key]
+    done[key] = "booked"; return "booked"
+print(booking("k1"), booking("k1"))
+```
+
+```{.text .run-output}
+booked booked
+```
+::::
+:::
+
+The tenth exercise summarises booking. Estimate, model, transaction, holds, saga.
+
+::: {#exr-bkg-design}
+#### The full design
+
+Summarise the design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Under $3000$ searches and about $28$ bookings a second at the peak; nights as rows with a primary key on (room, day), taken in one transaction on the leader; holds of a few minutes; search from replicas and caches with 409 on stale
+results; idempotency keys; payment as a saga; partitioned by city.
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"search_qps": 2778, "booking_qps": 28, "model": "PRIMARY KEY (room, day)", "hold_min": 6, "payment": "saga"})
+```
+
+```{.text .run-output}
+{'search_qps': 2778, 'booking_qps': 28, 'model': 'PRIMARY KEY (room, day)', 'hold_min': 6, 'payment': 'saga'}
+```
+::::
+:::
+
+::::

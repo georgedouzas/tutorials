@@ -1,0 +1,1307 @@
+---
+pagetitle: "Interfaces"
+---
+
+# Interfaces {#sec-apis}
+
+The interface of a service is its contract with its clients. Liu calls it "a detailed agreement between the end-user and
+the backend system" and asks for "an API signature, input parameters, and output response" for each operation
+[@liuSystemDesignInterview2020, Ch. 2, "Step 2: Define API"]; Pacheco and Sgro insist that the contract "should always be
+an abstraction of the implementation" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 6, "Contract first"]. This section
+defines an interface, its three common styles (REST, RPC and GraphQL), the properties of its operations that matter when
+requests are repeated (safety and idempotence), pagination and backward compatibility. It then proves that pagination by
+a cursor on a key, unlike pagination by an offset, neither repeats nor skips items while the list changes, which Tan leaves
+"as a simple exercise to the reader".
+
+For more on this topic, see @tanAcingSystemDesign2024 [Secs. 6.7.2-6.7.6], @sinhaSystemDesignGuide2024 [Ch. 8, "REST
+APIs" to "Comparing REST and gRPC"], @liuSystemDesignInterview2020 [Ch. 2, Step 2, and Ch. 5, "API Design"],
+@pachecoPrinciplesSoftwareArchitecture2024 [Ch. 6, "Contract first" and "Backward compatibility"] and
+@gilbertSoftwareArchitecturePatterns2024 [Ch. 6, "Choosing between REST and GraphQL"].
+
+## Operations, styles and contracts
+
+The three styles differ in what the client names. In REST the client names a resource and applies one of a few methods to
+it; in RPC it names a procedure; in GraphQL it sends a query that names the fields it wants. Sinha and Chopra put the
+first difference in a phrase: "unlike REST, which is data-centric, gRPC is function-centric"
+[@sinhaSystemDesignGuide2024, Ch. 8, "gRPC APIs"]. The properties of an operation that matter for the rest of a design do
+not depend on the style, so the definition states them once.
+
+:::: {.statement-box}
+::: {#def-web-api}
+#### Interface of a web service
+
+An **interface** (API) of a service is a finite set of **operations**, each with a name, its inputs, its outputs and its
+errors, together with the effect of each operation on the service's state.
+
+1. (**Styles**) In **REST**, each resource has a URI and operations are HTTP methods applied to it, with the methods'
+   standard meanings and status codes [@rfc9110, Secs. 9 and 15]. In **RPC**, operations are named procedures whose
+   messages are defined in a schema, such as protocol buffers in gRPC. In **GraphQL**, there is one endpoint, and a
+   request is a query that selects the fields of a typed schema to return.
+2. (**Safe and idempotent operations**) An operation is **safe** if it does not request a change of the server's state,
+   and **idempotent** if applying it $j \geq 1$ times in a row with the same inputs has the same effect on the state as
+   applying it once. In HTTP, GET, HEAD, OPTIONS and TRACE are safe, and these together with PUT and DELETE are
+   idempotent [@rfc9110, Secs. 9.2.1-9.2.2]. An **idempotency key** is a unique value chosen by the client and sent
+   with a request whose operation is not idempotent; the server records the outcome of the first request with each key
+   and answers later requests with the same key with that outcome, without applying the operation again.
+3. (**Pagination**) An operation that returns a list returns it in **pages** of at most $b$ items in a fixed order.
+   **Offset pagination** returns the items at positions $ib + 1, \dots, (i + 1)b$ of the list for page $i$.
+   **Keyset (cursor) pagination** orders the items by a unique key and returns, for a cursor $c$, the $b$ items with the
+   smallest keys greater than $c$, with the largest key returned as the next cursor.
+4. (**Compatibility and versions**) A change of the interface is **backward compatible** if every request that was valid
+   before it is still valid and has the same meaning, and every response still contains every field that the old
+   clients read, with the same meaning. A change that is not is **breaking**, and is published as a new **version** of
+   the interface while the old version is kept for its clients.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The photo service's interface was drafted in the previous chapter (@exm-process-api). Written in the REST style it is
+four operations on three kinds of resource.
+
+::: {#exm-api-photoshare}
+#### The photo service's interface
+
+`POST /photos` (upload; input: the photo and a caption; output: `201 Created` with the photo's identifier),
+`GET /photos/{id}` (safe), `PUT /users/{id}/following/{other}` (follow; idempotent: following twice is following once)
+and `GET /feed?cursor=...` (safe; paginated). Using PUT for follow is a choice: with `POST /users/{id}/follow` and the
+other user in the body, the operation would be the same but HTTP could not tell a client that it may be retried.
+:::
+
+Liu's example of idempotence is a quantity in an order. The two signatures differ in exactly the property of item 2.
+
+::: {#exm-api-liu-quantity}
+#### Decrease or update
+
+`decrease_quantity(order, quantity_to_decrease)` "isn't idempotent because if you call it multiple times, the quantity
+will keep decreasing"; `update_quantity(order, quantity)` "is idempotent because no matter how many times you call it,
+the quantity will still be 2" [@liuSystemDesignInterview2020, Ch. 5, "Idempotency"]. In REST the second is a PUT of the
+new quantity and the first a POST of a change.
+:::
+
+HTTP states why idempotence matters. A client that did not receive a response does not know whether the request was
+applied.
+
+::: {#exm-api-retry-rule}
+#### What a client may retry
+
+"Idempotent methods are distinguished because the request can be repeated automatically if a communication failure
+occurs before the client is able to read the server's response"; "a client SHOULD NOT automatically retry a request with
+a non-idempotent method unless it has some means to know that the request semantics are actually idempotent"
+[@rfc9110, Sec. 9.2.2]. An idempotency key is such a means. Tan's API gateway uses the same idea under the name
+"request deduplication", where "caching is usually used to store previously seen request IDs to avoid duplication"
+[@tanAcingSystemDesign2024, Sec. 6.1.2, p. 124].
+:::
+
+The status codes of item 1 carry the outcome. A creation, for instance, has its own code and field.
+
+::: {#exm-api-created}
+#### Creating a resource
+
+"If one or more resources has been created on the origin server as a result of successfully processing a POST request,
+the origin server SHOULD send a 201 (Created) response containing a Location header field that provides an identifier
+for the primary resource created" [@rfc9110, Sec. 9.3.3]. The upload answers `201 Created` with `Location: /photos/123`,
+which the client can then GET.
+:::
+
+Sinha and Chopra compare REST and gRPC on four points. Each point is a consequence of the style.
+
+::: {#exm-api-rest-grpc}
+#### REST against gRPC
+
+gRPC "generally has better performance than REST due to its use of HTTP/2 and Protocol Buffers", REST APIs "can easily
+be tested and debugged using standard tools such as cURL", REST has "broader compatibility", and "gRPC supports
+bidirectional streaming" [@sinhaSystemDesignGuide2024, Ch. 8, "Comparing REST and gRPC"]. Their conclusion, REST "for
+public APIs" and gRPC "for inter-service communications", follows: browsers and outside developers favour the first,
+efficiency between a company's own services the second.
+:::
+
+GraphQL lets the client choose the fields. Tan lists what that buys and what it costs.
+
+::: {#exm-api-graphql}
+#### GraphQL's trade-off
+
+With GraphQL "the client decides what data they want and its format" and the server returns it "without under fetching
+(which necessitates multiple requests) or over-fetching (which inflates response size)"; on the other hand it "may be too
+complex for simple APIs", and "it is similar to exposing a database and allowing clients to make SQL queries"
+[@tanAcingSystemDesign2024, Sec. 6.7.4, p. 141]. Under-fetching is the chatty client of @exr-rtt-chatty, whose round trips
+GraphQL saves.
+:::
+
+Gilbert decides between REST and GraphQL by the access pattern. Caching is the deciding property.
+
+::: {#exm-api-gilbert-choice}
+#### REST for reads, GraphQL for open interfaces
+
+Many customers read restaurant menus that few employees edit, so "we can use the cache-control header" and "this is
+where REST excels"; "GraphQL, on the other hand, typically uses the POST operation, so it is not well suited for read-only
+scenarios", but "backward compatibility is an area where GraphQL excels because clients declare the exact fields they
+need" [@gilbertSoftwareArchitecturePatterns2024, Ch. 6, "Choosing between REST and GraphQL"]. A POST response is cached
+only under conditions that most caches do not support [@rfc9110, Secs. 9.2.3 and 9.3.3], which is why the CDN of
+@def-cdn helps REST reads and not GraphQL queries.
+:::
+
+Who generates identifiers is a design decision with a consequence for idempotence. Liu and Gilbert decide it
+differently.
+
+::: {#exm-api-identifiers}
+#### Client or server identifiers
+
+Liu objects to `upload(user_id, photo_bytes, photo_id, folder_id)` because "the client shouldn't be the one defining the
+photo_id, the server should be the one doing so" [@liuSystemDesignInterview2020, Ch. 2, "Nonsensical Input"]. Gilbert
+argues the opposite for idempotence: a server-generated identifier "is not idempotent", so "the solution to this problem
+is to have the client generate the identifier and submit an HTTP PUT request instead"
+[@gilbertSoftwareArchitecturePatterns2024, Ch. 5, "Deterministic identifiers"]. An idempotency key (item 2) reconciles
+the two: the server assigns the photo's identifier, and the client's key only identifies the attempt.
+:::
+
+Pacheco and Sgro show a breaking change of a contract. Both of its changes break old clients.
+
+::: {#exm-api-breaking}
+#### A breaking change
+
+Changing `List<User> getUserByIds(List<UUID> ids)` into `List<User> getUserByIds(String[] idArray)` has two breaking
+changes: the "parameter name has changed type and name" and the "parameter type has changed from List <UUID> to
+String[]" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 6, "Backward compatibility", Code 6.3]. By item 4 a request
+that was valid before, a list of UUIDs, is no longer valid, so the change needs a new version.
+:::
+
+Versions can be named in several places. Pacheco and Sgro list four and warn against keeping too many.
+
+::: {#exm-api-versioning}
+#### Where the version goes
+
+A version can be put in the host name (`profilev1.acme.internal`), the path (`/profile/v1/`), the type
+(`ProfileContractV1`) or a header (`version: v1`); "how many versions are you maintaining in parallel? More than 3 might
+be hard" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 6, "Backward compatibility"]. Tan notes that "REST also has no
+standardized versioning procedure; a common convention is to use a path like '/v2,' '/v3,' etc."
+[@tanAcingSystemDesign2024, Sec. 6.7.2, p. 140].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise tests idempotence by applying operations twice. The definition's condition can be checked on a model of
+the state.
+
+::: {#exr-api-idempotence-test}
+#### Testing for idempotence
+
+On a state consisting of a quantity, a set of followers and a list of comments, apply each of these operations once and
+twice and compare: set the quantity to $2$; decrease it by $1$; add a follower; remove a follower; append a comment;
+delete the comment with identifier $7$. Which are idempotent?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Setting, adding to a set, removing from a set and deleting by identifier are idempotent: the second application finds
+the state it would produce and leaves it. Decreasing and appending are not. Idempotence is a property of the operation's
+effect, not of its name: "add a follower" is idempotent because followers form a set.
+
+## Python
+
+Each operation applied once and twice to a copy of the same state.
+
+```{.python .run}
+import copy
+state = {"quantity": 3, "followers": {"ann"}, "comments": [(7, "nice"), (8, "wow")]}
+ops = {"set quantity 2": lambda s: s.update(quantity=2),
+       "decrease by 1": lambda s: s.update(quantity=s["quantity"] - 1),
+       "add follower": lambda s: s["followers"].add("bob"),
+       "remove follower": lambda s: s["followers"].discard("ann"),
+       "append comment": lambda s: s["comments"].append((9, "hi")),
+       "delete comment 7": lambda s: s.update(comments=[c for c in s["comments"] if c[0] != 7])}
+for name, op in ops.items():
+    once, twice = copy.deepcopy(state), copy.deepcopy(state)
+    op(once); op(twice); op(twice)
+    print(f"{name:16s}: idempotent = {once == twice}")
+```
+
+```{.text .run-output}
+set quantity 2  : idempotent = True
+decrease by 1   : idempotent = False
+add follower    : idempotent = True
+remove follower : idempotent = True
+append comment  : idempotent = False
+delete comment 7: idempotent = True
+```
+::::
+:::
+
+The second exercise proves that an idempotency key gives a non-idempotent operation the effect of one application. It
+recalls @exr-process-idempotent and makes it a statement about any number of retries.
+
+::: {#exr-api-idempotency-key-proof}
+#### What an idempotency key guarantees
+
+A server stores a table of (key, outcome) and processes a request with key $\kappa$ atomically: if $\kappa$ is in the
+table it returns the stored outcome, otherwise it applies the operation, stores $(\kappa, \text{outcome})$ and returns
+it. Prove that any number $j \geq 1$ of requests with the same key and inputs has the effect of exactly one application,
+and that all of them receive the same outcome. Check it with `sqlite3`, charging a card with five retries.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Order the $j$ requests by the order in which the server processes them, which is a total order because each is processed
+atomically. The first finds $\kappa$ absent (it has not been stored before, because only a request with key $\kappa$
+stores it), applies the operation once and stores the outcome. Every later request finds $\kappa$ present and returns the
+stored outcome without applying the operation. Hence the operation is applied exactly once and every request receives the
+outcome of that application. The proof needs the atomicity: two requests that both checked before either stored would
+both apply the operation, which is why the check and the insertion must be one transaction (or the key a unique column).
+
+## Python
+
+A charges table and a keys table with the key as primary key; five retries of one charge, and one charge without a key
+sent five times.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.executescript("CREATE TABLE charges(id INTEGER PRIMARY KEY, amount INTEGER);"
+                 "CREATE TABLE idem(key TEXT PRIMARY KEY, charge_id INTEGER);")
+def charge(amount, key=None):
+    with db:                                          # one transaction: check, apply, record
+        if key is not None:
+            row = db.execute("SELECT charge_id FROM idem WHERE key = ?", (key,)).fetchone()
+            if row:
+                return row[0]
+        cid = db.execute("INSERT INTO charges(amount) VALUES (?)", (amount,)).lastrowid
+        if key is not None:
+            db.execute("INSERT INTO idem VALUES (?, ?)", (key, cid))
+        return cid
+print("with a key:   ", [charge(500, "k-7f3a") for _ in range(5)])
+print("without a key:", [charge(500) for _ in range(5)])
+print("charges stored:", db.execute("SELECT COUNT(*) FROM charges").fetchone()[0])
+```
+
+```{.text .run-output}
+with a key:    [1, 1, 1, 1, 1]
+without a key: [2, 3, 4, 5, 6]
+charges stored: 6
+```
+::::
+:::
+
+The third exercise applies HTTP's retry rule to the operations of the photo service. A client library must know which
+requests it may resend on its own.
+
+::: {#exr-api-retryable}
+#### Which requests may be retried?
+
+A client's connection closes before the response arrives. Using item 2 and RFC 9110's rule (@exm-api-retry-rule), say
+which of these the client library may resend automatically: `GET /feed?cursor=x`, `PUT /users/1/following/2`, `POST
+/photos` without a key, `POST /photos` with an `Idempotency-Key` field the server honours, `DELETE /photos/5`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+GET is safe and PUT and DELETE are idempotent, so these may be resent; a repeated DELETE may answer `404` instead of
+`204`, but the state is the same ("the response might differ" [@rfc9110, Sec. 9.2.2]). A POST without a key may not:
+the photo might be stored twice. With a key the server honours, the client has "some means to know" that repetition is
+harmless, and may resend it with the same key.
+
+## Python
+
+The rule as a function.
+
+```{.python .run}
+IDEMPOTENT = {"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"}
+def may_retry(method, has_key=False):
+    return method in IDEMPOTENT or has_key
+for method, target, key in (("GET", "/feed?cursor=x", False), ("PUT", "/users/1/following/2", False),
+                            ("POST", "/photos", False), ("POST", "/photos", True), ("DELETE", "/photos/5", False)):
+    print(f"{method:6s} {target:22s} key={key!s:5s} -> retry: {may_retry(method, key)}")
+```
+
+```{.text .run-output}
+GET    /feed?cursor=x         key=False -> retry: True
+PUT    /users/1/following/2   key=False -> retry: True
+POST   /photos                key=False -> retry: False
+POST   /photos                key=True  -> retry: True
+DELETE /photos/5              key=False -> retry: True
+```
+::::
+:::
+
+The fourth exercise shows the problem that the proposition of this section solves. Offset pages shift when an item is
+inserted at the front.
+
+::: {#exr-api-offset-shift}
+#### Offset pages under inserts
+
+A feed holds photos $1$ to $25$, newest first, in pages of $b = 10$. The client reads page $0$; then two new photos
+arrive; then it reads page $1$. Which photos does page $1$ contain, and which does the client see twice? Use `sqlite3`
+with `LIMIT` and `OFFSET`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Page $0$ shows $25$ to $16$. After photos $26$ and $27$ arrive, the list is $27, 26, 25, \dots$, and positions $11$ to
+$20$ hold $17$ to $8$: the client sees $17$ and $16$ a second time. This is Tan's thumbnail problem, a page 2 that
+"returns a response that contains thumbnails 10-19 instead of 11-20" [@tanAcingSystemDesign2024, Sec. 12.7.1, p. 282].
+
+## Python
+
+The two pages.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE feed(photo INTEGER PRIMARY KEY)")
+db.executemany("INSERT INTO feed VALUES (?)", [(i,) for i in range(1, 26)])
+page = lambda i: [r[0] for r in db.execute("SELECT photo FROM feed ORDER BY photo DESC LIMIT 10 OFFSET ?", (10 * i,))]
+p0 = page(0)
+db.executemany("INSERT INTO feed VALUES (?)", [(26,), (27,)])
+p1 = page(1)
+print("page 0:", p0); print("page 1:", p1); print("seen twice:", sorted(set(p0) & set(p1), reverse=True))
+```
+
+```{.text .run-output}
+page 0: [25, 24, 23, 22, 21, 20, 19, 18, 17, 16]
+page 1: [17, 16, 15, 14, 13, 12, 11, 10, 9, 8]
+seen twice: [17, 16]
+```
+::::
+:::
+
+The fifth exercise checks backward compatibility mechanically. A schema change is compared field by field.
+
+::: {#exr-api-compatibility-check}
+#### Checking a response schema
+
+A response schema maps field names to types. Classify each change as compatible or breaking by item 4, for old clients
+that read every field of the old schema: (1) adding an optional field `location`; (2) removing `caption`; (3) changing
+`likes` from integer to string; (4) renaming `owner` to `owner_id`; (5) adding a value to an enumeration that old clients
+must handle. Write the check for (1) to (4).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(1) is compatible: every field old clients read is still there. (2), (3) and (4) are breaking: a field old clients read
+is missing or has another type. (5) is breaking for clients that reject unknown values and compatible for those that
+ignore them, so it depends on what the contract promised; Pacheco and Sgro's distinction is that "non-breaking changes
+can be ignored by your consumers" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 6, "Backward compatibility"].
+
+## Python
+
+The check compares the fields the old schema promised with the new schema.
+
+```{.python .run}
+old = {"id": "int", "caption": "str", "likes": "int", "owner": "int"}
+changes = {"add location": {**old, "location": "str"},
+           "remove caption": {k: v for k, v in old.items() if k != "caption"},
+           "likes to string": {**old, "likes": "str"},
+           "rename owner": {**{k: v for k, v in old.items() if k != "owner"}, "owner_id": "int"}}
+for name, new in changes.items():
+    broken = [f for f, t in old.items() if new.get(f) != t]
+    print(f"{name:16s}: {'compatible' if not broken else 'breaking, ' + ', '.join(broken)}")
+```
+
+```{.text .run-output}
+add location    : compatible
+remove caption  : breaking, caption
+likes to string : breaking, likes
+rename owner    : breaking, owner
+```
+::::
+:::
+
+The sixth exercise compares the size of a JSON response with a binary encoding. Sinha and Chopra and Tan both claim that
+protocol buffers are more compact.
+
+::: {#exr-api-encoding-size}
+#### JSON against a binary encoding
+
+A feed page lists ten photos, each with an integer identifier below $2^{63}$, an owner identifier, a timestamp in seconds,
+a like count and a $45$-character thumbnail URL. Compare the size of the page as JSON with a fixed binary layout of four
+$8$-byte integers and the URL's bytes per photo. How much does the difference matter next to the thumbnails themselves?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+JSON repeats every field name and writes numbers in decimal, $133$ bytes per photo; the binary layout needs $32 + 45 =
+77$. The page shrinks from $1.3\,\mathrm{kB}$ to $0.8\,\mathrm{kB}$, by a factor of $1.7$, which is Tan's point that
+"JSON is repetitive and verbose" [@tanAcingSystemDesign2024, Sec. 6.7.3, p. 140]. Next to the $300\,\mathrm{kB}$ of
+thumbnails the page refers to, both are negligible: the encoding matters for small frequent messages between services,
+not for this response.
+
+## Python
+
+The two encodings of the same page.
+
+```{.python .run}
+import json, struct
+photos = [{"id": 9_000_000_000 + i, "owner": 12_345_678 + i, "taken": 1_790_000_000 + 60 * i, "likes": 100 * i,
+           "thumb": f"https://cdn.photos.example.com/t/{i:08d}.jpg"} for i in range(10)]
+as_json = json.dumps({"photos": photos}).encode()
+as_binary = b"".join(struct.pack(">4q", p["id"], p["owner"], p["taken"], p["likes"]) + p["thumb"].encode() for p in photos)
+print(f"JSON {len(as_json)} bytes, binary {len(as_binary)} bytes, ratio {len(as_json) / len(as_binary):.2f}")
+```
+
+```{.text .run-output}
+JSON 1330 bytes, binary 770 bytes, ratio 1.73
+```
+::::
+:::
+
+The seventh exercise quantifies over-fetching. A client that needs a few fields still receives all of them from a fixed
+REST response.
+
+::: {#exr-api-over-fetching}
+#### Over-fetching
+
+The full photo resource has twelve fields totalling $1.2\,\mathrm{kB}$ in JSON, and the feed screen needs three of them,
+$150$ bytes. A client loads $50$ feed pages of ten photos a day. Give the bytes per user and day with full resources and
+with a GraphQL query selecting the three fields, and the total for $10^8$ users.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Per day a user receives $500$ photo records: $600\,\mathrm{kB}$ with full resources and $75\,\mathrm{kB}$ with the
+selection. For $10^8$ users that is $60\,\mathrm{TB}$ against $7.5\,\mathrm{TB}$ a day. A REST interface can achieve the
+same with a field parameter or a dedicated representation, as Tan notes that "many of the benefits of GraphQL can be done
+in REST" [@tanAcingSystemDesign2024, Sec. 6.7.4, p. 141].
+
+## Python
+
+The totals.
+
+```{.python .run}
+records, users = 50 * 10, 10**8
+for name, size in (("full resource", 1200), ("selected fields", 150)):
+    print(f"{name:15s}: {records * size / 1e3:.0f} kB per user per day, {records * size * users / 1e12:.1f} TB per day")
+```
+
+```{.text .run-output}
+full resource  : 600 kB per user per day, 60.0 TB per day
+selected fields: 75 kB per user per day, 7.5 TB per day
+```
+::::
+:::
+
+The eighth exercise chooses status codes for the outcomes of the upload. Item 1 says that REST uses the standard codes.
+
+::: {#exr-api-status-codes}
+#### Status codes for the upload
+
+Choose a status code for each outcome of `POST /photos`, from RFC 9110: stored; the body is not a valid image; no
+credentials; valid credentials but the account may not upload; a repeated idempotency key whose first request is still
+being processed; the request's precondition (an `If-Match` field) fails.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Stored: `201 Created` with `Location` [@rfc9110, Sec. 9.3.3]. Invalid image: `400 Bad Request`. No credentials: `401
+Unauthorized`, which asks the client to authenticate. Not allowed: `403 Forbidden`. A key still being processed: `409
+Conflict`, since the request conflicts with the resource's current state. A failed precondition: `412 Precondition
+Failed`.
+
+## Python
+
+The mapping, with each code's class (the first digit) checked.
+
+```{.python .run}
+from http import HTTPStatus
+outcomes = {"stored": 201, "not an image": 400, "no credentials": 401, "not allowed": 403,
+            "key in progress": 409, "precondition failed": 412}
+for outcome, code in outcomes.items():
+    s = HTTPStatus(code)
+    print(f"{outcome:20s}: {code} {s.phrase} ({'success' if code < 300 else 'client error'})")
+```
+
+```{.text .run-output}
+stored              : 201 Created (success)
+not an image        : 400 Bad Request (client error)
+no credentials      : 401 Unauthorized (client error)
+not allowed         : 403 Forbidden (client error)
+key in progress     : 409 Conflict (client error)
+precondition failed : 412 Precondition Failed (client error)
+```
+::::
+:::
+
+The ninth exercise resolves an inconsistency in one of the section sources. Pacheco and Sgro introduce a change with one
+label and annotate it with another.
+
+::: {#exr-api-pacheco-label}
+#### Is adding an operation breaking?
+
+Pacheco and Sgro write "First, let us introduce a breaking change with a new operation, getUserByEmail", while the code
+that follows marks the same addition "Non-Breaking Change: Add new Operation", and the text concludes "Nothing breaks on
+the consumers' side" [@pachecoPrinciplesSoftwareArchitecture2024, Ch. 6, "Backward compatibility", Code 6.2]. Decide by
+item 4, and name the case in which adding an operation does break clients, which the same section mentions.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By item 4 adding an operation is backward compatible: every old request is still valid with the same meaning, and no
+response changes. The first sentence's "breaking" is a slip. The exception the section gives is a client that links a
+generated driver or uses a protocol such as RMI, where any change of the interface type forces every consumer to upgrade;
+there the interface, as compiled into the client, has changed, not only the service's operations.
+
+## Python
+
+The check of @exr-api-compatibility-check, applied to operations instead of fields.
+
+```{.python .run}
+old = {"getUserById": ("UUID",), "getUserByIds": ("List<UUID>",)}
+v2 = {**old, "getUserByEmail": ("String",)}
+v3 = {"getUserById": ("UUID",), "getUserByIds": ("String[]",)}
+for name, new in (("add getUserByEmail", v2), ("change getUserByIds", v3)):
+    broken = [op for op, sig in old.items() if new.get(op) != sig]
+    print(f"{name:20s}: {'compatible' if not broken else 'breaking: ' + ', '.join(broken)}")
+```
+
+```{.text .run-output}
+add getUserByEmail  : compatible
+change getUserByIds : breaking: getUserByIds
+```
+::::
+:::
+
+The tenth exercise sizes the store of idempotency keys. Tan's request deduplication needs one entry per write request
+for as long as retries may arrive.
+
+::: {#exr-api-key-store}
+#### How many keys to keep
+
+Uploads arrive at $694$ per second at peak and $231$ on average, and their keys are kept for $24$ hours, each entry with a
+$36$-character key, an $8$-byte photo identifier and $40$ bytes of overhead. How much memory does the key store need, and
+what is lost if keys are kept for only one minute?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A day holds $231 \times 86\,400 = 2.0 \times 10^7$ keys of $84$ bytes, $1.7\,\mathrm{GB}$: one machine's memory,
+replicated. With one minute, a client that retries after a longer outage (a phone that was offline for an hour) is no
+longer recognised, and its upload is stored twice; the retention must be at least the longest time after which clients
+retry.
+
+## Python
+
+The two sizes.
+
+```{.python .run}
+mean, entry = 231, 36 + 8 + 40
+for name, seconds in (("24 hours", 86400), ("1 minute", 60)):
+    keys = mean * seconds
+    print(f"{name}: {keys:,} keys, {keys * entry / 1e9:.4f} GB")
+```
+
+```{.text .run-output}
+24 hours: 19,958,400 keys, 1.6765 GB
+1 minute: 13,860 keys, 0.0012 GB
+```
+::::
+:::
+::::
+
+## Keyset pagination
+
+Tan's solution to the shifting pages of @exr-api-offset-shift is "for the client to pass the current first item or last
+item to the backend. If the user is flipping forward, use GET thumbnails?previous_last=<last_item>", and "why this is so
+is left as a simple exercise to the reader" [@tanAcingSystemDesign2024, Sec. 12.7.1, pp. 282-283]. The proposition is
+that exercise. Part (a) says that keyset pagination never repeats an item and never misses an item that stays in the list
+throughout the traversal, whatever is inserted or deleted meanwhile; part (b) says that offset pagination can do both.
+
+:::: {.statement-box}
+::: {#prp-api-keyset-pagination}
+#### Pagination under concurrent changes
+
+Let the items of a list have distinct keys from a totally ordered set, and let items be inserted and deleted at any times
+between the requests of a traversal. A traversal with page size $b \geq 1$ requests pages one after another and stops
+after the first page with fewer than $b$ items.
+
+(a) Under keyset pagination starting from a cursor below every key, the keys returned are strictly increasing, so no item
+is returned twice; and every item present in the list during the whole traversal is returned.
+
+(b) Under offset pagination with the items in increasing order of key, if one item with a key smaller than every key of
+page $i$ is inserted between the requests for pages $i$ and $i + 1$, the first item of page $i + 1$ is the last item of
+page $i$; if one item of page $i$ or of an earlier page is deleted instead, the item that was first on page $i + 1$ is
+never returned.
+:::
+
+::::
+
+*Proof.* (a) Let $c_0$ be the initial cursor and $c_j$ the cursor after page $j$, the largest key that page $j$ returned.
+Every key on page $j + 1$ is greater than $c_j$, and $c_j$ is at least every key on page $j$; so every key on page $j + 1$
+is greater than every key on pages $0, \dots, j$, which proves the first claim by induction. For the second, let $x$ be
+present throughout with key $k$, and suppose that $x$ is never returned. If some cursor reaches $k$, let $j$ be the first
+index with $c_{j+1} \geq k$, so that $c_j < k$ (for $j = 0$ because $c_0$ is below every key). Page $j + 1$ returned the
+$b$ smallest keys greater than $c_j$ present at its request, and $x$ was present with $c_j < k$; since $x$ was not
+returned, page $j + 1$ held $b$ keys smaller than $k$, so $c_{j+1} < k$, a contradiction. If no cursor reaches $k$, every
+cursor is below $k$, and the last page, which had fewer than $b$ items, returned every present key greater than its
+cursor, including $k$, again a contradiction. So $x$ is returned.
+
+(b) Page $i$ holds the items at positions $ib + 1, \dots, (i + 1)b$. An insertion of a key smaller than all of them
+moves each of these items, and every later one, one position up. Page $i + 1$ then starts at position $(i + 1)b + 1$, which
+now holds the item that was at position $(i + 1)b$, the last item of page $i$. A deletion at a position $\leq (i + 1)b$
+moves every later item one position down; the item that was at position $(i + 1)b + 1$, the first of page $i + 1$, is now
+at position $(i + 1)b$, which belongs to page $i$, already read, and every later page starts beyond it, so it is never
+returned. $\square$
+
+Part (a) requires only that the keys be distinct and totally ordered and that each page be computed from the list as it
+is when the page is requested. It allows the traversal to return items inserted during the traversal when their keys are
+above the cursor, and to omit items deleted before their page is read; what it rules out are duplicates and misses of
+items that stay. A newest-first feed is the same proposition with the order reversed: the cursor is the smallest key
+returned, and the next page holds the $b$ largest keys below it.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Tan's thumbnails are the first case of part (b). The example has a new thumbnail at the front.
+
+::: {#exm-page-tan-thumbnails}
+#### Tan's thumbnails
+
+With pages of ten in the order of Tan's example, a thumbnail inserted at the front while the user is on page 1 makes page
+2 return thumbnails 10 to 19 instead of 11 to 20 [@tanAcingSystemDesign2024, Sec. 12.7.1, p. 282]: thumbnail 10, the last
+of page 1, is shown twice, as part (b) predicts. In a newest-first feed the "front" is the newest end, so every new photo
+causes this.
+:::
+
+Tan's `previous_last` parameter is the cursor of item 3. The proposition says why it works.
+
+::: {#exm-page-previous-last}
+#### The cursor is the last item
+
+`GET thumbnails?previous_last=<last_item>` asks for the page after the last item the client has seen
+[@tanAcingSystemDesign2024, Sec. 12.7.1, p. 283]. In the terms of item 3, `previous_last` is the cursor $c_j$, and the
+server returns the next ten items in the list's order after it. By part (a) the new thumbnail at the front is not
+returned on the way forward, which is correct: it is before the cursor, and the user sees it on returning to the start.
+:::
+
+Tan's first technique, a page version, solves the problem only for insertions at one end. The proposition shows which
+case it misses.
+
+::: {#exm-page-version}
+#### Versioned pages
+
+`GET thumbnails?page=<page>&page_version=<page_version>` keeps the user on one version of the list, but Tan notes that "this
+technique only works if thumbnails are added to or deleted from the beginning of the list"
+[@tanAcingSystemDesign2024, Sec. 12.7.1, p. 282]. Keyset pagination needs no version: part (a) holds for insertions and
+deletions anywhere.
+:::
+
+In SQL a keyset page is a range condition on the key. The query below is the second page of a newest-first feed.
+
+::: {#exm-page-sql}
+#### A keyset query
+
+The page after cursor $c$ is `SELECT photo FROM feed WHERE photo < ? ORDER BY photo DESC LIMIT 10` with $c$ as parameter.
+Run after the insertions of @exr-api-offset-shift, with the cursor $16$ from page 0, it returns $15$ to $6$: no repeat.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE feed(photo INTEGER PRIMARY KEY)")
+db.executemany("INSERT INTO feed VALUES (?)", [(i,) for i in range(1, 26)])
+page = lambda cursor: [r[0] for r in db.execute(
+    "SELECT photo FROM feed WHERE photo < ? ORDER BY photo DESC LIMIT 10", (cursor,))]
+p0 = page(10**9)
+db.executemany("INSERT INTO feed VALUES (?)", [(26,), (27,)])
+p1 = page(min(p0))
+print("page 0:", p0); print("page 1:", p1); print("repeated:", sorted(set(p0) & set(p1)))
+```
+
+```{.text .run-output}
+page 0: [25, 24, 23, 22, 21, 20, 19, 18, 17, 16]
+page 1: [15, 14, 13, 12, 11, 10, 9, 8, 7, 6]
+repeated: []
+```
+:::
+
+Deletions are the second case of part (b). With offsets, a deleted item makes another one vanish from the traversal.
+
+::: {#exm-page-deletion}
+#### A deletion hides another item
+
+A user deletes photo $20$ after reading page $0$ ($25$ to $16$) of the offset feed. The list is now $25, \dots, 21, 19,
+\dots, 1$, so position $10$ holds $15$ and page $1$, positions $11$ to $20$, is $14$ to $5$. Photo $15$, which was first
+on page $1$, is now on page $0$, already read: it is never shown. With keyset pagination page $1$ is the ten photos below
+the cursor $16$, starting with $15$.
+:::
+
+Keys must be unique for part (a). A feed ordered by time needs a tie-breaker.
+
+::: {#exm-page-ties}
+#### Ties in the order
+
+If the feed is ordered by upload time alone and $15$ photos have the same second, a cursor equal to that second either
+skips the rest of them (`time < c`) or repeats them (`time <= c`). The fix is a composite key (time, photo identifier),
+ordered lexicographically, which is a total order with distinct keys; in SQL the condition is `(time, id) < (?, ?)`.
+:::
+
+A cursor is usually opaque to the client. Encoding the key hides it and lets the server change it later.
+
+::: {#exm-page-opaque-cursor}
+#### Opaque cursors
+
+The server returns `next_cursor = base64url("1790000000:9000000016")` rather than the raw key, and decodes it on the next
+request. The client cannot construct cursors, only pass them back; the server may later change the key, for example add a
+shard number, without breaking clients, which is backward compatibility in the sense of item 4 of @def-web-api.
+:::
+
+Part (a) also explains what a user sees while scrolling. New photos do not appear in the middle of the traversal.
+
+::: {#exm-page-scrolling}
+#### Scrolling a live feed
+
+A user scrolls down a newest-first feed with keyset pages while friends post. The new posts have keys above the first
+cursor, so the traversal never returns them: the user sees a consistent descent through the feed as it was, minus anything
+deleted meanwhile. The application shows "new posts" at the top and loads them with a separate request for keys above the
+first page's largest key.
+:::
+
+Liu's efficiency advice for lists is to paginate. The proposition adds what to paginate by.
+
+::: {#exm-page-liu}
+#### Pagination for efficiency
+
+Liu asks the designer to notice that "a list can be long and lead to a slow and impossible query when a user has a long
+feed list" and to "think about pagination" [@liuSystemDesignInterview2020, Ch. 2, "Intuition on Inefficiencies"].
+Keyset pagination also helps the database: an offset query must skip $ib$ rows to find page $i$, while a keyset query
+starts at the cursor, so deep pages cost no more than the first.
+:::
+
+A simulation with random insertions and deletions checks part (a) on many traversals. None returns an item twice or
+misses one that stayed.
+
+::: {#exm-page-simulation}
+#### A thousand random traversals
+
+Each traversal starts from $200$ random keys and, between pages of $b = 7$, inserts and deletes a few random keys; the
+check counts repeated keys and items present throughout that were not returned.
+
+```{.python .run}
+import random
+random.seed(9)
+def traverse(b=7):
+    items = set(random.sample(range(10_000), 200))
+    stayed, seen, cursor = set(items), [], -1
+    while True:
+        page = sorted(k for k in items if k > cursor)[:b]
+        seen += page
+        if len(page) < b:
+            return seen, stayed
+        cursor = page[-1]
+        for _ in range(random.randint(0, 3)):
+            items.add(random.randrange(10_000))
+        for k in random.sample(sorted(items), random.randint(0, 3)):
+            items.discard(k); stayed.discard(k)
+repeats = misses = 0
+for _ in range(1000):
+    seen, stayed = traverse()
+    repeats += len(seen) - len(set(seen))
+    misses += len(stayed - set(seen))
+print(f"repeated items: {repeats}, missed items that stayed: {misses}")
+```
+
+```{.text .run-output}
+repeated items: 0, missed items that stayed: 0
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is the newest-first version of part (a). It is the form the photo feed uses.
+
+::: {#exr-page-descending}
+#### Newest first
+
+Prove part (a) for pages that return the $b$ largest keys smaller than the cursor, starting from a cursor above every key,
+with the smallest key returned as the next cursor.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Apply part (a) to the reversed order: $k \prec k'$ if and only if $k > k'$. This is a total order on the same distinct
+keys; "the $b$ largest keys smaller than $c$" are "the $b$ $\prec$-smallest keys $\succ c$", the next cursor is the
+$\prec$-largest key returned, and a cursor above every key is $\prec$-below every key. The proof of (a) used only the
+total order, so it applies word for word.
+
+## Python
+
+The traversal of @exm-page-simulation with the order reversed.
+
+```{.python .run}
+import random
+random.seed(10)
+bad = 0
+for _ in range(500):
+    items = set(random.sample(range(5000), 100)); stayed = set(items); seen = []; cursor = 10**9
+    while True:
+        page = sorted((k for k in items if k < cursor), reverse=True)[:5]
+        seen += page
+        if len(page) < 5:
+            break
+        cursor = page[-1]
+        items.add(random.randrange(5000))
+        k = random.choice(sorted(items)); items.discard(k); stayed.discard(k)
+    bad += (len(seen) != len(set(seen))) + len(stayed - set(seen))
+print("violations in 500 descending traversals:", bad)
+```
+
+```{.text .run-output}
+violations in 500 descending traversals: 0
+```
+::::
+:::
+
+The second exercise counts the repeats of offset pagination when several items arrive between pages. It extends part
+(b).
+
+::: {#exr-page-many-inserts}
+#### Several insertions
+
+Prove that if $r \leq b$ items with keys smaller than every key of page $i$ are inserted between the requests for pages $i$
+and $i + 1$, the first $r$ items of page $i + 1$ are the last $r$ items of page $i$. What happens for $r > b$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each insertion moves the items of page $i$ and all later items one position up, so $r$ insertions move them $r$ positions.
+Positions $(i + 1)b + 1, \dots, (i + 1)b + r$ now hold the items that were at $(i + 1)b - r + 1, \dots, (i + 1)b$, the
+last $r$ of page $i$. For $r > b$ the positions of page $i + 1$ hold items that were at positions $(i + 1)b - r + 1,
+\dots, (i + 2)b - r$, all at most $(i + 1)b$; each item of page $i + 1$ is either one of the inserted items or an item already read, and the
+traversal makes no progress through the old list.
+
+## Python
+
+The repeats for $r = 0, \dots, 12$ with $b = 10$, by direct listing.
+
+```{.python .run}
+b = 10
+for r in (0, 1, 3, 10, 12):
+    items = list(range(100, 0, -1))                  # newest first: position 1 holds 100
+    page0 = items[:b]
+    items = list(range(100 + r, 100, -1)) + items     # r new items at the front
+    page1 = items[b:2 * b]
+    print(f"r = {r:2d}: repeated {len(set(page0) & set(page1))}")
+```
+
+```{.text .run-output}
+r =  0: repeated 0
+r =  1: repeated 1
+r =  3: repeated 3
+r = 10: repeated 10
+r = 12: repeated 8
+```
+::::
+:::
+
+The third exercise implements the composite key of @exm-page-ties in SQL. SQLite compares row values lexicographically.
+
+::: {#exr-page-composite}
+#### A composite cursor
+
+A feed table has columns (time, id) with many equal times. Write the keyset query with the condition `(time, id) < (?,
+?)` ordered by time and id descending, and check with `sqlite3` that a traversal with pages of $3$ returns every row once,
+while the condition `time < ?` on the time alone loses rows.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The pair (time, id) is unique and ordered lexicographically, so part (a) applies to it. With the time alone the keys are
+not distinct: a page that ends in the middle of a group of equal times leaves the rest of the group behind, because the
+next page asks for times strictly below the cursor.
+
+## Python
+
+The two traversals over $20$ rows with five distinct times.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE feed(time INTEGER, id INTEGER PRIMARY KEY)")
+db.executemany("INSERT INTO feed VALUES (?, ?)", [(1000 + i // 4 * 60, i) for i in range(20)])
+def traverse(composite):
+    seen, cursor = [], (10**9, 10**9)
+    while True:
+        if composite:
+            rows = db.execute("SELECT time, id FROM feed WHERE (time, id) < (?, ?) ORDER BY time DESC, id DESC LIMIT 3",
+                              cursor).fetchall()
+        else:
+            rows = db.execute("SELECT time, id FROM feed WHERE time < ? ORDER BY time DESC, id DESC LIMIT 3",
+                              (cursor[0],)).fetchall()
+        seen += [r[1] for r in rows]
+        if len(rows) < 3:
+            return seen
+        cursor = rows[-1]
+for composite in (True, False):
+    seen = traverse(composite)
+    print(f"{'(time, id)' if composite else 'time only '}: {len(seen)} rows returned, {len(set(seen))} distinct, of 20")
+```
+
+```{.text .run-output}
+(time, id): 20 rows returned, 20 distinct, of 20
+time only : 15 rows returned, 15 distinct, of 20
+```
+::::
+:::
+
+The fourth exercise makes the cursor of @exm-page-opaque-cursor tamper-evident. A client should not be able to forge a
+cursor to reach another user's items.
+
+::: {#exr-page-signed-cursor}
+#### A signed cursor
+
+Encode a cursor as `base64url(key) "." base64url(HMAC(K, key))[:16]` and write the decoder that rejects a changed key. Is
+the signature needed if the server also checks, on every page, that the user may read the items it returns?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The decoder recomputes the HMAC of the decoded key and compares in constant time. If every page is filtered by the user's
+permissions, a forged cursor can only move the traversal within what the user may read anyway, so the signature is not
+needed for security; it still prevents clients from depending on the cursor's format, which keeps the format free to
+change.
+
+## Python
+
+Encoding, decoding and a forged cursor.
+
+```{.python .run}
+import base64, hmac, hashlib
+K = b"cursor-key"
+b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+unb64 = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+def encode(key):
+    raw = key.encode()
+    return b64(raw) + "." + b64(hmac.new(K, raw, hashlib.sha256).digest())[:16]
+def decode(cursor):
+    body, sig = cursor.split(".")
+    raw = unb64(body)
+    if not hmac.compare_digest(sig, b64(hmac.new(K, raw, hashlib.sha256).digest())[:16]):
+        raise ValueError("tampered cursor")
+    return raw.decode()
+c = encode("1790000000:9000000016")
+print(c, "->", decode(c))
+forged = b64(b"1790000000:9000000999") + "." + c.split(".")[1]
+try:
+    decode(forged)
+except ValueError as e:
+    print("forged:", e)
+```
+
+```{.text .run-output}
+MTc5MDAwMDAwMDo5MDAwMDAwMDE2.rxz8BIgzi8_OAvNX -> 1790000000:9000000016
+forged: tampered cursor
+```
+::::
+:::
+
+The fifth exercise asks what keyset pagination returns of items inserted during the traversal. Part (a) allows both.
+
+::: {#exr-page-inserted-items}
+#### Items that arrive during the traversal
+
+Prove that under keyset pagination in increasing order an item inserted during the traversal and not deleted afterwards
+is returned if its key is greater than the cursor of the next page request after its insertion, and is never returned if
+its key is smaller.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $c$ be the cursor of the next page request after the insertion. Cursors increase strictly, since every key on a
+page exceeds the previous cursor. If $k < c$, every later page returns keys above a cursor $\geq c > k$, so $k$ is never
+returned. If $k > c$, the item is present at every later request, and the argument of part (a) applies with $c$ in place
+of the initial cursor: a first later cursor $\geq k$ would come from a page of $b$ keys smaller than $k$, and if there is
+none, the last page returns every present key above its cursor, including $k$.
+
+## Python
+
+An item inserted below and one above the cursor during a traversal.
+
+```{.python .run}
+items, b, cursor, seen = set(range(0, 100, 5)), 4, -1, []
+step = 0
+while True:
+    page = sorted(k for k in items if k > cursor)[:b]
+    seen += page
+    if len(page) < b:
+        break
+    cursor = page[-1]; step += 1
+    if step == 2:
+        items |= {1, 101}                             # 1 is below the cursor 35, 101 above everything
+print("cursor when inserted: 35 | 1 returned:", 1 in seen, "| 101 returned:", 101 in seen)
+```
+
+```{.text .run-output}
+cursor when inserted: 35 | 1 returned: False | 101 returned: True
+```
+::::
+:::
+
+The sixth exercise checks that offset pagination fails in the way part (b) predicts, on random changes. The counts of
+repeats and misses should match the insertions and deletions before the current page.
+
+::: {#exr-page-offset-random}
+#### Offset pagination on random changes
+
+Repeat the simulation of @exm-page-simulation with offset pages, inserting keys below the current page only, and count
+repeats; then delete keys from pages already read only, and count misses of items that stayed. Compare with the numbers of
+insertions and deletions.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (b) and @exr-page-many-inserts, each insertion before the current position causes one repeat (as long as fewer
+than $b$ arrive between two pages), and each deletion before it causes one miss. The simulation counts exactly as many
+repeats as insertions and misses as deletions.
+
+## Python
+
+Two runs of $1000$ traversals each.
+
+```{.python .run}
+import random
+random.seed(13)
+def run(mode, b=7):
+    reps = miss = changes = 0
+    for _ in range(1000):
+        items = sorted(random.sample(range(0, 20_000, 2), 100)); stayed = set(items); seen = []; i = 0
+        while True:
+            page = items[i * b:(i + 1) * b]; seen += page
+            if len(page) < b:
+                break
+            if mode == "insert":                       # two new odd keys below the page just read
+                present, new = set(items), []
+                for _ in range(50 if page[0] > 1 else 0):            # up to two new odd keys below the page
+                    if len(new) == 2:
+                        break
+                    k = 2 * random.randrange(page[0] // 2) + 1
+                    if k < page[0] and k not in present and k not in new:
+                        new.append(k)
+                items = sorted(items + new); changes += len(new)
+            else:                                      # two deletions among the items already read
+                seen_set = set(seen)
+                read = [k for k in items[:(i + 1) * b] if k in seen_set]
+                for k in random.sample(read, min(2, len(read))):
+                    items.remove(k); stayed.discard(k); changes += 1
+            i += 1
+        reps += len(seen) - len(set(seen)); miss += len(stayed - set(seen))
+    return reps, miss, changes
+print("insertions below the page: repeats %d, misses %d, insertions %d" % run("insert"))
+print("deletions of read items:   repeats %d, misses %d, deletions %d" % run("delete"))
+```
+
+```{.text .run-output}
+insertions below the page: repeats 37973, misses 0, insertions 37973
+deletions of read items:   repeats 0, misses 22000, deletions 22000
+```
+::::
+:::
+
+The seventh exercise bounds the length of a keyset traversal. Insertions above the cursor can lengthen it without
+limit.
+
+::: {#exr-page-termination}
+#### Does the traversal end?
+
+Show that a keyset traversal of a list with $N$ items, during which $I$ items are inserted in total, requests at most
+$\lfloor(N + I)/b\rfloor + 1$ pages. Give an insertion pattern under which the traversal never ends, and say why it does
+not contradict part (a).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (a) every item is returned at most once, and every page but the last is full, so the full pages return at most $N
++ I$ distinct items: at most $\lfloor(N + I)/b\rfloor$ full pages and one more. If $b$ new items with keys above every key
+arrive before each page request, every page is full and the traversal never stops; part (a) is a statement about the items
+returned, and it is still true that none repeats. A client therefore also stops at a page count or at a key fixed at the
+start.
+
+## Python
+
+The bound for a few values, and a traversal with a stop key fixed at the start.
+
+```{.python .run}
+for N, I, b in ((100, 0, 10), (100, 25, 10), (95, 0, 10)):
+    print(f"N = {N}, I = {I}, b = {b}: at most {(N + I) // b + 1} pages")
+items, cursor, stop, pages = set(range(30)), -1, 29, 0
+while True:
+    page = sorted(k for k in items if cursor < k <= stop)[:10]; pages += 1
+    items |= set(range(1000 + 10 * pages, 1010 + 10 * pages))     # ten new keys above everything
+    if len(page) < 10:
+        break
+    cursor = page[-1]
+print("pages with a stop key:", pages)
+```
+
+```{.text .run-output}
+N = 100, I = 0, b = 10: at most 11 pages
+N = 100, I = 25, b = 10: at most 13 pages
+N = 95, I = 0, b = 10: at most 10 pages
+pages with a stop key: 4
+```
+::::
+:::
+
+The eighth exercise compares the cost of deep pages. An offset query reads every skipped row.
+
+::: {#exr-page-depth-cost}
+#### Deep pages
+
+Count the rows that `sqlite3` visits for page $i$ of an offset query and of a keyset query on an indexed key, for $i = 0,
+10, 100, 1000$ with $b = 10$, using the virtual-machine step counter of a progress handler as a measure of work.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The offset query steps through the $ib$ rows it skips, so its work grows linearly with $i$; the keyset query seeks to the
+cursor in the index and reads ten rows, so its work does not depend on $i$. The step counts below show it.
+
+## Python
+
+A progress handler called every virtual-machine instruction counts the work of each query.
+
+```{.python .run}
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE feed(photo INTEGER PRIMARY KEY)")
+db.executemany("INSERT INTO feed VALUES (?)", [(i,) for i in range(1, 20_001)])
+steps = [0]
+def count():
+    steps[0] += 1
+db.set_progress_handler(count, 1)
+for i in (0, 10, 100, 1000):
+    steps[0] = 0; db.execute("SELECT photo FROM feed ORDER BY photo DESC LIMIT 10 OFFSET ?", (10 * i,)).fetchall()
+    offset_steps = steps[0]
+    steps[0] = 0; db.execute("SELECT photo FROM feed WHERE photo < ? ORDER BY photo DESC LIMIT 10",
+                             (20_001 - 10 * i,)).fetchall()
+    print(f"page {i:4d}: offset {offset_steps:7d} steps, keyset {steps[0]:4d} steps")
+```
+
+```{.text .run-output}
+page    0: offset      60 steps, keyset   49 steps
+page   10: offset     260 steps, keyset   48 steps
+page  100: offset    2060 steps, keyset   48 steps
+page 1000: offset   20060 steps, keyset   48 steps
+```
+::::
+:::
+
+The ninth exercise designs the feed's paginated operation completely. It combines item 3 of @def-web-api with the
+proposition.
+
+::: {#exr-page-feed-design}
+#### The feed's operation
+
+Specify `GET /feed` with keyset pagination for the photo service: its parameters, its response fields, the key, the order,
+the meaning of an absent cursor, and what the client does to show photos posted after it started scrolling.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Parameters: `cursor` (opaque, optional) and `limit` (at most $50$). Key: (upload time, photo identifier), newest first.
+Without a cursor the first page is the newest $b$ photos. Response: `photos` (at most `limit` items), `next_cursor`
+(absent on the last page) and `newest_cursor` (the key of the first item, on the first page). The client scrolls with
+`next_cursor`; new photos are fetched with `GET /feed/newer?after=<newest_cursor>`, which returns keys above it. By the
+proposition and @exr-page-descending, scrolling never repeats or skips a photo that stays.
+
+## Python
+
+A minimal server for the operation over an in-memory list, with a newer post arriving during scrolling.
+
+```{.python .run}
+posts = [(1_790_000_000 + 60 * i, i) for i in range(1, 26)]       # (time, id)
+def feed(cursor=None, limit=10):
+    rows = sorted((p for p in posts if cursor is None or p < cursor), reverse=True)[:limit]
+    return {"photos": [p[1] for p in rows], "next_cursor": rows[-1] if len(rows) == limit else None}
+first = feed()
+posts.append((1_790_000_000 + 60 * 26, 26))                          # a new post while scrolling
+second = feed(first["next_cursor"])
+print("page 1:", first["photos"]); print("page 2:", second["photos"])
+print("newer:", [p[1] for p in posts if p > (1_790_000_000 + 60 * 25, 25)])
+```
+
+```{.text .run-output}
+page 1: [25, 24, 23, 22, 21, 20, 19, 18, 17, 16]
+page 2: [15, 14, 13, 12, 11, 10, 9, 8, 7, 6]
+newer: [26]
+```
+::::
+:::
+
+The tenth exercise asks for the guarantee when the key of an item can change. Part (a) assumed fixed keys.
+
+::: {#exr-page-changing-key}
+#### When a key changes
+
+A feed ordered by like count, with the photo identifier as tie-breaker, uses keyset pagination. Show by an example that a
+photo whose like count increases during the traversal can be returned twice or not at all, and explain this with part (a)
+by treating a change of key as a deletion followed by an insertion.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A change of key is the deletion of the item with its old key and the insertion of an item with its new key. Part (a)
+promises nothing to items that do not stay throughout. If a photo already returned moves above the cursor (in the
+traversal's order), it is inserted where the traversal has yet to go and is returned again; if a photo not yet returned
+moves behind the cursor, it is never returned. Pagination by a key that changes needs a snapshot of the order, such as
+Tan's page version.
+
+## Python
+
+The two cases in an ascending traversal by (likes, id).
+
+```{.python .run}
+likes = {i: 10 * i for i in range(1, 13)}               # photo -> likes
+def page(cursor, b=4):
+    return sorted((likes[p], p) for p in likes if (likes[p], p) > cursor)[:b]
+p1 = page((-1, -1)); cursor = p1[-1]
+likes[2] = 1000                                          # photo 2, already returned, moves ahead of the cursor
+likes[6] = 5                                             # photo 6, not yet returned, moves behind it
+seen = [p for _, p in p1]
+while True:
+    pg = page(cursor); seen += [p for _, p in pg]
+    if len(pg) < 4:
+        break
+    cursor = pg[-1]
+print("returned:", seen, "| photo 2 twice:", seen.count(2) == 2, "| photo 6 missing:", 6 not in seen)
+```
+
+```{.text .run-output}
+returned: [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 2] | photo 2 twice: True | photo 6 missing: True
+```
+::::
+:::
+::::

@@ -1,0 +1,692 @@
+---
+pagetitle: "Multi-server queues and capacity planning"
+---
+
+# Multi-server queues and capacity planning {#sec-mmc}
+
+A pool of servers fed from one queue behaves differently from the same servers with a queue each. While one server is busy
+with a long request, another can take the next; requests wait only when all servers are busy. Zukerman's M/M/k model
+captures this: "the M/M/k queue is a generalization of the M/M/1 queue to the case of k servers", fed by one Poisson stream
+[@zukerman2013introduction, Ch. 9, p. 178]. Its central result, the Erlang C formula, gives the probability that a request
+has to wait at all, and from it the mean wait and the number of servers a target requires. This section derives the model
+completely, under the same quoted facts as the M/M/1 queue, and uses it to plan capacity.
+
+For more on this topic, see @zukerman2013introduction [Ch. 9] and, for the practice of capacity and headroom,
+@gilbertSoftwareArchitecturePatterns2024 [Ch. 12, "Capacity and concurrency limits"].
+
+## The M/M/c queue and Erlang C
+
+With $c$ servers and $n$ requests present, $\min(n, c)$ servers are busy, so the number present falls at rate $\min(n, c)\mu$.
+Below $c$ the queue behaves like $n$ independent servers; at $c$ and above, like one server of rate $c\mu$. The offered load
+$a = \lambda/\mu$, in erlangs, is the mean number of servers the traffic would keep busy; the theorem holds when it is below
+$c$.
+
+:::: {.statement-box}
+::: {#thm-erlang-c}
+#### The M/M/c queue and the Erlang C formula
+
+Let requests arrive as a Poisson process of rate $\lambda$ at $c$ identical servers with one unlimited waiting room, served in
+order of arrival by the first free server, with service times independent, $\operatorname{Exp}(\mu)$ and independent of the
+arrivals; let $a = \lambda/\mu$ and $\rho = a/c$. Take as quoted from @zukerman2013introduction [Sec. 9.1, p. 178, and Sec. 3.8]
+that the number $Q(t)$ present is a birth-death process with rates $b_n = \lambda$ and $d_n = \min(n, c)\mu$, and, as for
+@thm-mm1, that long-run averages equal stationary means and that Poisson arrivals see the stationary distribution. Then:
+
+(a) a stationary distribution exists if and only if $a < c$, and then
+$$
+\pi_n = \pi_0\frac{a^n}{n!}\ (n < c), \qquad \pi_n = \pi_0\frac{a^n}{c!\,c^{n-c}}\ (n \geq c), \qquad \pi_0 = \Bigl(\sum_{n =
+0}^{c-1}\frac{a^n}{n!} + \frac{a^c}{c!}\frac{c}{c - a}\Bigr)^{-1};
+$$
+
+(b) the probability that all servers are busy, which is the probability that an arriving request waits, is the **Erlang C
+formula**
+$$
+C(c, a) = \sum_{n \geq c}\pi_n = \pi_0\frac{a^c}{c!}\frac{c}{c - a};
+$$
+
+(c) $L_q = C(c, a)\,\rho/(1 - \rho)$, $W_q = C(c, a)/(c\mu - \lambda)$, $W = W_q + 1/\mu$, the mean number of busy servers is $a$,
+and the utilisation is $\rho$;
+
+(d) the waiting time $T_q$ of a request in steady state satisfies $\mathbb P(T_q > t) = C(c, a)\,e^{-(c\mu - \lambda)t}$ for $t
+\geq 0$.
+:::
+
+::::
+
+*Proof.* (a) By the stationary law of
+[birth-death processes](../../complexity-science/random-processes/master-equation.qmd#prp-birth-death), the products $\prod_{k = 1}^nb_{k-1}/d_k$
+are $\lambda^n/(n!\mu^n) = a^n/n!$ for $n \leq c$ and $\frac{a^c}{c!}\rho^{n-c}$ for $n \geq c$. Their sum $\mathcal Z$ is finite if
+and only if the geometric tail $\sum_{n \geq c}\frac{a^c}{c!}\rho^{n-c}$ converges, that is $\rho < 1$, or $a < c$; the tail is then
+$\frac{a^c}{c!}\frac1{1 - \rho} = \frac{a^c}{c!}\frac c{c - a}$, which gives $\pi_0 = 1/\mathcal Z$ and $\pi_n = \pi_0\prod_k b_{k-1}/d_k$.
+
+(b) Summing $\pi_n$ over $n \geq c$ gives the tail just computed times $\pi_0$. All servers are busy exactly when $Q \geq c$, and by
+PASTA an arrival finds $Q \geq c$ with probability $C(c, a)$.
+
+(c) Write $\pi_{c+j} = \pi_c\rho^j$, so that $C(c, a) = \pi_c/(1 - \rho)$. The number waiting is $(Q - c)^+$, and
+$$
+L_q = \sum_{j \geq 0}j\pi_c\rho^j = \pi_c\frac{\rho}{(1 - \rho)^2} = C(c, a)\frac{\rho}{1 - \rho} .
+$$
+By Little's law (@thm-littles-law) for the waiting room, $W_q = L_q/\lambda = C(c, a)\rho/(\lambda(1 - \rho))$, and $\rho/(\lambda(1 -
+\rho)) = 1/(c\mu - \lambda)$. Applied to the servers, whose stay is a service time, the law gives a mean number in service of
+$\lambda/\mu = a$, so $W = W_q + 1/\mu$ and the utilisation of each server, by symmetry the average, is $a/c = \rho$.
+
+(d) A request that finds $c + j$ requests ($j \geq 0$) waits until $j + 1$ services end, all $c$ servers being busy throughout.
+While $c$ servers are busy, by parts (1) and (2) of @def-poisson-process the time to the next completion is the minimum of $c$
+independent $\operatorname{Exp}(\mu)$ residual services, $\operatorname{Exp}(c\mu)$, and after each completion the residual
+services of the others are again $\operatorname{Exp}(\mu)$; so the wait is a sum of $j + 1$ independent $\operatorname{Exp}(c\mu)$
+variables. By PASTA, given that it waits, $j$ has probability $\pi_{c+j}/C(c, a) = (1 - \rho)\rho^j$, which is the law of the
+number found by an arrival at an M/M/1 queue of service rate $c\mu$ and utilisation $\rho$. The computation of part (d) of
+@thm-mm1 with $\mu$ replaced by $c\mu$ shows that, given that it waits, $T_q \sim \operatorname{Exp}(c\mu(1 - \rho)) =
+\operatorname{Exp}(c\mu - \lambda)$. Hence $\mathbb P(T_q > t) = C(c, a)e^{-(c\mu - \lambda)t}$. $\square$
+
+For $c = 1$ the theorem is @thm-mm1: $C(1, a) = a = \rho$ and $W_q = \rho/(\mu - \lambda)$. The new feature for large $c$ is that
+$C(c, a)$ can be small even at high utilisation: many servers sharing one queue are rarely all busy at once, so most requests
+do not wait, and the knee of the response-time curve moves towards $\rho = 1$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Two servers give the simplest new case. Zukerman's homework works it out.
+
+::: {#exm-mmc-two-servers}
+#### Two servers
+
+For $c = 2$, part (a) gives $\pi_0 = (1 + a + a^2/(2 - a))^{-1} = (2 - a)/(2 + a)$ and part (b) $C(2, a) = a^2/(2 + a)$, as in
+[@zukerman2013introduction, Homework 9.9]. At $a = 1$ ($\rho = 0.5$) a request waits with probability $1/3$, against $1/2$ at a
+single server of the same utilisation.
+:::
+
+Zukerman tabulates Erlang C for large systems near capacity. The probability of waiting stays moderate at utilisations a
+single server could not sustain.
+
+::: {#exm-mmc-zukerman-table}
+#### Large systems near capacity
+
+Zukerman's table gives $C_k(A) = 0.025$ for $A = 20$, $k = 30$; $0.064$ for $A = 100$, $k = 117$; $0.158$ for $A = 500$, $k = 527$;
+and $0.262$ for $A = 1000$, $k = 1029$ [@zukerman2013introduction, Sec. 9.2, p. 180]. With $1029$ servers at $97\%$ utilisation,
+three requests in four do not wait at all.
+:::
+
+The feed tier of the running example is an M/M/c queue if its balancer sends each request to a free server. The probability
+of waiting is then negligible.
+
+::: {#exm-mmc-feed-tier}
+#### The feed tier as one queue
+
+With $\lambda = 1.74 \times 10^5$, $\mu = 2000$ and $c = 146$, the offered load is $a = 87$ erlangs and $\rho = 0.596$. The run
+below gives $C(146, 87)$ of order $10^{-9}$: almost no request waits. The same servers as $146$ separate M/M/1 queues at
+$\rho = 0.596$ would make $59.6\%$ of requests wait (@exr-mm1-wait-probability). A balancer that tracks free servers, such as
+least connections, turns separate queues into a shared one, which is part of why it beats random assignment in
+@fig-lb-algorithms.
+
+```{.python .run}
+from math import exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    s = sum(exp(x - m) for x in logs) + exp(tail - m)
+    return exp(tail - m) / s
+print(f"C(146, 87) = {erlang_c(146, 87):.2e}; C(1, 0.596) = {erlang_c(1, 0.596):.3f}")
+```
+
+```{.text .run-output}
+C(146, 87) = 5.12e-09; C(1, 0.596) = 0.596
+```
+:::
+
+Capacity planning asks for the fewest servers that meet a target. Zukerman's dimensioning problem uses part (b).
+
+::: {#exm-mmc-dimension}
+#### The fewest servers for a target
+
+"One could solve the dimensioning problem of finding, for a given $A$, the smallest $k$ such that $C_k(A)$ or the mean delay is
+lower than a given value", using that "the value of $C_k(A)$ decreases as $k$ increases" [@zukerman2013introduction, Sec. 9.5,
+p. 182]. For the feed's $a = 87$ erlangs and the target $C \leq 0.05$, the third exercise below finds the smallest $c$: about
+a hundred servers, against the $146$ that the utilisation rule $\rho_{\max} = 0.6$ gave.
+:::
+
+The spare capacity that a target needs grows slower than the load. Zukerman hints at a square root.
+
+::: {#exm-mmc-square-root}
+#### Spare capacity grows like a square root
+
+Zukerman's hospital homework observes that "as $n$ grows with $\lambda_1$, $n - \lambda_1$ approaches $C\sqrt n$ for some constant
+$C$" [@zukerman2013introduction, Homework 9.10, p. 184]. The run below finds the smallest $c$ with $C(c, a) \leq 0.05$ for growing
+$a$: the spare servers $c - a$ divided by $\sqrt a$ stay near a constant, so the utilisation of a large pool can be much closer to
+one than that of a small pool at the same quality.
+
+```{.python .run}
+from math import exp, lgamma, log, sqrt
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+for a in (10, 100, 1000, 10000):
+    c = int(a) + 1
+    while erlang_c(c, a) > 0.05:
+        c += 1
+    print(f"a = {a:5d}: c = {c:5d}, spare {c - a:4d}, spare/sqrt(a) = {(c - a) / sqrt(a):.2f}, utilisation {a / c:.3f}")
+```
+
+```{.text .run-output}
+a =    10: c =    17, spare    7, spare/sqrt(a) = 2.21, utilisation 0.588
+a =   100: c =   119, spare   19, spare/sqrt(a) = 1.90, utilisation 0.840
+a =  1000: c =  1056, spare   56, spare/sqrt(a) = 1.77, utilisation 0.947
+a = 10000: c = 10175, spare  175, spare/sqrt(a) = 1.75, utilisation 0.983
+```
+:::
+
+A database connection pool is a multi-server queue. Queries wait for a connection when all are in use.
+
+::: {#exm-mmc-connection-pool}
+#### Waiting for a connection
+
+A server sends $400$ queries per second to a database through a pool of $c$ connections, each query holding a connection for
+$10\,\mathrm{ms}$ on average, so $a = 4$ erlangs. With $c = 5$ connections, $\rho = 0.8$ and a query waits with probability
+$C(5, 4) = 0.55$; with $c = 8$, $C(8, 4) = 0.07$. The pool's size, not the database, can be the bottleneck, and Little's law alone
+(@exm-little-connections) does not show it.
+:::
+
+Zukerman's hospital exercise criticises proportional sizing. Half the load does not need half the servers.
+
+::: {#exm-mmc-hospital}
+#### Half the load, half the beds?
+
+In Zukerman's homework, ICU stays last $2.5$ days on average, Hospital 2 receives $2$ patients a day and has $10$ beds, and
+Hospital 1, which receives one patient a day, is given half the beds because it has "half the traffic load"; the reader is
+asked "to evaluate and criticize their decision" [@zukerman2013introduction, Homework 9.10, pp. 183-184]. Hospital 2 has $a =
+5$ and $c = 10$; Hospital 1 has $a = 2.5$ and $c = 5$. The run below gives their probabilities of waiting: the smaller hospital,
+at the same utilisation, makes patients wait more than three times as often.
+
+```{.python .run}
+from math import exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+print(f"Hospital 2: C(10, 5) = {erlang_c(10, 5):.4f}; Hospital 1: C(5, 2.5) = {erlang_c(5, 2.5):.4f}")
+```
+
+```{.text .run-output}
+Hospital 2: C(10, 5) = 0.0361; Hospital 1: C(5, 2.5) = 0.1304
+```
+:::
+
+Utilisation is the mean number of busy servers divided by $c$. Zukerman obtains it by Little's law.
+
+::: {#exm-mmc-utilisation}
+#### Utilisation of a pool
+
+"The utilization of an M/M/k queue is the ratio of the mean number of busy servers to $k$", that is "$\hat U = A/k$"
+[@zukerman2013introduction, Sec. 9.6, p. 182]. It does not depend on whether requests wait; two pools with the same $a/c$ have
+the same utilisation and very different waits.
+:::
+
+A simulation checks parts (b) and (c). The SimPy resource has $c$ servers and one queue.
+
+::: {#exm-mmc-simulation}
+#### Simulating M/M/5
+
+With $\lambda = 4$, $\mu = 1$ and $c = 5$ (seed $3$), the fraction of requests that wait and the mean wait are compared with
+$C(5, 4) = 0.554$ and $W_q = C/(c\mu - \lambda) = 0.554$.
+
+```{.python .run}
+import simpy, numpy as np
+LAM, MU, C, N = 4.0, 1.0, 5, 100_000
+rng = np.random.default_rng(3)
+env = simpy.Environment()
+servers = simpy.Resource(env, capacity=C)
+waits = []
+def request():
+    t0 = env.now
+    with servers.request() as r:
+        yield r
+        waits.append(env.now - t0)
+        yield env.timeout(rng.exponential(1 / MU))
+def source():
+    for _ in range(N):
+        yield env.timeout(rng.exponential(1 / LAM))
+        env.process(request())
+env.process(source()); env.run()
+w = np.array(waits[5000:])
+print(f"P(wait) {np.mean(w > 0):.3f}, W_q {w.mean():.3f}")
+```
+
+```{.text .run-output}
+P(wait) 0.555, W_q 0.535
+```
+:::
+
+@fig-mmc-erlang-c plots part (b) against the number of servers for three loads. Each curve falls steeply once $c$ exceeds $a$ by
+a few servers.
+
+::: {#exm-mmc-figure}
+#### The probability of waiting
+
+In @fig-mmc-erlang-c, $C(c, a)$ is one at $c \leq a$ (no stationary regime) and falls from near one to near zero within a few
+multiples of $\sqrt a$ above $a$, as @exm-mmc-square-root found numerically; the mean response time falls with it to the service
+time.
+
+![Probability of waiting in the M/M/c queue against the number of servers, for offered loads of 10, 50 and 87
+erlangs.](figures/mmc_erlang_c.svg){#fig-mmc-erlang-c width=65%}
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise reproduces Zukerman's table of @exm-mmc-zukerman-table. Large factorials need logarithms.
+
+::: {#exr-mmc-table}
+#### Reproducing the table
+
+Compute $C(c, a)$ for $(a, c) = (20, 30), (100, 117), (500, 527), (1000, 1029), (5000, 5010)$ with part (b), working in logarithms,
+and compare with Zukerman's values $0.025, 0.064, 0.158, 0.262, 0.835$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The terms $a^n/n!$ overflow floating point for $a$ in the hundreds, so each is computed as $\exp(n\log a - \log n!)$ after
+subtracting the largest logarithm; the values agree with Zukerman's to the digits he gives.
+
+## Python
+
+The five values.
+
+```{.python .run}
+from math import exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+for a, c, z in ((20, 30, 0.025), (100, 117, 0.064), (500, 527, 0.158), (1000, 1029, 0.262), (5000, 5010, 0.835)):
+    print(f"a = {a:4d}, c = {c:4d}: C = {erlang_c(c, a):.3f} (Zukerman {z})")
+```
+
+```{.text .run-output}
+a =   20, c =   30: C = 0.025 (Zukerman 0.025)
+a =  100, c =  117: C = 0.064 (Zukerman 0.064)
+a =  500, c =  527: C = 0.158 (Zukerman 0.158)
+a = 1000, c = 1029: C = 0.263 (Zukerman 0.262)
+a = 5000, c = 5010: C = 0.835 (Zukerman 0.835)
+```
+::::
+:::
+
+The second exercise proves the two-server formula of @exm-mmc-two-servers. It is part (a) for $c = 2$.
+
+::: {#exr-mmc-two-proof}
+#### Two servers, by hand
+
+Prove that for $c = 2$ and $a < 2$, $\pi_0 = (2 - a)/(2 + a)$, $C(2, a) = a^2/(2 + a)$ and $L = 4a/(4 - a^2)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By part (a), $1/\pi_0 = 1 + a + \frac{a^2}2\cdot\frac2{2 - a} = \frac{(1 + a)(2 - a) + a^2}{2 - a} = \frac{2 + a}{2 - a}$. Then $C =
+\pi_0\frac{a^2}{2 - a} = \frac{a^2}{2 + a}$. By part (c) with $\rho = a/2$, $L_q = C\frac{a/2}{1 - a/2} = \frac{a^3}{(2 + a)(2 -
+a)}$, and $L = L_q + a = \frac{a^3 + a(4 - a^2)}{4 - a^2} = \frac{4a}{4 - a^2}$, Zukerman's result.
+
+## Python
+
+The formulas against the general computation at $a = 1.5$.
+
+```{.python .run}
+a = 1.5
+pi0 = 1 / (1 + a + a**2 / 2 * 2 / (2 - a))
+C = pi0 * a**2 / 2 * 2 / (2 - a)
+print(f"pi0 {pi0:.4f} vs {(2 - a) / (2 + a):.4f}; C {C:.4f} vs {a**2 / (2 + a):.4f}; "
+      f"L {C * (a / 2) / (1 - a / 2) + a:.4f} vs {4 * a / (4 - a**2):.4f}")
+```
+
+```{.text .run-output}
+pi0 0.1429 vs 0.1429; C 0.6429 vs 0.6429; L 3.4286 vs 3.4286
+```
+::::
+:::
+
+The third exercise dimensions the feed tier for a waiting probability and for a mean wait. It completes @exm-mmc-dimension.
+
+::: {#exr-mmc-dimension}
+#### Dimensioning the feed tier
+
+For $a = 87$ erlangs and $\mu = 2000$, find the smallest $c$ with $C(c, a) \leq 0.05$, and the smallest with $W_q \leq
+0.1\,\mathrm{ms}$. Compare their utilisations with $\rho_{\max} = 0.6$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The targets need $104$ and $91$ servers, at utilisations $0.84$ and $0.96$; the rule $\rho_{\max} = 0.6$ asks for $146$, which
+buys headroom for estimation errors and failures (@exr-lb-pool-headroom) rather than for queueing, which a shared queue
+handles with far fewer servers.
+
+## Python
+
+The two searches.
+
+```{.python .run}
+from math import exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+a, mu = 87.0, 2000.0
+c1 = next(c for c in range(88, 300) if erlang_c(c, a) <= 0.05)
+c2 = next(c for c in range(88, 300) if erlang_c(c, a) / (c * mu - a * mu) <= 1e-4)
+print(f"C <= 0.05: c = {c1} (utilisation {a / c1:.3f}); W_q <= 0.1 ms: c = {c2} (utilisation {a / c2:.3f})")
+```
+
+```{.text .run-output}
+C <= 0.05: c = 104 (utilisation 0.837); W_q <= 0.1 ms: c = 91 (utilisation 0.956)
+```
+::::
+:::
+
+The fourth exercise compares one shared queue with separate queues for the same servers. It quantifies @exm-mmc-feed-tier.
+
+::: {#exr-mmc-pooling}
+#### Shared or separate queues
+
+Ten servers of $\mu = 100$ per second receive $\lambda = 800$ per second in total. Give $W_q$ when the stream is split evenly into
+ten M/M/1 queues, and when the servers share one queue. By what factor does sharing reduce the mean wait?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Separately, each queue has $\rho = 0.8$ and $W_q = 0.8/(100 - 80) = 40\,\mathrm{ms}$. Shared, $a = 8$ and $C(10, 8) = 0.41$, so
+$W_q = 0.41/(1000 - 800) = 2.05\,\mathrm{ms}$: twenty times less, with the same servers and the same utilisation.
+
+## Python
+
+The two waits.
+
+```{.python .run}
+from math import exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+lam, mu, c = 800.0, 100.0, 10
+separate = (lam / c / mu) / (mu - lam / c)
+shared = erlang_c(c, lam / mu) / (c * mu - lam)
+print(f"separate W_q {separate * 1000:.2f} ms, shared W_q {shared * 1000:.2f} ms, factor {separate / shared:.1f}")
+```
+
+```{.text .run-output}
+separate W_q 40.00 ms, shared W_q 2.05 ms, factor 19.6
+```
+::::
+:::
+
+The fifth exercise checks part (d) by simulation. The tail of the wait is exponential after the atom at zero.
+
+::: {#exr-mmc-wait-tail}
+#### The tail of the wait
+
+Simulate the M/M/5 queue of @exm-mmc-simulation with the recursion for $c$ servers (each request takes the server that frees
+first), and compare $\mathbb P(T_q > t)$ for $t = 0, 0.5, 1, 2$ with $C(5, 4)e^{-(5 - 4)t}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Under FIFO with $c$ servers, request $i$ starts at the later of its arrival and the earliest time a server is free; keeping the
+servers' free times in a heap gives the waits in one pass. The simulated tails agree with part (d) to two decimals.
+
+## Python
+
+The heap recursion.
+
+```{.python .run}
+import heapq, numpy as np
+rng = np.random.default_rng(23)
+n, lam, mu, c = 300_000, 4.0, 1.0, 5
+a = np.cumsum(rng.exponential(1 / lam, n)); s = rng.exponential(1 / mu, n)
+free = [0.0] * c; waits = np.empty(n)
+for i in range(n):
+    f = heapq.heappop(free); start = max(f, a[i]); waits[i] = start - a[i]; heapq.heappush(free, start + s[i])
+w = waits[10_000:]
+C = 0.5541
+for t in (0, 0.5, 1, 2):
+    print(f"t = {t}: simulated {np.mean(w > t):.3f}, theory {C * np.exp(-(c * mu - lam) * t):.3f}")
+```
+
+```{.text .run-output}
+t = 0: simulated 0.549, theory 0.554
+t = 0.5: simulated 0.329, theory 0.336
+t = 1: simulated 0.197, theory 0.204
+t = 2: simulated 0.073, theory 0.075
+```
+::::
+:::
+
+The sixth exercise proves the number in service directly from part (a). Little's law gave it in one line.
+
+::: {#exr-mmc-busy-servers}
+#### Busy servers by summation
+
+Prove from part (a) that $\mathbb E[\min(Q, c)] = a$, without Little's law.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The detailed balance of the birth-death process, $\pi_n\lambda = \pi_{n+1}\min(n + 1, c)\mu$ for all $n \geq 0$, summed over $n$,
+gives $\lambda\sum_n\pi_n = \mu\sum_{n \geq 0}\min(n + 1, c)\pi_{n+1} = \mu\,\mathbb E[\min(Q, c)]$, since the term for $Q = 0$ is
+zero. So $\mathbb E[\min(Q, c)] = \lambda/\mu = a$: the rate of completions, $\mu$ per busy server, balances the rate of arrivals.
+
+## Python
+
+The sum for $c = 5$, $a = 4$, truncated far in the tail.
+
+```{.python .run}
+from math import factorial
+a, c = 4.0, 5
+w = [a**n / factorial(n) if n < c else a**n / (factorial(c) * c**(n - c)) for n in range(400)]
+pi0 = 1 / sum(w)
+print(f"E[min(Q, c)] = {sum(min(n, c) * x * pi0 for n, x in enumerate(w)):.6f} (a = {a})")
+```
+
+```{.text .run-output}
+E[min(Q, c)] = 4.000000 (a = 4.0)
+```
+::::
+:::
+
+The seventh exercise dimensions for a percentile of the wait. Part (d) turns it into an equation.
+
+::: {#exr-mmc-percentile}
+#### A percentile of the wait
+
+With $\mu = 100$ per second and $\lambda = 800$, find the smallest $c$ such that at most $1\%$ of requests wait more than $10\,\mathrm{ms}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By part (d) the condition is $C(c, 8)e^{-(100c - 800) \times 0.01} \leq 0.01$. At $c = 10$ the left side is $0.41e^{-2} = 0.055$;
+the search below finds the smallest $c$ that brings it under $0.01$.
+
+## Python
+
+The search.
+
+```{.python .run}
+from math import exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+lam, mu, t = 800.0, 100.0, 0.01
+for c in range(9, 16):
+    p = erlang_c(c, lam / mu) * exp(-(c * mu - lam) * t)
+    print(f"c = {c}: P(T_q > 10 ms) = {p:.4f}")
+    if p <= 0.01:
+        break
+```
+
+```{.text .run-output}
+c = 9: P(T_q > 10 ms) = 0.2403
+c = 10: P(T_q > 10 ms) = 0.0554
+c = 11: P(T_q > 10 ms) = 0.0122
+c = 12: P(T_q > 10 ms) = 0.0026
+```
+::::
+:::
+
+The eighth exercise balances the cost of servers against the cost of waiting. It is the trade-off behind every capacity plan.
+
+::: {#exr-mmc-cost}
+#### Servers against waiting
+
+A server costs $1$ per hour, and each second of waiting by a request costs $0.0005$. With $\lambda = 800$ per second and $\mu = 100$,
+find the $c$ that minimises the hourly cost $c + 0.0005 \times 3600\lambda W_q$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The waiting cost per hour is $0.0005$ times the total waiting time of the $3600\lambda$ requests of an hour, $3600\lambda W_q$. At $c
+= 9$ the waiting is long and costly; it falls steeply and the server cost rises linearly, so the minimum is at a small
+excess over $a = 8$, found below.
+
+## Python
+
+The cost for each $c$.
+
+```{.python .run}
+from math import exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+lam, mu = 800.0, 100.0
+costs = {c: c + 0.0005 * 3600 * lam * erlang_c(c, lam / mu) / (c * mu - lam) for c in range(9, 16)}
+for c, v in costs.items():
+    print(f"c = {c}: cost {v:.2f}")
+print("best c:", min(costs, key=costs.get))
+```
+
+```{.text .run-output}
+c = 9: cost 18.41
+c = 10: cost 12.95
+c = 11: cost 12.18
+c = 12: cost 12.50
+c = 13: cost 13.22
+c = 14: cost 14.09
+c = 15: cost 15.04
+best c: 11
+```
+::::
+:::
+
+The ninth exercise computes Zukerman's hospital example of @exm-mmc-hospital for a range of sizes. The rule of thumb that
+emerges is the square root.
+
+::: {#exr-mmc-hospital-rule}
+#### A staffing rule
+
+Zukerman asks for the beds Hospital 1 needs to match Hospital 2's probability of waiting, $C(10, 5)$, when it receives $4,
+8, 16, 32, 64$ patients a day with stays of $2.5$ days [@zukerman2013introduction, Homework 9.10, p. 184]. Find the smallest
+$c$ for each, and fit the rule $c \approx a + \beta\sqrt a$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The offered loads are $a = 2.5\lambda_1 = 10, \dots, 160$ erlangs. The required spare capacity $c - a$ grows roughly
+proportionally to $\sqrt a$, so $(c - a)/\sqrt a$ stays near a constant $\beta$, printed below. This is the "simple rule" Zukerman's homework asks for, found here numerically and
+not proved.
+
+## Python
+
+The smallest $c$ and the fitted constant.
+
+```{.python .run}
+from math import exp, lgamma, log, sqrt
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+target = erlang_c(10, 5)
+betas = []
+for a in (10, 20, 40, 80, 160):
+    c = next(c for c in range(a + 1, 4 * a + 10) if erlang_c(c, a) <= target)
+    betas.append((c - a) / sqrt(a))
+    print(f"a = {a:3d}: c = {c:3d}, (c - a)/sqrt(a) = {betas[-1]:.2f}")
+print(f"target C = {target:.3f}; mean beta = {sum(betas) / len(betas):.2f}")
+```
+
+```{.text .run-output}
+a =  10: c =  17, (c - a)/sqrt(a) = 2.21
+a =  20: c =  30, (c - a)/sqrt(a) = 2.24
+a =  40: c =  53, (c - a)/sqrt(a) = 2.06
+a =  80: c =  98, (c - a)/sqrt(a) = 2.01
+a = 160: c = 185, (c - a)/sqrt(a) = 1.98
+target C = 0.036; mean beta = 2.10
+```
+::::
+:::
+
+The tenth exercise models the cores of one server. A process with $c$ worker threads on $c$ cores is an M/M/c queue if requests
+are exponential.
+
+::: {#exr-mmc-cores}
+#### Cores of one machine
+
+A feed server has $8$ cores, each serving $250$ requests per second, so its capacity is $2000$ per second. At $1192$ requests per
+second, compare its mean response time as an M/M/8 queue with that of the M/M/1 model of @exm-mm1-feed-server, which treated it
+as one fast server.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+As one server of rate $2000$, $W = 1.24\,\mathrm{ms}$ with a service time of $0.5\,\mathrm{ms}$. As eight cores of $250$, $a =
+4.77$, and $W = W_q + 4\,\mathrm{ms}$ with a small $W_q$: the mean is much longer, because each request is served by one core at an
+eighth of the speed. Which model fits depends on whether a request can use all the cores; pooling reduces waiting, but speed
+reduces service time, and the fast single server of @exm-mm1-multiplexing has both.
+
+## Python
+
+The two means.
+
+```{.python .run}
+from math import exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+lam = 1192.0
+w1 = 1 / (2000 - lam)
+c, mu = 8, 250.0
+w8 = erlang_c(c, lam / mu) / (c * mu - lam) + 1 / mu
+print(f"M/M/1 at 2000/s: W = {w1 * 1000:.2f} ms; M/M/8 at 250/s per core: W = {w8 * 1000:.2f} ms "
+      f"(W_q = {(w8 - 1 / mu) * 1000:.3f} ms)")
+```
+
+```{.text .run-output}
+M/M/1 at 2000/s: W = 1.24 ms; M/M/8 at 250/s per core: W = 4.17 ms (W_q = 0.168 ms)
+```
+::::
+:::
+::::

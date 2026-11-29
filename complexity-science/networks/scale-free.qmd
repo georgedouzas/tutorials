@@ -1,0 +1,1287 @@
+---
+pagetitle: "Scale-free networks and preferential attachment"
+---
+
+# Scale-free networks and preferential attachment {#sec-scale-free}
+
+The degrees of many real networks vary over orders of magnitude: a few hubs hold a large share of the links, as airports like Frankfurt or Dubai do in air transport [@thurnerIntroductionTheoryComplex2018, Sec. 4.5.4]. Downey
+finds this in a network of Facebook friendships, whose degrees have a standard deviation of $52.4$ around a mean of $43.7$, where the Watts-Strogatz model gives $1.5$ [@downeyThinkComplexity2018, Ch. 4, "Degree"], literature
+values. Neither random graphs nor small-world models produce such tails. Barabási and Albert proposed that growth with preferential attachment does, and the heavy tails of @sec-heavy-tails appear here as degree distributions.
+
+For more on this topic, see @thurnerIntroductionTheoryComplex2018 [Secs. 4.5.1.3 and 4.5.4], @grosComplexAdaptiveDynamical2015 [Secs. 1.3 and 1.5], @downeyThinkComplexity2018 [Ch. 4], @jensenComplexityScienceStudy2023 [Sec. 8.4] and
+@bertinStatisticalPhysicsComplex2021 [Sec. 6.1].
+
+## Scale-free networks and the Barabási-Albert model
+
+Thurner and coauthors call a network scale-free when its degree distribution follows a power law, eq. (4.35), whose ratios do not change when degrees are rescaled, eq. (4.36), and define the Barabási-Albert model by growth with
+attachment probability proportional to degree, eqs. (4.37)-(4.38) [@thurnerIntroductionTheoryComplex2018, Secs. 4.5.4.1-4.5.4.3]. Gros adds an offset $C$ to the attachment probability, eq. (1.66) [@grosComplexAdaptiveDynamical2015,
+Sec. 1.5].
+
+:::: {.statement-box}
+::: {#def-scale-free}
+#### Scale-free network and preferential attachment
+
+A family of networks is **scale-free** with exponent $\gamma > 1$ if its degree distribution satisfies $p_k \sim c\,k^{-\gamma}$ as $k \to \infty$, in the limit of large networks. In the **Barabási-Albert model** with $m \geq 1$, a network
+starts from a small connected seed and grows by one node per step; the new node attaches $m$ links to distinct existing nodes, choosing node $j$ with probability
+$$
+\Pi_j = \frac{k_j}{\sum_lk_l},
+$$
+the **preferential attachment** rule. With an offset $C > -m$, the rule $\Pi_j \propto k_j + C$ generalises it.
+:::
+
+::::
+
+Each step adds $m$ links, so after $t$ steps $\sum_lk_l = 2mt$ up to the seed. The package's `BarabasiAlbertSystem(n_nodes, edges=m, seed_nodes=...)` starts from a complete seed and adds one node per step; it must be run for
+`n_nodes - seed_nodes` steps to reach `n_nodes` nodes, since its default run stops earlier (scikit-complexity #59). `HolmeKimSystem` adds triangle closure and `DavidsenEbelBornholdtSystem` produces hubs without growth.
+
+@fig-degree-tails compares the degree tails of three models of the same mean degree.
+
+![The share of nodes with degree at least $k$ for Barabási-Albert, Erdős-Rényi and Watts-Strogatz graphs of $5000$ nodes and mean degree $4$, on log-log axes. Only the Barabási-Albert tail is a straight line, close to the exact law
+$6/(k(k + 1))$ of preferential attachment with $m = 2$.](figures/degree_tails.svg){#fig-degree-tails width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example looks at the tail of the package's Barabási-Albert degrees. The complementary cumulative distribution of a power law $p_k \sim k^{-\gamma}$ falls like $k^{-(\gamma - 1)}$.
+
+::: {#exm-sf-ccdf}
+#### A straight line on log-log axes
+
+For $N = 3000$ and $m = 2$, the share of nodes with degree at least $k$, from `distribution(kind='ccdf')`, falls by about a factor $4$ per doubling of $k$, a slope near $-2$. The shares lie above the continuum law $(2/k)^2$ by a roughly constant factor, which the exact law of the next proposition explains.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import distribution, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(3000, random_state=1), until=2997, random_state=1).get_network(-1).get_graph()
+k = network_measures(G, kind="degrees").degrees[0].astype(float)
+d = distribution(k, kind="ccdf")
+survival = dict(zip(d.support.tolist(), d.survival.tolist()))
+for kk in (2, 4, 8, 16, 32):
+    print(f"P(K >= {kk}) = {survival[kk]:.4f}; (2/k)^2 = {(2 / kk) ** 2:.4f}")
+```
+
+```{.text .run-output}
+P(K >= 2) = 1.0000; (2/k)^2 = 1.0000
+P(K >= 4) = 0.2987; (2/k)^2 = 0.2500
+P(K >= 8) = 0.0830; (2/k)^2 = 0.0625
+P(K >= 16) = 0.0220; (2/k)^2 = 0.0156
+P(K >= 32) = 0.0080; (2/k)^2 = 0.0039
+```
+:::
+
+The exponent is fitted by maximum likelihood. The package's `fit_law` uses the method of @prp-power-law-mle with the discrete likelihood and chooses the lower cutoff.
+
+::: {#exm-sf-fit}
+#### Fitting the exponent
+
+The fitted exponent of the same network is below $3$, about $2.7$: finite networks have a curved tail, a known bias of Barabási-Albert graphs of a few thousand nodes.
+
+```{.python .run}
+from skcomplex.core.analysis import fit_law, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(3000, random_state=1), until=2997, random_state=1).get_network(-1).get_graph()
+k = network_measures(G, kind="degrees").degrees[0].astype(float)
+r = fit_law(k, law="power", discrete=True, bootstrap=0)
+print(f"exponent {r.exponent:.3f}, lower cutoff {r.minimum:.0f}; network_measures exponent {network_measures(G, kind='degrees').exponent[0]:.3f}")
+```
+
+```{.text .run-output}
+exponent 2.718, lower cutoff 4; network_measures exponent 2.734
+```
+:::
+
+Scale invariance is a property of ratios. Thurner's eq. (4.36) says that $p(\lambda k_1)/p(\lambda k_2) = p(k_1)/p(k_2)$ for all $\lambda$, which holds only for power laws.
+
+::: {#exm-sf-ratios}
+#### Ratios under rescaling
+
+For $p_k \propto k^{-3}$ the ratio $p(2k)/p(4k)$ is $8$ at every scale; for the exponential law $e^{-k/4}$ it depends on $k$.
+
+```{.python .run}
+import numpy as np
+for k in (2, 10, 50):
+    print(f"k = {k}: power law {(2 * k) ** -3 / (4 * k) ** -3:.2f}; exponential {np.exp(-2 * k / 4) / np.exp(-4 * k / 4):.2f}")
+```
+
+```{.text .run-output}
+k = 2: power law 8.00; exponential 2.72
+k = 10: power law 8.00; exponential 148.41
+k = 50: power law 8.00; exponential 72004899337.39
+```
+:::
+
+Power laws, exponentials and Poisson laws differ most in the tail. Thurner's Fig. 4.12 shows the three on log-log axes [@thurnerIntroductionTheoryComplex2018, Sec. 4.5.4].
+
+::: {#exm-sf-tails}
+#### How likely is a hub
+
+With mean degree $4$, the probability of a node of degree $50$ is about $10^{-36}$ for the Poisson law, about $10^{-6}$ for the exponential law and about $10^{-4}$ for the Barabási-Albert law $2m^2/k^3$ with $m = 2$.
+
+```{.python .run}
+import math
+k = 50
+print(f"Poisson {math.exp(-4) * 4 ** k / math.factorial(k):.1e}; exponential {(1 - math.exp(-1 / 4)) * math.exp(-k / 4):.1e}; BA {2 * 4 / k ** 3:.1e}")
+```
+
+```{.text .run-output}
+Poisson 7.6e-37; exponential 8.2e-07; BA 6.4e-05
+```
+:::
+
+The Holme-Kim model adds clustering to preferential attachment. Each new node closes triangles with probability `triad`.
+
+::: {#exm-sf-holme-kim}
+#### Scale-free and clustered
+
+With `triad` $= 0.8$, the package's Holme-Kim graph has a clustering more than ten times that of a Barabási-Albert graph of the same size and mean degree, while its degrees remain heavy-tailed.
+
+```{.python .run}
+from skcomplex.core.analysis import motifs, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem, HolmeKimSystem
+for name, system, steps in (("Barabasi-Albert", BarabasiAlbertSystem(1000, edges=3, seed_nodes=4, random_state=2), 996), ("Holme-Kim", HolmeKimSystem(1000), 996)):
+    G = simulate(system, until=steps, random_state=2).get_network(-1).get_graph()
+    c = motifs(G).counts[0]
+    k = network_measures(G, kind="degrees").degrees[0]
+    print(f"{name}: mean degree {k.mean():.2f}, largest {k.max()}, overall clustering {3 * c['triangle'] / (c['path'] + 3 * c['triangle']):.4f}")
+```
+
+```{.text .run-output}
+Barabasi-Albert: mean degree 5.99, largest 132, overall clustering 0.0196
+Holme-Kim: mean degree 5.98, largest 85, overall clustering 0.1329
+```
+:::
+
+Hubs also appear without growth. In the Davidsen-Ebel-Bornholdt model, triangle closure is an indirect preferential attachment, and node turnover at rate $\gamma$ gives the mean degree $1 + 1/\gamma$
+[@thurnerIntroductionTheoryComplex2018, Sec. 4.5.4.6, Fig. 4.14].
+
+::: {#exm-sf-deb}
+#### Triadic closure and turnover
+
+With turnover $0.1$, the mean degree of the package's network fluctuates around a value near $11$, averaged here over the second half of the run, with a largest degree several times the mean.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import DavidsenEbelBornholdtSystem
+trajectory = simulate(DavidsenEbelBornholdtSystem(500, turnover=0.1, random_state=3), until=20000, random_state=3)
+means = [network_measures(trajectory.get_network(f).get_graph(), kind="degrees").degrees[0].mean() for f in range(10000, 20001, 1000)]
+k = network_measures(trajectory.get_network(-1).get_graph(), kind="degrees").degrees[0]
+print(f"time-averaged mean degree {np.mean(means):.3f}; 1 + 1/0.1 = 11; largest degree at the end {k.max()}")
+```
+
+```{.text .run-output}
+time-averaged mean degree 11.208; 1 + 1/0.1 = 11; largest degree at the end 81
+```
+:::
+
+The configuration model produces any exponent. The package draws power-law degrees and cuts them at $\sqrt N$.
+
+::: {#exm-sf-configuration}
+#### A prescribed exponent
+
+For exponent $2.5$ and $N = 20\,000$, the fit recovers an exponent near $2.5$, and the largest degree stays below $\sqrt N \approx 141$.
+
+```{.python .run}
+from skcomplex.core.analysis import fit_law, network_measures
+from skcomplex.systems.mathematics.networks import ConfigurationModelSystem
+G = ConfigurationModelSystem(n_nodes=20000, exponent=2.5, random_state=4).prepare().system_.space.graph
+k = network_measures(G, kind="degrees").degrees[0].astype(float)
+r = fit_law(k, law="power", discrete=True, bootstrap=0)
+print(f"fitted exponent {r.exponent:.3f} above {r.minimum:.0f}; largest degree {k.max():.0f}")
+```
+
+```{.text .run-output}
+fitted exponent 2.515 above 2; largest degree 140
+```
+:::
+
+Downey's comparison of the Facebook degrees with the two models is about variability. A Barabási-Albert graph matches the mean degree and has a broad spread; a Watts-Strogatz graph does not.
+
+::: {#exm-sf-spread}
+#### Spread of the degrees
+
+At mean degree about $10$ and $N = 2000$, the standard deviation of the degrees is about $11$ for the Barabási-Albert graph and about $2$ for the Watts-Strogatz graph with $\epsilon = 0.2$.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem, RandomGraphEnsemblesSystem
+ba = simulate(BarabasiAlbertSystem(2000, edges=5, seed_nodes=6, random_state=5), until=1994, random_state=5).get_network(-1).get_graph()
+ws = simulate(RandomGraphEnsemblesSystem(2000, ensemble="watts_strogatz", mean_degree=10, rewiring=0.2, steps=1), until=1, random_state=5).get_network(-1).get_graph()
+for name, G in (("Barabasi-Albert", ba), ("Watts-Strogatz", ws)):
+    k = network_measures(G, kind="degrees").degrees[0]
+    print(f"{name}: mean {k.mean():.2f}, standard deviation {k.std():.2f}, largest {k.max()}")
+```
+
+```{.text .run-output}
+Barabasi-Albert: mean 9.98, standard deviation 11.16, largest 214
+Watts-Strogatz: mean 10.00, standard deviation 1.34, largest 16
+```
+:::
+
+Hubs shorten paths. Thurner quotes, as literature results, a diameter of order $\ln N/\ln\ln N$ for Barabási-Albert networks with $m \geq 2$, against $\ln N$ for Erdős-Rényi networks [@thurnerIntroductionTheoryComplex2018, Sec. 4.5.4.5].
+
+::: {#exm-sf-distances}
+#### Shorter paths through hubs
+
+At the same $N = 1000$ and mean degree $4$, the mean distance of the package's Barabási-Albert graph is below that of its Erdős-Rényi graph.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem, RandomGraphEnsemblesSystem
+ba = simulate(BarabasiAlbertSystem(1000, random_state=6), until=997, random_state=6).get_network(-1).get_graph()
+er = simulate(RandomGraphEnsemblesSystem(1000, mean_degree=4.0, steps=10), until=10, random_state=6).get_network(-1).get_graph()
+for name, G in (("Barabasi-Albert", ba), ("Erdos-Renyi", er)):
+    r = network_measures(G)
+    print(f"{name}: mean distance {r.path_length[0]:.3f}, diameter {int(r.diameter[0])}")
+```
+
+```{.text .run-output}
+Barabasi-Albert: mean distance 4.169, diameter 8
+Erdos-Renyi: mean distance 5.255, diameter 11
+```
+:::
+
+Hubs make networks fragile to attack. Gros computes that removing a few percent of the highest-degree nodes destroys the giant component of a scale-free network, literature results of Newman that he reproduces in Fig. 1.10
+[@grosComplexAdaptiveDynamical2015, Sec. 1.3].
+
+::: {#exm-sf-attack}
+#### Attacking the hubs
+
+In the package's attack system on a Barabási-Albert network, the largest component after the removal of a given number of nodes is much smaller when the hubs go first.
+
+```{.python .run}
+from skcomplex.core.analysis import clusters
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import NetworkAttackSystem
+for strategy in ("random", "targeted"):
+    trajectory = simulate(NetworkAttackSystem(2000, strategy=strategy, rate=0.01, random_state=7), until=40, random_state=7)
+    for frame in (5, 20, 40):
+        G = trajectory.get_network(frame).get_graph()
+        print(f"{strategy}, frame {frame}: removed {2000 - G.number_of_nodes()}, largest component {clusters(G, kind='sizes').sizes[0]}")
+```
+
+```{.text .run-output}
+random, frame 5: removed 98, largest component 1899
+random, frame 20: removed 390, largest component 1582
+random, frame 40: removed 669, largest component 1254
+targeted, frame 5: removed 5, largest component 1993
+targeted, frame 20: removed 26, largest component 1931
+targeted, frame 40: removed 712, largest component 2
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise proves that only power laws are scale invariant. It is the claim after Thurner's eq. (4.36).
+
+::: {#exr-sf-invariance}
+#### Only power laws
+
+Let $f > 0$ be continuous on $(0, \infty)$ with $f(\lambda k) = g(\lambda)f(k)$ for all $\lambda, k > 0$. Show that $f(k) = f(1)k^{-\gamma}$ for some $\gamma$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Setting $k = 1$ gives $g(\lambda) = f(\lambda)/f(1)$, so $h(x) = \ln(f(e^x)/f(1))$ satisfies $h(x + y) = h(x) + h(y)$. A continuous solution of Cauchy's equation is linear, $h(x) = -\gamma x$, so $f(k) = f(1)k^{-\gamma}$.
+
+## Python
+
+A numerical check that the ratio test fails for a lognormal and holds for a power law.
+
+```{.python .run}
+import numpy as np
+lognormal = lambda k: np.exp(-np.log(k) ** 2 / 2) / k
+power = lambda k: k ** -2.5
+for lam in (2, 10):
+    print(lam, round(power(lam * 3) / power(lam * 7) / (power(3) / power(7)), 6), round(lognormal(lam * 3) / lognormal(lam * 7) / (lognormal(3) / lognormal(7)), 6))
+```
+
+```{.text .run-output}
+2 1.0 1.799128
+10 1.0 7.035547
+```
+::::
+:::
+
+The second exercise finds which moments of a power law exist. They decide the friendship paradox and the giant component.
+
+::: {#exr-sf-moments}
+#### Moments of a power law
+
+For $p_k = k^{-\gamma}/\zeta(\gamma)$, $k \geq 1$, show that $\langle k\rangle < \infty$ iff $\gamma > 2$ and $\langle k^2\rangle < \infty$ iff $\gamma > 3$. Compute $\langle k\rangle$ for $\gamma = 2.5$ and $3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sum_kk^nk^{-\gamma}$ converges iff $\gamma - n > 1$. Then $\langle k\rangle = \zeta(\gamma - 1)/\zeta(\gamma)$: $\zeta(1.5)/\zeta(2.5) \approx 1.947$ and $\zeta(2)/\zeta(3) \approx 1.368$.
+
+## Python
+
+SciPy's zeta function.
+
+```{.python .run}
+from scipy.special import zeta
+for g in (2.5, 3.0):
+    print(g, round(float(zeta(g - 1) / zeta(g)), 4))
+```
+
+```{.text .run-output}
+2.5 1.9474
+3.0 1.3684
+```
+::::
+:::
+
+The third exercise fits the exponent by hand. The continuous approximation of the maximum-likelihood estimator of @prp-power-law-mle is $\hat\gamma = 1 + n/\sum_i\ln(k_i/(k_{\min} - \frac12))$ for discrete data, a literature
+approximation.
+
+::: {#exr-sf-mle}
+#### The estimator by hand
+
+Apply the approximation to the degrees $k \geq 8$ of a package Barabási-Albert graph of $3000$ nodes and compare with `fit_law` at the same lower cutoff.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The tail above $k_{\min}$ has $n$ samples; treating them as continuous above $k_{\min} - \frac12$ gives the estimator of @prp-power-law-mle. The two estimates agree to a few hundredths, the difference being the discreteness correction of the
+exact likelihood.
+
+## Python
+
+The approximation and the package's discrete fit with `minimum=8`.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import fit_law, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(3000, random_state=1), until=2997, random_state=1).get_network(-1).get_graph()
+k = network_measures(G, kind="degrees").degrees[0].astype(float)
+tail = k[k >= 8]
+print(f"n = {len(tail)}; approximation {1 + len(tail) / np.sum(np.log(tail / 7.5)):.3f}; package {fit_law(k, law='power', discrete=True, minimum=8, bootstrap=0).exponent:.3f}")
+```
+
+```{.text .run-output}
+n = 249; approximation 2.751; package 2.761
+```
+::::
+:::
+
+The fourth exercise derives the mean degree of the Davidsen-Ebel-Bornholdt model. It is a balance of links.
+
+::: {#exr-sf-deb}
+#### Balance of links
+
+Show, as Thurner does, that in the steady state $1 = \gamma(\langle k\rangle - 1)$, so $\langle k\rangle = 1 + 1/\gamma$. Check for $\gamma = 0.2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each step adds one link by closure; with probability $\gamma$ a node with $\langle k\rangle$ links on average leaves and a new one arrives with one link, removing $\langle k\rangle - 1$ links net. Balance gives $1 = \gamma(\langle k\rangle - 1)$, so
+$\langle k\rangle = 6$ for $\gamma = 0.2$. The balance holds on average; the mean degree of a network of $500$ nodes fluctuates by about ten percent, and its time average comes out a little below $6$, since the leaving node is drawn
+uniformly and its degree fluctuates with the network.
+
+## Python
+
+The package's network, averaged over frames $2000$ to $10\,000$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import DavidsenEbelBornholdtSystem
+trajectory = simulate(DavidsenEbelBornholdtSystem(500, turnover=0.2, random_state=8), until=10000, random_state=8)
+means = [network_measures(trajectory.get_network(f).get_graph(), kind="degrees").degrees[0].mean() for f in range(2000, 10001, 1000)]
+print([round(float(x), 2) for x in means], round(float(np.mean(means)), 3))
+```
+
+```{.text .run-output}
+[5.02, 5.15, 5.56, 6.04, 6.13, 6.0, 5.82, 5.62, 5.6] 5.66
+```
+::::
+:::
+
+The fifth exercise varies the triad probability of the Holme-Kim model. Without triads it is preferential attachment.
+
+::: {#exr-sf-triad}
+#### Tuning the clustering
+
+Compute the overall clustering of package Holme-Kim graphs of $1000$ nodes for `triad` $= 0, 0.4, 0.8$, and explain the trend.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each triad step closes a triangle with the first contact and one of its neighbours, so the number of triangles grows roughly in proportion to `triad`, while the number of connected triples, set by the degrees, changes little; the
+clustering rises roughly linearly. With `triad` $= 0$ the model is Barabási-Albert growth, whose clustering is about $0.02$ at this size, as in @exm-sf-holme-kim. The package's graphs do not follow this: their clustering is about $0.1$ even
+at `triad` $= 0$, a deviation recorded as scikit-complexity #62; NetworkX's Holme-Kim generator, printed as the check, shows the expected trend.
+
+## Python
+
+The package's motif counts, and NetworkX's generator.
+
+```{.python .run}
+from skcomplex.core.analysis import motifs
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import HolmeKimSystem
+# Check with NetworkX: the package's triad parameter barely changes the clustering (scikit-complexity #62).
+import networkx as nx
+for triad in (0.0, 0.4, 0.8):
+    c = motifs(simulate(HolmeKimSystem(1000, triad=triad), until=996, random_state=9).get_network(-1).get_graph()).counts[0]
+    print(triad, "package", round(3 * c["triangle"] / (c["path"] + 3 * c["triangle"]), 4), "; NetworkX", round(nx.transitivity(nx.powerlaw_cluster_graph(1000, 3, triad, seed=9)), 4))
+```
+
+```{.text .run-output}
+0.0 package 0.1044 ; NetworkX 0.0199
+0.4 package 0.0997 ; NetworkX 0.0628
+0.8 package 0.1277 ; NetworkX 0.1218
+```
+::::
+:::
+
+The sixth exercise asks how large the largest degree of a power-law sample is. It sets the natural cutoff of finite networks.
+
+::: {#exr-sf-cutoff}
+#### The largest degree
+
+For $N$ independent degrees with $P(K \geq k) = (k/k_{\min})^{-(\gamma - 1)}$, show that the largest is of order $k_{\min}N^{1/(\gamma - 1)}$. Evaluate for $\gamma = 2.5$, $k_{\min} = 2$ and $N = 20\,000$, and compare with the package's
+cutoff $\sqrt N$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The largest of $N$ samples is near the $k$ with $NP(K \geq k) = 1$, $k = k_{\min}N^{1/(\gamma - 1)}$: $2 \cdot 20\,000^{2/3} \approx 1474$, ten times the package's cutoff $\sqrt N \approx 141$, which is the structural cutoff that keeps
+a simple network free of forced multiple links between hubs.
+
+## Python
+
+Samples from the continuous law.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(10)
+maxima = [float((2 * rng.uniform(size=20000) ** (-1 / 1.5)).max()) for _ in range(20)]
+print(f"median largest {np.median(maxima):.0f}; k_min N^(1/(gamma - 1)) = {2 * 20000 ** (2 / 3):.0f}; sqrt(N) = {20000 ** 0.5:.0f}")
+```
+
+```{.text .run-output}
+median largest 1834; k_min N^(1/(gamma - 1)) = 1474; sqrt(N) = 141
+```
+::::
+:::
+
+The seventh exercise normalises the attachment rule. Thurner's eq. (4.38) divides by the sum of all degrees.
+
+::: {#exr-sf-normalisation}
+#### Normalising the rule
+
+Show that after $t$ steps of the Barabási-Albert model from a seed with $L_0$ links, $\sum_lk_l = 2(L_0 + mt)$, and that with the offset $C$ the normaliser is $2(L_0 + mt) + C(N_0 + t)$, Gros's $a(t)$ of eq. (1.66).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each step adds $m$ links, each counted at both ends. With the offset, each of the $N_0 + t$ nodes adds $C$. Gros starts from $N_0$ unconnected nodes, $L_0 = 0$, and writes $2m(t - 1)$, counting the links before the current step.
+
+## Python
+
+The package's degree sum.
+
+```{.python .run}
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(500, edges=3, seed_nodes=4, random_state=11), until=496, random_state=11).get_network(-1).get_graph()
+print(sum(dict(G.degree).values()), 2 * (6 + 3 * 496))
+```
+
+```{.text .run-output}
+2988 2988
+```
+::::
+:::
+
+The eighth exercise compares random failures in Poisson and scale-free networks. The criterion of @prp-giant-component decides.
+
+::: {#exr-sf-failures}
+#### Random failures
+
+Use @exr-gc-removal and @exr-gc-heavy to explain why random failures hardly harm the package's Barabási-Albert network, and compare the largest components of a Barabási-Albert and an Erdős-Rényi graph of mean degree $4$ after removing
+the same random $60\%$ of nodes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Removing nodes at random keeps a share $\phi$; the Poisson network keeps a giant component iff $4\phi > 1$, here $1.6 > 1$, while the Barabási-Albert network has $\langle k^2\rangle/\langle k\rangle$ large and stays well above the
+criterion. Both keep a giant component at $\phi = 0.4$, the scale-free one a larger one.
+
+## Python
+
+The same surviving nodes in both graphs.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import clusters
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem, RandomGraphEnsemblesSystem
+ba = simulate(BarabasiAlbertSystem(2000, random_state=12), until=1997, random_state=12).get_network(-1).get_graph()
+er = simulate(RandomGraphEnsemblesSystem(2000, mean_degree=4.0, steps=10), until=10, random_state=12).get_network(-1).get_graph()
+keep = np.random.default_rng(12).random(2000) < 0.4
+for name, G in (("Barabasi-Albert", ba), ("Erdos-Renyi", er)):
+    H = G.subgraph([v for v in G if keep[v]])
+    print(f"{name}: {H.number_of_nodes()} survivors, largest component {clusters(H, kind='sizes').sizes[0]}")
+```
+
+```{.text .run-output}
+Barabasi-Albert: 795 survivors, largest component 570
+Erdos-Renyi: 795 survivors, largest component 525
+```
+::::
+:::
+
+The ninth exercise looks at the excess degree of a scale-free network. It grows with $N$.
+
+::: {#exr-sf-excess}
+#### Diverging excess degree
+
+For $p_k = 2m^2/k^3$, $k \geq m$, cut at $k_{\max}$, show that $\langle k^2\rangle \approx 2m^2\ln(k_{\max}/m)$. With $k_{\max} \approx m\sqrt N$, this is $m^2\ln N$. The exact law of the discrete model, a literature result
+stated in the next subsection, has the tail $2m(m + 1)/k^3$ and gives $m(m + 1)\ln N$. Check how $\langle k^2\rangle$ grows for package graphs of $N = 500, 2000$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\int_m^{k_{\max}}k^2 \cdot 2m^2k^{-3}dk = 2m^2\ln(k_{\max}/m)$, and $k_{\max} = m\sqrt N$ gives $m^2\ln N$. Quadrupling $N$ adds $m^2\ln 4 \approx 5.5$ for $m = 2$, or $m(m + 1)\ln 4 \approx 8.3$ with the exact tail. The measured
+second moments fluctuate strongly between runs, since they are dominated by the few largest hubs; their averages over three runs grow by about $8.7$, as the exact tail predicts.
+
+## Python
+
+The package's second moments.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+for N in (500, 2000):
+    m2 = []
+    for seed in (13, 14, 15):
+        G = simulate(BarabasiAlbertSystem(N, random_state=seed), until=N - 3, random_state=seed).get_network(-1).get_graph()
+        m2.append(network_measures(G, kind="degrees").moments[0][1])
+    print(N, [round(float(x), 2) for x in m2])
+```
+
+```{.text .run-output}
+500 [51.52, 41.73, 35.88]
+2000 [58.48, 49.22, 47.27]
+```
+::::
+:::
+
+The last exercise attacks a network by hand. The package removes the hub of largest degree at every step; the effect can be reproduced on its graph.
+
+::: {#exr-sf-attack-share}
+#### What share of hubs
+
+Remove the $2\%$, $5\%$ and $10\%$ of nodes of largest degree from a package Barabási-Albert graph of $2000$ nodes with $m = 2$ and report the largest component. How does the result compare with Gros's statement that a few percent suffice?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The hubs hold a large share of the links: removing the top $5\%$ removes far more than $5\%$ of the links, and the remaining network, with small degrees and $\langle k^2\rangle \approx 2\langle k\rangle$, approaches the criterion of
+@prp-giant-component. For $m = 2$ the largest component shrinks steadily and collapses between $10\%$ and $15\%$ removed; Gros's few percent refer to the limit $N \to \infty$ and to power laws with $k_{\min} = 1$.
+
+## Python
+
+Removal by degree in the original network.
+
+```{.python .run}
+from skcomplex.core.analysis import clusters, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(2000, random_state=16), until=1997, random_state=16).get_network(-1).get_graph()
+order = sorted(G, key=G.degree, reverse=True)
+for share in (0.02, 0.05, 0.1, 0.15):
+    H = G.subgraph(order[int(share * 2000):])
+    print(f"removed {share:.0%}: links left {H.number_of_edges() / G.number_of_edges():.3f}, largest component {clusters(H, kind='sizes').sizes[0] / H.number_of_nodes():.3f}")
+```
+
+```{.text .run-output}
+removed 2%: links left 0.677, largest component 0.967
+removed 5%: links left 0.515, largest component 0.884
+removed 10%: links left 0.361, largest component 0.660
+removed 15%: links left 0.263, largest component 0.121
+```
+::::
+:::
+::::
+
+## The degree exponent of preferential attachment and the friendship paradox
+
+Gros solves the Barabási-Albert model in a continuum approximation: degrees grow like $\sqrt{t/t_i}$, adding times are uniform, and the degree distribution is $p_k = 2m^2/k^3$, eqs. (1.68)-(1.75) [@grosComplexAdaptiveDynamical2015,
+Sec. 1.5]; Thurner and coauthors state the exponent $3$, eq. (4.39) [@thurnerIntroductionTheoryComplex2018, Sec. 4.5.4.4]. The heavy tail has a consequence for any network that Thurner and coauthors call the friendship paradox,
+eqs. (4.31)-(4.33) [@thurnerIntroductionTheoryComplex2018, Sec. 4.5.1.3].
+
+:::: {.statement-box}
+::: {#prp-ba-degree}
+#### Degree exponent of preferential attachment and the friendship paradox
+
+1. In the continuum approximation of the Barabási-Albert model with $m$ links per node, in which the degree $k_i$ of the node added at time $t_i$ grows deterministically at rate $\partial_tk_i = m\,k_i/(2mt)$ with $k_i(t_i) = m$, and the
+adding times are uniform on $(0, t]$,
+$$
+k_i(t) = m\sqrt{t/t_i}, \qquad P(k_i(t) \geq k) = \frac{m^2}{k^2}\ (k \geq m), \qquad p_k = \frac{2m^2}{k^3},
+$$
+so the network is scale-free with exponent $\gamma = 3$ for every $m$.
+2. In any network with $L \geq 1$ links, the degree of the node at the end of a uniformly random link, followed from a random end, has mean
+$$
+\frac{\langle k^2\rangle}{\langle k\rangle} = \langle k\rangle + \frac{\sigma_k^2}{\langle k\rangle} \geq \langle k\rangle,
+$$
+with $\sigma_k^2$ the variance of the degrees, and equality if and only if all nodes of positive degree have the same degree.
+:::
+
+::::
+
+::: {.proof}
+(1) The equation $\partial_tk_i = k_i/(2t)$ separates: $\ln k_i = \frac12\ln t + c$, and $k_i(t_i) = m$ gives $k_i = m\sqrt{t/t_i}$. Then $k_i(t) \geq k$ iff $t_i \leq tm^2/k^2$, whose probability for $t_i$ uniform on $(0, t]$ is
+$m^2/k^2$ for $k \geq m$. Differentiating the distribution function $1 - m^2/k^2$ gives the density $p_k = 2m^2/k^3$.
+
+(2) Choosing a link and one of its ends at random picks each of the $2L$ link ends with equal probability, and node $j$ owns $k_j$ of them, so it is reached with probability $k_j/(2L)$. The mean degree reached is
+$\sum_jk_j^2/(2L) = N\langle k^2\rangle/(N\langle k\rangle) = \langle k^2\rangle/\langle k\rangle$, and $\langle k^2\rangle = \langle k\rangle^2 + \sigma_k^2$ gives the second form. The variance vanishes iff all degrees are equal; nodes of degree
+$0$ own no link ends, and the same argument restricted to nodes of positive degree gives the equality case.
+:::
+
+The continuum approximation treats degrees as deterministic and continuous; the exact solution of the discrete model, a literature result, is $p_k = 2m(m + 1)/(k(k + 1)(k + 2))$ for $k \geq m$, with the same tail. The friendship
+paradox is the reason why neighbours of a random node, and nodes reached by following links, are biased towards hubs, as the excess degree of @def-er-graph already showed.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example follows the degrees of early nodes through the package's run. Its trajectory holds the network at every step.
+
+::: {#exm-ba-growth}
+#### Square-root growth
+
+For $m = 2$, the degree of the node added at step $t_i$ grows roughly as $2\sqrt{t/t_i}$; the noise is large for single nodes but the averages over nodes added at similar times follow the law.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+trajectory = simulate(BarabasiAlbertSystem(3000, random_state=1), until=2997, random_state=1)
+for t in (300, 1200, 2997):
+    G = trajectory.get_network(t).get_graph()
+    mean = np.mean([G.degree[v] for v in range(50, 60)])
+    print(f"t = {t}: mean degree of nodes 50-59 {mean:.2f}; 2 sqrt(t / 52) = {2 * np.sqrt(t / 52):.2f}")
+```
+
+```{.text .run-output}
+t = 300: mean degree of nodes 50-59 4.20; 2 sqrt(t / 52) = 4.80
+t = 1200: mean degree of nodes 50-59 8.90; 2 sqrt(t / 52) = 9.61
+t = 2997: mean degree of nodes 50-59 14.90; 2 sqrt(t / 52) = 15.18
+```
+:::
+
+The cumulative law $m^2/k^2$ can be compared with the exact discrete solution. The exact law's survival function is $m(m + 1)/(k(k + 1))$.
+
+::: {#exm-ba-exact}
+#### Continuum and exact laws
+
+For $m = 2$, the package's share of nodes with degree at least $k$ matches the exact $6/(k(k + 1))$ to within sampling error, while the continuum law $4/k^2$ stays below it by the factor $(m + 1)/m = \frac32$ even in the tail.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import distribution, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(3000, random_state=1), until=2997, random_state=1).get_network(-1).get_graph()
+d = distribution(network_measures(G, kind="degrees").degrees[0].astype(float), kind="ccdf")
+survival = dict(zip(d.support.tolist(), d.survival.tolist()))
+for k in (3, 4, 8, 16):
+    print(f"k = {k}: package {survival[k]:.4f}; exact 6/(k(k + 1)) = {6 / (k * (k + 1)):.4f}; continuum 4/k^2 = {4 / k ** 2:.4f}")
+```
+
+```{.text .run-output}
+k = 3: package 0.4937; exact 6/(k(k + 1)) = 0.5000; continuum 4/k^2 = 0.4444
+k = 4: package 0.2987; exact 6/(k(k + 1)) = 0.3000; continuum 4/k^2 = 0.2500
+k = 8: package 0.0830; exact 6/(k(k + 1)) = 0.0833; continuum 4/k^2 = 0.0625
+k = 16: package 0.0220; exact 6/(k(k + 1)) = 0.0221; continuum 4/k^2 = 0.0156
+```
+:::
+
+The exponent does not depend on $m$. The prefactor $2m^2$ does.
+
+::: {#exm-ba-m}
+#### Several values of $m$
+
+For $m = 1, 2, 4$, the package's fitted exponents lie between $2.5$ and $2.9$, below $3$ for the finite-size reason of @exm-sf-fit, and the share of nodes with degree at least $4m$ is close to the exact
+$m(m + 1)/(4m(4m + 1))$, that is $0.1$, $0.083$ and $0.074$, all near the continuum value $1/16$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import fit_law, network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+for m in (1, 2, 4):
+    G = simulate(BarabasiAlbertSystem(3000, edges=m, seed_nodes=m + 1, random_state=2), until=2999 - m, random_state=2).get_network(-1).get_graph()
+    k = network_measures(G, kind="degrees").degrees[0].astype(float)
+    print(f"m = {m}: exponent {fit_law(k, law='power', discrete=True, bootstrap=0).exponent:.3f}; P(K >= 4m) = {np.mean(k >= 4 * m):.4f}")
+```
+
+```{.text .run-output}
+m = 1: exponent 2.558; P(K >= 4m) = 0.0983
+m = 2: exponent 2.723; P(K >= 4m) = 0.0813
+m = 4: exponent 2.820; P(K >= 4m) = 0.0750
+```
+:::
+
+The largest degree is that of the oldest nodes. By the first statement it grows like $m\sqrt{t}$.
+
+::: {#exm-ba-hubs}
+#### Growth of the largest hub
+
+Quadrupling the number of nodes roughly doubles the largest degree of the package's network.
+
+```{.python .run}
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+trajectory = simulate(BarabasiAlbertSystem(3200, random_state=3), until=3197, random_state=3)
+for t in (197, 797, 3197):
+    G = trajectory.get_network(t).get_graph()
+    print(f"N = {G.number_of_nodes()}: largest degree {max(dict(G.degree).values())}")
+```
+
+```{.text .run-output}
+N = 200: largest degree 29
+N = 800: largest degree 59
+N = 3200: largest degree 114
+```
+:::
+
+Old nodes are rich. The degree of a node is strongly correlated with its age.
+
+::: {#exm-ba-age}
+#### Rich get richer
+
+The Spearman correlation between the arrival index of a node and its final degree is strongly negative in the package's network.
+
+```{.python .run}
+from scipy.stats import spearmanr
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(2000, random_state=4), until=1997, random_state=4).get_network(-1).get_graph()
+nodes = sorted(G)
+print(f"Spearman correlation of arrival index and degree: {spearmanr(nodes, [G.degree[v] for v in nodes]).statistic:.3f}")
+```
+
+```{.text .run-output}
+Spearman correlation of arrival index and degree: -0.677
+```
+:::
+
+The friendship paradox holds in every network. In the package's Barabási-Albert network the effect is large.
+
+::: {#exm-ba-paradox}
+#### Your friends have more friends
+
+The mean degree is $4$; the mean degree reached along a random link is $\langle k^2\rangle/\langle k\rangle$, several times larger, and the package's mean neighbour degree by degree class shows that nodes of degree $2$ have neighbours of much
+higher degree on average.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(2000, random_state=4), until=1997, random_state=4).get_network(-1).get_graph()
+m1, m2 = network_measures(G, kind="degrees").moments[0]
+r = network_measures(G, kind="neighbor-degree")
+knn = dict(zip(r.distinct_degrees[0].tolist(), r.neighbor_degree[0].tolist()))
+print(f"<k> = {m1:.3f}; <k^2>/<k> = {m2 / m1:.3f}; mean neighbour degree of nodes of degree 2: {knn[2]:.3f}")
+```
+
+```{.text .run-output}
+<k> = 3.997; <k^2>/<k> = 12.071; mean neighbour degree of nodes of degree 2: 15.518
+```
+:::
+
+For Poisson degrees the paradox is mild. The variance equals the mean, so $\langle k^2\rangle/\langle k\rangle = z + 1$.
+
+::: {#exm-ba-paradox-er}
+#### The paradox in a random graph
+
+In an Erdős-Rényi graph of mean degree $5$, the degree reached along a link averages about $6$.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import RandomGraphEnsemblesSystem
+G = simulate(RandomGraphEnsemblesSystem(5000, mean_degree=5.0, steps=10), until=10, random_state=5).get_network(-1).get_graph()
+m1, m2 = network_measures(G, kind="degrees").moments[0]
+print(f"<k> = {m1:.3f}; <k^2>/<k> = {m2 / m1:.3f}; <k> + 1 = {m1 + 1:.3f}")
+```
+
+```{.text .run-output}
+<k> = 4.968; <k^2>/<k> = 5.856; <k> + 1 = 5.968
+```
+:::
+
+The exact law also gives the share of nodes that never gain a link. By the exact law of the remark above, a share $p_m = 2/(m + 2)$ of the nodes keeps its initial degree $m$.
+
+::: {#exm-ba-smallest}
+#### Nodes that stay small
+
+For $m = 2$ half the nodes keep degree $2$, and for $m = 4$ a third keep degree $4$; the continuum law, which puts no mass at a single degree, cannot say this.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+for m in (2, 4):
+    G = simulate(BarabasiAlbertSystem(2000, edges=m, seed_nodes=m + 1, random_state=5), until=1999 - m, random_state=5).get_network(-1).get_graph()
+    k = network_measures(G, kind="degrees").degrees[0]
+    print(f"m = {m}: share of degree m {np.mean(k == m):.4f}; 2/(m + 2) = {2 / (m + 2):.4f}")
+```
+
+```{.text .run-output}
+m = 2: share of degree m 0.5070; 2/(m + 2) = 0.5000
+m = 4: share of degree m 0.3295; 2/(m + 2) = 0.3333
+```
+:::
+
+An offset in the attachment rule changes the exponent. Gros derives $\gamma = 3 + C/m$ from $k_i + C \propto t^{m/(2m + C)}$, eq. (1.70); the package has no offset, so the growth is written out here, and the package's model gives the
+check at $C = 0$.
+
+::: {#exm-ba-offset}
+#### Attachment with an offset
+
+The algorithm keeps a list in which node $j$ appears $k_j$ times, so that a uniform draw from it is a draw proportional to $k_j$; with probability $NC/(NC + 2L)$ the draw is instead uniform over nodes, which gives the weights $k_j + C$.
+For $m = 2$ and $C = 2$ the fitted exponent rises above that of $C = 0$, though not to $4$: networks of a few thousand nodes have tails too short for the asymptotic exponent, the bias of @exm-sf-fit, which the package's own
+network at $C = 0$ shares.
+
+```{.python .run}
+# Fallback for C > 0: the package's Barabasi-Albert model has no attachment offset (scikit-complexity #70).
+import numpy as np
+from skcomplex.core.analysis import fit_law
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+def grow(N, m, C, rng):
+    ends, degree = [], np.zeros(N, int)
+    for j in range(m + 1):
+        for i in range(j):
+            ends += [i, j]
+            degree[[i, j]] += 1
+    for new in range(m + 1, N):
+        chosen = set()
+        while len(chosen) < m:
+            if rng.random() < new * C / (new * C + len(ends)):
+                chosen.add(int(rng.integers(new)))
+            else:
+                chosen.add(ends[int(rng.integers(len(ends)))])
+        for j in chosen:
+            ends += [new, j]
+            degree[[new, j]] += 1
+    return degree
+rng = np.random.default_rng(6)
+for C in (0, 2):
+    print(f"C = {C}: fitted exponent {fit_law(grow(6000, 2, C, rng).astype(float), law='power', discrete=True, bootstrap=0).exponent:.3f}; 3 + C/m = {3 + C / 2}")
+k = np.array(list(dict(simulate(BarabasiAlbertSystem(6000, random_state=6), until=5997, random_state=6).get_network(-1).get_graph().degree).values()), float)
+print(f"package, C = 0: fitted exponent {fit_law(k, law='power', discrete=True, bootstrap=0).exponent:.3f}")
+```
+
+```{.text .run-output}
+C = 0: fitted exponent 2.719; 3 + C/m = 3.0
+C = 2: fitted exponent 3.000; 3 + C/m = 4.0
+package, C = 0: fitted exponent 2.732
+```
+:::
+
+Fitness lets late nodes overtake. In the Bianconi-Barabási variant of the package, attachment is proportional to $\eta_jk_j$ with a random fitness $\eta_j$.
+
+::: {#exm-ba-fitness}
+#### Fitness against age
+
+With fitness, the degree correlates with the fitness as well as with the age; without it, only age matters.
+
+```{.python .run}
+import numpy as np
+from scipy.stats import spearmanr
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+trajectory = simulate(BarabasiAlbertSystem(2000, fitness=True, random_state=7), until=1997, random_state=7)
+G = trajectory.get_network(-1).get_graph()
+fitness = np.asarray(trajectory.get_values("nodes.fitness")[-1]).ravel()
+nodes = sorted(G)
+degree = [G.degree[v] for v in nodes]
+print(f"correlation with fitness {spearmanr(fitness[:len(nodes)], degree).statistic:.3f}; with arrival index {spearmanr(nodes, degree).statistic:.3f}")
+```
+
+```{.text .run-output}
+correlation with fitness 0.355; with arrival index -0.526
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the normalisation of the continuum law. It integrates to one and has the right mean.
+
+::: {#exr-ba-normalisation}
+#### Normalisation and mean
+
+Show that $\int_m^\infty 2m^2k^{-3}\,dk = 1$ and that the mean is $2m$, the mean degree of a network with $m$ links per node.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\int_m^\infty 2m^2k^{-3}dk = m^2/m^2 = 1$ and $\int_m^\infty 2m^2k^{-2}dk = 2m$. Each node brings $m$ links and each link two ends, so the mean degree is $2m$.
+
+## Python
+
+SymPy's integrals.
+
+```{.python .run}
+import sympy as sp
+k, m = sp.symbols("k m", positive=True)
+print(sp.integrate(2 * m ** 2 / k ** 3, (k, m, sp.oo)), sp.integrate(2 * m ** 2 / k ** 2, (k, m, sp.oo)))
+```
+
+```{.text .run-output}
+1 2*m
+```
+::::
+:::
+
+The second exercise derives the exponent with an offset. It follows Gros's eqs. (1.69)-(1.70).
+
+::: {#exr-ba-offset}
+#### The offset exponent
+
+With $\Pi_j \propto k_j + C$, the continuum equation is $\partial_tk_i = m(k_i + C)/((2m + C)t)$. Solve it and show that $\gamma = 3 + C/m$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$k_i + C = (m + C)(t/t_i)^\beta$ with $\beta = m/(2m + C)$. Then $P(k_i \geq k) = P(t_i \leq t((m + C)/(k + C))^{1/\beta}) \sim k^{-1/\beta}$, so $\gamma = 1 + 1/\beta = 1 + (2m + C)/m = 3 + C/m$.
+
+## Python
+
+SymPy solves the equation.
+
+```{.python .run}
+import sympy as sp
+t, ti, m, C = sp.symbols("t t_i m C", positive=True)
+k = sp.Function("k")
+sol = sp.dsolve(sp.Eq(k(t).diff(t), m * (k(t) + C) / ((2 * m + C) * t)), k(t), ics={k(ti): m})
+beta = m / (2 * m + C)
+print(sp.simplify(sol.rhs - ((m + C) * (t / ti) ** beta - C)), sp.simplify(1 + 1 / beta))
+```
+
+```{.text .run-output}
+0 C/m + 3
+```
+::::
+:::
+
+The third exercise shows that growth alone is not enough. Gros solves growth with uniformly random attachment, eqs. (1.76)-(1.79).
+
+::: {#exr-ba-random}
+#### Random attachment
+
+If each new node attaches its $m$ links to uniformly chosen nodes, show that $k_i(t) = m(1 + \ln(t/t_i))$ in the continuum approximation and that $p_k \propto e^{-k/m}$. Simulate it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\partial_tk_i = m/t$ gives $k_i = m(1 + \ln(t/t_i))$. Then $k_i \geq k$ iff $t_i \leq te^{1 - k/m}$, probability $e^{1 - k/m}$, an exponential tail with scale $m$: no hubs. The simulated tail is exponential too but decays more slowly,
+by the factor $(m/(m + 1))^2 = \frac49$ per two degrees instead of $e^{-1}$: the exact law of the discrete model, a literature result, is geometric, $P(K \geq k) = (m/(m + 1))^{k - m}$, and the continuum approximation misses
+the discreteness at small $m$.
+
+## Python
+
+The algorithm is the lesson, since the package has no random-attachment growth (scikit-complexity #70). The run prints the measured survival function, the continuum law and the geometric law.
+
+```{.python .run}
+# Fallback: the package has no growth model with uniform attachment (scikit-complexity #70).
+import numpy as np
+from skcomplex.core.analysis import distribution
+rng = np.random.default_rng(8)
+m, N = 2, 20000
+degree = np.zeros(N, int)
+degree[: m + 1] = m
+for new in range(m + 1, N):
+    targets = rng.choice(new, size=m, replace=False)
+    degree[targets] += 1
+    degree[new] = m
+d = distribution(degree.astype(float), kind="ccdf")
+survival = dict(zip(d.support.tolist(), d.survival.tolist()))
+print([round(survival[k], 4) for k in (4, 6, 8, 10)], [round(float(np.exp(1 - k / m)), 4) for k in (4, 6, 8, 10)], [round((m / (m + 1)) ** (k - m), 4) for k in (4, 6, 8, 10)])
+```
+
+```{.text .run-output}
+[0.4447, 0.1979, 0.0883, 0.0401] [0.3679, 0.1353, 0.0498, 0.0183] [0.4444, 0.1975, 0.0878, 0.039]
+```
+::::
+:::
+
+The fourth exercise proves the variance identity behind the paradox. It is Thurner's eq. (4.33).
+
+::: {#exr-ba-variance}
+#### The variance form
+
+Show that $\langle k^2\rangle/\langle k\rangle - \langle k\rangle = \sigma_k^2/\langle k\rangle$, and evaluate it for a star with $N - 1$ leaves.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Divide $\langle k^2\rangle - \langle k\rangle^2 = \sigma_k^2$ by $\langle k\rangle$. For the star, $\langle k\rangle = 2(N - 1)/N$ and $\langle k^2\rangle = ((N - 1)^2 + N - 1)/N = (N - 1)$, so the mean degree at the end of a link is $N/2$: half of the
+link ends are at the hub.
+
+## Python
+
+The package's moments of a star of $21$ nodes.
+
+```{.python .run}
+import networkx as nx
+from skcomplex.core.analysis import network_measures
+m1, m2 = network_measures(nx.star_graph(20), kind="degrees").moments[0]
+print(round(m2 / m1, 4), 21 / 2)
+```
+
+```{.text .run-output}
+10.5 10.5
+```
+::::
+:::
+
+The fifth exercise asks how fast the friendship bias grows in a Barabási-Albert network. It diverges with the size.
+
+::: {#exr-ba-bias-growth}
+#### A growing bias
+
+Using @exr-sf-excess, show that $\langle k^2\rangle/\langle k\rangle \approx \frac{m + 1}2\ln N$ for large $N$, and compare the growth with package networks of $N = 500$ and $8000$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\langle k^2\rangle \approx m(m + 1)\ln N$ and $\langle k\rangle = 2m$ give $\frac{m + 1}2\ln N$, plus a constant from the small degrees. Multiplying $N$ by $16$ adds $\frac32\ln 16 \approx 4.2$ for $m = 2$; a single run
+fluctuates by about as much, since the hubs dominate the second moment.
+
+## Python
+
+The package's ratio at two sizes.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+for N in (500, 8000):
+    G = simulate(BarabasiAlbertSystem(N, random_state=9), until=N - 3, random_state=9).get_network(-1).get_graph()
+    m1, m2 = network_measures(G, kind="degrees").moments[0]
+    print(N, round(m2 / m1, 3))
+```
+
+```{.text .run-output}
+500 11.662
+8000 16.982
+```
+::::
+:::
+
+The sixth exercise counts link ends. The paradox concerns the ends, not the nodes.
+
+::: {#exr-ba-two-ways}
+#### Two kinds of neighbour averages
+
+Compare the mean, over nodes $i$, of the mean degree of the neighbours of $i$, with $\langle k^2\rangle/\langle k\rangle$. Are both above $\langle k\rangle$ in a Barabási-Albert network? Which is larger?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\langle k^2\rangle/\langle k\rangle$ weights each node $i$ by its degree; the node average gives every node weight one, and in a disassortative network the many nodes of small degree have neighbours of large degree, so the node average can be larger
+still. Both exceed $\langle k\rangle$ here; that the node average does in every network is a theorem of the literature, proved with the inequality $k_i/k_j + k_j/k_i \geq 2$ over links.
+
+## Python
+
+Averages from the graph and the package's moments.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(2000, random_state=4), until=1997, random_state=4).get_network(-1).get_graph()
+m1, m2 = network_measures(G, kind="degrees").moments[0]
+node_average = np.mean([np.mean([G.degree[j] for j in G[i]]) for i in G])
+print(f"<k> = {m1:.3f}; <k^2>/<k> = {m2 / m1:.3f}; node average of neighbour degrees {node_average:.3f}")
+```
+
+```{.text .run-output}
+<k> = 3.997; <k^2>/<k> = 12.071; node average of neighbour degrees 13.848
+```
+::::
+:::
+
+The seventh exercise solves the paradox for a regular network. Equality holds only there.
+
+::: {#exr-ba-regular}
+#### When there is no paradox
+
+Which networks have $\langle k^2\rangle/\langle k\rangle = \langle k\rangle$? Check with the package's cubic configuration model.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By the proposition, those in which all nodes of positive degree have the same degree; isolated nodes aside, the regular networks. A cubic network gives $9/3 = 3$.
+
+## Python
+
+The package's moments.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.systems.mathematics.networks import ConfigurationModelSystem
+m1, m2 = network_measures(ConfigurationModelSystem([3] * 1000, random_state=10).prepare().system_.space.graph, kind="degrees").moments[0]
+print(m1, m2 / m1)
+```
+
+```{.text .run-output}
+3.0 3.0
+```
+::::
+:::
+
+The eighth exercise uses the paradox for immunisation. Vaccinating friends reaches hubs.
+
+::: {#exr-ba-acquaintance}
+#### Acquaintance immunisation
+
+Choose $100$ random nodes of a package Barabási-Albert network and, for each, one random neighbour. Compare the mean degree of the two samples, and explain why immunising the neighbours protects better against spreading.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A random neighbour of a random node is reached along a link, hence biased towards hubs by the proposition, and removing hubs fragments a scale-free network much faster than removing random nodes, as @exm-sf-attack showed. The strategy needs no
+knowledge of the network beyond one's own friends.
+
+## Python
+
+The two samples.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(2000, random_state=11), until=1997, random_state=11).get_network(-1).get_graph()
+rng = np.random.default_rng(11)
+nodes = rng.choice(2000, size=100, replace=False)
+friends = [list(G[int(v)])[int(rng.integers(G.degree[int(v)]))] for v in nodes]
+print(f"random nodes: mean degree {np.mean([G.degree[int(v)] for v in nodes]):.2f}; their random friends: {np.mean([G.degree[v] for v in friends]):.2f}")
+```
+
+```{.text .run-output}
+random nodes: mean degree 3.86; their random friends: 13.65
+```
+::::
+:::
+
+The ninth exercise compares the exact and continuum laws. They differ in the prefactor at small degrees.
+
+::: {#exr-ba-exact}
+#### The exact law
+
+Show that $p_k = 2m(m + 1)/(k(k + 1)(k + 2))$ sums to $1$ over $k \geq m$, has survival function $m(m + 1)/(k(k + 1))$, and approaches $2m^2/k^3$ only up to the factor $(m + 1)/m$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\frac2{k(k + 1)(k + 2)} = \frac1{k(k + 1)} - \frac1{(k + 1)(k + 2)}$ telescopes: $\sum_{j \geq k}p_j = m(m + 1)/(k(k + 1))$, which is $1$ at $k = m$. For large $k$, $p_k \approx 2m(m + 1)/k^3$, larger than the continuum law by $(m + 1)/m$,
+because the continuum approximation misplaces the start of every degree.
+
+## Python
+
+Partial sums.
+
+```{.python .run}
+from fractions import Fraction
+m = 2
+p = lambda k: Fraction(2 * m * (m + 1), k * (k + 1) * (k + 2))
+print(float(sum(p(k) for k in range(m, 5000))), sum(p(k) for k in range(5, 400)) + Fraction(m * (m + 1), 400 * 401) == Fraction(m * (m + 1), 5 * 6))
+```
+
+```{.text .run-output}
+0.9999997600479904 True
+```
+::::
+:::
+
+The last exercise looks at assortativity. Thurner defines it by the correlation of degrees across links [@thurnerIntroductionTheoryComplex2018, Sec. 4.3.1.3].
+
+::: {#exr-ba-assortativity}
+#### Hubs avoid hubs
+
+Explain why the Barabási-Albert model is slightly disassortative, and check how its assortativity changes with $N$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+New nodes, of small degree, attach to hubs, and hubs are old, so they were linked to each other only while the network was small; most links join a young node to an old one. The negative assortativity shrinks in magnitude as $N$ grows, a
+finite-size effect: the model is neutral in the limit, a literature result.
+
+## Python
+
+The package's assortativity at three sizes.
+
+```{.python .run}
+from skcomplex.core.analysis import network_measures
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+for N in (500, 2000, 8000):
+    G = simulate(BarabasiAlbertSystem(N, random_state=12), until=N - 3, random_state=12).get_network(-1).get_graph()
+    print(N, round(float(network_measures(G, kind="assortativity").assortativity[0]), 4))
+```
+
+```{.text .run-output}
+500 -0.1139
+2000 -0.0652
+8000 -0.0397
+```
+::::
+:::
+::::

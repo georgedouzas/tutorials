@@ -1,0 +1,159 @@
+---
+pagetitle: "Estimation and the design process: exercises"
+---
+
+# Exercises {#sec-estimation-and-the-design-process-exercises}
+
+:::: {.exercises-list}
+The three integrative exercises below combine the six sections. The first follows the upload path of the photo-sharing
+service from its requirements to its cost.
+
+::: {#exr-estimation-and-the-design-process-int-1}
+#### The upload path, end to end
+
+Uploads must have monthly availability at least $99.95\%$ and are stored for five years. (a) From the workload of
+@exm-req-workload-assumptions, give the peak upload rate and the volume billed after one year by an object store that bills one
+copy (@def-load-estimate). (b) An upload needs the load balancer pair ($99.9\%$ each), one of the application servers (three
+or more, $99\%$ each), the object store ($99.99\%$) and the database pair ($99.9\%$ each), with independent failures. Does the
+path meet its target, and which component limits it (@prp-series-parallel-availability)? (c) Give the monthly storage cost at
+the end of the first year, and its interval if the photo size is known within $1.5$ and the number of uploads within $2$
+(@def-total-cost-of-ownership, @prp-estimate-error).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $\lambda_{\text{up}} = 231$ per second, $694$ at peak; the store bills $365 \times 2 \times 10^7 \times 2\,\mathrm{MB} =
+14.6\,\mathrm{PB}$ after a year.
+
+(b) The groups have $1 - 10^{-6}$ (load balancers), at least $1 - 10^{-6}$ (three application servers), $0.9999$ (object
+store) and $1 - 10^{-6}$ (database), so in series $A \approx 0.9999 - 3 \times 10^{-6} = 0.99990$, above $99.95\%$. The single
+object store is the limit: its $10^{-4}$ is thirty times the rest together.
+
+(c) $1.46 \times 10^7\,\mathrm{GB} \times 0.02 = 292\,000$ a month, known within $1.5 \times 2 = 3$ by part (a) of
+@prp-estimate-error: between $97\,000$ and $876\,000$.
+
+## Python
+
+The three parts.
+
+```{.python .run}
+from math import prod
+lam = 1e8 * 0.2 / 86400
+volume_gb = 365 * 2e7 * 2e6 / 1e9
+print(f"(a) peak {3 * lam:.0f}/s; volume after a year {volume_gb / 1e6:.1f} PB")
+groups = {"load balancers": 1 - 0.001**2, "application": 1 - 0.01**3, "object store": 0.9999, "database": 1 - 0.001**2}
+A = prod(groups.values())
+print(f"(b) A = {A:.6f}; meets 99.95%: {A >= 0.9995}; largest unavailability: {min(groups, key=groups.get)}")
+cost = volume_gb * 0.02
+print(f"(c) {cost:,.0f} per month, interval [{cost / 3:,.0f}, {cost * 3:,.0f}]")
+```
+
+```{.text .run-output}
+(a) peak 694/s; volume after a year 14.6 PB
+(b) A = 0.999897; meets 99.95%: True; largest unavailability: object store
+(c) 292,000 per month, interval [97,333, 876,000]
+```
+::::
+:::
+
+The second integrative exercise designs a search service that fans out to shards. It combines the latency budgets of
+@sec-units-and-latency with the availability and fan-out rules of @sec-availability-arithmetic.
+
+::: {#exr-estimation-and-the-design-process-int-2}
+#### A sharded search service
+
+A search request crosses the network ($\tau_1 = 60\,\mathrm{ms}$ at the $99.5$th percentile), a root server ($\tau_2 =
+20\,\mathrm{ms}$ at the $99.9$th) and then waits for all $50$ shards. (a) What budget $\tau_3$ and what level must the shard
+stage meet for $t_{0.99} \leq 200\,\mathrm{ms}$ by part (d) of @prp-latency-budget? (b) With independent shards, what
+probability of exceeding $\tau_3$ may each shard have (@prp-fan-out-tail)? (c) Each shard has $r$ replicas of $99.5\%$, any one
+of which can answer. How many replicas does each shard need for the search to be available $99.99\%$ of the time, with all
+$50$ shards needed (@prp-series-parallel-availability)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The first two stages use $0.005 + 0.001 = 0.006$ of the $0.01$ allowed, so the shard stage gets $\tau_3 = 200 - 80 =
+120\,\mathrm{ms}$ at level $1 - 0.004 = 0.996$.
+
+(b) By part (c) of @prp-fan-out-tail, each shard may exceed $120\,\mathrm{ms}$ with probability at most $1 - 0.996^{1/50} =
+8.0 \times 10^{-5}$: the shards' $99.992$th percentile must be below $120\,\mathrm{ms}$.
+
+(c) A shard is up with probability $1 - 0.005^r$ and the search with $(1 - 0.005^r)^{50}$. For $r = 2$ this is $0.99875$; for
+$r = 3$, $0.9999938$. Three replicas per shard are needed.
+
+## Python
+
+The three answers.
+
+```{.python .run}
+level = 1 - (0.01 - 0.005 - 0.001)
+print(f"(a) tau_3 = {200 - 60 - 20} ms at level {level:.3f}")
+print(f"(b) per-shard exceedance <= {1 - level ** (1 / 50):.2e}")
+for r in (1, 2, 3):
+    print(f"(c) r = {r}: A = {(1 - 0.005**r) ** 50:.7f}")
+```
+
+```{.text .run-output}
+(a) tau_3 = 120 ms at level 0.996
+(b) per-shard exceedance <= 8.02e-05
+(c) r = 1: A = 0.7783126
+(c) r = 2: A = 0.9987508
+(c) r = 3: A = 0.9999938
+```
+::::
+:::
+
+The third integrative exercise starts from requirements and ends with a decision that survives the uncertainty of the
+estimate. It uses the chat service of @exr-load-chat.
+
+::: {#exr-estimation-and-the-design-process-int-3}
+#### Requirements, estimate and a robust decision
+
+(a) Write two non-functional requirements for the chat service as measurable triples (@def-requirements-specification), one on
+delivery latency and one on monthly availability. (b) The number of connection servers was $17$; if the share of users
+connected at the peak is known within $2$ and the number of users within $1.5$, give the interval (@prp-estimate-error) and
+the number of servers that covers its upper end, with one spare zone of three (@exm-load-zone-headroom). (c) With the
+availability requirement of (a) at $99.95\%$ and deployments that fail with probability $0.05$, causing $5$ minutes of downtime,
+how many deployments a month keep the expected downtime within half the error budget (@def-availability)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) ($t_{0.99}$ of the time from send to delivery to a connected recipient, $\leq$, $500\,\mathrm{ms}$) and (monthly
+availability of sending, $\geq$, $99.95\%$), at the workload of @exr-load-chat.
+
+(b) The estimate $1.67 \times 10^7$ connections is known within $\Phi = 3$, so between $5.6 \times 10^6$ and $5 \times 10^7$,
+which needs between $6$ and $50$ servers. Covering the upper end with three zones that survive the loss of one needs
+$\lceil 50/2\rceil = 25$ per zone, $75$ in all; the decision to plan for $75$ servers is robust, while $17$ is only the central
+estimate.
+
+(c) The error budget is $21.6$ minutes, half of it $10.8$. Each deployment costs $0.05 \times 5 = 0.25$ minutes on average, so
+at most $43$ deployments a month.
+
+## Python
+
+Parts (b) and (c).
+
+```{.python .run}
+from math import ceil
+conns = 5e7 / 3
+low, high = conns / 3, conns * 3
+print(f"(b) connections in [{low:.2e}, {high:.2e}]; servers in [{ceil(low / 1e6)}, {ceil(high / 1e6)}]; "
+      f"with a spare zone: {3 * ceil(ceil(high / 1e6) / 2)}")
+budget = 0.0005 * 43200
+print(f"(c) at most {int(budget / 2 / (0.05 * 5))} deployments a month")
+```
+
+```{.text .run-output}
+(b) connections in [5.56e+06, 5.00e+07]; servers in [6, 50]; with a spare zone: 75
+(c) at most 43 deployments a month
+```
+::::
+:::
+::::

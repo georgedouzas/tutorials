@@ -1,0 +1,1331 @@
+---
+pagetitle: "Adaptive networks"
+---
+
+# Adaptive networks {#sec-adaptive-networks}
+
+In the previous sections the network was a fixed stage. In adaptive networks the links respond to the states of the nodes: people avoid infected acquaintances, and like-minded people seek each other out. Thurner and coauthors write this
+co-evolution as the coupled update of node states and links of eq. (4.52), and describe two examples: an SIS epidemic in which susceptible nodes rewire their links away from infected ones, which acquires a bistable phase and oscillations,
+and a voter model in which disagreeing neighbours either convince each other or cut their link, which fragments into opposed groups when rewiring is fast [@thurnerIntroductionTheoryComplex2018, Secs. 4.8.7-4.8.8].
+
+For more on this topic, see @thurnerIntroductionTheoryComplex2018 [Secs. 4.8.7 and 4.8.8].
+
+## Adaptive epidemics and the coevolving voter model
+
+Thurner and coauthors define the voter model, its interface density, eq. (4.76), and the coevolving voter model by a four-step rule [@thurnerIntroductionTheoryComplex2018, Secs. 4.8.8.1-4.8.8.2]; the adaptive SIS model rewires
+susceptible-infected links [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.7].
+
+:::: {.statement-box}
+::: {#def-adaptive-network}
+#### Voter model, coevolving voter model and adaptive SIS model
+
+Let a network carry opinions $\sigma_i \in \{-1, +1\}$. A link is **active** if its ends disagree. In the **voter model**, each update picks a node $i$ uniformly among the nodes of positive degree and a neighbour $j$ of $i$ uniformly, and sets
+$\sigma_i \leftarrow \sigma_j$; the **interface density** is the share of active links. In the **coevolving voter model** with rewiring probability $p \in [0, 1]$, each update picks $i$ and a neighbour $j$ in the same way; with probability $p$ it
+removes the link $\{i, j\}$ and links $i$ to a node $m$ drawn uniformly among the nodes with $\sigma_m = \sigma_i$ not yet linked to $i$, and otherwise sets $\sigma_i \leftarrow \sigma_j$. In the **adaptive SIS model**, nodes are susceptible or
+infected and follow the SIS process of @def-epidemic-models, and in addition every link between a susceptible and an infected node is rewired at rate $w$: the susceptible end keeps it and attaches it to a susceptible node.
+:::
+
+::::
+
+Thurner and coauthors pick the rewired neighbour $j$ only when it disagrees in effect, since rewiring a concordant link to a like-minded node changes nothing of interest; the package's `CoevolvingVoterSystem` acts on discordant
+neighbours only, with probability `rewiring` of rewiring and `activity` that a voter acts in a step, and its documentation places the fragmentation transition near $p_c \approx 0.38$ for mean degree $4$, a literature value.
+`VoterSystem` updates every voter once per step in a random order, and `AdaptiveSISSystem` simulates the adaptive SIS model on an Erdős-Rényi network.
+
+@fig-coevolving-voter shows the transition of the coevolving voter model.
+
+![The share of the minority opinion at the end of the coevolving voter model with $200$ voters and mean degree $4$, against the rewiring probability, averaged over four runs with their spread. Below the dashed line at $0.38$ the network
+reaches consensus; above it, it splits into groups of both opinions.](figures/coevolving_voter.svg){#fig-coevolving-voter width=80%}
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example runs the voter model to consensus. On a finite connected network the opinions always end equal.
+
+::: {#exm-ad-voter}
+#### Consensus on a ring lattice
+
+On the package's default ring of $50$ voters with four neighbours each, the share of opinion $1$ wanders and ends at $0$ or $1$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import VoterSystem
+trajectory = simulate(VoterSystem(random_state=1), until=400, random_state=1)
+share = [float(np.mean(trajectory.get_agents("voters", t).values["opinion"])) for t in (0, 50, 100, 200, 400)]
+print("share of opinion 1 at t = 0, 50, 100, 200, 400:", [round(x, 3) for x in share])
+```
+
+```{.text .run-output}
+share of opinion 1 at t = 0, 50, 100, 200, 400: [0.44, 1.0, 1.0, 1.0, 1.0]
+```
+:::
+
+The interface density measures disorder. Thurner and coauthors note that it starts near $\frac12$ and decreases to $0$ at consensus [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.8.1].
+
+::: {#exm-ad-interface}
+#### Active links disappear
+
+On an Erdős-Rényi graph of $200$ voters with mean degree $6$, the share of active links falls from about $\frac12$ and reaches $0$ at consensus.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import RandomGraphEnsemblesSystem
+from skcomplex.systems.social.opinion_dynamics import VoterSystem
+G = simulate(RandomGraphEnsemblesSystem(200, mean_degree=6.0, steps=10), until=10, random_state=2).get_network(-1).get_graph()
+trajectory = simulate(VoterSystem(G, random_state=2), until=2000, random_state=2)
+edges = np.array(G.edges())
+for t in (0, 10, 100, 2000):
+    s = trajectory.get_agents("voters", t).values["opinion"]
+    print(f"t = {t}: interface density {np.mean(s[edges[:, 0]] != s[edges[:, 1]]):.3f}, share of 1 {s.mean():.3f}")
+```
+
+```{.text .run-output}
+t = 0: interface density 0.481, share of 1 0.485
+t = 10: interface density 0.135, share of 1 0.905
+t = 100: interface density 0.357, share of 1 0.330
+t = 2000: interface density 0.000, share of 1 0.000
+```
+:::
+
+Fast rewiring fragments the coevolving voter model. The network splits into groups of one opinion each, as Thurner and coauthors describe for $p = 1$ [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.8.2].
+
+::: {#exm-ad-fragment}
+#### Consensus or fragmentation
+
+With $200$ voters and mean degree $4$, rewiring probabilities $0.1$ and $0.3$ end in one large component of one opinion, $0.5$ and $0.8$ in two large components of opposite opinions; every link is inactive at the end.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import CoevolvingVoterSystem
+for p in (0.1, 0.3, 0.5, 0.8):
+    trajectory = simulate(CoevolvingVoterSystem(200, rewiring=p, random_state=1), until=600, random_state=1)
+    G = trajectory.get_network(-1).get_graph()
+    s = np.asarray(trajectory.get_values("voters.opinion"))[-1]
+    active = sum(s[a] != s[b] for a, b in G.edges())
+    print(f"p = {p}: components {sorted(map(len, nx.connected_components(G)), reverse=True)[:3]}, active links {active}, minority share {min(s.mean(), 1 - s.mean()):.3f}")
+```
+
+```{.text .run-output}
+p = 0.1: components [199, 1], active links 0, minority share 0.000
+p = 0.3: components [193, 6, 1], active links 0, minority share 0.030
+p = 0.5: components [115, 83, 1], active links 0, minority share 0.420
+p = 0.8: components [109, 89, 1], active links 0, minority share 0.450
+```
+:::
+
+Rewiring conserves links. The coevolving voter model changes which nodes are linked but not how many links there are.
+
+::: {#exm-ad-links}
+#### A constant number of links
+
+In the run with $p = 0.5$, the number of links is the same at every frame, while the degrees change.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import CoevolvingVoterSystem
+trajectory = simulate(CoevolvingVoterSystem(200, rewiring=0.5, random_state=1), until=600, random_state=1)
+frames = (0, 10, 100, 600)
+print("links", [trajectory.get_network(t).get_graph().number_of_edges() for t in frames], "; largest degree", [max(dict(trajectory.get_network(t).get_graph().degree).values()) for t in frames])
+```
+
+```{.text .run-output}
+links [381, 381, 381, 381] ; largest degree [11, 10, 9, 9]
+```
+:::
+
+Rewiring away from infection protects. In the adaptive SIS model, the rewiring rate $w$ lowers the prevalence, and fast rewiring ends the epidemic.
+
+::: {#exm-ad-sis}
+#### Avoiding the infected
+
+On $200$ nodes with mean degree $6$, $\beta = 0.25$ and $\gamma = 1$, the infected share at $t = 60$ is about $0.37$ without rewiring, lower with $w = 0.3$, and $0$ with $w = 1$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.epidemiology import AdaptiveSISSystem
+for w in (0.0, 0.3, 1.0):
+    i = np.asarray(simulate(AdaptiveSISSystem(200, 6.0, beta=0.25, gamma=1.0, w=w), until=60, dt=1.0, random_state=3).get_values("hosts.i")).mean(axis=1)
+    print(f"w = {w}: infected share at t = 5, 20, 60: {[round(float(i[t]), 3) for t in (5, 20, 60)]}")
+```
+
+```{.text .run-output}
+w = 0.0: infected share at t = 5, 20, 60: [0.39, 0.255, 0.37]
+w = 0.3: infected share at t = 5, 20, 60: [0.105, 0.225, 0.225]
+w = 1.0: infected share at t = 5, 20, 60: [0.0, 0.0, 0.0]
+```
+:::
+
+Rewiring builds a dense core of susceptible nodes. Thurner and coauthors explain the oscillations of the adaptive model by this effect [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.7].
+
+::: {#exm-ad-core}
+#### Links among the susceptible
+
+With $w = 0.3$, the share of links joining two susceptible nodes rises above its value in a network with the same infected share and random links, $(1 - i)^2$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.epidemiology import AdaptiveSISSystem
+trajectory = simulate(AdaptiveSISSystem(200, 6.0, beta=0.25, gamma=1.0, w=0.3), until=60, dt=1.0, random_state=3)
+for t in (0, 20, 60):
+    G = trajectory.get_network(t).get_graph()
+    i = np.asarray(trajectory.get_values("hosts.i"))[t]
+    ss = np.mean([i[a] == 0 and i[b] == 0 for a, b in G.edges()])
+    print(f"t = {t}: infected {i.mean():.3f}; SS links {ss:.3f}; random {(1 - i.mean()) ** 2:.3f}")
+```
+
+```{.text .run-output}
+t = 0: infected 0.160; SS links 0.724; random 0.706
+t = 20: infected 0.225; SS links 0.668; random 0.601
+t = 60: infected 0.225; SS links 0.656; random 0.601
+```
+:::
+
+The voter model favours opinions held by hubs. A hub is copied by many neighbours.
+
+::: {#exm-ad-hub}
+#### Opinions of hubs win
+
+On a star of $11$ voters with random initial opinions, the package's voter model ends with the hub's initial opinion in about four fifths of the runs, although the hub is one voter of eleven.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import VoterSystem
+G = nx.star_graph(10)
+wins = []
+for s in range(400):
+    trajectory = simulate(VoterSystem(G, random_state=s), until=80, random_state=s)
+    x0, xf = (trajectory.get_agents("voters", t).values["opinion"] for t in (0, -1))
+    wins.append(xf[0] == x0[0])
+print(round(float(np.mean(wins)), 3))
+```
+
+```{.text .run-output}
+0.815
+```
+:::
+
+The coevolving voter model's fragmentation leaves groups of like-minded voters. Their sizes follow the initial shares when rewiring dominates.
+
+::: {#exm-ad-sizes}
+#### Group sizes at full rewiring
+
+With $p = 0.8$, the two large components hold close to the initial shares of the two opinions, since few opinions change before the network splits.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import CoevolvingVoterSystem
+trajectory = simulate(CoevolvingVoterSystem(200, rewiring=0.8, random_state=4), until=600, random_state=4)
+s0, s1 = (np.asarray(trajectory.get_values("voters.opinion"))[t] for t in (0, -1))
+G = trajectory.get_network(-1).get_graph()
+print(f"initial share of 1 {s0.mean():.3f}; final {s1.mean():.3f}; component sizes {sorted(map(len, nx.connected_components(G)), reverse=True)[:2]}")
+```
+
+```{.text .run-output}
+initial share of 1 0.490; final 0.565; component sizes [111, 82]
+```
+:::
+
+Below the transition the time to consensus grows with $p$. Thurner and coauthors state a power law of the consensus time in $p - p_c$, a literature result [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.8.2].
+
+::: {#exm-ad-time}
+#### Slower consensus near the transition
+
+The number of steps until no active link remains grows on average, with large fluctuations between runs, as $p$ rises from $0$ towards $0.3$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import CoevolvingVoterSystem
+for p in (0.0, 0.15, 0.3):
+    times = []
+    for seed in range(3):
+        trajectory = simulate(CoevolvingVoterSystem(200, rewiring=p, random_state=10 + seed), until=1500, random_state=10 + seed)
+        for t in range(0, 1501, 25):
+            G = trajectory.get_network(t).get_graph()
+            s = np.asarray(trajectory.get_values("voters.opinion"))[t]
+            if all(s[a] == s[b] for a, b in G.edges()):
+                times.append(t)
+                break
+        else:
+            times.append(1500)
+    print(f"p = {p}: steps to the end of activity {times}")
+```
+
+```{.text .run-output}
+p = 0.0: steps to the end of activity [325, 650, 675]
+p = 0.15: steps to the end of activity [1025, 100, 1325]
+p = 0.3: steps to the end of activity [1100, 1050, 950]
+```
+:::
+
+Adaptive SIS can be bistable. Thurner and coauthors describe a phase in which both the healthy and the infected states are stable [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.7]; outside that phase the outcome does not depend
+on the start.
+
+::: {#exm-ad-bistable}
+#### Two starts, one outcome
+
+With $w = 0.3$ and $\beta = 0.3$ on $400$ nodes, a small and a large initial infection reach the same endemic level, so these parameters lie outside the bistable phase, which occupies a narrow window of the parameters in the literature.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.epidemiology import AdaptiveSISSystem
+for start in (0.02, 0.5):
+    i = np.asarray(simulate(AdaptiveSISSystem(400, 6.0, beta=0.3, gamma=1.0, w=0.3, infected=start), until=80, dt=1.0, random_state=5).get_values("hosts.i")).mean(axis=1)
+    print(f"initial {start}: infected share at t = 10, 40, 80: {[round(float(i[t]), 3) for t in (10, 40, 80)]}")
+```
+
+```{.text .run-output}
+initial 0.02: infected share at t = 10, 40, 80: [0.338, 0.393, 0.365]
+initial 0.5: infected share at t = 10, 40, 80: [0.37, 0.26, 0.345]
+```
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise shows that consensus states are absorbing. No update changes them.
+
+::: {#exr-ad-absorbing}
+#### Absorbing states
+
+Show that the two consensus states are absorbing in the voter model and the coevolving voter model, and that on a connected network every state with an active link can reach consensus.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At consensus every copied opinion equals the copier's, and the package's coevolving model acts only on discordant links, so nothing changes. From any state of the voter model on a connected network, a sequence of copies along a spanning
+tree from one node outwards makes all opinions equal to that node's, and each such sequence has positive probability.
+
+## Python
+
+A package run started at consensus, by setting the share of opinion $1$ to $1$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import VoterSystem
+trajectory = simulate(VoterSystem(share=1.0, random_state=6), until=50, random_state=6)
+print([float(np.mean(trajectory.get_agents("voters", t).values["opinion"])) for t in (0, 25, 50)])
+```
+
+```{.text .run-output}
+[1.0, 1.0, 1.0]
+```
+::::
+:::
+
+The second exercise computes the interface density at the start. Random opinions disagree on half of the links.
+
+::: {#exr-ad-initial}
+#### Half of the links
+
+For opinions drawn independently with share $q$ of $+1$, show that the expected interface density is $2q(1 - q)$, $\frac12$ at $q = \frac12$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A link is active iff its ends differ, with probability $q(1 - q) + (1 - q)q$.
+
+## Python
+
+The package's initial opinions on an Erdős-Rényi graph with share $0.3$.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import RandomGraphEnsemblesSystem
+from skcomplex.systems.social.opinion_dynamics import VoterSystem
+G = simulate(RandomGraphEnsemblesSystem(2000, mean_degree=6.0, steps=10), until=10, random_state=7).get_network(-1).get_graph()
+s = simulate(VoterSystem(G, share=0.3, random_state=7), until=1, random_state=7).get_agents("voters", 0).values["opinion"]
+e = np.array(G.edges())
+print(round(float(np.mean(s[e[:, 0]] != s[e[:, 1]])), 4), 2 * 0.3 * 0.7)
+```
+
+```{.text .run-output}
+0.4116 0.42
+```
+::::
+:::
+
+The third exercise shows that rewiring removes active links. In the coevolving voter model each rewiring step reduces disagreement.
+
+::: {#exr-ad-rewire}
+#### Rewiring and the interface
+
+Show that a rewiring step of the coevolving voter model on a discordant link lowers the number of active links by exactly one, while a copying step can raise or lower it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The removed link was active, and the new one joins $i$ to a node of its own opinion, so it is inactive; no other link changes. A copy changes $\sigma_i$, which turns each of $i$'s active links inactive and each inactive one active: the change is
+$k_i - 2a_i$ for $a_i$ active links of $i$.
+
+## Python
+
+The number of active links in the package's run with $p = 1$, where only rewiring happens.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import CoevolvingVoterSystem
+trajectory = simulate(CoevolvingVoterSystem(200, rewiring=1.0, random_state=8), until=200, random_state=8)
+counts = []
+for t in (0, 5, 20, 50, 200):
+    G = trajectory.get_network(t).get_graph()
+    s = np.asarray(trajectory.get_values("voters.opinion"))[t]
+    counts.append(int(sum(s[a] != s[b] for a, b in G.edges())))
+print(counts, "; opinions changed:", int(np.sum(np.asarray(trajectory.get_values("voters.opinion"))[0] != np.asarray(trajectory.get_values("voters.opinion"))[-1])))
+```
+
+```{.text .run-output}
+[184, 62, 2, 0, 0] ; opinions changed: 0
+```
+::::
+:::
+
+The fourth exercise derives the epidemic threshold of the adaptive SIS model in a crude approximation. Rewiring adds a loss rate to the infection pressure.
+
+::: {#exr-ad-threshold}
+#### A raised threshold
+
+Treat each susceptible-infected link as lost at rate $w$ through rewiring and at rate $\gamma$ through recovery, and transmitting at rate $\beta$. Argue that an infected node starting in a susceptible population infects on average about
+$\langle k\rangle\beta/(\beta + \gamma + w)$ neighbours, so the threshold rises roughly from $\beta\langle k\rangle = \gamma$ to $\beta(\langle k\rangle - 1) = \gamma + w$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each of the $\langle k\rangle$ links of a new infected node transmits before it disappears, by recovery of the node or by rewiring, with probability $\beta/(\beta + \gamma + w)$. A growing outbreak needs this mean number of secondary infections above $1$;
+with $\langle k\rangle = 6$, $\gamma = 1$ and $\beta = 0.25$, it is $1.5/1.25 = 1.2$ for $w = 0$, just below $1$ for $w = 0.3$ and $0.67$ for $w = 1$. The estimate gets the direction of @exm-ad-sis right, but there the epidemic survives at $w = 0.3$:
+it ignores that rewired links gather among susceptible nodes, which raises the density of the links an infection can later use.
+
+## Python
+
+The estimate for three rewiring rates.
+
+```{.python .run}
+for w in (0.0, 0.3, 1.0):
+    print(w, round(6 * 0.25 / (0.25 + 1 + w), 3))
+```
+
+```{.text .run-output}
+0.0 1.2
+0.3 0.968
+1.0 0.667
+```
+::::
+:::
+
+The fifth exercise counts the voters that a hub converts. In one sweep of the package's voter model, every leaf of a star copies the hub.
+
+::: {#exr-ad-star-sweep}
+#### A sweep on a star
+
+On a star, every leaf has only the hub as neighbour. Explain why the package's update in sweeps, in which every voter updates once per step in random order, makes the hub's opinion win more often than the share of link ends it holds, $\frac12$
+for the hub alone.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+In a sweep each leaf copies the hub's current opinion, and the hub copies one random leaf once. If the hub updates late in the sweep, most leaves have already copied it, so it most likely copies its own opinion back; consensus on the hub's
+opinion follows after few sweeps. In the voter model of @def-adaptive-network, a random node is picked each time, and the hub, picked as often as any leaf, is reverted more often.
+
+## Python
+
+The package's initial opinions cannot be set by hand, so the runs of @exm-ad-hub are grouped by the hub's initial opinion and compared with the degree-weighted initial share of opinion $1$, which the node-by-node voter model would give as
+the probability of consensus on $1$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import VoterSystem
+G = nx.star_graph(10)
+k = np.array([G.degree[v] for v in G])
+out, pred, hub = [], [], []
+for s in range(400):
+    tr = simulate(VoterSystem(G, random_state=s), until=80, random_state=s)
+    x0, xf = (tr.get_agents("voters", t).values["opinion"] for t in (0, -1))
+    out.append(xf.mean())
+    pred.append((k * x0).sum() / k.sum())
+    hub.append(x0[0])
+out, pred, hub = map(np.array, (out, pred, hub))
+for h in (0, 1):
+    m = hub == h
+    print(f"hub starts with {h}: consensus on 1 in {out[m].mean():.3f} of the runs; degree-weighted share {pred[m].mean():.3f}")
+```
+
+```{.text .run-output}
+hub starts with 0: consensus on 1 in 0.161 of the runs; degree-weighted share 0.238
+hub starts with 1: consensus on 1 in 0.784 of the runs; degree-weighted share 0.745
+```
+::::
+:::
+
+The sixth exercise asks what fragmentation needs. Two groups can separate only if the network can split.
+
+::: {#exr-ad-split}
+#### Why rewiring splits
+
+With $p = 1$, show that the process ends when no active link remains, and that then the network has no link between voters of different opinions, so it consists of components of one opinion each.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $p = 1$ the opinions never change, and each step removes one active link by @exr-ad-rewire, so after as many effective steps as there were active links none remains. Every link then joins equal opinions, so no component contains both.
+
+## Python
+
+The opinions within each component of the package's final network at $p = 1$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import CoevolvingVoterSystem
+trajectory = simulate(CoevolvingVoterSystem(200, rewiring=1.0, random_state=8), until=200, random_state=8)
+G = trajectory.get_network(-1).get_graph()
+s = np.asarray(trajectory.get_values("voters.opinion"))[-1]
+print(sorted({tuple(sorted(set(s[list(c)].tolist()))) for c in nx.connected_components(G)}))
+```
+
+```{.text .run-output}
+[(0.0,), (1.0,)]
+```
+::::
+:::
+
+The seventh exercise checks the conservation of links in the adaptive SIS model. It is the same as in the voter model.
+
+::: {#exr-ad-sis-links}
+#### Links in the adaptive epidemic
+
+Show that the adaptive SIS model conserves the number of links and the degree of each susceptible node that rewires, and check on the package's run with $w = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A rewiring removes one link and creates one, so $L$ is constant; the susceptible end keeps the link, so its degree is unchanged, while the infected end loses one and the new susceptible end gains one.
+
+## Python
+
+The links of the package's network at several times.
+
+```{.python .run}
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.epidemiology import AdaptiveSISSystem
+trajectory = simulate(AdaptiveSISSystem(200, 6.0, beta=0.25, gamma=1.0, w=1.0), until=30, dt=1.0, random_state=9)
+print([trajectory.get_network(t).get_graph().number_of_edges() for t in (0, 10, 30)])
+```
+
+```{.text .run-output}
+[630, 630, 630]
+```
+::::
+:::
+
+The eighth exercise derives the mean-field rate of change of the interface density for the voter model. It vanishes on average for the right weighting.
+
+::: {#exr-ad-mf}
+#### The expected change of opinions
+
+For one update of the voter model of @def-adaptive-network, show that the expected change of $\sum_i\sigma_i$ is $\frac1N\sum_i\frac1{k_i}\sum_jA_{ij}(\sigma_j - \sigma_i)$, which is not zero in general, while that of $\sum_ik_i\sigma_i$ is zero.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Node $i$ is chosen with probability $1/N$ and copies $j$ with probability $A_{ij}/k_i$, changing $\sigma_i$ by $\sigma_j - \sigma_i$. Weighting by $k_i$ gives $\frac1N\sum_{ij}A_{ij}(\sigma_j - \sigma_i) = 0$ by symmetry of $\mathbf A$. Without
+the weight the sum need not vanish: on a star whose hub disagrees with the leaves, the unweighted drift favours the hub's opinion.
+
+## Python
+
+Both drifts on a star whose hub holds $+1$ and leaves $-1$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.star_graph(10))
+k = A.sum(axis=1)
+s = -np.ones(11)
+s[0] = 1
+drift = (A * (s[None, :] - s[:, None])).sum(axis=1) / k / 11
+print(round(float(drift.sum()), 4), abs(round(float((k * drift).sum()), 12)))
+```
+
+```{.text .run-output}
+1.6364 0.0
+```
+::::
+:::
+
+The ninth exercise looks at the time to consensus on a complete graph. It grows linearly with $N$, a literature result for the voter model in mean field.
+
+::: {#exr-ad-time}
+#### Consensus time
+
+Measure the number of package steps to consensus on complete graphs of $10$, $20$ and $40$ voters, averaged over $20$ runs each, and check that it grows with $N$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+On a complete graph the share of opinion $1$ performs a random walk whose steps per sweep have variance of order $1/N$, so reaching $0$ or $1$ from $\frac12$ takes of order $N$ sweeps, and the mean time grows roughly in proportion to $N$; small networks deviate.
+
+## Python
+
+The first step at which the package's opinions are all equal.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import VoterSystem
+for N in (10, 20, 40):
+    times = []
+    for s in range(20):
+        tr = simulate(VoterSystem(nx.complete_graph(N), random_state=100 + s), until=400, random_state=100 + s)
+        shares = [tr.get_agents("voters", t).values["opinion"].mean() for t in range(401)]
+        times.append(next((t for t, x in enumerate(shares) if x in (0.0, 1.0)), 400))
+    print(N, round(float(np.mean(times)), 1))
+```
+
+```{.text .run-output}
+10 3.0
+20 10.3
+40 17.5
+```
+::::
+:::
+
+The last exercise looks at the healthy core of the adaptive epidemic. Rewiring makes susceptible nodes cluster.
+
+::: {#exr-ad-assortative}
+#### Susceptible clustering
+
+Explain why, after the adaptive epidemic of @exm-ad-sis with $w = 1$ has died out, the network's degrees are more heterogeneous than those of the initial Erdős-Rényi network, and check the degree variance at the start and at the end.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Rewired links leave infected nodes and attach to susceptible nodes chosen at random, so some nodes lose links while others gain; the degree variance, $\approx\langle k\rangle$ for the Poisson start, grows, and the links that remain at infected nodes are
+few.
+
+## Python
+
+The degree variance at the start and the end.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.biology.epidemiology import AdaptiveSISSystem
+trajectory = simulate(AdaptiveSISSystem(200, 6.0, beta=0.25, gamma=1.0, w=1.0), until=30, dt=1.0, random_state=3)
+for t in (0, 30):
+    k = np.array([d for _, d in trajectory.get_network(t).get_graph().degree()])
+    print(t, round(float(k.mean()), 3), round(float(k.var()), 3))
+```
+
+```{.text .run-output}
+0 6.3 7.49
+30 6.3 9.54
+```
+::::
+:::
+::::
+
+## What the voter model conserves
+
+Thurner and coauthors note that the voter model on a finite connected network always reaches consensus, and that it can be solved exactly in any dimension [@thurnerIntroductionTheoryComplex2018, Sec. 4.8.8.1]. Which consensus it reaches is
+decided by a conserved quantity: the magnetisation weighted by degree does not change on average. The proposition states this, its consequence for the consensus probability, and the conservation laws of the adaptive models.
+
+:::: {.statement-box}
+::: {#prp-voter-martingale}
+#### The voter model's martingale and the conservation of links
+
+Let the voter model of @def-adaptive-network run on a connected network with $L$ links, and let $m_w(t) = \sum_ik_i\sigma_i(t)/(2L)$ be the degree-weighted magnetisation.
+
+1. $m_w$ is a martingale: its expected change in one update, given the current opinions, is $0$.
+2. The process reaches consensus with probability $1$, and the probability that the consensus is $+1$ is $(1 + m_w(0))/2 = \sum_{i:\,\sigma_i(0) = +1}k_i/(2L)$, the share of link ends held by opinion $+1$ at the start.
+3. In the coevolving voter model and the adaptive SIS model, every rewiring keeps the number of links, and in the coevolving voter model every rewiring lowers the number of active links by one.
+:::
+
+::::
+
+::: {.proof}
+(1) Node $i$ is chosen with probability $1/N$ and copies neighbour $j$ with probability $A_{ij}/k_i$, which changes $m_w$ by $k_i(\sigma_j - \sigma_i)/(2L)$. The expected change is
+$\frac1{2LN}\sum_{i, j}A_{ij}(\sigma_j - \sigma_i) = 0$, since the double sum is antisymmetric under exchanging $i$ and $j$.
+
+(2) From every state there is a sequence of at most $N$ updates that produces consensus, by @exr-ad-absorbing, so in every block of $N$ updates consensus is reached with probability at least some $\epsilon > 0$, and the probability of never
+reaching it is $0$. The bounded martingale $m_w$ then converges to $\pm1$, and by the optional stopping theorem for bounded martingales, $\mathbb E[m_w(\infty)] = m_w(0)$. With $P_+$ the probability of $+1$, $P_+ - (1 - P_+) = m_w(0)$.
+
+(3) A rewiring removes one link and adds one, and by @exr-ad-rewire it replaces an active link by an inactive one.
+:::
+
+On a regular network the degree weights are equal and the consensus probability is the initial share of opinion $+1$; on heterogeneous networks opinions held by hubs win more often, as @exm-ad-hub showed. The martingale argument needs
+the update of @def-adaptive-network, in which a node is drawn uniformly at each update; the package's voter model updates every node once per sweep in random order, which favours hubs a little more, as @exr-ad-star-sweep found.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example implements the voter model of the definition. The algorithm is the lesson; the package's sweep-based model is the comparison.
+
+::: {#exm-vm-star}
+#### The star
+
+On a star of $11$ nodes with only the hub holding $+1$, $m_w(0) = 0$, so the hub's opinion wins half of the time; with only one leaf holding $+1$, it wins with probability $1/20$.
+
+```{.python .run}
+# Fallback to NumPy for the node-by-node update: the package's voter model updates in sweeps (scikit-complexity #73).
+import networkx as nx
+import numpy as np
+def voter(G, s, rng, max_updates=10 ** 6):
+    nbrs = [list(G[v]) for v in range(len(s))]
+    s = s.copy()
+    plus = int(s.sum())
+    for _ in range(max_updates):
+        if plus in (0, len(s)):
+            break
+        i = int(rng.integers(len(s)))
+        j = nbrs[i][int(rng.integers(len(nbrs[i])))]
+        plus += int(s[j]) - int(s[i])
+        s[i] = s[j]
+    return plus == len(s)
+G = nx.star_graph(10)
+rng = np.random.default_rng(1001)
+for start in (0, 1):
+    s = np.zeros(11, int)
+    s[start] = 1
+    print(f"+1 at node {start}: consensus on +1 in {np.mean([voter(G, s, rng) for _ in range(2000)]):.3f} of the runs; predicted {G.degree[start] / 20:.3f}")
+```
+
+```{.text .run-output}
++1 at node 0: consensus on +1 in 0.490 of the runs; predicted 0.500
++1 at node 1: consensus on +1 in 0.059 of the runs; predicted 0.050
+```
+:::
+
+On a regular network the degree weights are equal. The consensus probability is then the initial share.
+
+::: {#exm-vm-ring}
+#### A ring
+
+On a ring of $20$ nodes with $5$ adjacent nodes holding $+1$, the consensus is $+1$ in about a quarter of the runs.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import RandomGraphEnsemblesSystem
+G = simulate(RandomGraphEnsemblesSystem(20, ensemble="watts_strogatz", mean_degree=2, rewiring=0.0, steps=1), until=1, random_state=0).get_network(-1).get_graph()
+def voter(G, s, rng):
+    nbrs = [list(G[v]) for v in range(len(s))]
+    s, plus = s.copy(), int(s.sum())
+    while 0 < plus < len(s):
+        i = int(rng.integers(len(s)))
+        j = nbrs[i][int(rng.integers(len(nbrs[i])))]
+        plus += int(s[j]) - int(s[i])
+        s[i] = s[j]
+    return plus == len(s)
+s = np.zeros(20, int)
+s[:5] = 1
+rng = np.random.default_rng(1002)
+print(np.mean([voter(G, s, rng) for _ in range(2000)]))
+```
+
+```{.text .run-output}
+0.261
+```
+:::
+
+The martingale holds along every trajectory on average. Averaging $m_w(t)$ over many runs from the same start gives a constant.
+
+::: {#exm-vm-average}
+#### A constant average
+
+On the karate club with random initial opinions, the average of $m_w$ over $3000$ runs stays at its initial value within sampling error, while the unweighted magnetisation drifts towards it, since every run ends at $\pm1$ with the probabilities of statement (2).
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.karate_club_graph()
+nbrs = [list(G[v]) for v in range(34)]
+k = np.array([G.degree[v] for v in range(34)])
+rng = np.random.default_rng(1003)
+s0 = np.where(rng.random(34) < 0.5, 1, -1)
+s0[33] = 1
+runs = np.tile(s0, (3000, 1))
+record = []
+for t in range(4001):
+    if t % 1000 == 0:
+        record.append(((runs * k).sum(axis=1).mean() / k.sum(), runs.mean()))
+    i = rng.integers(34, size=3000)
+    j = np.array([nbrs[a][rng.integers(len(nbrs[a]))] for a in i])
+    runs[np.arange(3000), i] = runs[np.arange(3000), j]
+print([(round(float(a), 3), round(float(b), 3)) for a, b in record])
+```
+
+```{.text .run-output}
+[(0.231, -0.059), (0.231, 0.23), (0.235, 0.235), (0.236, 0.236), (0.235, 0.235)]
+```
+:::
+
+Degree weighting matters on heterogeneous networks. On a Barabási-Albert graph, giving opinion $+1$ to the $10\%$ of nodes of largest degree yields a consensus probability near their share of link ends, far above $10\%$.
+
+::: {#exm-vm-hubs}
+#### Hubs as opinion leaders
+
+The hubs of a package Barabási-Albert graph of $100$ nodes hold about a third of the link ends; the node-by-node voter model ends on their opinion in about the same share of runs.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.mathematics.networks import BarabasiAlbertSystem
+G = simulate(BarabasiAlbertSystem(100, random_state=4), until=97, random_state=4).get_network(-1).get_graph()
+k = np.array([G.degree[v] for v in range(100)])
+s = np.zeros(100, int)
+s[np.argsort(-k)[:10]] = 1
+nbrs = [list(G[v]) for v in range(100)]
+def voter(s, rng):
+    s, plus = s.copy(), int(s.sum())
+    while 0 < plus < 100:
+        i = int(rng.integers(100))
+        j = nbrs[i][int(rng.integers(len(nbrs[i])))]
+        plus += int(s[j]) - int(s[i])
+        s[i] = s[j]
+    return plus == 100
+rng = np.random.default_rng(1004)
+print(f"share of link ends {k[s == 1].sum() / k.sum():.3f}; consensus on the hubs' opinion {np.mean([voter(s, rng) for _ in range(2000)]):.3f}")
+```
+
+```{.text .run-output}
+share of link ends 0.348; consensus on the hubs' opinion 0.326
+```
+:::
+
+The package's sweep schedule shifts the probability towards hubs. Comparing both schedules on the star quantifies it.
+
+::: {#exm-vm-schedules}
+#### Two schedules
+
+For random initial opinions on a star, the node-by-node model ends on $+1$ with probability equal to the degree-weighted share, while the package's sweeps follow the hub more closely, as in @exr-ad-star-sweep.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.star_graph(10)
+nbrs = [list(G[v]) for v in range(11)]
+k = np.array([G.degree[v] for v in range(11)])
+rng = np.random.default_rng(1005)
+out, pred, hub = [], [], []
+for _ in range(2000):
+    s = (rng.random(11) < 0.5).astype(int)
+    pred.append((k * s).sum() / k.sum())
+    hub.append(s[0])
+    plus = int(s.sum())
+    while 0 < plus < 11:
+        i = int(rng.integers(11))
+        j = nbrs[i][int(rng.integers(len(nbrs[i])))]
+        plus += int(s[j]) - int(s[i])
+        s[i] = s[j]
+    out.append(plus == 11)
+out, pred, hub = map(np.array, (out, pred, hub))
+for h in (0, 1):
+    print(f"hub starts with {h}: consensus on 1 in {out[hub == h].mean():.3f}; degree-weighted share {pred[hub == h].mean():.3f}")
+```
+
+```{.text .run-output}
+hub starts with 0: consensus on 1 in 0.266; degree-weighted share 0.251
+hub starts with 1: consensus on 1 in 0.753; degree-weighted share 0.749
+```
+:::
+
+Links are conserved in the coevolving voter model. @exm-ad-links showed this for the package; the number of active links falls by one at each rewiring.
+
+::: {#exm-vm-active}
+#### Counting rewirings
+
+With $p = 1$ in @exr-ad-rewire, the package's active links fell from $184$ to $0$ without any change of opinion, one rewiring per active link.
+:::
+
+Consensus is reached faster on well-connected networks. The voter model's consensus time on a ring grows like $N^2$ and on a complete graph like $N$, literature results.
+
+::: {#exm-vm-time}
+#### Consensus times
+
+With the node-by-node model, the mean number of updates to consensus per node is much larger on a ring of $20$ nodes than on a complete graph of $20$ nodes.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+def updates(G, rng):
+    nbrs = [list(G[v]) for v in range(20)]
+    s = (rng.random(20) < 0.5).astype(int)
+    plus, n = int(s.sum()), 0
+    while 0 < plus < 20:
+        i = int(rng.integers(20))
+        j = nbrs[i][int(rng.integers(len(nbrs[i])))]
+        plus += int(s[j]) - int(s[i])
+        s[i] = s[j]
+        n += 1
+    return n / 20
+rng = np.random.default_rng(1006)
+for name, G in (("ring", nx.cycle_graph(20)), ("complete", nx.complete_graph(20))):
+    print(name, round(float(np.mean([updates(G, rng) for _ in range(300)])), 1))
+```
+
+```{.text .run-output}
+ring 41.5
+complete 12.0
+```
+:::
+
+The weighted magnetisation is the right observable for the friendship paradox of opinions. A node copies a neighbour, which is reached along a link and so biased towards hubs.
+
+::: {#exm-vm-paradox}
+#### Copying along links
+
+In one update, the opinion that a random node adopts is that of a node reached along a link, a node of degree $k$ with probability $kp_k/\langle k\rangle$; the degree-weighted magnetisation is the expected opinion adopted.
+:::
+
+The interface density decays on a complete graph in mean field. Every pair of nodes disagrees with probability $2x(1 - x)$, $x$ the share of $+1$.
+
+::: {#exm-vm-complete}
+#### Interface on a complete graph
+
+On a complete graph of $50$ voters, the package's interface density stays close to $2x(1 - x)$ at every step.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import VoterSystem
+G = nx.complete_graph(50)
+tr = simulate(VoterSystem(G, random_state=7), until=40, random_state=7)
+e = np.array(G.edges())
+for t in (0, 5, 20):
+    s = tr.get_agents("voters", t).values["opinion"]
+    x = s.mean()
+    print(t, round(float(np.mean(s[e[:, 0]] != s[e[:, 1]])), 4), round(float(2 * x * (1 - x) * 50 / 49), 4))
+```
+
+```{.text .run-output}
+0 0.5069 0.5069
+5 0.3502 0.3502
+20 0.0 0.0
+```
+:::
+
+Conservation of links holds in the adaptive SIS model too. @exr-ad-sis-links showed a constant $630$ links on $200$ nodes; only their placement changes.
+
+::: {#exm-vm-sis}
+#### Rewired, not removed
+
+The degree of a susceptible node that rewires is unchanged, so the degree sequence changes only at the infected ends and at the new susceptible ends, which is what makes the degree variance of @exr-ad-assortative grow.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise verifies the antisymmetry in the proof. It is a one-line computation.
+
+::: {#exr-vm-antisym}
+#### The double sum
+
+Show that $\sum_{i, j}A_{ij}(\sigma_j - \sigma_i) = 0$ for every symmetric $\mathbf A$ and every $\boldsymbol\sigma$, and check on the karate club.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\sum_{ij}A_{ij}\sigma_j = \sum_{ij}A_{ji}\sigma_j = \sum_{ij}A_{ij}\sigma_i$, renaming the indices and using symmetry.
+
+## Python
+
+A random opinion vector.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+A = nx.to_numpy_array(nx.karate_club_graph(), weight=None)
+s = np.random.default_rng(1007).choice([-1, 1], 34)
+print((A * (s[None, :] - s[:, None])).sum())
+```
+
+```{.text .run-output}
+0.0
+```
+::::
+:::
+
+The second exercise shows that the unweighted magnetisation is not a martingale. A star shows it.
+
+::: {#exr-vm-unweighted}
+#### Drift of the plain magnetisation
+
+On a star whose hub holds $+1$ and leaves $-1$, compute the expected change of $\sum_i\sigma_i$ in one update, and explain its sign.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The hub, chosen with probability $1/N$, copies a leaf and changes by $-2$; each leaf, chosen with probability $1/N$, copies the hub and changes by $+2$. The expected change is $(2(N - 1) - 2)/N > 0$: the hub's opinion spreads, though the
+weighted magnetisation, $0$ here, stays on average.
+
+## Python
+
+The two expected changes for $N = 11$.
+
+```{.python .run}
+N = 11
+print(round((2 * (N - 1) - 2) / N, 4), round(((N - 1) * 1 * 2 + (N - 1) * (-2)) / (N * 2 * (N - 1)), 4))
+```
+
+```{.text .run-output}
+1.6364 0.0
+```
+::::
+:::
+
+The third exercise applies statement (2) to a complete graph. All degrees are equal.
+
+::: {#exr-vm-complete}
+#### The complete graph
+
+On a complete graph with $n$ of $N$ voters holding $+1$, show that the consensus probability is $n/N$, and that the share of $+1$ performs a martingale random walk.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+All degrees are $N - 1$, so $m_w$ is the plain magnetisation and $(1 + m_w)/2 = n/N$. The share changes by $\pm1/N$ with equal probability $\frac nN\frac{N - n}{N - 1}$ each, so it is a martingale.
+
+## Python
+
+The node-by-node model on $K_{10}$ with $3$ voters of $+1$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.complete_graph(10)
+rng = np.random.default_rng(1008)
+wins = 0
+for _ in range(3000):
+    s = np.array([1] * 3 + [0] * 7)
+    plus = 3
+    while 0 < plus < 10:
+        i = int(rng.integers(10))
+        j = int(rng.integers(9))
+        j = j + (j >= i)
+        plus += int(s[j]) - int(s[i])
+        s[i] = s[j]
+    wins += plus == 10
+print(round(wins / 3000, 3))
+```
+
+```{.text .run-output}
+0.317
+```
+::::
+:::
+
+The fourth exercise uses the optional stopping argument directly. It needs only boundedness.
+
+::: {#exr-vm-stopping}
+#### Optional stopping
+
+Show that for a bounded martingale $M_t$ and an almost surely finite stopping time $T$, $\mathbb E[M_T] = M_0$, by writing $M_{\min(t, T)}$ and letting $t \to \infty$ with dominated convergence. Why is boundedness needed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The stopped process $M_{\min(t, T)}$ is a martingale, so $\mathbb E[M_{\min(t, T)}] = M_0$ for all $t$; as $t \to \infty$ it converges to $M_T$ almost surely, and bounded variables allow exchanging limit and expectation. A symmetric random walk on
+the integers started at $0$ and stopped at $1$ is a martingale with $T < \infty$ almost surely but $\mathbb E[M_T] = 1 \neq 0$: unbounded martingales can fail.
+
+## Python
+
+A simulation of the walk stopped at $1$ or after $10^4$ steps, whose stopped values average to about $0$ while almost every completed run ends at $1$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(1009)
+x = np.zeros(2000)
+done = np.zeros(2000, bool)
+for t in range(10000):
+    step = rng.choice([-1, 1], 2000)
+    x = np.where(done, x, x + step)
+    done |= x == 1
+print(round(float(x.mean()), 3), round(float(done.mean()), 3))
+```
+
+```{.text .run-output}
+0.006 0.993
+```
+::::
+:::
+
+The fifth exercise computes the consensus probability on a path. The ends have degree $1$.
+
+::: {#exr-vm-path}
+#### A path
+
+On a path of $5$ nodes with only one end holding $+1$, find the consensus probability, and compare with only the middle node holding it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2L = 8$; an end has degree $1$, so the probability is $1/8$; the middle node has degree $2$, giving $1/4$.
+
+## Python
+
+The node-by-node model.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.path_graph(5)
+nbrs = [list(G[v]) for v in range(5)]
+rng = np.random.default_rng(1010)
+for start in (0, 2):
+    wins = 0
+    for _ in range(4000):
+        s = np.zeros(5, int)
+        s[start] = 1
+        plus = 1
+        while 0 < plus < 5:
+            i = int(rng.integers(5))
+            j = nbrs[i][int(rng.integers(len(nbrs[i])))]
+            plus += int(s[j]) - int(s[i])
+            s[i] = s[j]
+        wins += plus == 5
+    print(start, round(wins / 4000, 3), G.degree[start] / 8)
+```
+
+```{.text .run-output}
+0 0.129 0.125
+2 0.243 0.25
+```
+::::
+:::
+
+The sixth exercise asks what changes in the link-update voter model. There a random link is chosen and one end copies the other.
+
+::: {#exr-vm-link-update}
+#### The link-update model
+
+In the link-update voter model, an update picks a link uniformly and one of its ends at random, which copies the other. Show that the plain magnetisation $\sum_i\sigma_i$ is then the martingale, and that the consensus probability is the
+initial share of $+1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A link $\{i, j\}$ is chosen with probability $1/L$ and changes $\sigma_i$ by $\sigma_j - \sigma_i$ or $\sigma_j$ by $\sigma_i - \sigma_j$ with probability $\frac12$ each, so the expected change of $\sum\sigma$ is $0$ for every link. Optional
+stopping gives the share.
+
+## Python
+
+The link-update model on the star with the hub holding $+1$: consensus on $+1$ with probability $1/11$.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.star_graph(10)
+edges = np.array(G.edges())
+rng = np.random.default_rng(1011)
+wins = 0
+for _ in range(4000):
+    s = np.zeros(11, int)
+    s[0] = 1
+    plus = 1
+    while 0 < plus < 11:
+        a, b = edges[rng.integers(len(edges))]
+        if rng.random() < 0.5:
+            a, b = b, a
+        plus += int(s[b]) - int(s[a])
+        s[a] = s[b]
+    wins += plus == 11
+print(round(wins / 4000, 3), round(1 / 11, 3))
+```
+
+```{.text .run-output}
+0.09 0.091
+```
+::::
+:::
+
+The seventh exercise shows that the coevolving voter model loses the martingale. Rewiring changes the degrees.
+
+::: {#exr-vm-cvm}
+#### No martingale with rewiring
+
+Explain why $m_w$ is not conserved on average in the coevolving voter model, though each copying step preserves it in expectation for the current network.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A rewiring moves a link end from $j$ to $m$ with $\sigma_m = \sigma_i$: the degree of $j$ drops and that of $m$ rises, so $\sum_ik_i\sigma_i$ changes by $\sigma_m - \sigma_j$, which is $2\sigma_i$ for a discordant link, not zero on average. The degrees
+move towards the opinion of the rewiring node.
+
+## Python
+
+The weighted magnetisation of the package's coevolving runs at the start and the end.
+
+```{.python .run}
+import numpy as np
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import CoevolvingVoterSystem
+tr = simulate(CoevolvingVoterSystem(200, rewiring=1.0, random_state=8), until=200, random_state=8)
+for t in (0, 200):
+    G = tr.get_network(t).get_graph()
+    s = 2 * np.asarray(tr.get_values("voters.opinion"))[t] - 1
+    k = np.array([G.degree[v] if v in G else 0 for v in range(200)])
+    print(t, round(float((k * s).sum() / k.sum()), 4))
+```
+
+```{.text .run-output}
+0 0.0376
+200 0.0538
+```
+::::
+:::
+
+The eighth exercise computes the consensus probability for two communities. The weights are the degrees summed over each community.
+
+::: {#exr-vm-communities}
+#### Two communities
+
+On two cliques of $10$ nodes joined by one link, with one clique holding $+1$ and the other $-1$, find the consensus probability.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The two cliques hold the same number of link ends by symmetry, so the probability is $\frac12$; consensus takes long, since the opinions must cross the single bridge.
+
+## Python
+
+The node-by-node model.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.barbell_graph(10, 0)
+nbrs = [list(G[v]) for v in range(20)]
+rng = np.random.default_rng(1012)
+wins = 0
+for _ in range(400):
+    s = np.array([1] * 10 + [0] * 10)
+    plus = 10
+    while 0 < plus < 20:
+        i = int(rng.integers(20))
+        j = nbrs[i][int(rng.integers(len(nbrs[i])))]
+        plus += int(s[j]) - int(s[i])
+        s[i] = s[j]
+    wins += plus == 20
+print(round(wins / 400, 3))
+```
+
+```{.text .run-output}
+0.5
+```
+::::
+:::
+
+The ninth exercise relates statement (2) to the random walk of @prp-random-walk-stationary. The degree weights are the stationary distribution.
+
+::: {#exr-vm-duality}
+#### Walks and votes
+
+Show that $(1 + m_w)/2 = \sum_i\pi_i\mathbf 1[\sigma_i = +1]$ with $\boldsymbol\pi$ the stationary distribution of the random walk, and interpret: the consensus probability is the probability that a walker in equilibrium sits on a $+1$ voter.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\pi_i = k_i/(2L)$, so $\sum_i\pi_i\mathbf 1[\sigma_i = +1] = \sum_{\sigma_i = +1}k_i/(2L)$, statement (2). Tracing an opinion back in time, each copy steps from a node to a random neighbour, a step of the random walk; after long times the
+ancestor of the final opinion is a walker distributed as $\boldsymbol\pi$, the duality of the voter model with random walks, a literature result.
+
+## Python
+
+Both expressions for random opinions on the karate club.
+
+```{.python .run}
+import networkx as nx
+import numpy as np
+G = nx.karate_club_graph()
+k = np.array([G.degree[v] for v in range(34)])
+s = np.random.default_rng(1013).choice([-1, 1], 34)
+print(round(float((1 + (k * s).sum() / k.sum()) / 2), 6), round(float(k[s == 1].sum() / k.sum()), 6))
+```
+
+```{.text .run-output}
+0.641026 0.641026
+```
+::::
+:::
+
+The last exercise checks the conservation of links by counting. The adaptive models change only the placement.
+
+::: {#exr-vm-degree-sum}
+#### The degree sum
+
+Show that the sum of the degrees stays $2L$ under rewiring, and check on the package's coevolving voter model with $p = 0.5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A rewiring lowers one degree by one and raises another by one, and the degree of the rewiring node is unchanged.
+
+## Python
+
+The degree sums of the package's network at several frames.
+
+```{.python .run}
+from skcomplex.core.engine.runtime import simulate
+from skcomplex.systems.social.opinion_dynamics import CoevolvingVoterSystem
+tr = simulate(CoevolvingVoterSystem(200, rewiring=0.5, random_state=1), until=600, random_state=1)
+print([sum(dict(tr.get_network(t).get_graph().degree).values()) for t in (0, 100, 600)])
+```
+
+```{.text .run-output}
+[762, 762, 762]
+```
+::::
+:::
+::::

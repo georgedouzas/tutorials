@@ -1,0 +1,1101 @@
+---
+pagetitle: "Batch processing and MapReduce"
+---
+
+# Batch processing and MapReduce {#sec-mapreduce}
+
+A batch job reads a bounded set of data and writes a result. MapReduce made such jobs easy to spread over thousands of machines by asking the programmer for
+two functions only: "Map, written by the user, takes an input pair and produces a set of intermediate key/value pairs. The MapReduce library groups together all
+intermediate values associated with the same intermediate key I and passes them to the Reduce function" [@dean2004mapreduce, Sec. 2]. This section defines the
+model and its execution, and proves that its output does not depend on how the work is split, combined or re-executed.
+
+For more on this topic, see @dean2004mapreduce [Secs. 2-4] and @liuSystemDesignInterview2020 [Ch. 5, "Batch Processing"].
+
+## Map, shuffle and reduce
+
+A job splits its input among map tasks, partitions their output among reduce tasks, and groups it by key. @fig-mr-flow shows the flow.
+
+![A MapReduce job: map tasks read input splits and write partitioned intermediate pairs, which reduce tasks fetch, sort by key and reduce into output files.
+A combiner can merge a map task's pairs before they are sent.](figures/mapreduce_flow.svg){#fig-mr-flow width=90%}
+
+:::: {.statement-box}
+::: {#def-mapreduce}
+#### MapReduce
+
+1. A **MapReduce job** is given by a **map** function, from an input record to a list of intermediate (key, value) pairs, and a **reduce** function, from a key and
+   the list of its values to output values: $\mathrm{map}: (k_1, v_1) \mapsto \mathrm{list}(k_2, v_2)$ and $\mathrm{reduce}: (k_2, \mathrm{list}(v_2)) \mapsto
+   \mathrm{list}(v_2)$.
+2. The input is divided into $M$ **splits**, each processed by a **map task**; intermediate keys are divided among $R$ **reduce tasks** by a **partitioning
+   function**, by default $\mathrm{hash}(k) \bmod R$. The **shuffle** moves each pair to its reduce task, which sorts its pairs by key and calls reduce once per
+   key.
+3. A **combiner** is a function applied to a map task's own pairs before the shuffle, merging the values of each key; it is allowed when reduce is a commutative
+   and associative merge of values.
+4. A **master** assigns tasks to workers and re-executes the tasks of failed workers; near the end of the job it runs **backup** copies of the remaining tasks and
+   takes whichever finishes first.
+:::
+
+::::
+
+Items 1 to 4 are the paper's: the types of map and reduce [@dean2004mapreduce, Sec. 2.2]; $M$ splits "of typically 16 megabytes to 64 megabytes" and $R$ pieces by
+"a partitioning function (e.g., hash(key) mod R)" [@dean2004mapreduce, Sec. 3.1]; the combiner, allowed when "the user-specified Reduce function is commutative and
+associative" [@dean2004mapreduce, Sec. 4.3]; and re-execution and backup tasks [@dean2004mapreduce, Secs. 3.3 and 3.6].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The paper's first example counts words. Map emits a one for each word and reduce adds them.
+
+::: {#exm-mr-wordcount}
+#### Word count
+
+Map emits $(w, 1)$ for each word $w$ of a document, and reduce "sums together all counts emitted for a particular word" [@dean2004mapreduce, Sec. 2.1]. The run
+executes it on three captions, with a sort standing for the shuffle.
+
+```{.python .run}
+from itertools import groupby
+docs = {"p1": "sunset over the sea", "p2": "the cat", "p3": "the sea at night"}
+pairs = [(w, 1) for text in docs.values() for w in text.split()]       # map
+pairs.sort()                                                            # shuffle: group by key
+out = {k: sum(v for _, v in g) for k, g in groupby(pairs, key=lambda kv: kv[0])}   # reduce
+print(out)
+```
+
+```{.text .run-output}
+{'at': 1, 'cat': 1, 'night': 1, 'over': 1, 'sea': 2, 'sunset': 1, 'the': 3}
+```
+:::
+
+The paper's inverted index maps each word to its documents. Reduce sorts the document identifiers.
+
+::: {#exm-mr-inverted}
+#### An inverted index
+
+"The map function parses each document, and emits a sequence of ⟨word, document ID⟩ pairs. The reduce function accepts all pairs for a given word, sorts the corresponding
+document IDs and emits a ⟨word, list(document ID)⟩ pair" [@dean2004mapreduce, Sec. 2.3]. This is the inverted index of @def-inverted-index, built in batch.
+
+```{.python .run}
+from collections import defaultdict
+docs = {"p1": "sunset over the sea", "p2": "the cat", "p3": "the sea at night"}
+groups = defaultdict(list)
+for d, text in docs.items():
+    for w in set(text.split()): groups[w].append(d)
+print({w: sorted(ds) for w, ds in sorted(groups.items()) if len(ds) > 1})
+```
+
+```{.text .run-output}
+{'sea': ['p1', 'p3'], 'the': ['p1', 'p2', 'p3']}
+```
+:::
+
+The running example's first job counts views per photo. It is the paper's count of URL access frequency.
+
+::: {#exm-mr-views}
+#### Views per photo
+
+Map reads a log line and emits $(\text{photo}, 1)$; reduce adds. The paper's "Count of URL Access Frequency" is the same job [@dean2004mapreduce, Sec. 2.3]; a day
+of the photo service has $5 \times 10^9$ view events, each a pair.
+:::
+
+Item 2's numbers from the paper. Tasks far outnumber machines.
+
+::: {#exm-mr-splits}
+#### Splits and tasks
+
+The paper often runs jobs "with $M = 200{,}000$ and $R = 5{,}000$, using 2,000 worker machines", and chooses "M so that each individual task is roughly 16 MB to 64 MB of
+input data" [@dean2004mapreduce, Sec. 3.5]: $100$ map tasks per machine, for load balancing and fast recovery.
+
+```{.python .run}
+M, R, W = 200000, 5000, 2000
+print("map tasks per worker", M / W, "| reduce tasks per worker", R / W, "| input at 64 MB per split", M * 64e6 / 1e12, "TB")
+```
+
+```{.text .run-output}
+map tasks per worker 100.0 | reduce tasks per worker 2.5 | input at 64 MB per split 12.8 TB
+```
+:::
+
+Word frequencies are skewed, so map tasks emit many copies of one key. A combiner adds them locally.
+
+::: {#exm-mr-combiner}
+#### The combiner
+
+"Since word frequencies tend to follow a Zipf distribution, each map task will produce hundreds or thousands of records of the form <the, 1>"; the combiner "does
+partial merging of this data before it is sent over the network" [@dean2004mapreduce, Sec. 4.3].
+
+```{.python .run}
+from collections import Counter
+task_words = "the sea the cat the night the sun the".split()
+print("pairs without combiner", len(task_words), "| with combiner", len(Counter(task_words)), dict(Counter(task_words)))
+```
+
+```{.text .run-output}
+pairs without combiner 9 | with combiner 5 {'the': 5, 'sea': 1, 'cat': 1, 'night': 1, 'sun': 1}
+```
+:::
+
+Network bandwidth was the scarce resource. The master schedules map tasks near their data.
+
+::: {#exm-mr-locality}
+#### Moving computation to data
+
+"The MapReduce master takes the location information of the input files into account and attempts to schedule a map task on a machine that contains a replica of the
+corresponding input data"; with large jobs "most input data is read locally and consumes no network bandwidth" [@dean2004mapreduce, Sec. 3.4]. The input is in
+GFS, the distributed file system of @def-storage-kinds.
+:::
+
+Completed map tasks are re-run when their worker fails. Their output was on its disk.
+
+::: {#exm-mr-failure}
+#### Worker failure
+
+"Completed map tasks are re-executed on a failure because their output is stored on the local disk(s) of the failed machine and is therefore inaccessible. Completed
+reduce tasks do not need to be re-executed since their output is stored in a global file system" [@dean2004mapreduce, Sec. 3.3].
+:::
+
+A slow machine delays the whole job. Backup copies of the last tasks cut the tail.
+
+::: {#exm-mr-backup}
+#### Backup tasks
+
+Without backup tasks the paper's sort "takes 44% longer to complete" [@dean2004mapreduce, Sec. 3.6]; a job is a fan-out over its tasks, and its time is the slowest
+task's, the tail of @prp-fan-out-tail.
+:::
+
+Liu lists what to ask of any batch job. Each is a failure of timing or of repetition.
+
+::: {#exm-mr-liu}
+#### Questions about a batch
+
+"What if the batch runs late? What if the batch never runs? What if the batch runs more than once? What if the batch never finishes?" and "what if the previous run
+hasn't finished when the current run is supposed to run?" [@liuSystemDesignInterview2020, Ch. 5, "Batch Processing"]. The third is answered by determinism
+and atomic outputs, the subject of the proposition below.
+:::
+
+The paper measures a scan of a terabyte. Most of its time is startup.
+
+::: {#exm-mr-grep}
+#### A terabyte grep
+
+The grep job scanned $10^{10}$ records of $100$ bytes with $M = 15000$, peaking "at over 30 GB/s when 1764 workers have been assigned"; it took "approximately 150
+seconds from start to finish. This includes about a minute of startup overhead" [@dean2004mapreduce, Sec. 5.2]. A terabyte at $30\,\mathrm{GB/s}$ is $33\,\mathrm{s}$.
+
+```{.python .run}
+print(f"{1e10 * 100 / 30e9:.0f} s of scanning at the peak rate")
+```
+
+```{.text .run-output}
+33 s of scanning at the peak rate
+```
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise writes another of the paper's examples. Map inverts each link.
+
+::: {#exr-mr-reverse-links}
+#### The reverse link graph
+
+Write map and reduce for the "Reverse Web-Link Graph": for each target, the list of sources linking to it [@dean2004mapreduce, Sec. 2.3]. Use follows between users
+instead of links.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Map emits $(\text{followee}, \text{follower})$ for each follow; reduce concatenates the followers of each followee. The output is every user's follower list, the
+input of feed fan-out.
+
+## Python
+
+The job on five follows.
+
+```{.python .run}
+from collections import defaultdict
+follows = [("a", "b"), ("c", "b"), ("a", "d"), ("b", "d"), ("c", "a")]   # (follower, followee)
+out = defaultdict(list)
+for follower, followee in follows: out[followee].append(follower)
+print({k: sorted(v) for k, v in sorted(out.items())})
+```
+
+```{.text .run-output}
+{'a': ['c'], 'b': ['a', 'c'], 'd': ['a', 'b']}
+```
+::::
+:::
+
+The second exercise asks for a mean. Averages of averages are wrong; sums and counts are right.
+
+::: {#exr-mr-mean}
+#### A mean with a combiner
+
+Compute the mean caption length per user with a combiner. Why can the combiner not emit local means, and what should it emit?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean is not an associative merge: the mean of two local means ignores their sizes. Emit pairs (sum, count), which add componentwise, an associative and
+commutative merge; reduce divides at the end.
+
+## Python
+
+Wrong and right combiners.
+
+```{.python .run}
+tasks = [[10, 20, 30], [40]]                       # caption lengths of one user, in two map tasks
+local_means = [sum(t) / len(t) for t in tasks]
+pairs = [(sum(t), len(t)) for t in tasks]
+print("mean of means", sum(local_means) / 2, "| from (sum, count)", sum(s for s, _ in pairs) / sum(c for _, c in pairs))
+```
+
+```{.text .run-output}
+mean of means 30.0 | from (sum, count) 25.0
+```
+::::
+:::
+
+The third exercise sizes the shuffle of the views job. The combiner shrinks it by the repetition within a task.
+
+::: {#exr-mr-shuffle-bytes}
+#### Shuffle volume
+
+A day's $5 \times 10^9$ view events are split into $M = 10^4$ map tasks. Each task sees about $3 \times 10^5$ distinct photos among its $5 \times 10^5$ events. With
+$20$-byte pairs, find the shuffle volume with and without a combiner.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without: $5 \times 10^9 \times 20 = 100\,\mathrm{GB}$. With: $10^4 \times 3 \times 10^5 \times 20 = 60\,\mathrm{GB}$. The saving is small because views are spread over
+many photos; for word counts, with few distinct words, it is large.
+
+## Python
+
+The volumes.
+
+```{.python .run}
+events, M, distinct, size = 5e9, 1e4, 3e5, 20
+print(f"without {events * size / 1e9:.0f} GB, with {M * distinct * size / 1e9:.0f} GB")
+```
+
+```{.text .run-output}
+without 100 GB, with 60 GB
+```
+::::
+:::
+
+The fourth exercise finds the slowest reducer. One key goes to one reduce task.
+
+::: {#exr-mr-hot-key}
+#### A hot key
+
+One photo receives $1\%$ of the $5 \times 10^9$ views, and $R = 1000$. How many pairs does its reduce task receive, against the mean, without a combiner? What
+reduces the imbalance?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At least $5 \times 10^7$, against a mean of $5 \times 10^6$: ten times. A combiner reduces the hot key to at most one pair per map task; splitting the key, by
+appending a random suffix and summing the parts in a second job, spreads it.
+
+## Python
+
+The loads.
+
+```{.python .run}
+P, R = 5e9, 1000
+print(f"hot task at least {0.01 * P:.0e}, mean {P / R:.0e}")
+```
+
+```{.text .run-output}
+hot task at least 5e+07, mean 5e+06
+```
+::::
+:::
+
+The fifth exercise sorts with an identity job. A range partitioning function orders the output files.
+
+::: {#exr-mr-sort}
+#### Sorting with MapReduce
+
+The paper's distributed sort emits (key, record) and reduces with the identity, relying on "the partitioning facilities ... and the ordering properties"
+[@dean2004mapreduce, Sec. 2.3]. Why does hash partitioning not give a sorted result across files, and what partitioning does?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each reduce task sorts its own keys (Sec. 4.2), but hashing scatters ranges over all tasks, so concatenating files is not sorted. Partitioning by key ranges, with
+boundaries from a sample, sends all keys below the first boundary to task $0$ and so on, so the files concatenate in order.
+
+## Python
+
+Range partitioning by sampled boundaries.
+
+```{.python .run}
+import random
+random.seed(51)
+keys = random.sample(range(1000), 40)
+bounds = sorted(random.sample(keys, 3))
+parts = [[] for _ in range(4)]
+for k in keys: parts[sum(k >= b for b in bounds)].append(k)
+out = [k for part in parts for k in sorted(part)]
+print("concatenation sorted:", out == sorted(keys))
+```
+
+```{.text .run-output}
+concatenation sorted: True
+```
+::::
+:::
+
+The sixth exercise sizes the master. Its state grows with M times R.
+
+::: {#exr-mr-master-state}
+#### The master's memory
+
+The paper notes that "the master must make $O(M + R)$ scheduling decisions and keeps $O(M * R)$ state in memory", about "one byte of data per map task/reduce task
+pair" [@dean2004mapreduce, Sec. 3.5]. Find the state for $M = 200{,}000$, $R = 5{,}000$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$10^9$ bytes, $1\,\mathrm{GB}$: large but feasible on one machine, which is why $M$ and $R$ cannot grow without bound.
+
+## Python
+
+The product.
+
+```{.python .run}
+print(200000 * 5000 / 1e9, "GB")
+```
+
+```{.text .run-output}
+1.0 GB
+```
+::::
+:::
+
+The seventh exercise follows the paper's skipping mode. It is a dead-letter queue for batch jobs.
+
+::: {#exr-mr-bad-records}
+#### Skipping bad records
+
+The master skips a record after "more than one failure on a particular record" [@dean2004mapreduce, Sec. 4.6]. Relate this to the poison messages of
+@def-failure-handling, and say when skipping is acceptable.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A record that crashes map deterministically is a poison message; skipping it after two failures is $n_a = 2$ without a queue of dead letters. It suits statistics
+over large data, where a few records do not matter, as the paper says; for billing it is not acceptable, and the record should be kept for inspection.
+
+## Python
+
+A task that skips a record after two failures.
+
+```{.python .run}
+records = ["ok", "ok", "bad", "ok"]
+failures, skipped, done = {}, [], []
+for attempt in range(3):
+    for i, r in enumerate(records):
+        if i in skipped or i in done: continue
+        if r == "bad":
+            failures[i] = failures.get(i, 0) + 1
+            if failures[i] > 1: skipped.append(i)
+            break
+        done.append(i)
+print("processed", done, "| skipped", skipped)
+```
+
+```{.text .run-output}
+processed [0, 1, 3] | skipped [2]
+```
+::::
+:::
+
+The eighth exercise models backup tasks. The job waits for the slowest of many tasks.
+
+::: {#exr-mr-stragglers}
+#### Backups against stragglers
+
+A job's last $100$ tasks each take $1$ minute, except that each is, independently with probability $0.02$, on a slow machine taking $10$ minutes. Compare the expected
+job tail without backups and with a backup copy of every task, started after $1.5$ minutes on a normal machine.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without backups the tail is $10$ minutes unless all $100$ are fast, probability $0.98^{100} = 0.13$: expected $1 + 9(1 - 0.13) = 8.8$ minutes. With backups every slow task
+finishes by $2.5$ minutes: the tail is at most $2.5$, at a cost of a few extra tasks, as the paper reports.
+
+## Python
+
+The expectations.
+
+```{.python .run}
+p, n = 0.02, 100
+fast_all = (1 - p) ** n
+print(f"without backups {1 + 9 * (1 - fast_all):.1f} min, with backups at most 2.5 min; extra tasks expected {n * p:.0f}")
+```
+
+```{.text .run-output}
+without backups 8.8 min, with backups at most 2.5 min; extra tasks expected 2
+```
+::::
+:::
+
+The ninth exercise writes an extra file from a map task. Re-execution would write it twice.
+
+::: {#exr-mr-side-effects}
+#### Side effects
+
+A map task also appends a line to a shared audit log. What happens under re-execution, and what does the paper ask of such side effects [@dean2004mapreduce,
+Sec. 4.5]?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A re-executed or backup task appends again, duplicating lines. The paper relies "on the application writer to make such side-effects atomic and idempotent", typically by
+writing a temporary file and renaming it: an effect keyed by the task, which @prp-idempotent-consumer (b) would recognise.
+
+## Python
+
+Appending against writing a file named by the task.
+
+```{.python .run}
+log, files = [], {}
+for execution in ("first", "backup"):
+    log.append("task 7 done")
+    files["audit-task-7"] = "task 7 done"          # rename to a fixed name
+print("append:", len(log), "lines | named file:", len(files))
+```
+
+```{.text .run-output}
+append: 2 lines | named file: 1
+```
+::::
+:::
+
+The tenth exercise writes item 2 sequentially. It is the paper's local execution mode.
+
+::: {#exr-mr-local-run}
+#### A sequential implementation
+
+Write a sequential MapReduce with $M$ splits, $R$ reduce tasks and an optional combiner, and run word count for $M = 3$, $R = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Map each split, optionally combine per split, partition pairs by a fixed hash modulo $R$, sort each partition and reduce. The paper offers such a mode "that sequentially
+executes all of the work for a MapReduce operation on the local machine" for debugging [@dean2004mapreduce, Sec. 4.7].
+
+## Python
+
+The implementation.
+
+```{.python .run}
+import zlib
+from itertools import groupby
+def mapreduce(splits, mapper, reducer, R, combiner=None):
+    parts = [[] for _ in range(R)]
+    for split in splits:
+        pairs = [kv for rec in split for kv in mapper(rec)]
+        if combiner:
+            pairs.sort(); pairs = [(k, combiner(k, [v for _, v in g])) for k, g in groupby(pairs, key=lambda kv: kv[0])]
+        for k, v in pairs: parts[zlib.crc32(k.encode()) % R].append((k, v))
+    out = {}
+    for part in parts:
+        part.sort()
+        for k, g in groupby(part, key=lambda kv: kv[0]): out[k] = reducer(k, [v for _, v in g])
+    return dict(sorted(out.items()))
+splits = [["the sea", "the cat"], ["sea and sun"], ["the sun"]]
+wc_map = lambda line: [(w, 1) for w in line.split()]
+wc_red = lambda k, vs: sum(vs)
+print(mapreduce(splits, wc_map, wc_red, R=2, combiner=wc_red))
+```
+
+```{.text .run-output}
+{'and': 1, 'cat': 1, 'sea': 2, 'sun': 2, 'the': 3}
+```
+::::
+:::
+
+::::
+
+## What a MapReduce job computes
+
+A job's output is fixed by its map and reduce functions; splitting, partitioning, combining and re-running change only how it is computed. The proposition proves it.
+
+:::: {.statement-box}
+::: {#prp-mapreduce}
+#### Output, combiners and re-execution of MapReduce
+
+Let map and reduce be deterministic, and let reduce not depend on the order of the values it is given.
+
+(a) For any number $M$ of splits of the input, any number $R$ of reduce tasks and any partitioning function, the output is, for each intermediate key $k$,
+$\mathrm{reduce}(k, V_k)$, where $V_k$ is the multiset of values of the pairs with key $k$ emitted by map over all input records.
+
+(b) If $\mathrm{reduce}(k, (v_1, \dots, v_n)) = v_1 \oplus \cdots \oplus v_n$ for a commutative and associative operation $\oplus$, and the combiner applies the same merge to
+each map task's values of each key, the output is unchanged; the number of pairs shuffled falls from the number $P$ of intermediate pairs to the sum over map tasks of
+their distinct keys, at most $\min(P, MK)$ for $K$ distinct keys.
+
+(c) If each task's output is committed atomically, and reduce tasks read the committed output of each map task, any pattern of failed, repeated or backup executions
+yields the output of (a).
+
+(d) All pairs with key $k$ go to one reduce task; if a fraction $\phi$ of the $P$ pairs have key $k$, that task receives at least $\phi P$ pairs without a combiner.
+:::
+
+::::
+
+*Proof.* (a) The splits partition the input records, so the pairs emitted by all map tasks are exactly the pairs map emits over all records, with multiplicity. The
+partitioning function sends every pair with key $k$ to the one task $p(k)$, which sorts its pairs and so calls reduce once for $k$, with all of $V_k$; since reduce
+ignores order, its result is $\mathrm{reduce}(k, V_k)$, whatever $M$, $R$ and $p$.
+
+(b) Let map task $t$ emit values $V_{k,t}$ for $k$, so $V_k$ is the union of the $V_{k,t}$. The combiner replaces $V_{k,t}$ by the single value $c_{k,t} = \bigoplus V_{k,t}$.
+By associativity and commutativity, a $\oplus$-merge of all of $V_k$ may be computed in any grouping and order, so $\bigoplus_t c_{k,t} = \bigoplus V_k$, and by (a) the output
+is unchanged. Task $t$ now sends one pair per distinct key it saw; the sum of these counts is at most $P$, since each distinct key in a task has at least one pair, and at
+most $MK$, since each task has at most $K$ keys.
+
+(c) An execution of a deterministic task produces the same output from the same input, so every committed output equals the output of a failure-free execution. A
+reduce task reads, for each map task, the output of one committed execution, which by determinism is the same whichever execution committed; and the final output
+of each reduce task is one committed execution's. So the result is that of a run without failures, which is (a)'s.
+
+(d) By (a) all pairs with key $k$ go to task $p(k)$; there are $\phi P$ of them. $\square$
+
+Part (c) is the paper's guarantee: "When the user-supplied map and reduce operators are deterministic functions of their input values, our distributed implementation
+produces the same output as would have been produced by a non-faulting sequential execution of the entire program", relying "on atomic commits of map and reduce task
+outputs" [@dean2004mapreduce, Sec. 3.3].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Part (a) on word count. The output is the same for every $M$ and $R$.
+
+::: {#exm-mrp-any-split}
+#### Any split, same output
+
+The sequential implementation of @exr-mr-local-run gives the same counts for $M \in \{1, 2, 4\}$ and $R \in \{1, 3, 7\}$.
+
+```{.python .run}
+import zlib
+from collections import Counter
+text = "the sea the cat sea and sun the sun at night the end".split()
+def run(M, R):
+    splits = [text[i::M] for i in range(M)]
+    parts = [Counter() for _ in range(R)]
+    for s in splits:
+        for w in s: parts[zlib.crc32(w.encode()) % R][w] += 1
+    return dict(sorted(sum(parts, Counter()).items()))
+outs = {(M, R): run(M, R) for M in (1, 2, 4) for R in (1, 3, 7)}
+print("all equal:", len({str(o) for o in outs.values()}) == 1, outs[(1, 1)])
+```
+
+```{.text .run-output}
+all equal: True {'and': 1, 'at': 1, 'cat': 1, 'end': 1, 'night': 1, 'sea': 2, 'sun': 2, 'the': 4}
+```
+:::
+
+Part (b)'s bound on a skewed corpus. Few distinct words mean a large saving.
+
+::: {#exm-mrp-combiner-saving}
+#### What the combiner saves
+
+Ten map tasks of $10^4$ Zipf-distributed words over $1000$ distinct words send far fewer pairs with a combiner.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(52)
+w = 1 / np.arange(1, 1001); w /= w.sum()
+tasks = [rng.choice(1000, 10000, p=w) for _ in range(10)]
+P = sum(len(t) for t in tasks); combined = sum(len(set(t)) for t in tasks)
+print("pairs without", P, "| with combiner", combined, "| bound min(P, MK)", min(P, 10 * 1000))
+```
+
+```{.text .run-output}
+pairs without 100000 | with combiner 9075 | bound min(P, MK) 10000
+```
+:::
+
+Part (c) by simulation. Map tasks fail and are re-run on other workers.
+
+::: {#exm-mrp-reexec}
+#### Re-execution gives the same output
+
+Each map task fails with probability $0.3$ and is re-run until it commits; the committed outputs give the same counts as a run without failures.
+
+```{.python .run}
+import random
+from collections import Counter
+random.seed(53)
+splits = [["a", "b", "a"], ["b", "c"], ["a", "c", "c"]]
+committed = {}
+for t, split in enumerate(splits):
+    while t not in committed:
+        out = Counter(split)              # deterministic map + combiner
+        if random.random() < 0.3: continue  # the worker fails before committing
+        committed[t] = out
+print(dict(sum(committed.values(), Counter())), "| failure-free:", dict(Counter(sum(splits, []))))
+```
+
+```{.text .run-output}
+{'a': 3, 'b': 2, 'c': 3} | failure-free: {'a': 3, 'b': 2, 'c': 3}
+```
+:::
+
+Part (c) needs determinism. A sampling map gives different outputs on re-execution.
+
+::: {#exm-mrp-nondeterministic}
+#### A non-deterministic map
+
+A map that keeps a random tenth of records yields a different sample each time it is re-executed; the paper's weaker guarantee is that each reduce task's output corresponds
+to some sequential execution, possibly a different one for each reduce task [@dean2004mapreduce, Sec. 3.3]. Seeding the sample by the record, as below, restores determinism.
+
+```{.python .run}
+import random, zlib
+records = [f"r{i}" for i in range(20)]
+def sample(seed): r = random.Random(seed); return [x for x in records if r.random() < 0.3]
+by_record = lambda: [x for x in records if zlib.crc32(x.encode()) % 10 < 3]
+print("unseeded runs equal:", sample(1) == sample(2), "| seeded by record equal:", by_record() == by_record())
+```
+
+```{.text .run-output}
+unseeded runs equal: False | seeded by record equal: True
+```
+:::
+
+Part (d) for the views job. One photo's task receives a hundredth of everything.
+
+::: {#exm-mrp-skew}
+#### A hot photo
+
+With $\phi = 0.01$ and $P = 5 \times 10^9$, the hot photo's task receives $5 \times 10^7$ pairs; with a combiner it receives at most one per map task, $10^4$.
+
+```{.python .run}
+print(f"{0.01 * 5e9:.0e} without, at most {1e4:.0e} with a combiner")
+```
+
+```{.text .run-output}
+5e+07 without, at most 1e+04 with a combiner
+```
+:::
+
+Part (b) covers more than sums. Maximum, minimum and set union are merges too.
+
+::: {#exm-mrp-max}
+#### Other associative merges
+
+The latest upload time per user is a maximum, the set of tags per photo a union; both are commutative and associative, so both allow a combiner. A median is not a merge
+of medians.
+
+```{.python .run}
+import statistics
+parts = [[1, 2, 9], [3, 4]]
+print("max of maxes", max(max(p) for p in parts), "=", max(sum(parts, [])),
+      "| median of medians", statistics.median([statistics.median(p) for p in parts]), "vs", statistics.median(sum(parts, [])))
+```
+
+```{.text .run-output}
+max of maxes 9 = 9 | median of medians 2.75 vs 3
+```
+:::
+
+The paper commits reduce output by renaming a file. A rename either happens or does not.
+
+::: {#exm-mrp-rename}
+#### Atomic commit by rename
+
+"When a reduce task completes, the reduce worker atomically renames its temporary output file to the final output file. If the same reduce task is executed on multiple
+machines, multiple rename calls will be executed for the same final output file" and the file system keeps "just the data produced by one execution"
+[@dean2004mapreduce, Sec. 3.3].
+
+```{.python .run}
+import os
+with open("part-0.tmp-a", "w") as f: f.write("sea\t2\n")
+with open("part-0.tmp-b", "w") as f: f.write("sea\t2\n")
+os.replace("part-0.tmp-a", "part-0"); os.replace("part-0.tmp-b", "part-0")
+print(open("part-0").read().strip(), "| files:", sorted(f for f in os.listdir(".") if f.startswith("part-0")))
+```
+
+```{.text .run-output}
+sea	2 | files: ['part-0']
+```
+:::
+
+The master ignores a second completion of a map task. Only one execution's files are used.
+
+::: {#exm-mrp-ignore-dup}
+#### Duplicate completion messages
+
+"If the master receives a completion message for an already completed map task, it ignores the message. Otherwise, it records the names of R files"
+[@dean2004mapreduce, Sec. 3.3]: deduplication by task identifier, as in @prp-idempotent-consumer (b).
+:::
+
+Each reduce task processes its keys in order. Its output file is sorted.
+
+::: {#exm-mrp-order}
+#### Sorted output within a partition
+
+"We guarantee that within a given partition, the intermediate key/value pairs are processed in increasing key order" [@dean2004mapreduce, Sec. 4.2]; with $R$ tasks
+the output is $R$ sorted files, sorted overall only with range partitioning (@exr-mr-sort).
+:::
+
+Part (a) allows any partitioning function. A custom one groups related keys in one file.
+
+::: {#exm-mrp-host}
+#### Choosing the partitioning function
+
+Using "hash(Hostname(urlkey)) mod R" puts all URLs of a host in one output file [@dean2004mapreduce, Sec. 4.1]; by part (a) the output is unchanged, only its
+arrangement into files.
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (b) on random data and merges. Sums, maxima and unions all qualify.
+
+::: {#exr-mrp-proof-b}
+#### Part (b) by machine
+
+For random splits and the merges sum, max and union, check that combining per task does not change the output.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Part (b)'s proof uses only commutativity and associativity, which all three merges have; the check confirms equality on random inputs.
+
+## Python
+
+Random checks.
+
+```{.python .run}
+import random
+from functools import reduce
+random.seed(54)
+merges = {"sum": lambda a, b: a + b, "max": max, "union": lambda a, b: a | b}
+ok = True
+for name, op in merges.items():
+    for _ in range(200):
+        vals = [random.randint(0, 9) for _ in range(12)]
+        if name == "union": vals = [frozenset([v]) for v in vals]
+        cuts = sorted(random.sample(range(1, 12), 3))
+        parts = [vals[a:b] for a, b in zip([0] + cuts, cuts + [12])]
+        ok &= reduce(op, [reduce(op, p) for p in parts]) == reduce(op, vals)
+print("combining never changed the result:", ok)
+```
+
+```{.text .run-output}
+combining never changed the result: True
+```
+::::
+:::
+
+The second exercise breaks part (b). Subtraction depends on grouping.
+
+::: {#exr-mrp-not-assoc}
+#### A merge that is not associative
+
+Show that a combiner for reduce $v_1 - v_2 - \cdots$ changes the output.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(10 - 3) - (2 - 1) = 6$ while $10 - 3 - 2 - 1 = 4$: subtraction is not associative, so combining in groups changes the result, and part (b) does not apply.
+
+## Python
+
+Both groupings.
+
+```{.python .run}
+print((10 - 3) - (2 - 1), 10 - 3 - 2 - 1)
+```
+
+```{.text .run-output}
+6 4
+```
+::::
+:::
+
+The third exercise breaks part (a)'s assumption. The first value seen depends on the shuffle.
+
+::: {#exr-mrp-order-dependent}
+#### A reduce that depends on order
+
+A reduce keeps the first caption it receives for each photo. Why is its output not determined by part (a), and how is it fixed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The order of values reaching reduce depends on which map task finishes first, so "first" is arbitrary. Keep the caption with the largest version or timestamp, a
+maximum, which ignores order (@prp-idempotent-consumer (d)).
+
+## Python
+
+Two arrival orders.
+
+```{.python .run}
+vals = [(2, "sky"), (1, "sea")]                   # (version, caption)
+print("first:", vals[0][1], "/", vals[::-1][0][1], "| max version:", max(vals)[1], "/", max(vals[::-1])[1])
+```
+
+```{.text .run-output}
+first: sky / sea | max version: sky / sky
+```
+::::
+:::
+
+The fourth exercise computes top photos by two jobs. The first counts, the second ranks.
+
+::: {#exr-mrp-two-stage}
+#### Two jobs in a chain
+
+Compute the top $3$ photos by views with two MapReduce jobs, the second with a single reduce task. Why is one reduce task acceptable in the second job?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Job 1 counts views per photo. Job 2 maps each (photo, count) to a local top $3$ per map task, with a combiner keeping the top $3$; its single reduce task merges at most
+$3M$ candidates. A top-$k$ of the union is in the union of the per-task top-$k$ lists, since each photo's count is complete after job 1.
+
+## Python
+
+The chain.
+
+```{.python .run}
+import heapq
+from collections import Counter
+views = ["a"] * 5 + ["b"] * 3 + ["c"] * 7 + ["d"] * 2 + ["e"] * 6
+counts = Counter(views)                                  # job 1
+splits = [list(counts.items())[:3], list(counts.items())[3:]]
+local = [heapq.nlargest(3, s, key=lambda kv: kv[1]) for s in splits]      # job 2, map + combiner
+print(heapq.nlargest(3, sum(local, []), key=lambda kv: kv[1]))
+```
+
+```{.text .run-output}
+[('c', 7), ('e', 6), ('a', 5)]
+```
+::::
+:::
+
+The fifth exercise checks Tan's counterexample. Top lists of partial counts do not merge.
+
+::: {#exr-mrp-tan-heaps}
+#### Merging top lists of partial counts
+
+Tan: if host one has $\{A: 7, B: 6, C: 5\}$ and host two $\{A: 2, B: 4, C: 5\}$ with top-$2$ heaps, the merged heap $\{A: 7, B: 10\}$ "erroneously leaves C out", the correct
+answer being $\{B: 10, C: 10\}$ [@tanAcingSystemDesign2024, Sec. 17.7, p. 387]. Verify, and contrast with @exr-mrp-two-stage.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The true totals are $A = 9$, $B = 10$, $C = 10$: the top two are $B$ and $C$, as Tan says (Tan prints $C$ as $11$, a slip: $5 + 5 = 10$). The merge fails because each host's counts
+are partial; in @exr-mrp-two-stage each photo's count is complete before ranking, so per-task top lists are safe.
+
+## Python
+
+The two computations.
+
+```{.python .run}
+import heapq
+from collections import Counter
+h1, h2 = {"A": 7, "B": 6, "C": 5}, {"A": 2, "B": 4, "C": 5}
+merged = Counter()
+for h in (h1, h2):
+    for k, v in heapq.nlargest(2, h.items(), key=lambda kv: kv[1]): merged[k] += v
+print("merged heaps", merged.most_common(2), "| true", (Counter(h1) + Counter(h2)).most_common())
+```
+
+```{.text .run-output}
+merged heaps [('B', 10), ('A', 7)] | true [('B', 10), ('C', 10), ('A', 9)]
+```
+::::
+:::
+
+The sixth exercise lets two executions of a map task both report. Part (c) needs only one to count.
+
+::: {#exr-mrp-dup-commit}
+#### Two commits of one task
+
+A map task's original and its backup both finish and report. Show that reading both outputs would double count, and how the master prevents it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Summing both outputs counts the split twice. The master records the first completion and ignores later ones (@exm-mrp-ignore-dup), so reducers read one committed
+output per task, as part (c) assumes.
+
+## Python
+
+Both readings.
+
+```{.python .run}
+from collections import Counter
+out = Counter(["a", "b", "a"])
+print("both read:", dict(out + out), "| one committed:", dict(out))
+```
+
+```{.text .run-output}
+both read: {'a': 4, 'b': 2} | one committed: {'a': 2, 'b': 1}
+```
+::::
+:::
+
+The seventh exercise chooses the number of reduce tasks. Skew and output files limit it.
+
+::: {#exr-mrp-r-choice}
+#### Choosing $R$
+
+The views job runs on $200$ machines. The paper makes "R a small multiple of the number of worker machines" [@dean2004mapreduce, Sec. 3.5]. With $R = 1000$, what is
+the mean load per reduce task, and how does part (d)'s hot key bound the job's time?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$5 \times 10^6$ pairs on average; but no task can finish before the one with the hot key, so the job's reduce phase lasts at least the time for $\phi P$ pairs whatever $R$ is,
+unless a combiner shrinks them.
+
+## Python
+
+The loads for several $R$.
+
+```{.python .run}
+P, phi = 5e9, 0.01
+for R in (200, 1000, 5000): print(R, f"mean {P / R:.1e}, hot task {phi * P:.1e}")
+```
+
+```{.text .run-output}
+200 mean 2.5e+07, hot task 5.0e+07
+1000 mean 5.0e+06, hot task 5.0e+07
+5000 mean 1.0e+06, hot task 5.0e+07
+```
+::::
+:::
+
+The eighth exercise uses part (b)'s bound with few keys. The shuffle is at most $MK$ pairs.
+
+::: {#exr-mrp-bytes-per-key}
+#### Combiner bound for few keys
+
+A job counts uploads per country, $K = 200$, over $M = 10^4$ map tasks and $2 \times 10^7$ records. Find the shuffle with and without a combiner.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Without, $2 \times 10^7$ pairs; with, at most $MK = 2 \times 10^6$, and fewer if tasks see fewer countries: a factor of at least $10$.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print("without", 2e7, "| with at most", 1e4 * 200)
+```
+
+```{.text .run-output}
+without 20000000.0 | with at most 2000000.0
+```
+::::
+:::
+
+The ninth exercise checks part (a) with random partitionings. Any function of the key will do.
+
+::: {#exr-mrp-proof-a}
+#### Part (a) for random partitioning functions
+
+Check part (a) for random assignments of keys to reduce tasks, including all keys to one task.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The proof uses only that $p$ is a function of the key: each key's values meet in one task. The check draws random functions from keys to tasks.
+
+## Python
+
+Random partitionings.
+
+```{.python .run}
+import random
+from collections import Counter, defaultdict
+random.seed(55)
+words = "a b c a d b a e c a".split()
+truth = Counter(words)
+ok = True
+for _ in range(500):
+    R = random.randint(1, 5)
+    p = {w: random.randrange(R) for w in set(words)}
+    parts = defaultdict(Counter)
+    for w in words: parts[p[w]][w] += 1
+    ok &= sum(parts.values(), Counter()) == truth
+print("same output for every partitioning:", ok)
+```
+
+```{.text .run-output}
+same output for every partitioning: True
+```
+::::
+:::
+
+The tenth exercise answers Liu's third question. Determinism and atomic outputs make a second run harmless.
+
+::: {#exr-mrp-liu-twice}
+#### A batch that runs twice
+
+A daily views job is accidentally run twice for one day. When is the second run harmless?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+If the job is deterministic and writes its day's output by atomically replacing the day's file or partition, the second run writes the same output in the same place:
+part (c)'s reasoning for whole jobs. If it appends to a running total instead, the day is counted twice.
+
+## Python
+
+Replace against append.
+
+```{.python .run}
+day_out = {"2026-11-27": 5}
+store_replace, store_append = {}, {"total": 0}
+for _ in range(2):
+    store_replace.update(day_out); store_append["total"] += day_out["2026-11-27"]
+print("replace:", store_replace, "| append:", store_append)
+```
+
+```{.text .run-output}
+replace: {'2026-11-27': 5} | append: {'total': 10}
+```
+::::
+:::
+
+::::

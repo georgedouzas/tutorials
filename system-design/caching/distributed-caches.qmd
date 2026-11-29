@@ -1,0 +1,434 @@
+---
+pagetitle: "Distributed caches"
+---
+
+# Distributed caches {#sec-distributed-caches}
+
+One cache server holds a few hundred gigabytes and fails like any server. A cache for a large service is therefore partitioned over many servers and sometimes replicated, and services often add a small cache in each
+application process. Sinha compares the two placements, "a co-located cache solution" in the application's machine and "a standalone cache solution" on separate servers, sharded with "a consistent hashing approach"
+[@sinhaSystemDesignGuide2024, Ch. 6, "Putting the system together"]. This section defines the arrangements and their failure behaviour, using the partitioning of @sec-partitioning.
+
+For more on this topic, see @sinhaSystemDesignGuide2024 [Ch. 6], @tanAcingSystemDesign2024 [Secs. 4.8-4.9], @SystemDesignInterview2021 [Ch. 1, "Considerations for using cache"] and
+@liuSystemDesignInterview2020 [Ch. 5, "Failure Scenario and Redundancy"].
+
+## Partitioned, replicated and local caches
+
+A distributed cache is a partitioned key-value store whose loss of data is acceptable. That one difference changes how it is replicated and how it fails.
+
+:::: {.statement-box}
+::: {#def-distributed-cache}
+#### Distributed caches
+
+1. A **partitioned cache** spreads keys over $n$ cache servers by a partitioning scheme (@def-partitioning), usually consistent hashing; a client computes a key's server and contacts it directly.
+2. A **replicated** hot key is stored on $r$ servers, and each read chooses one of them at random.
+3. A **local** (co-located, near) cache is a small cache in each application process, in front of the partitioned cache; a **standalone** cache runs on its own servers.
+4. When a cache server fails, its keys miss until they are reloaded from the store on other servers; a cache is **warm** when its contents give the hit ratio of steady operation and **cold** after a restart.
+:::
+
+::::
+
+Item 1's placement and item 4's failure behaviour are why Tan insists that a cache be a separate service but not a dependency for availability: services "are designed to be stateless", so a cache in each host "is less likely to
+have cached any particular request that it receives", and "if we cache on hosts, the cache will be wiped out every time our service gets a deployment" [@tanAcingSystemDesign2024, Sec. 4.9, p. 103].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Sinha compares the two. Speed against independence.
+
+::: {#exm-dc-sinha}
+#### Co-located or standalone
+
+A co-located cache gives a lookup that is "an interprocess call", while a standalone cache is "independently scalable" and sharded across servers [@sinhaSystemDesignGuide2024, Ch. 6, Solutions 1 and 2].
+:::
+
+Consistent hashing places the keys. A failure moves only one server's keys.
+
+::: {#exm-dc-ring}
+#### A cache on a ring
+
+With $n = 20$ cache servers on a ring with $v = 128$ virtual nodes, a failure sends about $1/20$ of keys to the store until they are reloaded, spread over the other servers by @thm-consistent-hashing.
+:::
+
+Adding a cache server with modular hashing flushes most of the cache.
+
+::: {#exm-dc-mod}
+#### Modular hashing and a resize
+
+Going from $20$ to $21$ cache servers with $h \bmod n$ moves $20/21$ of the keys (@thm-consistent-hashing (a)): nearly every key misses at once, a cold cache and a stampede.
+
+```{.python .run}
+import hashlib
+h = lambda k: int.from_bytes(hashlib.md5(k.encode()).digest()[:8], "big")
+keys = [f"feed:{i}" for i in range(20_000)]
+print(f"keys that change server, 20 -> 21: {sum(h(k) % 20 != h(k) % 21 for k in keys) / len(keys):.3f}")
+```
+
+```{.text .run-output}
+keys that change server, 20 -> 21: 0.951
+```
+:::
+
+One key's load lands on one server. Replicating it spreads the load.
+
+::: {#exm-dc-hot}
+#### A hot key
+
+A key read $10^5$ times per second on servers of $5 \times 10^4$ capacity overloads its server; replicated on $r = 4$ servers with random reads, each gets $2.5 \times 10^4$.
+:::
+
+A single cache server fails alone. Xu recommends several.
+
+::: {#exm-dc-xu-spof}
+#### Xu's single point of failure
+
+"A single cache server represents a potential single point of failure (SPOF) ... As a result, multiple cache servers across different data centers are recommended to avoid SPOF" [@SystemDesignInterview2021, Ch. 1].
+:::
+
+Tan does not replicate caches far away. Latency is the reason.
+
+::: {#exm-dc-tan-no-replicate}
+#### Not across data centres
+
+"One will not replicate a cache across data centers because cross data-center requests are slow and defeat the main purpose of a cache which is to improve latency" [@tanAcingSystemDesign2024, Sec. 4.8, p. 99].
+:::
+
+Sinha replicates each shard three times. Consistency then returns.
+
+::: {#exm-dc-sinha-replicas}
+#### Replicas for availability
+
+"We would keep two additional copies, so there are three copies on three different hosts. One of them is a primary copy", with writes replicated from the primary, which "introduces another challenge – consistency"
+[@sinhaSystemDesignGuide2024, Ch. 6, "Evaluate the design against the requirements"].
+:::
+
+A small local cache absorbs the hottest keys. Each process has its own.
+
+::: {#exm-dc-local}
+#### A local cache in front
+
+A local cache of $10^4$ entries in each of $100$ application processes holds the hottest feeds in every process; by @exr-cl-two-layers the partitioned tier then sees only the local misses.
+:::
+
+Tan's warning. Each deployment is a cold start.
+
+::: {#exm-dc-deploy}
+#### Deployments wipe local caches
+
+A deployment that restarts all processes empties all local caches at once, and their misses go to the partitioned tier; deploying in batches keeps most local caches warm.
+:::
+
+Liu asks what happens when the cache fails. The store must cope.
+
+::: {#exm-dc-liu-failure}
+#### Redundancy for caches
+
+"The cache may occasionally crash like everything else" [@liuSystemDesignInterview2020, Ch. 5, "Failure Scenario and Redundancy"]; the design question is whether the store survives the misses (@exr-cp-cache-down).
+:::
+
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise sizes the feed cache. Memory and request rate both bound it.
+
+::: {#exr-dc-size}
+#### How many servers
+
+The feed cache needs $31\,\mathrm{GB}$ (@exr-irm-cost-memory) and $1.74 \times 10^5$ reads per second; a server has $16\,\mathrm{GB}$ usable and serves $5 \times 10^4$ reads per second. How many servers, and how many to survive one failure?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Memory needs $2$, requests $4$; with uneven shares and one failure, $6$ servers keep every survivor under capacity (each gets about $1/5$ of the load, $3.5 \times 10^4$ per second).
+
+## Python
+
+The counts.
+
+```{.python .run}
+import math
+mem, rate = 31 / 16, 1.74e5 / 5e4
+print("memory", math.ceil(mem), "| requests", math.ceil(rate), "| with one failure, per survivor of 6:", round(1.74e5 / 5))
+```
+
+```{.text .run-output}
+memory 2 | requests 4 | with one failure, per survivor of 6: 34800
+```
+::::
+:::
+
+The second exercise computes the extra store load.
+
+::: {#exr-dc-failure-load}
+#### The store after a cache failure
+
+With $n = 20$ cache servers, $h = 0.9$ and $1.74 \times 10^5$ reads per second, how much extra load does the store see right after one server fails?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+That server's share, about $1/20$ of reads, now misses: about $7800$ extra reads per second on top of the $1.74 \times 10^4$ normal misses, until the keys are reloaded on other servers.
+
+## Python
+
+The extra load.
+
+```{.python .run}
+lam, h, n = 1.74e5, 0.9, 20
+print(f"normal misses {(1 - h) * lam:.0f}/s, extra after failure {h * lam / n:.0f}/s")
+```
+
+```{.text .run-output}
+normal misses 17400/s, extra after failure 7830/s
+```
+::::
+:::
+
+The third exercise chooses $r$. Each replica must stay under capacity.
+
+::: {#exr-dc-hot-replicas}
+#### Replicas for a hot key
+
+Choose $r$ for a key read $3 \times 10^5$ times per second on servers of $5 \times 10^4$, with a margin of $50\%$, and simulate the per-replica load with random choice.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$r \geq 3 \times 10^5/(0.5 \times 5 \times 10^4) = 12$; random choice gives each about $2.5 \times 10^4$ per second.
+
+## Python
+
+The simulation.
+
+```{.python .run}
+import numpy as np
+r = 12
+loads = np.bincount(np.random.default_rng(1).integers(0, r, 300_000), minlength=r)
+print("per replica:", loads.min(), "to", loads.max())
+```
+
+```{.text .run-output}
+per replica: 24781 to 25270
+```
+::::
+:::
+
+The fourth exercise counts invalidations for a replicated key.
+
+::: {#exr-dc-invalidate-replicas}
+#### Invalidating replicas
+
+A hot key replicated on $r = 12$ servers is invalidated on every write. What must a writer do, and what does a reader see if one replica misses the invalidation?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Delete on all $12$; a replica that missed the deletion serves the old value until its TTL, so a reader picking it sees stale data, and reads at random replicas can go back in time (@exr-lf-monotonic). TTLs bound the damage.
+
+## Python
+
+Readers at random replicas.
+
+```{.python .run}
+import random
+random.seed(2)
+replicas = ["new"] * 11 + ["old"]
+print([random.choice(replicas) for _ in range(10)])
+```
+
+```{.text .run-output}
+['new', 'new', 'new', 'new', 'new', 'old', 'new', 'new', 'new', 'new']
+```
+::::
+:::
+
+The fifth exercise bounds the staleness of local caches.
+
+::: {#exr-dc-local-staleness}
+#### Local caches and staleness
+
+Local caches have TTL $1\,\mathrm{s}$ and are not invalidated. Bound the staleness and estimate the extra hit ratio for a key read $50$ times per second per process.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Staleness at most $1\,\mathrm{s}$ by @prp-cache-load (c); the local hit ratio is $50/(1 + 50) = 0.98$ by @prp-cdn-ttl-hit-ratio, so the partitioned tier sees $2\%$ of that key's reads.
+
+## Python
+
+The hit ratio.
+
+```{.python .run}
+lam, d = 50, 1
+print(f"local hit ratio {lam * d / (1 + lam * d):.3f}")
+```
+
+```{.text .run-output}
+local hit ratio 0.980
+```
+::::
+:::
+
+The sixth exercise adds cache servers to a ring.
+
+::: {#exr-dc-resize}
+#### Adding servers
+
+With consistent hashing, adding $4$ servers to $20$ moves what fraction of keys, and how many extra store reads follow at $h = 0.9$ and $1.74 \times 10^5$ reads per second until they reload?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A fraction $4/24 = 0.17$ of keys moves (@exr-thc-k-join), each missing once on its new server: briefly, $0.17 \times 0.9 \times 1.74 \times 10^5 \approx 2.6 \times 10^4$ extra misses per second.
+
+## Python
+
+The estimate.
+
+```{.python .run}
+print(f"fraction moved {4 / 24:.3f}, extra misses per second {4 / 24 * 0.9 * 1.74e5:.0f}")
+```
+
+```{.text .run-output}
+fraction moved 0.167, extra misses per second 26100
+```
+::::
+:::
+
+The seventh exercise implements item 1's client lookup.
+
+::: {#exr-dc-client-routing}
+#### Routing in the client
+
+Write a client that routes keys to cache servers with a ring (as in @exr-pt-ring-impl) and report the share of $10^5$ keys per server for $5$ servers with $100$ virtual nodes each.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Shares near $20\%$, within the spread of @thm-consistent-hashing (d).
+
+## Python
+
+The client.
+
+```{.python .run}
+import bisect, hashlib
+from collections import Counter
+H = lambda s: int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big")
+pts = sorted((H(f"c{n}#{i}"), n) for n in range(5) for i in range(100)); pos = [p for p, _ in pts]
+c = Counter(pts[bisect.bisect_left(pos, H(f"k{i}")) % len(pts)][1] for i in range(10**5))
+print({n: round(c[n] / 1e5, 3) for n in range(5)})
+```
+
+```{.text .run-output}
+{0: 0.192, 1: 0.212, 2: 0.2, 3: 0.207, 4: 0.188}
+```
+::::
+:::
+
+The eighth exercise reads an illustrative session. Commands are not run.
+
+::: {#exr-dc-memcached}
+#### A cache command
+
+In the illustrative session below, which operations implement cache-aside, and what happens after $30\,\mathrm{s}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+`get` that returns nothing is the miss, the store read happens in the application, and `set` with expiry $30$ is the put with a TTL; after $30\,\mathrm{s}$ the key is gone and the next `get` misses again.
+
+## Python
+
+The session as a dictionary with expiry.
+
+```{.code .illustrative}
+get feed:42                        -> (nothing)
+set feed:42 0 30 2048              -> STORED      (expires in 30 s)
+get feed:42                        -> 2048 bytes
+```
+
+```{.python .run}
+cache = {}
+def get(k, t): v = cache.get(k); return v[0] if v and t < v[1] else None
+def set_(k, val, t, ttl): cache[k] = (val, t + ttl)
+print(get("feed:42", 0)); set_("feed:42", "feed bytes", 0, 30); print(get("feed:42", 1), get("feed:42", 31))
+```
+
+```{.text .run-output}
+None
+feed bytes None
+```
+::::
+:::
+
+The ninth exercise follows Tan's advice for two regions.
+
+::: {#exr-dc-two-dc}
+#### Two data centres
+
+With a cache in each of two data centres and writes in one, how should invalidations reach the other region's cache, and what staleness results with a cross-region lag of $100\,\mathrm{ms}$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each region's cache is invalidated by a listener on the replicated store log in that region, so staleness is bounded by the replication lag plus the listener's, about $100\,\mathrm{ms}$, without cross-region cache calls.
+
+## Python
+
+The bound.
+
+```{.python .run}
+print("staleness about", 100 + 10, "ms (replication lag plus listener)")
+```
+
+```{.text .run-output}
+staleness about 110 ms (replication lag plus listener)
+```
+::::
+:::
+
+The tenth exercise assembles the tier.
+
+::: {#exr-dc-photo}
+#### The photo service's cache tier
+
+Combine the previous exercises into a design for the feed cache: placement, servers, partitioning, hot keys and local caches.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A standalone tier of $6$ servers on a ring with $128$ virtual nodes each, the hottest $1000$ keys replicated on $4$ servers, a local cache with a $1\,\mathrm{s}$ TTL in each application process, and coalescing on misses (@prp-stampede).
+
+## Python
+
+The summary.
+
+```{.python .run}
+print({"servers": 6, "virtual nodes": 128, "hot keys replicated": (1000, 4), "local TTL s": 1, "coalescing": True})
+```
+
+```{.text .run-output}
+{'servers': 6, 'virtual nodes': 128, 'hot keys replicated': (1000, 4), 'local TTL s': 1, 'coalescing': True}
+```
+::::
+:::
+
+::::
