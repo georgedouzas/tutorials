@@ -24,6 +24,8 @@ without PyYAML): "key: value", "key: [a, b]" or a "- item" list, and one nested 
   illustrative: "{.code .illustrative}"  # code that is shown, never run; its last class marks it (none)
 
 For each chapter of <tutorial> (all chapters if none are named) it checks:
+  * integrative exercises: a raised chapter's exercises page holds at least ten exr- blocks (reported for every chapter
+    with --backlog);
   * counts: in a chapter listed in <tutorial>/_raised.txt, every def-/thm-/lem-/prp-/cor- block is followed by at
     exactly ten exm- and ten exr- blocks before the next statement (or the closing "## Exercises" section), unless the
     statement is listed as an exception; other chapters need three (reported only with --backlog);
@@ -339,6 +341,18 @@ def divs(lines, mask):
 
 
 # ---------------------------------------------------------------------------------------------------- counts
+INTEGRATIVE = 10  # exercises on a chapter's exercises page (openspec/changes/ten-integrative-exercises, E3)
+
+
+def count_integrative(lines, mask):
+    """(line of the closing exercises heading, number of exr- blocks after it), or None if the chapter has none."""
+    start = next((i for i, l in enumerate(lines) if not mask[i] and CLOSING_SECTION.match(l)), None)
+    if start is None:
+        return None
+    n = sum(1 for i in range(start + 1, len(lines)) if not mask[i] and re.match(r"^:{3,}\s*\{#exr-", lines[i]))
+    return start + 1, n
+
+
 def check_counts(lines, mask, minimum, exceptions, chapter):
     findings, backlog = [], []
     stats, cur = [], None
@@ -836,6 +850,9 @@ def check_tutorial(tut, named, flags):
             findings += fwd
         f, backlog, stats = check_counts(lines, mask, 10 if is_raised else 3, exceptions, ch)
         findings += f
+        integrative = count_integrative(lines, mask)
+        if is_raised and integrative and integrative[1] < INTEGRATIVE:
+            findings.append(f"{integrative[0]}: {integrative[1]} integrative exercises (needs {INTEGRATIVE})")
         if is_raised:
             findings += check_solutions(lines, mask, divs(lines, mask), p)
             findings += check_illustrative(lines, p)
@@ -853,8 +870,10 @@ def check_tutorial(tut, named, flags):
             e, x = sum(b[1] for b in backlog), sum(b[2] for b in backlog)
             backlog_total[0] += e
             backlog_total[1] += x
+            short = max(INTEGRATIVE - integrative[1], 0) if integrative else 0
             print(f"  backlog {ch}{' (raised)' if is_raised else ''}: {len(stats)} statements, "
-                  f"{e} examples and {x} exercises missing for ten, {len(fwd)} forward references")
+                  f"{e} examples and {x} exercises missing for ten, {len(fwd)} forward references, "
+                  f"{short} integrative exercises missing for ten")
     return total, backlog_total
 
 
