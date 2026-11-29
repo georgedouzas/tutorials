@@ -35,7 +35,7 @@ payment, OAuth clients and secrets.
   application/json` and `Cache-Control: private, max-age=300`, and returns 404 if the object is missing. Verify: after
   deploy, a signed-in request to `/search.json` returns the index, and a search for a term deep in Differential
   geometry finds its section.
-- [ ] 3.3 Add the workflow steps after the render:
+- [x] 3.3 Add the workflow steps after the render:
   - upload `_site/search.json` to `search/current.json` with `wrangler r2 object put --remote`. No copy per commit
     is kept: at about 70 MB each, they would fill the 10 GB free tier after about 140 pushes;
   - remove `_site/search.json` before the deploy.
@@ -45,7 +45,7 @@ payment, OAuth clients and secrets.
 
 ## 4. Workflow and Access (H1, H3, H4)
 
-- [ ] 4.1 Change `.github/workflows/publish.yml`:
+- [x] 4.1 Change `.github/workflows/publish.yml`:
   - render as now;
   - add the R2 steps of 3.3;
   - deploy with `cloudflare/wrangler-action@v3` (`pages deploy _site --project-name=<project> --branch=main`);
@@ -66,7 +66,7 @@ payment, OAuth clients and secrets.
 
 ## 5. Verification
 
-- [ ] 5.1 In a private browser window with no session, open each of these and confirm each shows the login screen and
+- [x] 5.1 In a private browser window with no session, open each of these and confirm each shows the login screen and
   no content:
   - `https://proofandcode.dev/`;
   - a chapter URL;
