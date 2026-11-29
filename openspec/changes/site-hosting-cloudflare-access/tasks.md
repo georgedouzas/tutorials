@@ -81,7 +81,7 @@ payment, OAuth clients and secrets.
 
 ## 6. Retire Posit Connect Cloud (H7)
 
-- [ ] 6.1 Remove the Posit entry from `_publish.yml`, deleting the file if it is then empty. Verify: the repository
+- [x] 6.1 Remove the Posit entry from `_publish.yml`, deleting the file if it is then empty. Verify: the repository
   contains no `posit-connect-cloud` reference outside archived changes.
 - [ ] 6.2 Ask the owner to delete the Posit secrets (`POSIT_CONNECT_CLOUD_*`) and to confirm deleting the Posit content.
   Delete it only after that confirmation. Verify: `gh secret list` shows no Posit secret, and the old share link no
