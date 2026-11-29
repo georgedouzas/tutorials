@@ -38,5 +38,11 @@ Before the first publish, the owner signed in with Google, GitHub and the one-ti
 `tutorial-readers`, and all three reached the site. An address that was not on the list was refused (the Google and
 GitHub accounts' own addresses, before they were added).
 
-Still to record after the first publish: a chapter loads with its maths and figures, and a search for a term deep in
-a long section (Differential geometry) returns that section.
+After the first publish (owner, 2026-11-29): chapters load with their maths and figures, and search finds terms deep in
+long sections. Both are slow: large pages take long to render, and search is very slow. Measured causes, for a
+follow-up change: the index is 72 MB, about half of it each page's full text repeated in a page-level entry, and
+Quarto's Fuse.js fuzzy search scans all of it in the browser; the largest page (Differential geometry) is 9.2 MB of
+HTML with about 38,000 formulas, 1,300 code blocks and 2,600 tab panes, and 16 pages exceed 2 MB.
+
+The login page is Cloudflare's default ("Log in to Proof and Code", served from the team's `cloudflareaccess.com`
+domain), without custom branding, by the owner's decision.

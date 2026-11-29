@@ -30,7 +30,7 @@ payment, OAuth clients and secrets.
 - [x] 3.1 Create the private R2 bucket `tutorials-search`, and bind it to the Pages project as `SEARCH`, in project
   settings or `wrangler.toml`. Verify: the binding is listed in the project's settings, and the bucket has no public
   access.
-- [ ] 3.2 Write `functions/search.json.js` (written 2026-11-29 and tested locally with `wrangler pages dev`: the
+- [x] 3.2 Write `functions/search.json.js` (written 2026-11-29 and tested locally with `wrangler pages dev`: the
   index is returned byte for byte, and the generated routes cover only `/search.json`). It streams `search/current.json` from `SEARCH` with `Content-Type:
   application/json` and `Cache-Control: private, max-age=300`, and returns 404 if the object is missing. Verify: after
   deploy, a signed-in request to `/search.json` returns the index, and a search for a term deep in Differential
@@ -61,7 +61,8 @@ payment, OAuth clients and secrets.
   - one Allow policy on the list `tutorial-readers`.
 
   Verify: the application's overview lists all four destinations.
-- [ ] 4.3 Customise the login and access-denied pages: the site name, the logo, theme colours, and a line on how to
+- [x] 4.3 (Owner decision 2026-11-29: no custom page. Cloudflare's default login page shows "Log in to Proof and
+  Code" and the three methods, which the owner accepted.) Customise the login and access-denied pages: the site name, the logo, theme colours, and a line on how to
   request access. Verify: a screenshot of the login page, taken by the owner, shows the branding and the three methods.
 
 ## 5. Verification
@@ -75,7 +76,7 @@ payment, OAuth clients and secrets.
   - the latest preview URL.
 
   Record the results in this change's `verification.md`.
-- [ ] 5.2 Sign in once with each method (Google, GitHub, PIN) using an allow-listed address. Confirm the page loads, the
+- [x] 5.2 Sign in once with each method (Google, GitHub, PIN) using an allow-listed address. Confirm the page loads, the
   maths renders, figures load, and search works. Then sign in with a Google address that is not on the list and confirm
   it is refused. Record the results in `verification.md`.
 
