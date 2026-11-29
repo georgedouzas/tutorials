@@ -1,8 +1,11 @@
-# Render the whole site on GitHub's machines and publish it to Posit Connect Cloud.
+# Render the whole site on GitHub's machines and publish it to Cloudflare Pages (project "proofandcode"), behind
+# Cloudflare Access at https://proofandcode.dev.
 # Secrets (repository settings > Secrets and variables > Actions):
-#   POSIT_CONNECT_CLOUD_ACCESS_TOKEN, POSIT_CONNECT_CLOUD_REFRESH_TOKEN  (required to publish)
-#   POSIT_CONNECT_CLOUD_ACCOUNT_ID                                        (only if the login has several accounts)
-# Without the tokens the site is still rendered (so a broken build shows up), and the publish step is skipped.
+#   CLOUDFLARE_API_TOKEN   API token with Cloudflare Pages: Edit and Workers R2 Storage: Edit (required to publish)
+#   CLOUDFLARE_ACCOUNT_ID  the Cloudflare account that holds the Pages project and the R2 bucket
+# The search index (search.json) is larger than the 25 MiB per-file limit of Pages, so it goes to the private R2 bucket
+# "tutorials-search" and is served at /search.json by functions/search.json.js (bindings in wrangler.toml).
+# Without the token the site is still rendered and checked (so a broken build shows up), and nothing is published.
 name: Render and publish
 
 on:
@@ -19,9 +22,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
-      POSIT_CONNECT_CLOUD_ACCESS_TOKEN: ${{ secrets.POSIT_CONNECT_CLOUD_ACCESS_TOKEN }}
-      POSIT_CONNECT_CLOUD_REFRESH_TOKEN: ${{ secrets.POSIT_CONNECT_CLOUD_REFRESH_TOKEN }}
-      POSIT_CONNECT_CLOUD_ACCOUNT_ID: ${{ secrets.POSIT_CONNECT_CLOUD_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER: wrangler@4.169.1
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +45,29 @@ jobs:
       - name: Render
         run: quarto render
 
-      - name: Publish to Posit Connect Cloud
-        if: ${{ env.POSIT_CONNECT_CLOUD_ACCESS_TOKEN != '' }}
-        run: quarto publish posit-connect-cloud --no-prompt --no-browser --no-render
+      # Pages refuses files above 25 MiB: take the search index out of the upload, then fail if any file is still too big
+      - name: Move the search index out of the upload
+        run: |
+          mkdir -p search-index
+          mv _site/search.json search-index/search.json
+          if find _site -type f -size +25M | grep .; then
+            echo "::error::The files above are larger than the 25 MiB limit of Cloudflare Pages"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}
+        with:
+          node-version: "22"
+
+      - name: Upload the search index to R2
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}
+        run: >
+          npx --yes "$WRANGLER" r2 object put tutorials-search/search/current.json --remote
+          --file search-index/search.json --content-type application/json
+
+      - name: Deploy to Cloudflare Pages
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}
+        run: >
+          npx --yes "$WRANGLER" pages deploy _site --project-name=proofandcode --branch=main
+          --commit-hash="$GITHUB_SHA" --commit-dirty=true

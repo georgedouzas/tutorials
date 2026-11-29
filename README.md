@@ -60,4 +60,13 @@ changed, while rendering a single page always runs its code. Render one chapter 
 
 ## Deploy
 
-The rendered site is published to Posit Connect Cloud with `quarto publish posit-connect-cloud`.
+A push to `main` renders the site on GitHub Actions and publishes it to Cloudflare Pages (project `proofandcode`), at
+<https://proofandcode.dev>. Every address of the site is behind a Cloudflare Access login, and only readers on the Zero
+Trust list `tutorial-readers` are let in. See `.github/workflows/publish.yml`.
+
+The search index `search.json` is larger than the 25 MiB per-file limit of Pages. The workflow uploads it to the private
+R2 bucket `tutorials-search`, and `functions/search.json.js` serves it at `/search.json` (bindings in `wrangler.toml`).
+To try the Function locally after a render:
+
+    npx wrangler r2 object put tutorials-search/search/current.json --file _site/search.json --local
+    npx wrangler pages dev _site

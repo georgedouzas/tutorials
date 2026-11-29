@@ -27,7 +27,12 @@ Google or GitHub console, or `gh secret set`.
 
 ## 3. Login methods (task 1.3)
 
-All three are added under **Zero Trust → Settings → Authentication → Login methods → Add new**.
+All three are added under **Zero Trust → Integrations → Identity providers → Add new**. Older dashboards show this as
+Settings → Authentication → Login methods.
+
+GitHub's newer OAuth form has a **Redirect URIs** list instead of a single callback field. Add only the callback below,
+and leave wildcard matching and Device Flow unticked. Type the real team name, never the `<team>` placeholder, or the
+form reports "Url must be a valid URL".
 
 ### One-time PIN
 Choose **One-time PIN**. There is nothing else to configure.
@@ -53,7 +58,8 @@ Choose **One-time PIN**. There is nothing else to configure.
 
 ## 4. The reader allow-list (task 1.5)
 
-1. Go to **Zero Trust → My Team → Lists → Create manual list**:
+1. Go to **Zero Trust → Reusable components → Lists → Create manual list** (older menus: My Team → Lists). Do not use
+   the account-level **Settings → Lists**: those are firewall IP lists and cannot hold emails.
    - Name: `tutorial-readers`
    - Type: **Emails**
 2. Put **your own address first**, then the readers you invite, and save.

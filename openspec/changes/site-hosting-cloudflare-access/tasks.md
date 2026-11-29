@@ -6,12 +6,12 @@ Agents write step-by-step instructions with the exact values. The owner carries 
 payment, OAuth clients and secrets.
 
 - [x] 1.1 Buy `proofandcode.dev` with Cloudflare Registrar. Verify: the zone shows as Active in the Cloudflare dashboard.
-- [ ] 1.2 Create the Zero Trust organisation, choosing its team name and the Free plan. Verify: Zero Trust → Settings
+- [x] 1.2 Create the Zero Trust organisation, choosing its team name and the Free plan. Verify: Zero Trust → Settings
   shows the team domain `<team>.cloudflareaccess.com`.
 - [ ] 1.3 Create the Google OAuth client and the GitHub OAuth app, each with the callback
   `https://<team>.cloudflareaccess.com/cdn-cgi/access/callback`. Add both as login methods in Zero Trust. Verify: the
   "Test" button of each login method succeeds.
-- [ ] 1.4 Create the API token with Account / Cloudflare Pages: Edit and Account / Workers R2 Storage: Edit. Store it
+- [x] 1.4 Create the API token with Account / Cloudflare Pages: Edit and Account / Workers R2 Storage: Edit. Store it
   and the account ID as the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, using `gh secret
   set` with the value piped in, never typed into chat. Verify: `gh secret list` shows both names.
 - [ ] 1.5 Create the Zero Trust list `tutorial-readers` with the owner's address first, then the invited readers.
@@ -30,12 +30,14 @@ payment, OAuth clients and secrets.
 - [ ] 3.1 Create the private R2 bucket `tutorials-search`, and bind it to the Pages project as `SEARCH`, in project
   settings or `wrangler.toml`. Verify: the binding is listed in the project's settings, and the bucket has no public
   access.
-- [ ] 3.2 Write `functions/search.json.js`. It streams `search/current.json` from `SEARCH` with `Content-Type:
+- [ ] 3.2 Write `functions/search.json.js` (written 2026-11-29 and tested locally with `wrangler pages dev`: the
+  index is returned byte for byte, and the generated routes cover only `/search.json`). It streams `search/current.json` from `SEARCH` with `Content-Type:
   application/json` and `Cache-Control: private, max-age=300`, and returns 404 if the object is missing. Verify: after
   deploy, a signed-in request to `/search.json` returns the index, and a search for a term deep in Differential
   geometry finds its section.
 - [ ] 3.3 Add the workflow steps after the render:
-  - upload `_site/search.json` to `search/<sha>.json` and `search/current.json` with `wrangler r2 object put`;
+  - upload `_site/search.json` to `search/current.json` with `wrangler r2 object put --remote`. No copy per commit
+    is kept: at about 70 MB each, they would fill the 10 GB free tier after about 140 pushes;
   - remove `_site/search.json` before the deploy.
 
   Verify: the deployment's file list has no `search.json`, and no file in it exceeds 25 MiB. Check with `find _site -size

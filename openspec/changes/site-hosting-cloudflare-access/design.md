@@ -80,8 +80,8 @@ See proposal.md for why. The relevant current state:
 - An "access denied" message tells a refused reader how to ask the owner to be added.
 
 **H5. The search index on R2, served by a Pages Function.**
-- After `quarto render`, the workflow uploads `_site/search.json` to a private R2 bucket at `search/<commit>.json` and
-  `search/current.json`, then deletes it from `_site/`.
+- After `quarto render`, the workflow uploads `_site/search.json` to a private R2 bucket at `search/current.json`, then
+  removes it from `_site/`. No copy per commit is kept, so storage stays at one index.
 - A Pages Function at `functions/search.json.js` answers `/search.json` by streaming `current.json` from the bucket
   binding, with `Content-Type: application/json` and a short cache lifetime.
 - Pages Functions run on the same hostnames, so the index is behind the same Access login. The bucket has no public
