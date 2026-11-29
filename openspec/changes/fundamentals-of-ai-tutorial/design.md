@@ -129,6 +129,26 @@ See proposal.md for why. The relevant current state:
   - #18 token, latency and throughput metrics;
   - #19 preference tuning (DPO).
   The issues were reworded on 2026-11-29: each "Needed by" line naming a chapter became a neutral "Use cases" line.
+- **Model internals are in scope (owner, 2026-11-29).** scikit-ai is meant to expose what is inside a model, not only
+  its final outputs: tokens, logits, hidden states, attention, the KV cache, the training loop and diffusion steps.
+  Today's components return final outputs only, so these were filed as features on 2026-11-29, after a read of the
+  package's structure (components build request objects that one method per task on a `Backend` serves; `HFBackend`
+  runs `transformers` and `diffusers` pipelines):
+  - #20 a `TextTokenizer` component (chapters 2, 11);
+  - #21 hidden states, attention weights, logits, expert routing and image patch tokens (1, 4, 11, 13);
+  - #22 architecture summary and parameter, memory and FLOP accounting (1, 3, 5, 6);
+  - #23 KV-cache control and reporting (4);
+  - #24 speculative decoding with a draft model (4);
+  - #25 training small language models from scratch (1, 2, 3);
+  - #26 post-training quantization methods and error (5);
+  - #27 pruning and knowledge distillation (5);
+  - #28 model merging (6);
+  - #29 reward models, PPO and GRPO (7, 8);
+  - #30 self-consistency, best-of-n and search (8);
+  - #31 contrastive embedder training and cross-modal similarity (9, 11);
+  - #32 diffusion schedulers, guidance, intermediate steps and training (12).
+
+  The chapter numbers are recorded here only; the issues themselves name use cases, not chapters.
 - **Alternative considered.** Raw `transformers` everywhere. Rejected by the owner, because scikit-ai is meant to be
   the reader's working tool, and the tutorial doubles as its proving ground.
 
