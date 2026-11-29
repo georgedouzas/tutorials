@@ -169,7 +169,7 @@
 
 ## 7. Close
 
-- [ ] 7.1 Run the checker on all tutorials, `harvest.py`, and a full site render with no warnings. Push the remaining
+- [x] 7.1 Run the checker on all tutorials, `harvest.py`, and a full site render with no warnings. Push the remaining
   reading notes to Zotero. Verify: everything is clean, and the published site shows both tutorials once the owner
   asks for publication.
   Reading notes pushed 2026-11-29 (owner-approved): 58 notes created and 24 appended, 256 entries over 82 items, as

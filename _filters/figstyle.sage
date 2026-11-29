@@ -1,4 +1,4 @@
-# Shared style for the tutorials' figure scripts (openspec/changes/maths-physicists-content, design M5).
+# Shared style for the tutorials' figure scripts (openspec/changes/archive/2026-11-28-maths-physicists-content, design M5).
 #
 # A figure script lives next to its figure as <chapter>/figures/<name>.sage, runs from the chapter folder with
 #     sage figures/<name>.sage

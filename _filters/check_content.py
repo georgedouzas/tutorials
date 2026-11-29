@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Content checker for the tutorials (openspec/changes/maths-physicists-content, design M4; software profiles from
-openspec/changes/complexity-and-system-design-tutorials, design C3-C5).
+"""Content checker for the tutorials (openspec/changes/archive/2026-11-28-maths-physicists-content, design M4; software profiles from
+openspec/changes/archive/2026-11-29-complexity-and-system-design-tutorials, design C3-C5).
 
 Usage:
   python3 _filters/check_content.py <tutorial> [<chapter> ...] [<tutorial> [<chapter> ...] ...]

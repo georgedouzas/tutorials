@@ -1,5 +1,5 @@
 """Shared style for the tutorials' Python figure scripts, ported from figstyle.sage
-(openspec/changes/complexity-and-system-design-tutorials, design C5).
+(openspec/changes/archive/2026-11-29-complexity-and-system-design-tutorials, design C5).
 
 A figure script lives next to its figure as <chapter>/figures/<name>.py and runs from the chapter folder with the
 tutorial's environment, for example
