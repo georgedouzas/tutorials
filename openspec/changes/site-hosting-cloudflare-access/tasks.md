@@ -8,13 +8,13 @@ payment, OAuth clients and secrets.
 - [x] 1.1 Buy `proofandcode.dev` with Cloudflare Registrar. Verify: the zone shows as Active in the Cloudflare dashboard.
 - [x] 1.2 Create the Zero Trust organisation, choosing its team name and the Free plan. Verify: Zero Trust → Settings
   shows the team domain `<team>.cloudflareaccess.com`.
-- [ ] 1.3 Create the Google OAuth client and the GitHub OAuth app, each with the callback
+- [x] 1.3 Create the Google OAuth client and the GitHub OAuth app, each with the callback
   `https://<team>.cloudflareaccess.com/cdn-cgi/access/callback`. Add both as login methods in Zero Trust. Verify: the
   "Test" button of each login method succeeds.
 - [x] 1.4 Create the API token with Account / Cloudflare Pages: Edit and Account / Workers R2 Storage: Edit. Store it
   and the account ID as the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, using `gh secret
   set` with the value piped in, never typed into chat. Verify: `gh secret list` shows both names.
-- [ ] 1.5 Create the Zero Trust list `tutorial-readers` with the owner's address first, then the invited readers.
+- [x] 1.5 Create the Zero Trust list `tutorial-readers` with the owner's address first, then the invited readers.
   Verify: the list exists. Its contents are not copied anywhere.
 
 ## 2. Pages project and domain (H1, H2)
