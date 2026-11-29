@@ -21,7 +21,7 @@ payment, OAuth clients and secrets.
 
 - [x] 2.1 Create the Pages project as a Direct Upload project, with production branch `main`. Verify: `wrangler pages
   project list`, run with the token, shows it.
-- [ ] 2.2 Add `proofandcode.dev` and `www.proofandcode.dev` as custom domains of the project. Add the `www` → bare-domain 301 Redirect
+- [x] 2.2 Add `proofandcode.dev` and `www.proofandcode.dev` as custom domains of the project. Add the `www` → bare-domain 301 Redirect
   Rule and turn on Always Use HTTPS. Verify: after the first deploy, `curl -sI http://www.proofandcode.dev/` returns a 301 to
   `https://proofandcode.dev/`.
 
@@ -83,10 +83,10 @@ payment, OAuth clients and secrets.
 
 - [x] 6.1 Remove the Posit entry from `_publish.yml`, deleting the file if it is then empty. Verify: the repository
   contains no `posit-connect-cloud` reference outside archived changes.
-- [ ] 6.2 Ask the owner to delete the Posit secrets (`POSIT_CONNECT_CLOUD_*`) and to confirm deleting the Posit content.
+- [x] 6.2 Ask the owner to delete the Posit secrets (`POSIT_CONNECT_CLOUD_*`) and to confirm deleting the Posit content.
   Delete it only after that confirmation. Verify: `gh secret list` shows no Posit secret, and the old share link no
   longer serves the site.
-- [ ] 6.3 Update the memory note of the published-site URL to `https://proofandcode.dev/`. Verify: the note names the new URL.
+- [x] 6.3 Update the memory note of the published-site URL to `https://proofandcode.dev/`. Verify: the note names the new URL.
 
 ## Workflow follow-up
 
