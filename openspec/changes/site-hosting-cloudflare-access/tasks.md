@@ -19,7 +19,7 @@ payment, OAuth clients and secrets.
 
 ## 2. Pages project and domain (H1, H2)
 
-- [ ] 2.1 Create the Pages project as a Direct Upload project, with production branch `main`. Verify: `wrangler pages
+- [x] 2.1 Create the Pages project as a Direct Upload project, with production branch `main`. Verify: `wrangler pages
   project list`, run with the token, shows it.
 - [ ] 2.2 Add `proofandcode.dev` and `www.proofandcode.dev` as custom domains of the project. Add the `www` → bare-domain 301 Redirect
   Rule and turn on Always Use HTTPS. Verify: after the first deploy, `curl -sI http://www.proofandcode.dev/` returns a 301 to
@@ -27,7 +27,7 @@ payment, OAuth clients and secrets.
 
 ## 3. Search index on R2 (H5)
 
-- [ ] 3.1 Create the private R2 bucket `tutorials-search`, and bind it to the Pages project as `SEARCH`, in project
+- [x] 3.1 Create the private R2 bucket `tutorials-search`, and bind it to the Pages project as `SEARCH`, in project
   settings or `wrangler.toml`. Verify: the binding is listed in the project's settings, and the bucket has no public
   access.
 - [ ] 3.2 Write `functions/search.json.js` (written 2026-11-29 and tested locally with `wrangler pages dev`: the
@@ -54,7 +54,7 @@ payment, OAuth clients and secrets.
 
   Update the header comment and `README.md`. Verify: the workflow run on `main` succeeds, and its log shows the deploy
   URL.
-- [ ] 4.2 Create the self-hosted Access application, set as follows:
+- [x] 4.2 Create the self-hosted Access application, set as follows:
   - destinations: `proofandcode.dev`, `www.proofandcode.dev`, `<project>.pages.dev`, `*.<project>.pages.dev`;
   - login methods: Google, GitHub and one-time PIN;
   - session duration: 24 h;
