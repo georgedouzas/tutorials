@@ -5,7 +5,82 @@ pagetitle: "Reliability and operations: exercises"
 # Exercises {#sec-reliability-and-operations-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first follows one incident through them.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first three price retries against a partial failure of Search,
+follow one outage through the chapter, and set a circuit breaker by the budget it spends. The middle four review the upload path, rotate a secret as a staged change,
+ship a risky change and measure a latency SLI from histogram buckets. The last three lose a region at the evening peak, size a canary against a noisy baseline, and bound
+how often the feed's promised nines fail.
+
+The first integrative exercise is the shortest bridge in the chapter. It prices a partial failure of Search in the error budget of @sec-slos, and asks with the retry
+load of @sec-fault-tolerance what retries and a retry budget buy and what they cost.
+
+::: {#exr-reliability-and-operations-int-retries-against-partial-failure}
+#### Retries against a partial failure
+
+For $\tau = 30$ minutes one of Search's five replicas is broken, and each attempt of the feed's Search call, routed to a random replica, is rejected independently with
+probability $q = 0.2$. A feed request fails if its Search call fails, under the feed's SLO of $A^* = 99.9\%$ over $\Delta = 30$ days (@exm-slo-feed), and new requests arrive
+at rate $X$. (a) Which fraction of the budget does the incident spend without retries, and with at most $n_a = 3$ attempts per request (@prp-error-budget (a))? At which rate
+are attempts then sent (@prp-retry-load (a))? (b) The feed's client adds a retry budget of $r = 10\%$ to the three attempts (@def-fault-tolerance (2)). Bound the attempt rate
+(@prp-retry-load (b)), show that on average at least the fraction $q - r(1 - q)$ of requests fails, and bound the budget spent. (c) Which smallest $r$ leaves the policy of
+three attempts unchanged on average? Say where retries help and where the retry budget does (@prp-retry-load (c)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Without retries the fraction $\varphi = q = 0.2$ of requests fails for $\tau$, and by @prp-error-budget (a) the incident spends $\varphi\tau/((1 - A^*)\Delta) = 0.2 \times
+30/(0.001 \times 43\,200) = 0.139$ of the month's budget. With three attempts a request fails only if all three are rejected, which by independence has probability $q^3 =
+0.008$; the incident spends $0.008 \times 30/43.2 = 0.0056$, twenty-five times less. By @prp-retry-load (a) the attempts go out at $X(1 - q^3)/(1 - q) = 1.24X$: $24\%$ more
+load buys it.
+
+(b) By @prp-retry-load (b) the client's attempts are at most $(1 + r) = 1.1$ times its new requests, whatever $q$ is. A request that fails had its first attempt rejected,
+which happens to the fraction $q$ of requests, and such a request is saved only by an accepted retry; each accepted retry saves at most one request. The retries are at most
+$r$ per new request, and each is accepted with probability $1 - q$ independently of the decision to send it, which depends only on the past; so the accepted retries average
+at most $r(1 - q)$ per new request, and at least the fraction $q - r(1 - q) = 0.2 - 0.08 = 0.12$ of requests fails. The incident spends at least $0.12 \times 30/43.2 =
+0.083$ of the budget, fifteen times what unlimited retries spent. The bound is nearly attained, since the policy of (a) would send $0.24$ retries per request, more than the
+budget allows, so the budget is used up.
+
+(c) Without a budget, a request sends a second attempt when its first is rejected, with probability $q$, and a third when its first two are, with probability $q^2$: retries
+average $q + q^2 = 0.24$ per request, the $0.24X$ of (a). A budget $r \geq 0.24$, with a margin for fluctuations such as $r = 0.25$, leaves the policy unchanged on average.
+In a partial failure, where each attempt fails independently of the load, retries recover almost every request. In an overload, where the rejections come from the load
+itself, @prp-retry-load (c) shows unlimited retries growing the load by $X - C$ every round; a budget caps it at $(1 + r)X$. A budget of $10\%$ buys that protection at the
+price of (b) during a partial failure; $r = 0.25$ serves both, if the backend can absorb $25\%$ more attempts while it is overloaded.
+
+## Python
+
+One client sends $10^6$ requests with at most three attempts each, without a retry budget and with $r = 0.1$ and $r = 0.25$.
+
+```{.python .run}
+import random
+def run(r, q=0.2, n_a=3, n=10**6, seed=1301):
+    rnd = random.Random(seed); new = retries = attempts = failed = 0
+    for _ in range(n):
+        new += 1
+        for k in range(1, n_a + 1):
+            attempts += 1
+            if rnd.random() >= q: break                            # accepted
+            if k == n_a or retries + 1 > r * new: failed += 1; break   # out of attempts or of budget
+            retries += 1
+    return failed / n, attempts / n
+q, tau, budget_min = 0.2, 30, 0.001 * 43200
+print("formulas: spent without retries", round(q * tau / budget_min, 4), "| with 3 attempts", round(q**3 * tau / budget_min, 4),
+      "| attempts per request", round((1 - q**3) / (1 - q), 3), "| bound q - r(1 - q) at r = 0.1:", round(q - 0.1 * (1 - q), 3))
+for r in (float("inf"), 0.1, 0.25):
+    phi, a = run(r); print(f"r = {r}: failed {phi:.4f}, attempts per request {a:.3f}, budget spent {phi * tau / budget_min:.4f}")
+```
+
+```{.text .run-output}
+formulas: spent without retries 0.1389 | with 3 attempts 0.0056 | attempts per request 1.24 | bound q - r(1 - q) at r = 0.1: 0.12
+r = inf: failed 0.0081, attempts per request 1.240, budget spent 0.0056
+r = 0.1: failed 0.1196, attempts per request 1.100, budget spent 0.0831
+r = 0.25: failed 0.0081, attempts per request 1.240, budget spent 0.0056
+```
+::::
+:::
+
+The second integrative exercise follows one incident, Search's index nodes running out of memory at the evening peak, through four sections. The patterns of @sec-fault-tolerance
+keep the feed up, the retry load of @prp-retry-load says what retries without a budget do, the alerts of @sec-slos say when someone is paged, and the postmortem of
+@sec-observability says what follows.
 
 ::: {#exr-reliability-and-operations-int-1}
 #### An outage, end to end
@@ -37,7 +112,200 @@ print([round(X + (k - 1) * (X - C), 2) for k in range(1, 6)], "| budget at firin
 ::::
 :::
 
-The second exercise plans a change with the whole chapter. It combines the budget, the rollout and the regions.
+The third integrative exercise sets the two parameters of a circuit breaker by what they cost. It takes the breaker results of @sec-fault-tolerance, prices false
+openings and a real outage in the error budget of @sec-slos, and carries @exm-brk-false-open from the rate of false openings to their cost.
+
+::: {#exr-reliability-and-operations-int-breaker-by-budget}
+#### Setting a breaker by its budget
+
+The feed calls Accounts $\lambda = 5800$ times a second through a breaker that opens after $k$ consecutive failures and stays open for $T_o = 10\,\mathrm{s}$
+(@def-fault-tolerance (3)); while it is open the feed's requests fail, and the SLO is $A^* = 99.9\%$ over $\Delta = 30$ days. Healthy, Accounts fails each call independently
+with probability $q = 5 \times 10^{-4}$. (a) For $k = 1, 2, 3, 4$, find the mean time between false openings (@prp-circuit-breaker (c)) and the fraction of a month's budget
+they spend (@prp-error-budget (a)). (b) Accounts fails every call for $D = 10$ minutes, and the calls are evenly spaced. Bound the calls that reach it and the time after its
+recovery by which the breaker is closed (@prp-circuit-breaker (a), (b)), and compare the budget the outage spends with and without the breaker. (c) Choose $k$ and $T_o$, and
+say what the breaker buys if, by (b), it costs budget.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-circuit-breaker (c), a breaker that starts closed with no failures opens after $E_k = \sum_{i = 1}^kq^{-i}$ calls on average: $2000$ calls ($0.34\,\mathrm{s}$)
+for $k = 1$, $4.0 \times 10^6$ ($690\,\mathrm{s}$) for $k = 2$, $8.0 \times 10^9$ ($16$ days) for $k = 3$ and $1.6 \times 10^{13}$ ($88$ years) for $k = 4$. Once open it
+waits $T_o$ and lets a probe through, which succeeds with probability $1 - q$ and closes the breaker with no failures counted, so the process starts again: a cycle lasts
+about $E_k/\lambda + T_o$, and a month holds about $\Delta/(E_k/\lambda + T_o)$ false openings. Each fails every request for $T_o$, spending $T_o/((1 - A^*)\Delta) =
+10/2592 = 0.39\%$ of the budget by @prp-error-budget (a) with $\varphi = 1$. For $k = 1$ the breaker is open $97\%$ of the time, $967$ budgets; for $k = 2$, $3700$
+openings and $14$ budgets; for $k = 3$, $1.9$ openings and $0.7\%$; for $k = 4$, $10^{-3}$ openings and nothing measurable.
+
+(b) By @prp-circuit-breaker (a), at most $k + \lfloor D/T_o\rfloor = 4 + 60 = 64$ calls reach Accounts during the outage, whatever the call rate, against $\lambda D = 3.48
+\times 10^6$ without the breaker. The gaps between calls are $g = 1/5800\,\mathrm{s}$, so by @prp-circuit-breaker (b) the breaker is closed by $T_o + g \approx 10\,\mathrm{s}$
+after the recovery. Without the breaker the outage spends $D/((1 - A^*)\Delta) = 600/2592 = 23.1\%$ of the budget; with it, requests fail for at most $D + T_o + g$, which
+spends at most $23.5\%$.
+
+(c) False openings must cost nothing: $k = 4$, since $k = 3$ already spends $0.7\%$ a month and a larger $k$ only delays the opening by $k$ calls, under a millisecond at this
+rate. Each second of $T_o$ then costs at most one second of failures after each real outage, $0.04\%$ of the budget, and nothing through false openings, while the probes
+number $\lfloor D/T_o\rfloor$, $600$ in the outage even for $T_o = 1\,\mathrm{s}$; so $T_o$ of one to a few seconds. What the breaker buys is not budget but load: $64$ calls
+instead of $3.5 \times 10^6$ at a failing dependency, which can then recover, and feed threads that are not held by calls bound to fail, the positive feedback of a
+cascading failure (@def-fault-tolerance (6)) cut.
+
+## Python
+
+A check of @prp-circuit-breaker (c) on $q = 0.2$ and $k = 3$ by simulation, of (a) and (b) on an outage of $600\,\mathrm{s}$ with $100$ evenly spaced calls a second, and
+the table of (a).
+
+```{.python .run}
+import random
+rnd = random.Random(1302)
+def calls_to_open(q, k):
+    run = n = 0
+    while run < k:
+        n += 1; run = run + 1 if rnd.random() < q else 0
+    return n
+q, k = 0.2, 3
+m = [calls_to_open(q, k) for _ in range(20000)]
+print("check q = 0.2, k = 3: simulated mean", round(sum(m) / len(m), 1), "| formula", round(sum(q**-i for i in range(1, k + 1)), 1))
+def outage(lam=100, k=4, To=10.0, t0=100.0, D=600.0, T=800.0):
+    """Evenly spaced calls; the dependency fails every call in [t0, t0 + D) and none outside."""
+    state, run, until, reached, closed_at = "closed", 0, 0.0, 0, None
+    for i in range(int(T * lam)):
+        t = i / lam; fails = t0 <= t < t0 + D
+        if state == "open":
+            if t < until: continue
+            state = "half-open"
+        reached += fails
+        if state == "half-open":
+            if fails: state, until = "open", t + To
+            else:
+                state, run = "closed", 0
+                if closed_at is None: closed_at = t
+            continue
+        run = run + 1 if fails else 0
+        if run >= k: state, until = "open", t + To
+    return reached, closed_at
+r, c = outage()
+print("outage: calls reaching", r, "<= bound", 4 + 600 // 10, "| closed", round(c - 700, 2), "s after recovery <= bound", 10 + 1 / 100)
+lam, q, To, budget_s = 5800, 5e-4, 10, 0.001 * 30 * 86400
+for k in (1, 2, 3, 4):
+    E = sum(q**-i for i in range(1, k + 1)); opens = 30 * 86400 / (E / lam + To)
+    print(f"k = {k}: {E:.2g} calls = {E / lam:.3g} s between openings, {opens:.2g} a month, spending {opens * To / budget_s:.2g} budgets")
+print("outage: spent with breaker <=", round((600 + To) / budget_s, 3), "| without", round(600 / budget_s, 3), "| calls without", lam * 600)
+```
+
+```{.text .run-output}
+check q = 0.2, k = 3: simulated mean 154.5 | formula 155.0
+outage: calls reaching 63 <= bound 64 | closed 0.03 s after recovery <= bound 10.01
+k = 1: 2e+03 calls = 0.345 s between openings, 2.5e+05 a month, spending 9.7e+02 budgets
+k = 2: 4e+06 calls = 690 s between openings, 3.7e+03 a month, spending 14 budgets
+k = 3: 8e+09 calls = 1.38e+06 s between openings, 1.9 a month, spending 0.0072 budgets
+k = 4: 1.6e+13 calls = 2.76e+09 s between openings, 0.00094 a month, spending 3.6e-06 budgets
+outage: spent with breaker <= 0.235 | without 0.231 | calls without 3480000
+```
+::::
+:::
+
+The fourth integrative exercise reviews the upload path with the whole chapter. Each section supplies one question, from the objective and budget of @sec-slos to the
+secrets and permissions of @sec-security-operations, and the answers together make the review a team would hold before launch.
+
+::: {#exr-reliability-and-operations-int-3}
+#### A reliability review of uploads
+
+Review uploads: (a) SLO and budget; (b) the retry policy of phone clients; (c) the rate limit per user; (d) the metrics and the audit; (e) RPO and RTO with the replication they need; (f) the secrets and
+permissions involved.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $99.95\%$ within $2\,\mathrm{s}$ over $30$ days, a budget of $3 \times 10^5$ uploads. (b) Three attempts, full jitter, a $10\%$ budget, idempotency keys. (c) A token bucket with $b = 20$ and $100$ an hour.
+(d) RED metrics, a duration histogram, the nightly audit of records against objects. (e) RPO $0$ by synchronous cross-region replication of metadata and objects, RTO $15$ minutes with a hot secondary.
+(f) The upload role writes only the photo bucket and the upload table; the storage credentials live in a secrets manager and rotate monthly; uploads are encrypted in transit and at rest.
+
+## Python
+
+The budget and the bucket's daily bound.
+
+```{.python .run}
+print(round((1 - 0.9995) * 2e7 * 30), 20 + 100 / 3600 * 86400)
+```
+
+```{.text .run-output}
+300000 2420.0
+```
+::::
+:::
+
+The fifth integrative exercise rotates a secret as a change to production. It treats the rotation of @sec-security-operations as a zero-downtime change rolled out in
+stages as in @sec-safe-change, prices a botched stage in the budget of @sec-slos, and watches the secret's use with the audit log and the anomaly flag of
+@sec-observability.
+
+::: {#exr-reliability-and-operations-int-secret-rotation}
+#### Rotating the feed's database password
+
+The feed's $40$ hosts connect to the Accounts database with one password, which must be rotated (@def-security-operations (2)). (a) Write the rotation as a zero-downtime
+change (@def-safe-change (5)): which deployments, in which order, and what must the audit log (@def-security-operations (5)) show before the old password is revoked? (b) The
+hosts switch to the new password in stages $f = 5\%, 25\%, 50\%, 100\%$, a host switching when its hash $h \in [0, 1)$, uniform and independent across hosts, is below $f$
+(@prp-rollout (d)). If the new password was stored wrongly, every request on a switched host fails. Find the expected hosts of each stage and the probability that the
+first stage has none, and the budget spent under $A^* = 99.9\%$ over $30$ days if the error is caught after the first stage's $T_1 = 5$ minutes with two hosts switched,
+against switching all hosts at once (@prp-rollout (a)). (c) The secrets manager's audit log counts $Y$ reads of the password an hour, with mean $120$ and standard deviation
+$15$ in normal operation, and an hour is flagged when $|Y - 120| \geq 15z$ (@prp-monitoring (d)). Compare $z = 3$ and $z = 4$: the false flags a day, by Chebyshev's
+bound and if $Y$ is normal, and the probability of flagging an hour in which a stolen password adds $60$ reads, $Y$ staying normal with the same deviation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Three deployments, each compatible with its neighbours. First, the new password is created in the secrets manager and added to the database account beside the old
+one, with the same least-privileged permissions (@def-security-operations (1)); both are accepted and no host has changed. Second, the hosts switch to the new password in
+stages, as in (b); every host uses one of the two and both work, so a stage can be rolled back (@def-safe-change (3)). Third, the old password is revoked and deleted from the
+manager, once every host reports the new one and the audit log shows no login with the old one for longer than a host's longest-lived connection, say a day. Revoking before
+the switch fails every host, and switching before the new password is accepted fails every switched host: the order is what makes the change zero-downtime.
+
+(b) By @prp-rollout (d) the stages nest, so a switched host stays switched, and a stage with fraction $f$ holds $40f$ hosts on average: $2$, $10$, $20$ and $40$. The first
+stage is empty with probability $0.95^{40} = 0.129$: one rotation in eight would have no canary, and the error would first show in the second stage, on ten hosts on average. With $40$ hosts it is safer to
+switch the two hosts of lowest hash first, which keeps the stages nested. With two of $40$ hosts and the load spread evenly, the first stage serves $f_1 = 5\%$ of requests,
+all failing, so $\delta = 1$ and by @prp-rollout (a) it spends $\delta f_1T_1/((1 - A^*)\Delta) = 0.05 \times 5/43.2 = 0.58\%$ of the budget; switching all hosts at once for
+the same five minutes spends $5/43.2 = 11.6\%$, twenty times more.
+
+(c) By @prp-monitoring (d) an hour of normal operation is flagged with probability at most $1/z^2$: at most $24/9 = 2.7$ false flags a day for $z = 3$ and $24/16 = 1.5$ for
+$z = 4$. If $Y$ is normal, the probabilities are $2(1 - \Phi(3)) = 0.0027$ and $2(1 - \Phi(4)) = 6.3 \times 10^{-5}$ an hour, $0.065$ and $0.0015$ false flags a day. In an
+hour with the stolen password $Y$ has mean $180$, and it is flagged when $Y \geq 120 + 15z$ or $Y \leq 120 - 15z$, with probability $1 - \Phi(z - 4) + \Phi(-z - 4)$: $0.841$
+for $z = 3$ and $0.500$ for $z = 4$. With $z = 3$ a theft is flagged within two hours with probability $1 - 0.159^2 = 0.975$, at one false flag every fifteen days. Chebyshev's
+bound holds whatever the law of $Y$ but is far too loose for a pager rule; a team that cannot assume normality needs a larger $z$ or longer windows.
+
+## Python
+
+The stages of one draw of hashes and the empty first stage by simulation, the two budgets, and the flag probabilities.
+
+```{.python .run}
+import math, random
+Phi = lambda z: 0.5 * (1 + math.erf(z / math.sqrt(2)))
+rnd = random.Random(1305)
+stages = (0.05, 0.25, 0.5, 1.0)
+h = [rnd.random() for _ in range(40)]
+sets = [{i for i in range(40) if h[i] < f} for f in stages]
+print("expected hosts", [40 * f for f in stages], "| one draw", [len(s) for s in sets], "| nested:", all(a <= b for a, b in zip(sets, sets[1:])))
+empty = sum(all(rnd.random() >= 0.05 for _ in range(40)) for _ in range(10**5)) / 10**5
+print("first stage empty: formula", round(0.95**40, 3), "| simulated", round(empty, 3))
+print("spent: first stage", round(0.05 * 5 / (0.001 * 43200), 4), "| all at once", round(5 / (0.001 * 43200), 4))
+for z in (3, 4):
+    p = 2 * (1 - Phi(z))
+    print(f"z = {z}: false flags a day <= {24 / z**2:.2f} (Chebyshev), {24 * p:.4f} (normal); theft hour flagged {1 - Phi(z - 4) + Phi(-z - 4):.3f}")
+```
+
+```{.text .run-output}
+expected hosts [2.0, 10.0, 20.0, 40.0] | one draw [1, 10, 21, 40] | nested: True
+first stage empty: formula 0.129 | simulated 0.128
+spent: first stage 0.0058 | all at once 0.1157
+z = 3: false flags a day <= 2.67 (Chebyshev), 0.0648 (normal); theft hour flagged 0.841
+z = 4: false flags a day <= 1.50 (Chebyshev), 0.0015 (normal); theft hour flagged 0.500
+```
+::::
+:::
+
+The sixth integrative exercise plans a risky change with the whole chapter. It combines the capacity of regions of @sec-multi-region, the staged rollout of
+@sec-safe-change, the limiters of @sec-overload and the budget that a failed stage spends from @sec-slos.
 
 ::: {#exr-reliability-and-operations-int-2}
 #### Shipping a risky change
@@ -67,33 +335,320 @@ print(round(0.01 * (0.01 + 0.1) * 30 / (0.001 * 43200), 5))
 ::::
 :::
 
-The third exercise reviews the upload path. Each section supplies a question.
+The seventh integrative exercise measures the feed's latency SLI with the histograms of @sec-observability. It asks what bucketed latencies can say about the
+objective of @sec-slos, finds the tail of a fleet with one slow host, and times the burn-rate alerts that the slow host sets off.
 
-::: {#exr-reliability-and-operations-int-3}
-#### A reliability review of uploads
+::: {#exr-reliability-and-operations-int-latency-from-buckets}
+#### A latency SLI from buckets
 
-Review uploads: (a) SLO and budget; (b) the retry policy of phone clients; (c) the rate limit per user; (d) the metrics and the audit; (e) RPO and RTO with the replication they need; (f) the secrets and
-permissions involved.
+The feed's SLO counts a request as good if it succeeds within $300\,\mathrm{ms}$ (@exm-slo-feed). Its $10$ hosts share the load evenly and count latencies in the buckets
+$(b_{j - 1}, b_j]$ of a histogram (@def-observability (2)), with $b_0 = 0$ and $b_j = 10 \times 2^{j - 1}\,\mathrm{ms}$ for $j = 1, \dots, 11$; a healthy host's latencies are
+$60e^{0.5Z}\,\mathrm{ms}$ with $Z$ standard normal, and no request fails otherwise. (a) Which bounds on the SLI do the merged buckets give for a healthy fleet (@prp-monitoring
+(a), (b))? Can they show the objective of $99.9\%$ met, and which bucket boundary would make the SLI exact? (b) One host slows to $180e^{0.5Z}\,\mathrm{ms}$. Find the
+hosts' and the global $0.99$-quantiles, the bucket that holds the global one, and check the claims of @prp-monitoring (a) and (b) on them. (c) With the boundary of (a)
+added, find the error rate and the burn rate (@def-slo (4)), and when the one-hour alert at $\beta_0 = 14.4$ and the six-hour alert at $\beta_0 = 6$ fire (@prp-error-budget
+(c), @exm-eb-alert).
 :::
 
 ::: {.callout-note .solution collapse="true" title="Solution"}
 :::: {.panel-tabset .solution-tabs}
 ## Solution
 
-(a) $99.95\%$ within $2\,\mathrm{s}$ over $30$ days, a budget of $3 \times 10^5$ uploads. (b) Three attempts, full jitter, a $10\%$ budget, idempotency keys. (c) A token bucket with $b = 20$ and $100$ an hour.
-(d) RED metrics, a duration histogram, the nightly audit of records against objects. (e) RPO $0$ by synchronous cross-region replication of metadata and objects, RTO $15$ minutes with a hot secondary.
-(f) The upload role writes only the photo bucket and the upload table; the storage credentials live in a secrets manager and rotate monthly; uploads are encrypted in transit and at rest.
+(a) By @prp-monitoring (b) the merged counts are the counts of all latencies together. The threshold $300\,\mathrm{ms}$ lies inside the bucket $(160, 320]$, so the good
+requests number at least the cumulative count at $160$ and at most the one at $320$: the SLI lies between the fleet's latency distribution function at $160$ and at $320$.
+For the healthy fleet these are $\Phi(\ln(160/60)/0.5) = \Phi(1.96) = 0.975$ and $\Phi(\ln(320/60)/0.5) = \Phi(3.35) = 0.9996$, while the true SLI is $\Phi(\ln 5/0.5) =
+\Phi(3.22) = 0.99936$. The interval holds values on both sides of $0.999$, so the buckets cannot tell whether the objective is met. A boundary at $300\,\mathrm{ms}$ makes
+the good requests a cumulative count and the SLI exact: an SLO threshold should be a bucket boundary.
+
+(b) A host's $0.99$-quantile is $me^{0.5 \times 2.326}$ for median $m$: $192\,\mathrm{ms}$ for the nine healthy hosts and $576\,\mathrm{ms}$ for the slow one. The global
+distribution function is $\bigl(9\Phi(\ln(t/60)/0.5) + \Phi(\ln(t/180)/0.5)\bigr)/10$, which reaches $0.99$ at $t = 344\,\mathrm{ms}$. It lies between the hosts' $192$ and
+$576$, as @prp-monitoring (b) says. Its bucket is $(320, 640]$, so the histogram reports $640\,\mathrm{ms}$; @prp-monitoring (a) with $\rho = 2$ promises less than
+$2 \times 344 = 688$, and the overestimate $296$ is less than the bucket's width $320$.
+
+(c) The error rate is the fraction of requests slower than $300\,\mathrm{ms}$, $e = \bigl(9(1 - \Phi(3.22)) + 1 - \Phi(\ln(300/180)/0.5)\bigr)/10 = (9 \times 0.00064 + 0.153)/10
+= 0.0159$, and the burn rate $\beta = e/(1 - A^*) = 15.9$, almost all from the slow host. By @prp-error-budget (c), the one-hour alert fires at $w\beta_0/\beta = 60 \times
+14.4/15.9 = 54$ minutes, having let $2\%$ of the budget go, and the six-hour alert at $6 \times 6/15.9 = 2.26$ hours, having let $5\%$ go. A panel of the hosts' quantiles points
+to the cause, one host with a $0.99$-quantile three times the others'.
 
 ## Python
 
-The budget and the bucket's daily bound.
+Samples of $10^5$ latencies a host, the merged buckets, and the formulas of the solution.
 
 ```{.python .run}
-print(round((1 - 0.9995) * 2e7 * 30), 20 + 100 / 3600 * 86400)
+import numpy as np, math
+Phi = lambda z: 0.5 * (1 + math.erf(z / math.sqrt(2)))
+F = lambda t, m: Phi(math.log(t / m) / 0.5)                    # latency distribution function of a host with median m ms
+rng = np.random.default_rng(1303)
+edges = np.array([0.0] + [10.0 * 2**j for j in range(11)])     # 0, 10, 20, ..., 10240 ms
+def fleet(medians, n=10**5):
+    x = [np.minimum(m * np.exp(0.5 * rng.standard_normal(n)), edges[-1]) for m in medians]
+    H = np.sum([np.histogram(xi, edges)[0] for xi in x], axis=0)   # merged buckets
+    return x, np.cumsum(H) / H.sum()
+x, c = fleet([60] * 10)
+print(f"healthy: SLI in [{c[edges[1:] == 160][0]:.4f}, {c[edges[1:] == 320][0]:.4f}] from buckets, formulas [{F(160, 60):.4f}, {F(320, 60):.4f}];"
+      f" true {np.mean(np.concatenate(x) <= 300):.5f}, formula {F(300, 60):.5f}")
+x, c = fleet([60] * 9 + [180])
+allx = np.concatenate(x); q99 = np.quantile(allx, 0.99); j = int(np.argmax(c >= 0.99))
+lo, hi = 1.0, 1e4
+for _ in range(60):                                            # bisection for the global 0.99-quantile
+    mid = (lo + hi) / 2
+    lo, hi = (mid, hi) if (9 * F(mid, 60) + F(mid, 180)) / 10 < 0.99 else (lo, mid)
+print(f"host 0.99-quantiles {np.quantile(x[0], 0.99):.0f} and {np.quantile(x[9], 0.99):.0f} ms, formulas {60 * math.exp(0.5 * 2.3263):.0f} and {180 * math.exp(0.5 * 2.3263):.0f}")
+print(f"global {q99:.0f} ms, formula {lo:.0f}; bucket ({edges[j]:.0f}, {edges[j + 1]:.0f}], reported / true = {edges[j + 1] / q99:.2f} < 2")
+e = (9 * (1 - F(300, 60)) + 1 - F(300, 180)) / 10; b = e / 0.001
+print(f"error rate {e:.4f}, simulated {np.mean(allx > 300):.4f}; burn {b:.1f}; one-hour alert after {60 * 14.4 / b:.0f} min, six-hour after {6 * 6 / b:.2f} h")
 ```
 
 ```{.text .run-output}
-300000 2420.0
+healthy: SLI in [0.9753, 0.9996] from buckets, formulas [0.9751, 0.9996]; true 0.99937, formula 0.99936
+host 0.99-quantiles 190 and 573 ms, formulas 192 and 576
+global 344 ms, formula 344; bucket (320, 640], reported / true = 1.86 < 2
+error rate 0.0159, simulated 0.0158; burn 15.9; one-hour alert after 54 min, six-hour after 2.26 h
+```
+::::
+:::
+
+The eighth integrative exercise loses a region at the evening peak. It sizes the regions with @prp-regions of @sec-multi-region, times detection and failover against
+the budget and its alert from @sec-slos, and shows with the queue limits of @sec-overload what happens when the surviving regions are too small.
+
+::: {#exr-reliability-and-operations-int-losing-a-region}
+#### Losing a region at the peak
+
+The feed runs active-active in three regions (@def-multi-region (2)), each serving a third of the peak $L = 1.2 \times 10^4$ requests a second with capacity $C$; the SLO is
+$A^* = 99.9\%$ over $\Delta = 30$ days, a request being good if answered within $D = 300\,\mathrm{ms}$. (a) For $C = 7000$ and $C = 5000$, is the feed $N + 1$, how many
+regions would $N + 1$ need, and what is a survivor's load when a region fails (@prp-regions (b))? (b) With $C = 7000$ a region fails at the peak. Its users fail until a
+regional health check detects it within $30\,\mathrm{s}$, DNS moves them within a further $60\,\mathrm{s}$, and the survivors serve them normally within a further
+$60\,\mathrm{s}$. When would the one-hour alert at $\beta_0 = 14.4$ have fired, and which fraction of the budget does the outage spend (@prp-error-budget (c), @prp-regions
+(d))? (c) With $C = 5000$, model each survivor as the fluid queue of @prp-overload (c) with $\lambda = 6000$ and $\mu = 5000$ a second. Compare an unbounded queue with one
+that rejects arrivals while its backlog is at least $\mu D$: the useful rate, the global error rate, and the time until the budget is gone (@prp-error-budget (b)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-regions (b) the feed is $N + 1$ if and only if $(3 - 1)C \geq L$: $14\,000 \geq 12\,000$ for $C = 7000$, but $10\,000 < 12\,000$ for $C = 5000$. The fewest
+regions for $N + 1$ are $\lceil L/C\rceil + 1$: $3$ for $C = 7000$ and $4$ for $C = 5000$. A survivor's load rises from $4000$ to $L/2 = 6000$ a second; the utilisation $u
+= L/(3C)$ is $0.571 \leq 2/3$ for $C = 7000$, so the survivors keep up, and $0.8 > 2/3$ for $C = 5000$, so they receive $1.2$ times their capacity.
+
+(b) A third of the requests fail, a burn rate $\beta = (1/3)/0.001 = 333.3$, and by @prp-error-budget (c) the one-hour alert fires at $w\beta_0/\beta = 3600 \times
+14.4/333.3 = 155.5\,\mathrm{s}$, having let $2\%$ of the budget go, as it does for every burn rate. The health check is faster, and by @prp-regions (d) the outage of the
+region's users lasts at most $\theta_d + \theta_r + \theta_w = 30 + 60 + 60 = 150\,\mathrm{s}$; they are a third of the requests, so it spends at most $150/(3 \times 0.001
+\times 2.592 \times 10^6) = 1.9\%$ of the budget. Had the failover waited for the alert, it would have lasted $275.5\,\mathrm{s}$ and spent $3.5\%$.
+
+(c) With an unbounded queue, by @prp-overload (c) the requests arriving after $t^* = \mu D/(\lambda - \mu) = 5000 \times 0.3/1000 = 1.5\,\mathrm{s}$ are all useless, and
+from $t^* + D = 1.8\,\mathrm{s}$ on the survivors complete no useful request. All users are now on the two survivors, so the error rate is $1$, the burn rate $1000$, and by
+@prp-error-budget (b) the month's budget is gone in $\Delta/1000 = 43$ minutes: the loss of one region becomes the loss of the service. With the queue bounded at a backlog
+of $\mu D = 1500$, every admitted request is useful and each survivor completes $5000$ useful requests a second and rejects $1000$. The global error rate is $2000/12\,000 =
+1/6$, the burn rate $167$, and the budget lasts $\Delta/167 = 4.3$ hours, time for the peak to pass, the region to return or capacity to be added.
+
+## Python
+
+The sizing, the alert and the budget, and the fluid queue of (c) stepped every millisecond for $10\,\mathrm{s}$.
+
+```{.python .run}
+L, A, Delta = 1.2e4, 0.999, 30 * 86400
+budget = (1 - A) * Delta
+for C in (7000, 5000):
+    print(f"C = {C}: N + 1 now: {2 * C >= L}, needs {-(-L // C) + 1:.0f} regions, u = {L / (3 * C):.3f}, survivor load {L / 2:.0f}")
+beta = (1 / 3) / (1 - A); t_alert = 3600 * 14.4 / beta
+print(f"burn {beta:.0f}, one-hour alert after {t_alert:.1f} s")
+for td in (30, t_alert):
+    th = td + 60 + 60; print(f"detected after {td:.1f} s: outage {th:.1f} s, spent {th / (3 * budget):.4f}")
+def survivor(lam=6000.0, mu=5000.0, D=0.3, bound=None, T=10.0, dt=1e-3):
+    """Fluid first-in, first-out queue: an arrival at time t waits B(t)/mu. Returns the last useful arrival and the useful rate over [5, 10]."""
+    B, last_useful, useful = 0.0, 0.0, 0.0
+    for i in range(int(T / dt)):
+        t = i * dt
+        admit = lam * dt if bound is None or B < bound else 0.0
+        if admit and B / mu <= D:
+            last_useful = t
+            if t >= 5: useful += admit
+        B = max(0.0, B + admit - mu * dt)
+    return last_useful, useful / 5
+print("unbounded: last useful arrival at", round(survivor()[0], 3), "s, t* =", 5000 * 0.3 / 1000, "| useful rate after 5 s:", survivor()[1])
+print("bounded at mu D = 1500: useful rate after 5 s:", round(survivor(bound=1500)[1]))
+for e in (1.0, 1 / 6): print(f"error rate {e:.3f}: budget gone in {Delta / (e / (1 - A)) / 3600:.2f} h")
+```
+
+```{.text .run-output}
+C = 7000: N + 1 now: True, needs 3 regions, u = 0.571, survivor load 6000
+C = 5000: N + 1 now: False, needs 4 regions, u = 0.800, survivor load 6000
+burn 333, one-hour alert after 155.5 s
+detected after 30.0 s: outage 150.0 s, spent 0.0193
+detected after 155.5 s: outage 275.5 s, spent 0.0354
+unbounded: last useful arrival at 1.5 s, t* = 1.5 | useful rate after 5 s: 0.0
+bounded at mu D = 1500: useful rate after 5 s: 5000
+error rate 1.000: budget gone in 0.72 h
+error rate 0.167: budget gone in 4.32 h
+```
+::::
+:::
+
+The ninth integrative exercise sizes a canary when the old version fails too. It combines the canary detection of @prp-rollout from @sec-safe-change with the threshold
+alerts and the distribution-free flag of @prp-monitoring from @sec-observability, prices the canary in the error budget of @sec-slos, and ends in the search for the
+smallest canary that @exm-rol-baseline-noise only begins.
+
+::: {#exr-reliability-and-operations-int-canary-noisy-baseline}
+#### A canary against a noisy baseline
+
+The old feed version fails each request independently with probability $e_0 = 0.1\%$, a bad new version with $e_1 = e_0 + \delta$, $\delta = 0.1\%$. The canary serves $n$
+requests (@def-safe-change (2)) and rejects the new version if it sees at least $k$ failures. Write $\sigma_i^2 = e_i(1 - e_i)$. (a) Show that for each $n$ the best rule takes
+the smallest $k$ that rejects a good version with probability at most $\alpha = 1\%$ (@prp-monitoring (c)), and find the smallest $n$ for which it rejects a bad version with
+probability at least $1 - \beta = 99\%$. Compare with the normal approximation of the [central limit
+theorem](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-central-limit-theorem) and with the $n$ of @prp-rollout (b) for an old version that
+never fails. (b) Replace the binomial law by the flag of @prp-monitoring (d): reject when the count reaches $ne_0 + 10\sqrt n\sigma_0$. Show that $n \geq 100(\sigma_0 +
+\sigma_1)^2/\delta^2$ keeps both error probabilities at most $1\%$, whatever the law of the count, and compare with (a). (c) The canary takes $f_1 = 1\%$ of the average
+$5800$ requests a second. How long do the canaries of (a) and (b) last, and what do they spend of the budget of $A^* = 99.9\%$ over $30$ days if the version is bad
+(@prp-rollout (a))? Does a larger $f_1$ spend more?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The canary's failures are $\operatorname{Bin}(n, e_0)$ for a good version and $\operatorname{Bin}(n, e_1)$ for a bad one. By @prp-monitoring (c), for fixed $n$ both the
+false rejection $\mathbb P(\operatorname{Bin}(n, e_0) \geq k)$ and the detection $\mathbb P(\operatorname{Bin}(n, e_1) \geq k)$ decrease in $k$. The thresholds allowed by
+$\alpha$ are therefore all $k$ from some $k_{\min}(n)$ on, and among them $k_{\min}(n)$ detects best; $n$ suffices if and only if the detection at $k_{\min}(n)$ is at least
+$0.99$. The search over $n$ gives $n = 31\,607$ with $k = 46$, a false rejection of $0.0095$ and a detection of $0.9900$. Not every larger $n$ suffices, because $k$ is an
+integer and both tails jump with it. By the central limit theorem the counts are close to normal with means $ne_i$ and variances $n\sigma_i^2$; with $z = 2.326$, the
+$0.99$-quantile of the standard normal, the rule needs $ne_0 + z\sqrt n\sigma_0 \leq ne_1 - z\sqrt n\sigma_1$, that is $n \geq z^2(\sigma_0 + \sigma_1)^2/\delta^2 = 31\,492$,
+within $0.4\%$. With $e_0 = 0$, @prp-rollout (b) asks only $n \geq \log 0.01/\log(1 - 0.001) = 4603$ and $k = 1$: telling $63$ expected failures from $32$ takes seven times
+as many requests as telling $5$ from $0$.
+
+(b) Let $X_i$ be the count under $e_i$, with mean $ne_i$ and standard deviation $\sqrt n\sigma_i$, and $t = ne_0 + 10\sqrt n\sigma_0$. By @prp-monitoring (d) with $z = 10$, a
+good version is rejected with probability $\mathbb P(X_0 \geq t) \leq \mathbb P(|X_0 - ne_0| \geq 10\sqrt n\sigma_0) \leq 1/100$. If $t \leq ne_1 - 10\sqrt n\sigma_1$, a bad one
+is accepted with probability $\mathbb P(X_1 < t) \leq \mathbb P(|X_1 - ne_1| \geq 10\sqrt n\sigma_1) \leq 1/100$. The condition reads $n\delta \geq 10\sqrt n(\sigma_0 +
+\sigma_1)$, that is $n \geq 100(\sigma_0 + \sigma_1)^2/\delta^2 = 5.82 \times 10^5$, eighteen times (a): the price of a guarantee that assumes nothing about the law.
+
+(c) The canary receives $0.01 \times 5800 = 58$ requests a second: $31\,607/58 = 545\,\mathrm{s}$, nine minutes, for (a); $5.82 \times 10^5/58 = 1.0 \times 10^4\,\mathrm{s}$,
+almost three hours, for (b); and $79\,\mathrm{s}$ for an old version that never fails. A bad version adds $\delta n$ failures on average, $32$ for (a) and $582$ for (b),
+which by @prp-rollout (a) spend $\delta f_1T_1/((1 - A^*)\Delta) = \delta n/((1 - A^*)\lambda\Delta)$ of the budget of $1.5 \times 10^7$ failures (@exm-slo-feed): $2.1 \times
+10^{-6}$ and $3.9 \times 10^{-5}$. Since $f_1\lambda T_1 = n$, a larger $f_1$ reaches the same $n$ in proportionally less time and spends the same budget; what it changes is
+the share of users exposed at once. The canary's fraction is chosen by blast radius and time to decide, not by budget.
+
+## Python
+
+The search of (a) from the binomial probabilities, the two approximations, and the times and budgets of (c).
+
+```{.python .run}
+import math, numpy as np
+e0, d, alpha, beta = 0.001, 0.001, 0.01, 0.01
+e1, lam, f1 = e0 + d, 5800, 0.01
+def below(n, e, kmax=400):          # P(Bin(n, e) < k) for k = 0, ..., kmax, from the recurrence of the probabilities, in logs
+    K = np.arange(min(n, kmax))
+    lp = n * math.log1p(-e) + np.concatenate([[0.0], np.cumsum(np.log(n - K) - np.log(K + 1) + math.log(e / (1 - e)))])
+    return np.concatenate([[0.0], np.cumsum(np.exp(lp))])
+def rule(n):                        # the smallest k with false rejection <= alpha, its false rejection and its detection
+    c0 = below(n, e0); k = int(np.argmax(1 - c0 <= alpha))
+    return k, 1 - c0[k], 1 - below(n, e1)[k]
+n = next(m for m in range(1, 10**5) if rule(m)[2] >= 1 - beta)
+k, fa, det = rule(n)
+print(f"smallest n {n}, k {k}, false rejection {fa:.4f}, detection {det:.4f};"
+      f" n up to 32000 that suffice: {sum(rule(m)[2] >= 1 - beta for m in range(n, 32001))} of {32001 - n}")
+s0, s1, z = math.sqrt(e0 * (1 - e0)), math.sqrt(e1 * (1 - e1)), 2.3263
+n_norm, n_cheb = (z * (s0 + s1) / d) ** 2, 100 * (s0 + s1) ** 2 / d**2
+n_zero = math.ceil(math.log(0.01) / math.log(1 - d))
+print(f"normal approximation {n_norm:.0f}; Chebyshev {n_cheb:.3g} = {n_cheb / n:.1f} times; old version never failing {n_zero}")
+for name, m in (("binomial", n), ("Chebyshev", n_cheb), ("no baseline", n_zero)):
+    print(f"{name}: {m / (f1 * lam):.0f} s, excess failures {d * m:.1f}, budget spent {d * m / (0.001 * 5e8 * 30):.2g}")
+```
+
+```{.text .run-output}
+smallest n 31607, k 46, false rejection 0.0095, detection 0.9900; n up to 32000 that suffice: 105 of 394
+normal approximation 31492; Chebyshev 5.82e+05 = 18.4 times; old version never failing 4603
+binomial: 545 s, excess failures 31.6, budget spent 2.1e-06
+Chebyshev: 10033 s, excess failures 581.9, budget spent 3.9e-05
+no baseline: 79 s, excess failures 4.6, budget spent 3.1e-07
+```
+::::
+:::
+
+The tenth integrative exercise asks how many nines the feed can promise. It adds up what a month takes from the error budget of @sec-slos: a background error rate, bad
+releases caught by the staged rollout of @sec-safe-change, region failures and a correlated event of @sec-multi-region, all weighted by the daily traffic as in
+@prp-error-budget (d), and ends in a bound on the probability that the budget runs out, which no section proves.
+
+::: {#exr-reliability-and-operations-int-promised-nines}
+#### How many nines the feed can promise
+
+Over a month of $\Delta = 30$ days the feed receives $\lambda(t) = 1.2 \times 10^4$ requests a second during $4$ peak hours of each day and $4560$ during the other $20$, an
+average of $\bar\lambda = 5800$. Measure the budget's spending in equivalent seconds, the failures divided by $\bar\lambda$, so that the budget is $(1 - A^*)\Delta$ seconds and
+the spent fraction is $S$. Independently: a background error rate $e_0 = 0.03\%$; $8$ releases, each bad with probability $0.1$ and then failing $\delta = 5\%$ more of its
+requests, served to $f_1 = 1\%$ for $30$ minutes and caught then with probability $0.9$, otherwise caught after a second stage at $f_2 = 10\%$ for $30$ minutes (@prp-rollout
+(a)); region failures as a Poisson process of rate one a month (@def-poisson-process), each failing a third of the requests for $\theta = 150\,\mathrm{s}$
+(@exr-reliability-and-operations-int-losing-a-region); and with probability $c = 0.01$ a correlated event that takes all regions down for $4$ hours (@prp-regions (a)).
+Releases and outages start at times uniform over the month. (a) Show that an outage of the fraction $\varphi$ of requests for $\theta$ spends on average $\varphi\theta$ equivalent seconds,
+as if the traffic were constant, and at most $2.07\varphi\theta$ (@prp-error-budget (d)). Find $\mathbb E S$ for $A^* = 99\%, 99.5\%, 99.9\%, 99.95\%$. (b) Which is the
+strictest of these objectives with $\mathbb E S \leq 1/2$? (c) For that objective, prove $c \leq \mathbb P(S \geq 1) \leq c + \mathbb P(\operatorname{Poisson}(1) \geq 16)$,
+and compare with Markov's bound $\mathbb P(S \geq 1) \leq \mathbb E S$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) An outage starting at $u$ fails $\varphi\int_u^{u + \theta}\lambda(t)\,dt$ requests, $\varphi\int_u^{u + \theta}\lambda(t)\,dt/\bar\lambda$ equivalent seconds; this is the
+request-weighted count of @prp-error-budget (d). For $U$ uniform on $[0, \Delta]$, exchanging the integrals,
+$$
+\mathbb E\int_U^{U + \theta}\lambda(t)\,dt = \frac1\Delta\int_0^\theta\int_0^\Delta\lambda(u + s)\,du\,ds = \frac1\Delta\int_0^\theta\bar\lambda\Delta\,ds = \bar\lambda\theta ,
+$$
+because $\lambda$ has period one day and $[s, s + \Delta]$ holds thirty whole days for every $s$. So the outage spends $\varphi\theta$ on average, and at most
+$\varphi\theta \times 1.2 \times 10^4/5800 = 2.07\varphi\theta$ since $\lambda \leq 1.2 \times 10^4$. By linearity of expectation the month's mean spending is the sum of its
+sources'. The background spends $e_0\Delta = 777.6\,\mathrm{s}$. A bad release, an outage of the fraction $\delta f_1$ for $1800\,\mathrm{s}$ followed with probability $0.1$ by one of $\delta f_2$, spends
+$\delta(f_1 \times 1800 + 0.1 \times f_2 \times 1800) = 0.05 \times 36 = 1.8\,\mathrm{s}$ on average by @prp-rollout (a) and the above, and $8 \times 0.1 = 0.8$ releases are bad on average: $1.44\,\mathrm{s}$. The region failures number $R \sim \operatorname{Poisson}(1)$ by
+@def-poisson-process (4), independently of their start times, each spending $\theta/3 = 50\,\mathrm{s}$ on average: $50\,\mathrm{s}$. The correlated event spends $c \times
+14\,400 = 144\,\mathrm{s}$. In all $973.0\,\mathrm{s}$, so $\mathbb E S = 973.0/((1 - A^*)\Delta)$: $0.038$, $0.075$, $0.375$ and $0.751$.
+
+(b) $99.9\%$: $\mathbb E S = 0.375$, while $99.95\%$ expects to spend three quarters of its budget, mostly on the background.
+
+(c) Take $A^* = 99.9\%$, a budget of $2592\,\mathrm{s}$. The correlated event, wherever it starts, spends at least $14\,400 \times 4560/5800 = 11\,321\,\mathrm{s}$, more than the
+budget, so $\mathbb P(S \geq 1) \geq c$. Without it, the background spends $777.6\,\mathrm{s}$, the releases at most $2.07 \times 8 \times 0.05 \times (18 + 180) = 163.9\,\mathrm{s}$ by (a), and each
+region failure at most $2.07 \times 50 = 103.4\,\mathrm{s}$; exhausting the budget needs $777.6 + 163.9 + 103.4R \geq 2592$, that is $R \geq 16$. So $\{S \geq 1\}$ lies in
+the union of the correlated event and $\{R \geq 16\}$, and $\mathbb P(S \geq 1) \leq c + \mathbb P(\operatorname{Poisson}(1) \geq 16) = 0.01 + 1.9 \times 10^{-14}$. Markov's
+inequality ([Probability and statistics](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-expectation), item 4) gives only $0.375$. The
+mean spending is mostly background, but the risk of missing the objective is almost all the correlated event: the feed promises $99.9\%$ in $99\%$ of months, and to do better it
+must make $c$ smaller, which by @prp-regions (a) more regions cannot do.
+
+## Python
+
+Check on $10^6$ simulated months: the mean spending and the probability of exhausting the budget, against the formulas of (a) and the bounds of (c).
+
+```{.python .run}
+import numpy as np, math
+rng = np.random.default_rng(1307)
+day, Delta, lam_bar = 86400.0, 30 * 86400.0, 5800.0
+def Lam(t):                          # requests by time t: 1.2e4 a second in the first 4 h of each day, 4560 after
+    d, s = np.divmod(t, day)
+    return d * lam_bar * day + np.where(s < 4 * 3600, 1.2e4 * s, 1.2e4 * 4 * 3600 + 4560 * (s - 4 * 3600))
+def spent(start, dur):               # equivalent seconds of a full outage of length dur
+    return (Lam(start + dur) - Lam(start)) / lam_bar
+e0, delta, theta, c, T_c, M = 3e-4, 0.05, 150.0, 0.01, 4 * 3600.0, 10**6
+E_eq = e0 * Delta + 8 * 0.1 * delta * (0.01 * 1800 + 0.1 * 0.1 * 1800) + 1.0 * theta / 3 + c * T_c
+bad = rng.binomial(8, 0.1, M); who = np.repeat(np.arange(M), bad); u = rng.uniform(0, Delta, who.size)
+late = rng.random(who.size) < 0.1                      # caught only after the second stage
+S_rel = np.bincount(who, weights=delta * (0.01 * spent(u, 1800) + late * 0.1 * spent(u + 1800, 1800)), minlength=M)
+R = rng.poisson(1.0, M); who = np.repeat(np.arange(M), R)
+S_reg = np.bincount(who, weights=spent(rng.uniform(0, Delta, who.size), theta) / 3, minlength=M)
+corr = rng.random(M) < c
+S_eq = e0 * Delta + S_rel + S_reg + np.where(corr, spent(rng.uniform(0, Delta, M), T_c), 0.0)
+for A in (0.99, 0.995, 0.999, 0.9995):
+    B = (1 - A) * Delta
+    print(f"A* = {A}: E S = {E_eq / B:.4f}, simulated {S_eq.mean() / B:.4f} +- {S_eq.std() / B / math.sqrt(M):.4f}; P(S >= 1) simulated {np.mean(S_eq >= B):.4f}")
+tail = sum(math.exp(-1) / math.factorial(j) for j in range(16, 60))
+print(f"bounds at 99.9%: {c} <= P(S >= 1) <= {c} + {tail:.1e}; Markov {E_eq / (0.001 * Delta):.3f}")
+print("at 99.9%, S >= 1 exactly in the months with the correlated event:", bool(np.all((S_eq >= 0.001 * Delta) == corr)),
+      f"| their share {corr.mean():.4f} +- {math.sqrt(c * (1 - c) / M):.4f}, against c = {c}")
+print(f"least spent by the correlated event {4560 / lam_bar * T_c:.0f} s; most spent without it in the sample {S_eq[~corr].max():.0f} s of 2592")
+```
+
+```{.text .run-output}
+A* = 0.99: E S = 0.0375, simulated 0.0374 +- 0.0001; P(S >= 1) simulated 0.0008
+A* = 0.995: E S = 0.0751, simulated 0.0749 +- 0.0001; P(S >= 1) simulated 0.0031
+A* = 0.999: E S = 0.3754, simulated 0.3744 +- 0.0006; P(S >= 1) simulated 0.0099
+A* = 0.9995: E S = 0.7508, simulated 0.7487 +- 0.0012; P(S >= 1) simulated 0.0099
+bounds at 99.9%: 0.01 <= P(S >= 1) <= 0.01 + 1.9e-14; Markov 0.375
+at 99.9%, S >= 1 exactly in the months with the correlated event: True | their share 0.0099 +- 0.0001, against c = 0.01
+least spent by the correlated event 11321 s; most spent without it in the sample 1310 s of 2592
 ```
 ::::
 :::
