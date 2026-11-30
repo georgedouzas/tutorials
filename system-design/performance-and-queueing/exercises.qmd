@@ -5,8 +5,383 @@ pagetitle: "Performance and queueing: exercises"
 # Exercises {#sec-performance-and-queueing-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first sizes the feed tier from a latency
-requirement.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first three check a
+measured server against the M/M/1 model, turn monitoring counters into demands and a response time, and size a connection
+pool with Little's law and Erlang C. The middle four follow a slow dependency, find how busy the shards of a fan-out may be,
+plan and read a load test, and size the feed tier from its latency requirement. The last three bound the tail of a request
+that crosses two queues, derive the exact response-time distribution of the M/M/c queue, and solve a closed load test with
+one exponential server exactly, against the operational bounds.
+
+The first integrative exercise reads a one-minute measurement of a feed server. It combines the definitions of
+@sec-latency-throughput, the exact form of Little's law on a window from @sec-littles-law and the M/M/1 predictions of
+@sec-mm1, and asks whether the three agree.
+
+::: {#exr-performance-and-queueing-int-model-check}
+#### Checking a server against its model
+
+A feed server is observed for $\Delta = 60\,\mathrm{s}$, starting and ending idle and empty. In the window $72\,000$ requests arrive
+and complete, the server is busy for $36\,\mathrm{s}$, and the response times add up to $90\,\mathrm{s}$. (a) Give the arrival rate,
+the throughput, the utilisation and the busy time per request (@def-response-time, items 1 and 3). (b) Give the mean response time
+and the time-average number of requests in the server, using the first identity of the proof of @thm-littles-law. (c) Compare (b)
+with parts (b) and (c) of @thm-mm1 for the rates found in (a), give the model's p99 by part (d), and say how many of the
+$72\,000$ response times should exceed it, with its standard deviation, by part (d) of @prp-quantile-estimate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By item 1 of @def-response-time the arrival rate and the throughput are both $72\,000/60 = 1200$ per second, and by item 3 the
+utilisation is $36/60 = 0.6$. The busy time per request is $36/72\,000 = 0.5\,\mathrm{ms}$, a mean service time of $0.5\,\mathrm{ms}$, so
+$\mu = 2000$ per second.
+
+(b) The mean response time is $90/72\,000 = 1.25\,\mathrm{ms}$. In the proof of @thm-littles-law, $\int_0^\Delta Q(s)\,ds$ is the sum
+over requests of the part of $[a_i, d_i)$ inside the window; since the window starts and ends empty, every stay lies inside it, and
+$\int_0^\Delta Q = \sum_iW_i = 90\,\mathrm{s}$. The time-average number is $90/60 = 1.5$, which equals $XW = 1200 \times 0.00125$
+exactly: on such a window the law needs no limit.
+
+(c) With $\lambda = 1200$ and $\mu = 2000$, $\rho = 0.6$, and @thm-mm1 gives $L = 0.6/0.4 = 1.5$ and $W = 1/800 = 1.25\,\mathrm{ms}$,
+the measured values. Part (d) gives $t_{0.99} = \log 100/800 = 5.76\,\mathrm{ms}$. If the response times were independent, the
+number above it would be $\operatorname{Bin}(72\,000, 0.01)$ by part (d) of @prp-quantile-estimate, with mean $720$ and standard
+deviation $\sqrt{72\,000 \times 0.99 \times 0.01} = 26.7$, so a count between about $670$ and $770$ is consistent with the model.
+Successive response times of a queue are positively correlated, so the true spread is larger (@exr-qest-dependence); the
+interval is a first check, not a test.
+
+## Python
+
+A seeded SimPy simulation of the same server for one minute measures the quantities of (a) to (c).
+
+```{.python .run}
+import simpy, numpy as np
+from math import log, sqrt
+LAM, MU, DELTA = 1200.0, 2000.0, 60.0
+rng = np.random.default_rng(41)
+env = simpy.Environment()
+server = simpy.Resource(env, capacity=1)
+times, busy, area, last, inside = [], [0.0], [0.0], [0.0], [0]
+def change(delta):
+    area[0] += inside[0] * (env.now - last[0]); last[0] = env.now; inside[0] += delta
+def request():
+    start = env.now; change(+1)
+    with server.request() as r:
+        yield r
+        s = rng.exponential(1 / MU); busy[0] += s
+        yield env.timeout(s)
+    change(-1); times.append(env.now - start)
+def source():
+    while env.now < DELTA:
+        yield env.timeout(rng.exponential(1 / LAM))
+        env.process(request())
+env.process(source()); env.run()
+T, end = np.array(times), env.now
+X, W = len(T) / end, T.mean()
+p99 = log(100) / (MU - LAM)
+print(f"(a) X = {X:.0f}/s, utilisation {busy[0] / end:.3f}, busy time per request {busy[0] / len(T) * 1000:.3f} ms")
+print(f"(b) L = {area[0] / end:.3f}, X*W = {X * W:.3f}; theory L = {LAM / MU / (1 - LAM / MU):.3f}, "
+      f"W = {1000 / (MU - LAM):.3f} ms, measured W = {W * 1000:.3f} ms")
+n = len(T)
+print(f"(c) p99: theory {p99 * 1000:.2f} ms, empirical {np.sort(T)[int(np.ceil(0.99 * n)) - 1] * 1000:.2f} ms; "
+      f"above theory p99: {np.sum(T > p99)} (expected {0.01 * n:.0f} +- {sqrt(n * 0.99 * 0.01):.1f})")
+```
+
+```{.text .run-output}
+(a) X = 1202/s, utilisation 0.601, busy time per request 0.500 ms
+(b) L = 1.507, X*W = 1.507; theory L = 1.500, W = 1.250 ms, measured W = 1.254 ms
+(c) p99: theory 5.76 ms, empirical 5.74 ms; above theory p99: 708 (expected 721 +- 26.7)
+```
+::::
+:::
+
+The second integrative exercise starts from the counters that monitoring keeps. It combines the throughput and utilisation of
+@sec-latency-throughput, Little's law of @sec-littles-law and the service demands and bottleneck bound of @sec-open-closed, and needs
+no model of arrivals or service times.
+
+::: {#exr-performance-and-queueing-int-counters}
+#### From monitoring counters to the bottleneck
+
+In a one-minute window the feed service completes $90\,000$ requests; the application processor is busy $40.5\,\mathrm{s}$, the cache
+$4.5\,\mathrm{s}$ and the database $49.5\,\mathrm{s}$; and a gauge of the requests in flight averages $6.3$ over the window. Treat the
+window's averages as the limits of @thm-littles-law. (a) Give $X$, each utilisation and demand (@def-open-closed-system, item 2),
+check the utilisation law (part (a) of @prp-operational-bounds), and give the bottleneck and the largest throughput the service can
+sustain (part (b)). (b) Give the mean response time by Little's law, and how much of it is spent queueing rather than being served.
+(c) If the load grows by $5\%$ a month, after how many months does the bottleneck reach a utilisation of $0.9$, and after how many
+is it saturated?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $X = 90\,000/60 = 1500$ per second (@def-response-time, item 1). By item 2 of @def-open-closed-system the utilisations are $0.675$,
+$0.075$ and $0.825$ and the demands $D_{\mathrm{app}} = 40.5/90\,000 = 0.45\,\mathrm{ms}$, $D_{\mathrm{cache}} = 0.05\,\mathrm{ms}$ and
+$D_{\mathrm{db}} = 0.55\,\mathrm{ms}$; $XD_k$ reproduces each utilisation, as part (a) of @prp-operational-bounds says it must (its proof
+uses only the counts of item 2, so it holds for an open system too). The database is the bottleneck, and since $\rho_{\mathrm{db}} =
+XD_{\mathrm{db}} \leq 1$, $X \leq 1/D_{\mathrm{db}} = 1818$ per second (part (b), whose proof is the same).
+
+(b) By @thm-littles-law, $W = L/X = 6.3/1500 = 4.2\,\mathrm{ms}$. The service itself takes $D = 0.45 + 0.05 + 0.55 = 1.05\,\mathrm{ms}$
+on average, so $3.15\,\mathrm{ms}$, three quarters of the response time, is spent waiting.
+
+(c) The demands do not change with the load, so by the utilisation law $\rho_{\mathrm{db}}$ grows with $X$: $0.825 \times 1.05^m = 0.9$
+gives $m = \log(0.9/0.825)/\log 1.05 = 1.8$ months, and $\rho_{\mathrm{db}} = 1$ after $\log(1/0.825)/\log 1.05 = 3.9$ months. The
+database has less headroom than the processor suggests: a capacity alarm on the application servers alone, at $67.5\%$, would not
+fire before the service saturates.
+
+## Python
+
+The three parts from the counters.
+
+```{.python .run}
+from math import log
+delta, C, L = 60.0, 90_000, 6.3
+busy = {"app": 40.5, "cache": 4.5, "db": 49.5}          # seconds busy in the window
+X = C / delta
+D = {k: b / C * 1000 for k, b in busy.items()}          # ms per request
+for k in busy:
+    print(f"{k:5s}: rho = {busy[k] / delta:.3f}, D = {D[k]:.3f} ms, X*D = {X * D[k] / 1000:.3f}")
+k = max(D, key=D.get)
+W = L / X
+print(f"(a) X = {X:.0f}/s, bottleneck {k}, X <= {1000 / D[k]:.0f}/s")
+print(f"(b) W = L/X = {W * 1000:.2f} ms, total demand {sum(D.values()):.2f} ms, queueing {W * 1000 - sum(D.values()):.2f} ms")
+rho = busy[k] / delta
+print(f"(c) months to 0.9: {log(0.9 / rho) / log(1.05):.1f}, to 1.0: {log(1 / rho) / log(1.05):.1f}")
+```
+
+```{.text .run-output}
+app  : rho = 0.675, D = 0.450 ms, X*D = 0.675
+cache: rho = 0.075, D = 0.050 ms, X*D = 0.075
+db   : rho = 0.825, D = 0.550 ms, X*D = 0.825
+(a) X = 1500/s, bottleneck db, X <= 1818/s
+(b) W = L/X = 4.20 ms, total demand 1.05 ms, queueing 3.15 ms
+(c) months to 0.9: 1.8, to 1.0: 3.9
+```
+::::
+:::
+
+The third integrative exercise sizes a database connection pool. It combines Little's law of @sec-littles-law, which gives the mean
+number of connections in use whatever the pool, with the Erlang C formula of @sec-mmc, which says how many connections keep the wait
+short, and reads the result as a percentile in the sense of @sec-latency-throughput.
+
+::: {#exr-performance-and-queueing-int-connection-pool}
+#### A connection pool for the database
+
+An application server sends $360$ queries per second, as a Poisson stream, to a database through a pool of $c$ connections; each
+query holds a connection for an $\operatorname{Exp}$ time of mean $5\,\mathrm{ms}$. (a) How many connections are in use on average,
+by @thm-littles-law, and what is the smallest pool that can be stable? (b) Treating the pool as an M/M/c queue (@thm-erlang-c), find
+the smallest $c$ for which at most $5\%$ of queries wait for a connection, and the mean wait $W_q$. (c) For that $c$, give the p99 of
+the time to obtain a connection by part (d), and the smallest $c$ for which it is at most $1\,\mathrm{ms}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Apply @thm-littles-law to the connections in use: queries enter at $\lambda = 360$ per second and stay $5\,\mathrm{ms}$, so on
+average $360 \times 0.005 = 1.8$ connections are busy, whatever the pool size, as long as the pool keeps up. This is the offered load
+$a = \lambda/\mu = 1.8$ erlangs with $\mu = 200$; by part (a) of @thm-erlang-c a stationary regime needs $c > 1.8$, so at least two
+connections.
+
+(b) By part (b), $C(2, 1.8) = 1.8^2/3.8 = 0.853$, and the search in the Python tab gives $C(3, 1.8) = 0.355$, $C(4, 1.8) = 0.129$ and
+$C(5, 1.8) = 0.041$: the smallest pool is $c = 5$. By part (c), $W_q = C/(c\mu - \lambda) = 0.0405/640 = 0.063\,\mathrm{ms}$.
+
+(c) By part (d), $\mathbb P(T_q > t) = 0.0405e^{-640t}$. The wait has an atom at zero of mass $1 - C = 0.96$, so its p99 in the sense of
+item 2 of @def-response-time is the smallest $t$ with $\mathbb P(T_q > t) \leq 0.01$, $t = \log(0.0405/0.01)/640 = 2.19\,\mathrm{ms}$.
+With $c = 6$, $C = 0.011$ and the p99 is $\log(C/0.01)/840 = 0.13\,\mathrm{ms}$; with $c = 7$, $C < 0.01$ and the p99 is zero. Six
+connections meet the $1\,\mathrm{ms}$ target, while the mean number in use stays $1.8$: the pool is sized by its tail, not by
+Little's law.
+
+## Python
+
+The search over $c$.
+
+```{.python .run}
+from math import exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+lam, mu = 360.0, 200.0
+print(f"(a) busy connections a = {lam / mu:.1f}")
+for c in range(2, 8):
+    C, theta = erlang_c(c, lam / mu), c * mu - lam
+    p99 = max(0.0, log(C / 0.01)) / theta
+    print(f"c = {c}: C = {C:.4f}, W_q = {C / theta * 1000:.3f} ms, p99 of the wait = {p99 * 1000:.2f} ms")
+```
+
+```{.text .run-output}
+(a) busy connections a = 1.8
+c = 2: C = 0.8526, W_q = 21.316 ms, p99 of the wait = 111.14 ms
+c = 3: C = 0.3547, W_q = 1.478 ms, p99 of the wait = 14.87 ms
+c = 4: C = 0.1285, W_q = 0.292 ms, p99 of the wait = 5.80 ms
+c = 5: C = 0.0405, W_q = 0.063 ms, p99 of the wait = 2.19 ms
+c = 6: C = 0.0111, W_q = 0.013 ms, p99 of the wait = 0.13 ms
+c = 7: C = 0.0027, W_q = 0.003 ms, p99 of the wait = 0.00 ms
+```
+::::
+:::
+
+The fourth integrative exercise follows a slow dependency through a service. It combines the fan-out of the previous chapter
+with Little's law of @sec-littles-law, and shows how a pool of threads, rather than the processor, comes to limit the server.
+
+::: {#exr-performance-and-queueing-int-2}
+#### A slow dependency
+
+Each feed request calls $5$ shards of a ranking service in parallel and waits for all of them; each call holds a thread of the feed
+server. (a) If each shard's response time is $\operatorname{Exp}$ with mean $4\,\mathrm{ms}$, what is the p99 of the slowest of five
+(@prp-fan-out-tail)? (b) With $1192$ requests per second per feed server, how many threads are busy waiting for the ranking calls on
+average, if a request holds one thread for the slowest call's duration, whose mean is $4(1 + \frac12 + \frac13 + \frac14 +
+\frac15)\,\mathrm{ms}$ (@thm-littles-law)? (c) The shards slow down to a mean of $40\,\mathrm{ms}$; with a pool of $64$ threads, what
+throughput can a feed server sustain?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The request's p99 is a shard's $0.99^{1/5}$-quantile, $-4\log(1 - 0.99^{1/5}) = 24.8\,\mathrm{ms}$. (b) The slowest of five
+exponentials has mean $4 \times 2.283 = 9.13\,\mathrm{ms}$, so $1192 \times 0.00913 = 10.9$ threads. (c) The mean becomes
+$91.3\,\mathrm{ms}$, and $64$ threads sustain at most $64/0.0913 = 701$ requests per second, below the $1192$ that arrive: the pool,
+not the processor, limits the server, and its queue grows.
+
+## Python
+
+The three numbers.
+
+```{.python .run}
+from math import log
+mean, n, rate, pool = 4.0, 5, 1192, 64
+p99 = -mean * log(1 - 0.99 ** (1 / n))
+harmonic = sum(1 / k for k in range(1, n + 1))
+print(f"(a) p99 {p99:.1f} ms; (b) threads {rate * mean * harmonic / 1000:.1f}; "
+      f"(c) max throughput {pool / (10 * mean * harmonic / 1000):.0f}/s")
+```
+
+```{.text .run-output}
+(a) p99 24.8 ms; (b) threads 10.9; (c) max throughput 701/s
+```
+::::
+:::
+
+The fifth integrative exercise asks how busy the shards of a fan-out may be. It combines the M/M/1 percentile of @sec-mm1 with the
+fan-out of the previous chapter and the test sizes of @sec-latency-throughput, and then asks what the independence that the fan-out
+result assumes is worth when every shard receives the same requests.
+
+::: {#exr-performance-and-queueing-int-shard-utilisation}
+#### How busy may a shard be?
+
+A search request is sent in parallel to $n = 20$ shards and completes when the last answers; each shard is an M/M/1 queue with $\mu =
+1000$ per second, and every shard receives every request. The request must have $t_{0.99} \leq 25\,\mathrm{ms}$. (a) Assuming the
+shards' response times independent, find the largest arrival rate and utilisation of a shard (@prp-fan-out-tail (b), @thm-mm1 (d)),
+and compare with a request served by one shard. (b) How many shard calls must a test of one shard record to see at least one above the
+shard's required quantile with probability $0.95$, and how many requests a test of the whole fan-out (@prp-quantile-estimate (c))?
+(c) The shards' queues are fed by the same arrivals, so their response times are not independent. Which hypothesis of
+@prp-fan-out-tail fails, and what does a simulation with common arrivals find for the p99 at the rate of (a)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By part (b) of @prp-fan-out-tail the request's p99 is a shard's $q$-quantile with $q = 0.99^{1/20} = 0.999498$, and by part (d) of
+@thm-mm1 that quantile is $\log\bigl(1/(1 - q)\bigr)/(\mu - \lambda) = 7.60/(\mu - \lambda)$. It is at most $25\,\mathrm{ms}$ when $\mu
+- \lambda \geq 7.60/0.025 = 304$ per second: $\lambda \leq 696$ per second and $\rho \leq 0.696$. A request served by one shard needs
+only $\mu - \lambda \geq \log 100/0.025 = 184$, that is $\rho \leq 0.816$: the fan-out costs twelve points of utilisation, because
+each shard must meet a p99.95 instead of a p99.
+
+(b) By part (c) of @prp-quantile-estimate a test of one shard needs $n \geq \log 0.05/\log 0.999498 = 5961.5$, so $5962$ calls, to see
+a value above its $0.999498$-quantile with probability $0.95$; a test of the whole request needs $\log 0.05/\log 0.99$, so $299$
+requests. A shard's own test must be twenty times longer than the request's, which is why a fan-out's shards are tested with far
+more samples than its front end.
+
+(c) Part (b) of @prp-fan-out-tail assumes $T_1, \dots, T_n$ independent, and shards that receive the same arrivals are not: a burst of
+arrivals lengthens every shard's queue at once. The simulation in the Python tab, with the arrival rate of (a), common arrival times
+and independent service times, finds a p99 of $24.5\,\mathrm{ms}$, just below the target. In this case the shared bursts make the
+shards' delays rise and fall together, and the maximum of such delays is smaller than that of independent ones with the same laws, so
+the computation of (a) is on the safe side. This is a finding of the simulation, not a result of the chapter.
+
+## Python
+
+Parts (a) and (b), and a simulation of (c): at a FIFO server the next request's wait is the previous one's wait plus its service,
+minus the gap between them, or zero, which the loop applies to all twenty shards at once.
+
+```{.python .run}
+import numpy as np
+from math import ceil, log
+n, mu, tau = 20, 1000.0, 0.025
+q = 0.99 ** (1 / n)
+lam = mu - log(1 / (1 - q)) / tau
+print(f"(a) shard quantile {q:.6f}; lambda <= {lam:.0f}/s, rho <= {lam / mu:.3f}; "
+      f"without fan-out rho <= {(mu - log(100) / tau) / mu:.3f}")
+print(f"(b) tests: {ceil(log(0.05) / log(q))} shard calls, {ceil(log(0.05) / log(0.99))} requests")
+rng = np.random.default_rng(5)
+N = 200_000
+gaps = rng.exponential(1 / lam, size=N)            # the same arrivals reach every shard
+service = rng.exponential(1 / mu, size=(N, n))     # independent services
+wait, T = np.zeros(n), np.empty(N)
+for i in range(N):
+    if i:
+        wait = np.maximum(0.0, wait - gaps[i])
+    T[i] = (wait + service[i]).max()
+    wait = wait + service[i]
+T = T[10_000:]
+print(f"(c) simulated request p99 {np.quantile(T, 0.99) * 1000:.1f} ms (independent shards: {tau * 1000:.0f} ms); "
+      f"P(T > 25 ms) = {np.mean(T > tau):.4f}")
+```
+
+```{.text .run-output}
+(a) shard quantile 0.999498; lambda <= 696/s, rho <= 0.696; without fan-out rho <= 0.816
+(b) tests: 5962 shard calls, 299 requests
+(c) simulated request p99 24.5 ms (independent shards: 25 ms); P(T > 25 ms) = 0.0087
+```
+::::
+:::
+
+The sixth integrative exercise plans a load test and reads its result. It combines the operational bounds of @sec-open-closed with
+the M/M/1 model of @sec-mm1, so that a model and a measurement check each other.
+
+::: {#exr-performance-and-queueing-int-3}
+#### Planning and reading a load test
+
+A closed test drives one feed server and its database with think time $Z = 50\,\mathrm{ms}$ and the demands of @exm-oc-demands. (a)
+Give $M^*$ and the throughput bound (@prp-operational-bounds). (b) At $M = 60$ the test measures $X = 1150$ requests per second; give $W$
+by the response time law, and the database's utilisation. (c) If the database alone behaved as an M/M/1 queue at that utilisation,
+what would its mean response time per visit be, with a service time of $2\,\mathrm{ms}$ per query (@thm-mm1)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $M^* = (1.15 + 50)/0.6 = 85$ users, $X \leq 1667$ per second. (b) $W = 60/1150 - 0.05 = 2.17\,\mathrm{ms}$; $\rho_{\mathrm{db}} =
+1150 \times 0.0006 = 0.69$. (c) $2/(1 - 0.69) = 6.5\,\mathrm{ms}$ per query; with $30\%$ of requests querying, $1.9\,\mathrm{ms}$ per
+request on average, close to the measured $W$ minus the application's $0.5\,\mathrm{ms}$ processing, which is how a model and a test
+check each other.
+
+## Python
+
+The three parts.
+
+```{.python .run}
+D, Dmax, Z = 1.15e-3, 0.6e-3, 0.050
+M, X = 60, 1150
+W = M / X - Z
+rho_db = X * Dmax
+per_query = 2e-3 / (1 - rho_db)
+print(f"(a) M* = {(D + Z) / Dmax:.0f}, X <= {1 / Dmax:.0f}/s")
+print(f"(b) W = {W * 1000:.2f} ms, rho_db = {rho_db:.2f}")
+print(f"(c) {per_query * 1000:.1f} ms per query, {0.3 * per_query * 1000:.1f} ms per request")
+```
+
+```{.text .run-output}
+(a) M* = 85, X <= 1667/s
+(b) W = 2.17 ms, rho_db = 0.69
+(c) 6.5 ms per query, 1.9 ms per request
+```
+::::
+:::
+
+The seventh integrative exercise sizes the whole feed tier from its latency requirement. It sets the separate M/M/1 queues of
+@sec-mm1 against the shared M/M/c queue of @sec-mmc, and ends with the test length of @sec-latency-throughput.
 
 ::: {#exr-performance-and-queueing-int-1}
 #### Sizing the feed tier from its requirement
@@ -58,86 +433,308 @@ print(f"(c) at least {ceil(log(0.05) / log(0.99))} measurements per step")
 ::::
 :::
 
-The second integrative exercise follows a slow dependency through a service. It combines Little's law, the M/M/c queue and fan-out.
+The eighth integrative exercise follows a request through two queues, the application server and, for a cache miss, the database.
+It combines the demands and utilisation law of @sec-open-closed, the M/M/1 queue of @sec-mm1 and Little's law of @sec-littles-law with
+the latency budget of the previous chapter, and ends with a tail bound that holds whatever the dependence between the two stages.
 
-::: {#exr-performance-and-queueing-int-2}
-#### A slow dependency
+::: {#exr-performance-and-queueing-int-two-stages}
+#### Two stages and a latency budget
 
-Each feed request calls $5$ shards of a ranking service in parallel and waits for all of them; each call holds a thread of the feed
-server. (a) If each shard's response time is $\operatorname{Exp}$ with mean $4\,\mathrm{ms}$, what is the p99 of the slowest of five
-(@prp-fan-out-tail)? (b) With $1192$ requests per second per feed server, how many threads are busy waiting for the ranking calls on
-average, if a request holds one thread for the slowest call's duration, whose mean is $4(1 + \frac12 + \frac13 + \frac14 +
-\frac15)\,\mathrm{ms}$ (@thm-littles-law)? (c) The shards slow down to a mean of $40\,\mathrm{ms}$; with a pool of $64$ threads, what
-throughput can a feed server sustain?
+Feed requests arrive as a Poisson stream of $\lambda = 1192$ per second at an application server with $\mu_{\mathrm{app}} = 2000$; after
+it, the $30\%$ that miss the cache, chosen independently, query a database with $\mu_{\mathrm{db}} = 500$ ($2\,\mathrm{ms}$ a query),
+which serves this server alone. Assume that each stage, on its own, behaves as an M/M/1 queue at its own arrival rate, which the code
+tab checks. (a) Give the demands, the utilisations and the bottleneck (@exm-oc-demands, @prp-operational-bounds (a) and (b)). (b)
+Give the mean response time by @prp-latency-budget (a) and @thm-mm1 (c), and check it with Little's law against the mean numbers of
+@thm-mm1 (b). (c) Using @prp-latency-budget (b), choose $\tau_{\mathrm{app}}$ and $\tau_{\mathrm{db}}$ so that $\mathbb P(T >
+\tau_{\mathrm{app}} + \tau_{\mathrm{db}}) \leq 0.01$, first with the $1\%$ split equally and then with the split that makes the sum
+smallest. (d) Compare the bound with the p99 of a simulation.
 :::
 
 ::: {.callout-note .solution collapse="true" title="Solution"}
 :::: {.panel-tabset .solution-tabs}
 ## Solution
 
-(a) The request's p99 is a shard's $0.99^{1/5}$-quantile, $-4\log(1 - 0.99^{1/5}) = 24.8\,\mathrm{ms}$. (b) The slowest of five
-exponentials has mean $4 \times 2.283 = 9.13\,\mathrm{ms}$, so $1192 \times 0.00913 = 10.9$ threads. (c) The mean becomes
-$91.3\,\mathrm{ms}$, and $64$ threads sustain at most $64/0.0913 = 701$ requests per second, below the $1192$ that arrive: the pool,
-not the processor, limits the server, and its queue grows.
+(a) As in @exm-oc-demands, ignoring the cache, $D_{\mathrm{app}} = 0.5\,\mathrm{ms}$ and $D_{\mathrm{db}} = 0.3 \times 2 = 0.6\,\mathrm{ms}$. By part (a) of
+@prp-operational-bounds, $\rho_{\mathrm{app}} = 1192 \times 0.0005 = 0.596$ and $\rho_{\mathrm{db}} = 1192 \times 0.0006 = 0.715$; the
+database is the bottleneck, and the server can carry at most $1/D_{\mathrm{db}} = 1667$ requests per second (part (b)). The database
+receives $0.3 \times 1192 = 357.6$ queries per second.
+
+(b) Write $T = T_{\mathrm{app}} + B\,T_{\mathrm{db}}$, with $B$ the indicator of a miss. By @thm-mm1 (c), $\mathbb E[T_{\mathrm{app}}] =
+1/(2000 - 1192) = 1.238\,\mathrm{ms}$ and a query's response time has mean $1/(500 - 357.6) = 7.022\,\mathrm{ms}$, so the database stage
+has mean $0.3 \times 7.022 = 2.107\,\mathrm{ms}$ per request, and @prp-latency-budget (a) gives $W = 3.344\,\mathrm{ms}$. By @thm-mm1
+(b) the two queues hold $0.596/0.404 = 1.475$ and $0.715/0.285 = 2.511$ requests on average, $3.986$ in all, and Little's law for the
+whole path gives the same, $\lambda W = 1192 \times 0.003344 = 3.986$.
+
+(c) By @thm-mm1 (d), $\mathbb P(T_{\mathrm{app}} > \tau) = e^{-808\tau}$, and since $B$ is independent of the query's response time,
+$\mathbb P(BT_{\mathrm{db}} > \tau) = 0.3e^{-142.4\tau}$. Part (b) of @prp-latency-budget gives $\mathbb P(T > \tau_{\mathrm{app}} +
+\tau_{\mathrm{db}}) \leq \varepsilon_{\mathrm{app}} + \varepsilon_{\mathrm{db}}$ with $\tau_{\mathrm{app}} = \log(1/\varepsilon_{\mathrm{app}})/808$
+and $\tau_{\mathrm{db}} = \log(0.3/\varepsilon_{\mathrm{db}})/142.4$, whatever the dependence between the stages. The equal split
+$0.005 + 0.005$ gives $6.56 + 28.75 = 35.31\,\mathrm{ms}$. To minimise the sum under $\varepsilon_{\mathrm{app}} + \varepsilon_{\mathrm{db}}
+= 0.01$, set the derivative of $\tau_{\mathrm{app}} + \tau_{\mathrm{db}}$ along the constraint to zero: $-1/(808\varepsilon_{\mathrm{app}})
++ 1/(142.4\varepsilon_{\mathrm{db}}) = 0$, so $808\varepsilon_{\mathrm{app}} = 142.4\varepsilon_{\mathrm{db}}$, $\varepsilon_{\mathrm{db}} =
+0.01/(1 + 142.4/808) = 0.0085$ and $\varepsilon_{\mathrm{app}} = 0.0015$; the sum is convex in $\varepsilon_{\mathrm{app}}$, so this is
+the minimum, $8.05 + 25.02 = 33.07\,\mathrm{ms}$. The slower stage gets most of the error budget.
+
+(d) The seeded simulation in the Python tab finds a p99 of about $25.6\,\mathrm{ms}$ and a mean of $3.37\,\mathrm{ms}$, close to (b).
+The bound of (c) is $30\%$ above the p99: the union bound counts the requests that exceed both thresholds twice and ignores that a fast
+application stage leaves room for a slower query. The simulation also checks the assumption on the database stage: the fraction of
+requests whose database stage exceeds $25\,\mathrm{ms}$ is close to the model's $0.3e^{-142.4 \times 0.025} = 0.0085$, within the
+noise of a tail estimate from correlated measurements.
 
 ## Python
 
-The three numbers.
+The parts (b) and (c), and a SimPy simulation of the two stages.
 
 ```{.python .run}
-from math import log
-mean, n, rate, pool = 4.0, 5, 1192, 64
-p99 = -mean * log(1 - 0.99 ** (1 / n))
-harmonic = sum(1 / k for k in range(1, n + 1))
-print(f"(a) p99 {p99:.1f} ms; (b) threads {rate * mean * harmonic / 1000:.1f}; "
-      f"(c) max throughput {pool / (10 * mean * harmonic / 1000):.0f}/s")
+import simpy, numpy as np
+from math import exp, log
+LAM, MU_APP, MU_DB, P, N = 1192.0, 2000.0, 500.0, 0.3, 300_000
+th_app, th_db = MU_APP - LAM, MU_DB - P * LAM
+W = 1 / th_app + P / th_db
+print(f"(b) W = {W * 1000:.3f} ms; L = {LAM * W:.3f} = {LAM / MU_APP / (1 - LAM / MU_APP):.3f} "
+      f"+ {P * LAM / MU_DB / (1 - P * LAM / MU_DB):.3f}")
+e_db = 0.01 / (1 + th_db / th_app); e_app = 0.01 - e_db
+for name, e1, e2 in (("equal", 0.005, 0.005), ("best", e_app, e_db)):
+    t1, t2 = log(1 / e1) / th_app, log(P / e2) / th_db
+    print(f"(c) {name:5s} split: eps = {e1:.4f} + {e2:.4f}, tau = {t1 * 1000:.2f} + {t2 * 1000:.2f} = {(t1 + t2) * 1000:.2f} ms")
+rng = np.random.default_rng(8)
+env = simpy.Environment()
+app, db = simpy.Resource(env, capacity=1), simpy.Resource(env, capacity=1)
+total, db_stage = [], []
+def request():
+    t0 = env.now
+    with app.request() as r:
+        yield r
+        yield env.timeout(rng.exponential(1 / MU_APP))
+    t1 = env.now
+    if rng.random() < P:
+        with db.request() as r:
+            yield r
+            yield env.timeout(rng.exponential(1 / MU_DB))
+    total.append(env.now - t0); db_stage.append(env.now - t1)
+def source():
+    for _ in range(N):
+        yield env.timeout(rng.exponential(1 / LAM))
+        env.process(request())
+env.process(source()); env.run()
+T, B = np.array(total[20_000:]), np.array(db_stage[20_000:])
+print(f"(d) simulated W = {T.mean() * 1000:.3f} ms, p99 = {np.quantile(T, 0.99) * 1000:.1f} ms; "
+      f"P(db stage > 25 ms) = {np.mean(B > 0.025):.4f} (model {P * exp(-th_db * 0.025):.4f})")
 ```
 
 ```{.text .run-output}
-(a) p99 24.8 ms; (b) threads 10.9; (c) max throughput 701/s
+(b) W = 3.344 ms; L = 3.986 = 1.475 + 2.511
+(c) equal split: eps = 0.0050 + 0.0050, tau = 6.56 + 28.75 = 35.31 ms
+(c) best  split: eps = 0.0015 + 0.0085, tau = 8.05 + 25.02 = 33.07 ms
+(d) simulated W = 3.365 ms, p99 = 25.6 ms; P(db stage > 25 ms) = 0.0092 (model 0.0085)
 ```
 ::::
 :::
 
-The third integrative exercise plans a load test and reads its result. It combines the operational bounds with the M/M/1 model.
+The ninth integrative exercise derives a result that no section contains, the distribution of the response time in the M/M/c queue.
+It combines the waiting-time law of @sec-mmc with the exponential services of @sec-mm1, reduces to the M/M/1 result for one server, and
+returns to the feed tier of the seventh exercise and the percentiles of @sec-latency-throughput.
 
-::: {#exr-performance-and-queueing-int-3}
-#### Planning and reading a load test
+::: {#exr-performance-and-queueing-int-shared-pool-tail}
+#### The response-time tail of a shared pool
 
-A closed test drives one feed server and its database with think time $Z = 50\,\mathrm{ms}$ and the demands of @exm-oc-demands. (a)
-Give $M^*$ and the throughput bound (@prp-operational-bounds). (b) At $M = 60$ the test measures $X = 1150$ requests per second; give $W$
-by the response time law, and the database's utilisation. (c) If the database alone behaved as an M/M/1 queue at that utilisation,
-what would its mean response time per visit be, with a service time of $2\,\mathrm{ms}$ per query (@thm-mm1)?
+In the M/M/c queue of @thm-erlang-c let $C = C(c, a)$, $\theta = c\mu - \lambda$, and let $T = T_q + S$ be a request's response time,
+its wait plus its own service time. (a) Show that, for $t \geq 0$,
+$$
+\mathbb P(T > t) = (1 - C)e^{-\mu t} + C\,\frac{\theta e^{-\mu t} - \mu e^{-\theta t}}{\theta - \mu}\quad(\theta \neq \mu), \qquad
+\mathbb P(T > t) = (1 - C)e^{-\mu t} + C(1 + \mu t)e^{-\mu t}\quad(\theta = \mu),
+$$
+and that $\mathbb P(T > t) \geq e^{-\mu t}$. (b) Show that for $c = 1$ the formula is part (d) of @thm-mm1. (c) For the feed tier ($\lambda =
+1.74 \times 10^5$, $\mu = 2000$), find the smallest $c$ with $t_{0.99} \leq 2.5\,\mathrm{ms}$, the same for $5\%$ more traffic, and the
+number of separate M/M/1 servers that random assignment would need; give the exact p99 for the $113$ servers of
+@exr-performance-and-queueing-int-1.
 :::
 
-::: {.callout-note .solution collapse="true" title="Solution"}
+::: {.callout-note .solution collapse="true" title="Proof"}
 :::: {.panel-tabset .solution-tabs}
-## Solution
+## Proof
 
-(a) $M^* = (1.15 + 50)/0.6 = 85$ users, $X \leq 1667$ per second. (b) $W = 60/1150 - 0.05 = 2.17\,\mathrm{ms}$; $\rho_{\mathrm{db}} =
-1150 \times 0.0006 = 0.69$. (c) $2/(1 - 0.69) = 6.5\,\mathrm{ms}$ per query; with $30\%$ of requests querying, $1.9\,\mathrm{ms}$ per
-request on average, close to the measured $W$ minus the application's $0.5\,\mathrm{ms}$ processing, which is how a model and a test
-check each other.
+(a) Under FIFO service by the first free server, a request's wait is determined by the arrival times and the service times of the
+requests before it, and its own service time $S \sim \operatorname{Exp}(\mu)$ is independent of these by the hypotheses of
+@thm-erlang-c; so $T_q$ and $S$ are independent. By part (d) of @thm-erlang-c at $t = 0$, $\mathbb P(T_q > 0) = C$, and for $t \geq 0$,
+$\mathbb P(T_q > t \mid T_q > 0) = e^{-\theta t}$: the wait is $0$ with probability $1 - C$ and otherwise $Y \sim \operatorname{Exp}(\theta)$,
+independent of $S$. Hence $\mathbb P(T > t) = (1 - C)\mathbb P(S > t) + C\,\mathbb P(Y + S > t)$, with $\mathbb P(S > t) = e^{-\mu t}$.
+Conditioning on $S = s$,
+$$
+\mathbb P(Y + S > t) = \mathbb P(S > t) + \int_0^t\mu e^{-\mu s}e^{-\theta(t - s)}\,ds = e^{-\mu t} + \mu e^{-\theta t}\int_0^te^{-(\mu - \theta)s}\,ds .
+$$
+For $\theta \neq \mu$ the integral is $(1 - e^{-(\mu - \theta)t})/(\mu - \theta)$, and
+$$
+\mathbb P(Y + S > t) = e^{-\mu t} + \frac{\mu(e^{-\theta t} - e^{-\mu t})}{\mu - \theta} = \frac{\theta e^{-\mu t} - \mu e^{-\theta t}}{\theta - \mu};
+$$
+for $\theta = \mu$ the integral is $t$, and $\mathbb P(Y + S > t) = (1 + \mu t)e^{-\mu t}$. Finally, $Y + S \geq S$ gives $\mathbb P(Y + S
+> t) \geq e^{-\mu t}$, so $\mathbb P(T > t) \geq (1 - C)e^{-\mu t} + Ce^{-\mu t} = e^{-\mu t}$: no pool has a p99 below the service time's
+own, $\log 100/\mu$.
+
+(b) For $c = 1$, $C(1, a) = \rho = \lambda/\mu$ (the remark after @thm-erlang-c) and $\theta = \mu - \lambda \neq \mu$. Then
+$$
+\mathbb P(T > t) = (1 - \rho)e^{-\mu t} + \frac\lambda\mu\cdot\frac{(\mu - \lambda)e^{-\mu t} - \mu e^{-(\mu - \lambda)t}}{-\lambda} =
+(1 - \rho)e^{-\mu t} - (1 - \rho)e^{-\mu t} + e^{-(\mu - \lambda)t} = e^{-(\mu - \lambda)t},
+$$
+part (d) of @thm-mm1.
+
+(c) Here $a = 87$ and the floor of (a) is $\log 100/2000 = 2.30\,\mathrm{ms}$, so $2.5\,\mathrm{ms}$ is reachable. The search in the Python
+tab, which solves $\mathbb P(T > t) = 0.01$ by bisection (the function decreases in $t$), gives $c = 90$, at utilisation $0.967$, with a p99
+of $2.45\,\mathrm{ms}$. With $5\%$ more traffic, $a = 91.35 > 90$: the same pool has no stationary regime at all (@thm-erlang-c (a)), and
+$94$ servers are needed. Separate M/M/1 servers need, by part (d) of @thm-mm1, $\mu - \lambda_1 \geq \log 100/0.0025 = 1842$ per server,
+so $\lambda_1 \leq 158$ and $\lceil 1.74 \times 10^5/158\rceil = 1102$ servers. For the $113$ servers of
+@exr-performance-and-queueing-int-1, the exact p99 is $2.303\,\mathrm{ms}$, within $0.001\,\mathrm{ms}$ of the floor, as that exercise's
+bound suggested. A shared queue meets a tight tail with a pool at $97\%$ utilisation; what decides the size in practice is the margin
+for an error in the load, which near $\rho = 1$ is the difference between a short wait and an unstable queue.
 
 ## Python
 
-The three parts.
+Check on the feed tier: the formula of (a) for $c = 1$, the searches of (c), and seeded SimPy simulations of M/M/5 with $\lambda = 4$
+and $\mu = 1$ (the case $\theta = \mu$) and of the tier with $90$ servers.
 
 ```{.python .run}
-D, Dmax, Z = 1.15e-3, 0.6e-3, 0.050
-M, X = 60, 1150
-W = M / X - Z
-rho_db = X * Dmax
-per_query = 2e-3 / (1 - rho_db)
-print(f"(a) M* = {(D + Z) / Dmax:.0f}, X <= {1 / Dmax:.0f}/s")
-print(f"(b) W = {W * 1000:.2f} ms, rho_db = {rho_db:.2f}")
-print(f"(c) {per_query * 1000:.1f} ms per query, {0.3 * per_query * 1000:.1f} ms per request")
+import simpy, numpy as np
+from math import ceil, exp, lgamma, log
+def erlang_c(c, a):
+    logs = [n * log(a) - lgamma(n + 1) for n in range(c)]
+    tail = c * log(a) - lgamma(c + 1) + log(c / (c - a))
+    m = max(logs + [tail])
+    return exp(tail - m) / (sum(exp(x - m) for x in logs) + exp(tail - m))
+def tail(c, lam, mu, t):                        # P(T > t) of part (a)
+    C, th = erlang_c(c, lam / mu), c * mu - lam
+    mix = (1 + mu * t) * exp(-mu * t) if abs(th - mu) < 1e-9 else (th * exp(-mu * t) - mu * exp(-th * t)) / (th - mu)
+    return (1 - C) * exp(-mu * t) + C * mix
+def p99(c, lam, mu):                            # bisection on the decreasing tail
+    lo, hi = 0.0, 1.0
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if tail(c, lam, mu, mid) > 0.01 else (lo, mid)
+    return hi
+peak, mu, t = 1.74e5, 2000.0, 0.0025
+print(f"(b) c = 1, lambda = 1200: P(T > 2 ms) = {tail(1, 1200, mu, 0.002):.5f}, exp(-800 * 0.002) = {exp(-1.6):.5f}")
+for lam in (peak, 1.05 * peak):
+    c = next(c for c in range(int(lam / mu) + 1, 400) if tail(c, lam, mu, t) <= 0.01)
+    print(f"(c) lambda = {lam:,.0f}: c = {c} (utilisation {lam / mu / c:.3f}), p99 = {p99(c, lam, mu) * 1000:.2f} ms")
+print(f"(c) separate M/M/1 queues: {ceil(peak / (mu - log(100) / t))} servers; at c = 113, p99 = {p99(113, peak, mu) * 1000:.3f} ms")
+def simulate(c, lam, mu, n, seed):
+    rng = np.random.default_rng(seed)
+    env = simpy.Environment()
+    servers = simpy.Resource(env, capacity=c)
+    times = []
+    def request():
+        t0 = env.now
+        with servers.request() as r:
+            yield r
+            yield env.timeout(rng.exponential(1 / mu))
+        times.append(env.now - t0)
+    def source():
+        for _ in range(n):
+            yield env.timeout(rng.exponential(1 / lam))
+            env.process(request())
+    env.process(source()); env.run()
+    return np.array(times[n // 10:])
+for c, lam, m, s in ((5, 4.0, 1.0, 2.0), (90, peak, mu, 0.002)):
+    T = simulate(c, lam, m, 300_000, 13)
+    print(f"(a) c = {c}, a = {lam / m:.0f}: P(T > {s:g}) simulated {np.mean(T > s):.4f}, formula {tail(c, lam, m, s):.4f}")
 ```
 
 ```{.text .run-output}
-(a) M* = 85, X <= 1667/s
-(b) W = 2.17 ms, rho_db = 0.69
-(c) 6.5 ms per query, 1.9 ms per request
+(b) c = 1, lambda = 1200: P(T > 2 ms) = 0.20190, exp(-800 * 0.002) = 0.20190
+(c) lambda = 174,000: c = 90 (utilisation 0.967), p99 = 2.45 ms
+(c) lambda = 182,700: c = 94 (utilisation 0.972), p99 = 2.48 ms
+(c) separate M/M/1 queues: 1102 servers; at c = 113, p99 = 2.303 ms
+(a) c = 5, a = 4: P(T > 2) simulated 0.2905, formula 0.2853
+(a) c = 90, a = 87: P(T > 0.002) simulated 0.0226, formula 0.0244
+```
+::::
+:::
+
+The tenth integrative exercise solves a closed load test exactly. It combines the closed system and the operational bounds of
+@sec-open-closed with the exponential distribution of @sec-mm1, the birth-death method behind @thm-mm1 and Little's law of
+@sec-littles-law, and proves that the bounds are strict whenever requests can queue.
+
+::: {#exr-performance-and-queueing-int-closed-exact}
+#### A closed test against one exponential server
+
+A closed system (@def-open-closed-system) has $M$ users with $\operatorname{Exp}$ think times of mean $Z$ and one server with
+$\operatorname{Exp}$ service times of mean $D = 1/\mu$, all independent; so $D = D_{\max}$. Let $Q(t)$ be the number of requests at the
+server. (a) Explain with parts (1) and (2) of @def-poisson-process why $Q$ rises from $n$ to $n + 1$ at rate $b_n = (M - n)/Z$, and,
+taking as quoted, as in @thm-mm1, that $Q$ is a birth-death process on $\{0, \dots, M\}$ with these rates and $d_n = \mu$ and that
+long-run averages equal stationary means, find its stationary distribution. (b) Express $X$ and $W$ through $\pi_0$ and the mean
+number $L_s$ at the server, using @prp-operational-bounds and @thm-littles-law. (c) For $D = 1\,\mathrm{ms}$ and $Z = 10\,\mathrm{ms}$,
+compute $X$ and $W$ for $M = 1, 2, 11, 40$ and compare with the simulations of @exr-opb-simulate. (d) Prove that for $M = 1$ the
+throughput bound of @prp-operational-bounds (d) is attained, and that for $M \geq 2$ both throughput bounds and both response-time
+bounds are strict.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) With $n$ requests at the server, $M - n$ users are thinking. By part (1) of @def-poisson-process the remaining think time of each is
+$\operatorname{Exp}(1/Z)$, whatever it has already lasted, and by part (2) the first of these $M - n$ independent times to end is
+$\operatorname{Exp}((M - n)/Z)$: the next request arrives at rate $b_n = (M - n)/Z$, and $b_M = 0$. The proof of the stationary law in
+@prp-birth-death (1) uses only that the net flow $J_n = \pi_nb_n - \pi_{n+1}d_{n+1}$ between neighbouring states vanishes, and applies
+word for word to the finite chain on $\{0, \dots, M\}$; it gives detailed balance and
+$$
+\pi_n = \pi_0\prod_{k = 1}^n\frac{b_{k-1}}{d_k} = \pi_0\frac{M!}{(M - n)!}\Bigl(\frac DZ\Bigr)^n, \qquad \pi_0 = \Bigl(\sum_{n = 0}^M\frac{M!}{(M -
+n)!}\Bigl(\frac DZ\Bigr)^n\Bigr)^{-1},
+$$
+a finite sum, so the distribution exists for every $M$.
+
+(b) The server is busy exactly when $Q \geq 1$, so its utilisation is $1 - \pi_0$, and by the utilisation law (@prp-operational-bounds
+(a)) $X = (1 - \pi_0)/D$. Little's law (@thm-littles-law) for the server, whose requests enter at rate $X$ and stay $W$ on average, gives
+$L_s = \sum_nn\pi_n = XW$, so $W = L_s/X$; the response time law (part (c)) gives the same value, $W = M/X - Z$, since the thinking users,
+by Little's law for the think stage, number $M - L_s = XZ$ on average.
+
+(c) With $D/Z = 0.1$: for $M = 1$, $\pi_0 = 1/1.1$, $X = 90.9$ per second and $W = 1/90.9 - 0.01 = 1.000\,\mathrm{ms}$. For $M = 2$, the
+weights are $1, 0.2, 0.02$, $\pi_0 = 0.820$, $X = 180.3$ and $W = 1.091\,\mathrm{ms}$. The Python tab gives $X = 836.8$ and $W =
+3.146\,\mathrm{ms}$ for $M = 11$, and $X = 1000.0$, $W = 30.000\,\mathrm{ms}$ for $M = 40$, where $\pi_0 \approx 6 \times 10^{-13}$. The
+simulations of @exr-opb-simulate found $180$, $836$ and $1000$ per second and $1.09$, $3.16$ and $29.95\,\mathrm{ms}$: the exact values lie
+within their noise. A run of the same simulation at $M = 40$ in the Python tab measures $1000.4$ per
+second, above the bound $1/D_{\max}$ only by the noise of a finite run, since the bound is about long-run limits.
+
+(d) For $M = 1$ the only states are $0$ and $1$, so $L_s = \pi_1 = 1 - \pi_0$; by (b), $XW = XD$, so $W = D$ and $X = M/(W + Z) = 1/(D +
+Z)$, the first throughput bound. For $M \geq 2$: $\pi_0 > 0$, so $X = (1 - \pi_0)/D < 1/D = 1/D_{\max}$, and then $W = M/X - Z > MD_{\max}
+- Z$. Next, $L_s - (1 - \pi_0) = \sum_{n \geq 2}(n - 1)\pi_n > 0$, since $\pi_2 > 0$; by (b) this is $XW - XD > 0$, so $W > D$ and $X =
+M/(W + Z) < M/(D + Z)$. All four inequalities of @prp-operational-bounds (d) are strict: the gap between the real curve and the bounds
+is the queueing, $\sum_{n \geq 2}(n - 1)\pi_n$ requests waiting on average, which the bounds ignore. It is largest relative to the
+bounds near $M^* = (D + Z)/D_{\max} = 11$, where $X = 837$ against a bound of $1000$.
+
+## Python
+
+The exact solution of (a) and (b), and the simulation of @exr-opb-simulate with the same seed.
+
+```{.python .run}
+import heapq, numpy as np
+def exact(M, Z=0.010, S=0.001):
+    w = [1.0]
+    for n in range(1, M + 1):
+        w.append(w[-1] * (M - n + 1) * S / Z)          # pi_n / pi_0 of part (a)
+    pi = np.array(w) / sum(w)
+    X = (1 - pi[0]) / S
+    return X, M / X - Z, pi @ np.arange(M + 1) / X     # X, W by the response time law, W by Little at the server
+def closed(M, Z=0.010, S=0.001, n=100_000, seed=28):
+    rng = np.random.default_rng(seed)
+    ev = [(rng.exponential(Z), u) for u in range(M)]; heapq.heapify(ev)
+    free = total = 0.0
+    for _ in range(n):
+        t, u = heapq.heappop(ev)
+        free = max(free, t) + rng.exponential(S); total += free - t
+        heapq.heappush(ev, (free + rng.exponential(Z), u))
+    return n / free, total / n
+for M in (1, 2, 11, 40):
+    X, W, W_little = exact(M)
+    Xs, Ws = closed(M)
+    print(f"M = {M:2d}: exact X = {X:6.1f}, W = {W * 1000:6.3f} ms (Little {W_little * 1000:6.3f}); "
+          f"simulated X = {Xs:6.1f}, W = {Ws * 1000:6.3f} ms; bounds X <= {min(M / 0.011, 1000):6.1f}, W >= {max(1, M - 10):4.1f}")
+```
+
+```{.text .run-output}
+M =  1: exact X =   90.9, W =  1.000 ms (Little  1.000); simulated X =   90.9, W =  1.003 ms; bounds X <=   90.9, W >=  1.0
+M =  2: exact X =  180.3, W =  1.091 ms (Little  1.091); simulated X =  179.9, W =  1.091 ms; bounds X <=  181.8, W >=  1.0
+M = 11: exact X =  836.8, W =  3.146 ms (Little  3.146); simulated X =  835.9, W =  3.164 ms; bounds X <= 1000.0, W >=  1.0
+M = 40: exact X = 1000.0, W = 30.000 ms (Little 30.000); simulated X = 1000.4, W = 29.951 ms; bounds X <= 1000.0, W >= 30.0
 ```
 ::::
 :::
