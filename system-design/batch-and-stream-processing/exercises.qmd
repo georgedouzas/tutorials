@@ -5,7 +5,97 @@ pagetitle: "Batch and stream processing: exercises"
 # Exercises {#sec-batch-and-stream-processing-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first builds the views pipeline end to end.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first puts the
+speed layer's windows behind the serving layer of the Lambda architecture. The next three build the views pipeline end
+to end, count top photos and distinct viewers in fixed memory, and recompute a month after a bug. The middle three
+follow a viral photo through the nightly job, answer a weekly query from a sample and from a sketch, and count distinct
+viewers with registers as a combiner. The last three follow a crash of the stream processor to its sinks, replay the log
+under two watermarks, and prove how many photos a weekly heavy-hitter report lists falsely.
+
+The first integrative exercise combines the two neighbouring sections @sec-stream-processing and @sec-lambda-kappa. It
+puts the one-minute windows of the speed layer behind the serving layer, and asks where the batch cut-off may fall, how
+fresh the merged count is, and what the watermark's drops cost before the nightly batch corrects them.
+
+::: {#exr-batch-and-stream-processing-int-serving-windows}
+#### Windows behind the serving layer
+
+The serving layer of the views pipeline adds the batch view, which covers the views with event time before the cut-off
+$c$, to the speed layer's closed one-minute tumbling windows, $L = 60\,\mathrm{s}$, that start at or after $c$
+(@def-lambda-kappa (1)). The speed layer uses a watermark with delay $\delta = 30\,\mathrm{s}$ and drops late events
+(@def-stream-processing (3), (4)); views arrive at $\lambda = 5.8 \times 10^4$ per second, with delays that are
+exponential with mean $10\,\mathrm{s}$. (a) Show with @prp-windows (a) that, when $c$ is a multiple of $L$, every view
+at or after $c$ lies in exactly one of the windows counted, and find what the merge misses or counts twice when $c$
+lies $30\,\mathrm{s}$ after the start of a window. (b) At arrival time $t$ the largest event time received is $m \leq
+t$. Which windows are closed? How many seconds of the newest views does the merged count lack, at least, and at most for
+a steady stream with $m$ close to $t$? (c) About what fraction of today's views does the speed layer drop
+(@exr-win-drop-fraction)? Find the merged count's error for a photo with $10^6$ views in all, $2 \times 10^4$ of them
+today, and the delay that brings the drops down to $0.1\%$, with its cost in freshness.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Let $c = kL$. By @prp-windows (a) an event time $e \geq 0$ lies in exactly one tumbling window, $[jL, (j + 1)L)$
+with $j = \lfloor e/L\rfloor$, and this window starts at or after $c$ if and only if $j \geq k$, that is $e/L \geq k$,
+that is $e \geq c$. So the windows counted hold exactly the views at or after $c$, each once, and the batch view holds
+those before $c$: no view is counted twice or missed, apart from the speed layer's drops. If $c = jL + 30\,\mathrm{s}$,
+the window $[jL, jL + L)$ starts before $c$ and is not counted, and the next one starts at $c + 30\,\mathrm{s}$: the
+views of $[c, c + 30\,\mathrm{s})$, $30\lambda = 1.7 \times 10^6$ of them, are missed. Counting the straddling window
+instead counts the views of $[c - 30\,\mathrm{s}, c)$ twice, as many again. This is @exr-lk-gap-overlap with the
+speed layer's start forced onto a window boundary: the cut-off must be one.
+
+(b) A window $[a, b)$ is closed once the watermark $W = m - \delta$ has reached $b$ (@def-stream-processing (4)), and $W$
+never decreases, since $m$ does not; so the closed windows are those with $b \leq m - \delta$. The newest one ends at
+$b^\ast = L\lfloor(m - \delta)/L\rfloor$, and the merged count lacks the views with times in $[b^\ast, t]$. Since $b^\ast
+\leq m - \delta \leq t - \delta$, it lacks at least $\delta = 30\,\mathrm{s}$ of views; since $b^\ast > m - \delta - L$,
+it lacks less than $L + \delta + (t - m)$, about $90\,\mathrm{s}$ when $m$ is close to $t$. At $\lambda$ that is between
+$1.7 \times 10^6$ and $5.2 \times 10^6$ views.
+
+(c) At a high rate an event's disorder is about its own delay, as @exr-win-drop-fraction argues, so by @prp-windows (b)
+it is late with probability about $\mathbb P(\text{delay} > 30) = e^{-3} \approx 5\%$, and late views are dropped. The
+photo's merged count therefore lacks about $0.05 \times 2 \times 10^4 = 1000$ of today's views, $0.1\%$ of its $10^6$,
+until the nightly batch, which is exact, replaces today's part: as in @exr-lk-error-bound, the error is confined to the
+views since the cut-off. Drops of $0.1\%$ need $e^{-\delta/10} \leq 10^{-3}$, that is $\delta \geq 10\ln 1000 =
+69\,\mathrm{s}$; by (b) the merged count then lacks between $69$ and about $129\,\mathrm{s}$ of views instead of between
+$30$ and $90$, the trade-off of @exm-strm-tradeoff.
+
+## Python
+
+A simulation at $200$ views per second for an hour, with exponential delays: the late fractions under the two delays,
+and the error of the merge for a cut-off on a window boundary and $30\,\mathrm{s}$ off it.
+
+```{.python .run}
+import math, random
+random.seed(1)
+L, rate, T = 60, 200, 3600                      # one-minute windows, 200 events/s for an hour
+ev = [i / rate for i in range(rate * T)]
+arr = sorted((e + random.expovariate(1 / 10), e) for e in ev)
+for delta in (30, 69):
+    m, late = float("-inf"), 0
+    for _, e in arr:
+        late += e < m - delta; m = max(m, e)
+    print(f"delta {delta} s: late fraction {late / len(ev):.4f}, e^(-delta/10) = {math.exp(-delta / 10):.4f},"
+          f" staleness at most L + delta = {L + delta} s")
+c = 1800                                          # batch cut-off, a multiple of L
+merged = lambda c, start: sum(e < c for e in ev) + sum(e >= start for e in ev)
+print("views counted minus views: speed windows from the cut-off", merged(c, c) - len(ev),
+      "| from 30 s before it", merged(c, c - 30) - len(ev), "| from 30 s after it", merged(c, c + 30) - len(ev))
+print(f"missing views of a photo with 2e4 today at 5%: {0.05 * 2e4:.0f}, of a 1e6 total: {0.05 * 2e4 / 1e6:.2%}")
+```
+
+```{.text .run-output}
+delta 30 s: late fraction 0.0481, e^(-delta/10) = 0.0498, staleness at most L + delta = 90 s
+delta 69 s: late fraction 0.0010, e^(-delta/10) = 0.0010, staleness at most L + delta = 129 s
+views counted minus views: speed windows from the cut-off 0 | from 30 s before it 6000 | from 30 s after it -6000
+missing views of a photo with 2e4 today at 5%: 1000, of a 1e6 total: 0.10%
+```
+::::
+:::
+
+The second integrative exercise builds the views pipeline end to end, one part for each of four sections: MapReduce for
+the nightly counts, a DAG to schedule them, a partitioned fact table to store them and windows to count today's views
+live. Each part applies one result directly, which is why it comes early.
 
 ::: {#exr-batch-and-stream-processing-int-1}
 #### Views per photo, batch and live
@@ -38,7 +128,10 @@ print(f"{7 * rows_per_day * cols / 1e9:.1f} GB for a week")
 ::::
 :::
 
-The second exercise combines sketches with windows. Memory must not grow with the data.
+
+The third integrative exercise combines the hourly windows of @sec-stream-processing with the sketches of
+@sec-approximate. It asks for the top photos and the distinct viewers of each hour in memory that does not grow with the
+data, and for what is lost by giving up exact answers.
 
 ::: {#exr-batch-and-stream-processing-int-2}
 #### Top photos and distinct viewers in fixed memory
@@ -73,7 +166,10 @@ N 2.08e+08, w 566309, d 7, 16 MB, distinct-count standard error 0.81%
 ::::
 :::
 
-The third exercise recomputes a month after a bug in the bot filter. It compares the two architectures.
+
+The fourth integrative exercise recomputes a month of views after a bug in the bot filter and compares the two
+architectures of @sec-lambda-kappa on it. It draws on the idempotent tasks of @sec-pipelines, the committed outputs of
+@sec-mapreduce and the re-emitted results of @sec-stream-processing.
 
 ::: {#exr-batch-and-stream-processing-int-3}
 #### Recomputing after a bug
@@ -100,6 +196,550 @@ print(f"{30 * 86400 * lam / (r - lam) / 86400:.1f} days")
 
 ```{.text .run-output}
 1.8 days
+```
+::::
+:::
+
+
+The fifth integrative exercise combines @sec-mapreduce with @sec-pipelines: it follows a viral photo through the nightly
+views job, whose map and reduce tasks are scheduled like the tasks of a DAG. The hot key of @prp-mapreduce (d) lengthens
+the critical path of @prp-dag (b), and the combiner of @prp-mapreduce (b) shortens it again.
+
+::: {#exr-batch-and-stream-processing-int-viral-photo}
+#### A viral photo in the nightly job
+
+The nightly job reads $P = 5 \times 10^9$ views in $M = 1000$ map tasks of $100\,\mathrm{s}$ each, emits (photo, $1$),
+and sums in $R = 200$ reduce tasks that process $10^6$ pairs per second each, on $c = 500$ workers. One viral photo has
+a fraction $\phi = 0.02$ of the views; the partitioning function spreads the other pairs evenly over the reduce tasks,
+and every reduce task needs the output of every map task. (a) Without a combiner, how many pairs does the viral photo's
+reduce task receive, and how long does it run against the others (@prp-mapreduce (d))? With the combiner, each map
+task's split holds $2 \times 10^6$ distinct photos: find the shuffle and the viral task's input (@prp-mapreduce (b)).
+(b) Treat the job as a DAG of tasks (@def-pipeline (3)). Give its critical path and the bounds of @prp-dag (b), (c) on
+its duration, with and without the combiner. (c) Schedule greedily, the map tasks first, and find the durations. What
+does the viral photo cost, and why do more workers not remove that cost?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Without a combiner every view is shuffled as a pair. By @prp-mapreduce (d) the viral photo's $\phi P = 10^8$ pairs
+all go to one reduce task, which also receives its even share $(1 - \phi)P/R = 2.45 \times 10^7$ of the other pairs:
+$1.245 \times 10^8$ pairs, $124.5\,\mathrm{s}$, against $24.5\,\mathrm{s}$ for each other task. With the combiner, by
+@prp-mapreduce (b) the output is unchanged and the shuffle is the sum over map tasks of their distinct keys, $1000 \times
+2 \times 10^6 = 2 \times 10^9$ pairs; the proposition's bound $\min(P, MK)$ is far weaker here, since $MK$ exceeds $P$.
+The viral photo now contributes one pair per map task, at most $M = 1000$, so every reduce task receives about
+$(2 \times 10^9 - 1000)/200 \approx 10^7$ pairs and runs $10.0\,\mathrm{s}$, the viral one included.
+
+(b) Every map task has an edge to every reduce task, so a longest path is one map task followed by the longest reduce
+task, and by @prp-dag (b) no schedule ends before $T_\infty = 100 + 124.5 = 224.5\,\mathrm{s}$ without the combiner,
+$100 + 10.0 = 110.0\,\mathrm{s}$ with it. The total work is $\sum_vt_v = 1000 \times 100 + P/10^6 = 1.05 \times
+10^5\,\mathrm{s}$ without and $10^5 + 2000 = 1.02 \times 10^5\,\mathrm{s}$ with. By @prp-dag (c), with $c = 500$, a
+schedule that never idles while a task is ready takes between $\max(224.5, 210) = 224.5$ and $224.5 + 210 =
+434.5\,\mathrm{s}$ without the combiner, and between $\max(110, 204) = 204$ and $110 + 204 = 314\,\mathrm{s}$ with it.
+
+(c) The greedy schedule runs the $1000$ map tasks in two waves of $500$, ending at $200\,\mathrm{s}$; then all $200$
+reduce tasks start at once and the job ends with the longest, at $324.5\,\mathrm{s}$ without the combiner and
+$210.0\,\mathrm{s}$ with it, both within the bounds of (b). The viral photo costs $114.5\,\mathrm{s}$, $54\%$ more than the run with the combiner,
+because its reduce task is on the critical path. More workers do not remove it: with $c \geq 1000$ the job takes
+$T_\infty$, $224.5$ against $110\,\mathrm{s}$, and $T_\infty$ does not depend on $c$; all of a key's pairs go to one
+reduce task (@prp-mapreduce (d)), so only shrinking them, by the combiner here, shortens that task.
+
+## Python
+
+The bounds of @prp-dag (c), and the greedy schedule of the $1200$ tasks on $500$ workers.
+
+```{.python .run}
+import heapq
+P, M, R, phi, rate, t_map, c = 5e9, 1000, 200, 0.02, 1e6, 100, 500
+def reduce_times(shuffled, hot):                  # hot pairs to one task, the rest spread evenly
+    rest = (shuffled - hot) / R
+    return [(rest + hot) / rate] + [rest / rate] * (R - 1)
+def greedy(t_red):                                # list schedule: every reduce task needs every map task
+    tasks = [("m", t_map)] * M + [("r", x) for x in t_red]
+    now, running, maps_left, i = 0.0, [], M, 0
+    while i < len(tasks) or running:
+        while i < len(tasks) and len(running) < c and (tasks[i][0] == "m" or maps_left == 0):
+            heapq.heappush(running, (now + tasks[i][1], tasks[i][0])); i += 1
+        now, kind = heapq.heappop(running); maps_left -= kind == "m"
+    return now
+for name, shuffled, hot in (("no combiner", P, phi * P), ("combiner", 2e9, M)):
+    tr = reduce_times(shuffled, hot)
+    T_inf, work = t_map + max(tr), M * t_map + sum(tr)
+    print(f"{name}: shuffle {shuffled:.2g}, hot task {max(tr):.1f} s, other tasks {min(tr):.1f} s,"
+          f" bounds [{max(T_inf, work / c):.1f}, {T_inf + work / c:.1f}] s, greedy {greedy(tr):.1f} s")
+```
+
+```{.text .run-output}
+no combiner: shuffle 5e+09, hot task 124.5 s, other tasks 24.5 s, bounds [224.5, 434.5] s, greedy 324.5 s
+combiner: shuffle 2e+09, hot task 10.0 s, other tasks 10.0 s, bounds [204.0, 314.0] s, greedy 210.0 s
+```
+::::
+:::
+
+The sixth integrative exercise combines the columnar scans of @sec-analytical-storage with the samples and sketches of
+@sec-approximate. A weekly query of views per photo is answered from the fact table, from a one-per-cent sample of it,
+and from a count-min sketch as large as the sample, and the three answers are compared by cost and by error.
+
+::: {#exr-batch-and-stream-processing-int-sampled-fact-table}
+#### A weekly query from a sample
+
+The fact table of views has one row per view, $5 \times 10^9$ a day, in daily partitions, with columns of $40$ bytes in
+all, of which the photo's identifier takes $8$. A weekly query counts the views of each photo. (a) How many bytes does it
+read in a row layout and in a column layout, with pruning (@prp-columnar (a), (c)), and from a Bernoulli sample of rate
+$s = 0.01$ stored as its own columnar table (@def-approximate (1))? (b) Give the relative standard deviation of the
+sample's estimate for a photo with $N$ weekly views, for $N = 10^4$ and $N = 10^6$ (@prp-cardinality (d)). Which photos
+are estimated to within $1\%$? (c) A count-min sketch of the week with $d = 7$ rows of $8$-byte counters takes the
+memory of the sample's photo column. Give its error bound (@thm-count-min (b)) and the $N$ below which the sample's
+standard deviation is the smaller. Which questions can the sample answer and the sketch not?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Pruning keeps the $7$ partitions of the week, $N = 7 \times 5 \times 10^9 = 3.5 \times 10^{10}$ rows. The row
+layout reads them whole, $3.5 \times 10^{10} \times 40 = 1.4\,\mathrm{TB}$; the column layout reads only the photo
+column, $3.5 \times 10^{10} \times 8 = 280\,\mathrm{GB}$, by @prp-columnar (c) with $k/D$ the week's share of the
+partitions. The sample holds $sN = 3.5 \times 10^8$ rows on average, and its photo column $2.8\,\mathrm{GB}$, a
+hundredth.
+
+(b) A photo's views in the sample are the Bernoulli sample of its $N$ views, so by @prp-cardinality (d) the estimate
+$X/s$ has mean $N$ and relative standard deviation $\sqrt{(1 - s)/(sN)} = \sqrt{99/N}$: $9.95\%$ for $N = 10^4$ and
+$0.995\%$ for $N = 10^6$. It is at most $1\%$ when $99/N \leq 10^{-4}$, that is $N \geq 9.9 \times 10^5$: only photos with
+about a million weekly views or more.
+
+(c) The memory holds $2.8 \times 10^9/8 = 3.5 \times 10^8$ counters, $w = 5 \times 10^7$ per row. With $\varepsilon =
+e/w = 5.4 \times 10^{-8}$ and $\delta = e^{-7} = 9 \times 10^{-4}$, $w = \lceil e/\varepsilon\rceil$ and $d =
+\lceil\ln(1/\delta)\rceil$, so by @thm-count-min (b) a photo's estimate exceeds its count by more than $\varepsilon\lVert
+a\rVert_1 = 5.4 \times 10^{-8} \times 3.5 \times 10^{10} = 1.9 \times 10^3$ views with probability at most $\delta$, and
+by part (a) it never falls below it. The sample's standard deviation $\sqrt{99N}$ equals $1.9 \times 10^3$ at $N = 3.7
+\times 10^4$: below that the sample is the more precise, above it the sketch, whose error is absolute while the
+sample's grows like $\sqrt N$. The comparison is rough, since it sets a standard deviation against a bound that holds
+with probability $0.999$. The sample is a table of views, so it answers any query over any column, views per country or
+per hour, or distinct photos, with the error of (b), while the sketch answers only point queries for the views of a
+photo in the week it was built for.
+
+## Python
+
+The bytes of (a), the sample's error by $2 \times 10^5$ binomial draws against the formula of (b), and the sketch of
+(c).
+
+```{.python .run}
+import math
+import numpy as np
+per_day, width_row, width_photo, s = 5e9, 40, 8, 0.01
+print(f"week, row layout: {7 * per_day * width_row / 1e12:.2f} TB | photo column: {7 * per_day * width_photo / 1e9:.0f} GB"
+      f" | 1% sample: {s * 7 * per_day * width_photo / 1e9:.1f} GB")
+rng = np.random.default_rng(6)
+for N in (10**4, 10**6):
+    est = rng.binomial(N, s, size=200_000) / s
+    print(f"N = {N:.0e}: mean {est.mean() / N:.4f} N, relative sd simulated {est.std() / N:.4%},"
+          f" formula {math.sqrt((1 - s) / (s * N)):.4%}")
+print(f"photos with relative sd <= 1%: N >= {(1 - s) / (s * 1e-4):.3g}")
+mem, d, total = s * 7 * per_day * width_photo, 7, 7 * per_day
+w = int(mem / (8 * d)); bound = math.e / w * total
+print(f"sketch of the same memory: w = {w:.3g}, error bound {bound:.0f} views; sample sd equals it at N = {bound**2 * s / (1 - s):.3g}")
+```
+
+```{.text .run-output}
+week, row layout: 1.40 TB | photo column: 280 GB | 1% sample: 2.8 GB
+N = 1e+04: mean 1.0001 N, relative sd simulated 9.9592%, formula 9.9499%
+N = 1e+06: mean 1.0000 N, relative sd simulated 0.9959%, formula 0.9950%
+photos with relative sd <= 1%: N >= 9.9e+05
+sketch of the same memory: w = 5e+07, error bound 1903 views; sample sd equals it at N = 3.66e+04
+```
+::::
+:::
+
+The seventh integrative exercise counts the distinct viewers of each hour with MapReduce, replacing the viewers'
+identifiers by HyperLogLog registers, so it combines @sec-mapreduce with @sec-approximate. The register-wise maximum is a
+combiner in the sense of @prp-mapreduce (b), and it also protects the job against an output read twice.
+
+::: {#exr-batch-and-stream-processing-int-hourly-distinct}
+#### Distinct viewers with registers as a combiner
+
+A job's map emits (hour, viewer) for each of the $P = 5 \times 10^9$ views of a day, in $M = 1000$ map tasks, and reduce
+counts the distinct viewers of each of the $K = 24$ hours. (a) Without a sketch the shuffle moves $P$ pairs of $16$
+bytes. How many bytes is that, and how many pairs does the reduce task of the busiest hour receive, if that hour has
+$1/12$ of the views (@prp-mapreduce (d))? (b) Map now emits (hour, the sketch of one viewer), and the combiner and
+reduce take the register-wise maximum, with $p = 14$ and $6$-bit registers. Show with @prp-mapreduce (b) and
+@prp-cardinality (b) that the output is, for each hour, the sketch of that hour's viewers, bound the shuffle in bytes,
+and give the standard error (@prp-cardinality (e)). (c) A fault lets the reduce tasks read one map task's output twice,
+against @prp-mapreduce (c). Show that the registers are unchanged, while a sum of view counts would not be. Give the
+day's distinct viewers from the hourly sketches without rereading the views, and say why the sum of the $24$ hourly
+counts is not it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $5 \times 10^9 \times 16 = 80\,\mathrm{GB}$. By @prp-mapreduce (d) the busiest hour's pairs all go to one reduce
+task, at least $P/12 = 4.2 \times 10^8$ of them, and its single reduce call must find the distinct values among $4.2
+\times 10^8$ identifiers, in $6.7\,\mathrm{GB}$ of pairs.
+
+(b) Let $\oplus$ be the register-wise maximum of arrays of $m = 2^{14}$ registers; it is commutative and associative,
+since the maximum is, register by register. The sketch of one viewer has the viewer's rank in its register and $0$
+elsewhere, and the sketch of a set is, by @def-approximate (3), the register-wise maximum over its items, that is the
+$\oplus$ of the one-viewer sketches, as @prp-cardinality (b) gives by induction. Reduce is therefore
+$\mathrm{reduce}(k, (v_1, \dots, v_n)) = v_1 \oplus \cdots \oplus v_n$, and by @prp-mapreduce (a) the output for each
+hour is the $\oplus$ of the sketches of all its views, the sketch of the set of its viewers; by @prp-mapreduce (b) the
+combiner leaves it unchanged. With the combiner each map task emits at most one array per hour, so at most $\min(P, MK) =
+24\,000$ arrays of $2^{14} \times 6$ bits $= 12\,288$ bytes are shuffled, $295\,\mathrm{MB}$, $270$ times less than
+$80\,\mathrm{GB}$. By @prp-cardinality (e) the standard error is about $\beta_\infty/\sqrt m = 1.039/128 = 0.81\%$ for
+large counts.
+
+(c) The maximum is idempotent, $v \oplus v = v$, so the maximum of a multiset of arrays depends only on the set of
+arrays in it: reading a map task's output twice adds copies of arrays already present, and each hour's result is the
+same. A sum of counts would add that task's views a second time. The day's registers are the register-wise maximum of
+the $24$ hourly sketches, the sketch of the union of the hours' viewers by @prp-cardinality (b): the day's distinct
+viewers, with the same standard error, from $24 \times 12\,288$ bytes. The sum of the hourly counts counts a viewer
+active in $h$ hours $h$ times, so it exceeds the day's count; in the check below it is $4.5$ times too large.
+
+## Python
+
+Check on $3 \times 10^5$ views of $6 \times 10^4$ viewers in $20$ splits, with $m = 2^{10}$ registers: the combiner,
+a split read twice, the errors against $1.04/\sqrt m$, and the day from the hours.
+
+```{.python .run}
+import hashlib, random
+from collections import defaultdict
+p, q = 10, 54                                     # m = 1024 registers on 64-bit hashes
+m = 2 ** p
+alpha = 0.7213 / (1 + 1.079 / m)
+def h64(x): return int.from_bytes(hashlib.blake2b(str(x).encode(), digest_size=8).digest(), "big")
+def one(viewer):                                  # map's value: the sketch of one viewer, as (register, rank)
+    v = h64(viewer); return v >> q, q - (v & ((1 << q) - 1)).bit_length() + 1
+def combine(pairs):                               # combiner and reduce: register-wise maximum
+    regs = defaultdict(lambda: [0] * m)
+    for hour, (j, r) in pairs:
+        regs[hour][j] = max(regs[hour][j], r)
+    return regs
+def merge(sketches):
+    out = defaultdict(lambda: [0] * m)
+    for sk in sketches:
+        for hour, M in sk.items(): out[hour] = [max(a, b) for a, b in zip(out[hour], M)]
+    return out
+est = lambda M: alpha * m * m / sum(2.0 ** -x for x in M)
+random.seed(7)
+views = [(random.randrange(24), random.randrange(60_000)) for _ in range(300_000)]   # (hour, viewer)
+splits = [views[i::20] for i in range(20)]
+mapped = [[(hr, one(v)) for hr, v in sp] for sp in splits]
+with_combiner = merge(combine(mp) for mp in mapped)
+without = combine([pair for mp in mapped for pair in mp])
+duplicated = merge([combine(mp) for mp in mapped] + [combine(mapped[3])])   # split 3 read twice
+print("combiner equals no combiner:", dict(with_combiner) == dict(without),
+      "| split read twice changes nothing:", dict(duplicated) == dict(with_combiner))
+true_h = [len({v for hr, v in views if hr == h}) for h in range(24)]
+err = [est(with_combiner[h]) / true_h[h] - 1 for h in range(24)]
+print(f"hourly distinct viewers about {sum(true_h) / 24:.0f}; relative errors: rms {(sum(e * e for e in err) / 24) ** 0.5:.2%},"
+      f" 1.04/sqrt(m) = {1.04 / m ** 0.5:.2%}")
+day = merge([{0: with_combiner[h]} for h in range(24)])[0]
+print(f"day: true {len({v for _, v in views})}, estimate {est(day):.0f}, sum of hourly counts {sum(true_h)}")
+print(f"shuffle at full scale: {5e9 * 16 / 1e9:.0f} GB of pairs without the sketch, {1000 * 24 * 2**14 * 6 / 8 / 1e6:.0f} MB of registers with it")
+```
+
+```{.text .run-output}
+combiner equals no combiner: True | split read twice changes nothing: True
+hourly distinct viewers about 11285; relative errors: rms 3.77%, 1.04/sqrt(m) = 3.25%
+day: true 59593, estimate 59206, sum of hourly counts 270830
+shuffle at full scale: 80 GB of pairs without the sketch, 295 MB of registers with it
+```
+::::
+:::
+
+The eighth integrative exercise follows a crash of the speed layer's processor to the tables its results are written
+to. It combines the checkpoints of @sec-stream-processing, the idempotent tasks of @sec-pipelines and the deduplication
+of @sec-delivery, since @prp-windows (d) leaves duplicates to the sink: results after the checkpoint may be emitted twice.
+
+::: {#exr-batch-and-stream-processing-int-checkpoint-sinks}
+#### From a checkpoint to the sinks
+
+The speed layer counts views per photo in one-minute windows with $\delta = 30\,\mathrm{s}$; a late event updates its
+window's result, which is emitted again with a revision number one higher (@def-stream-processing (3)). The processor is
+deterministic and checkpoints every $\tau = 300\,\mathrm{s}$ of input (@def-stream-processing (5)). Each result
+(photo, window, revision, total, increment) goes to two sinks: an upsert table, which sets the row (photo, window) to the
+total, and a daily table, which adds the increment to the photo's count of the day. (a) The processor crashes
+$200\,\mathrm{s}$ after a checkpoint. Which results are emitted twice (@prp-windows (d))? Estimate the views they carry
+at $\lambda = 5.8 \times 10^4$ per second, and their mean and largest value for a crash at a random time between
+checkpoints. (b) Show that the upsert table ends as in a run without failure, as an idempotent task of
+@def-pipeline (4) does, and that the daily table counts the views of (a) twice. (c) Make the daily table correct with
+@prp-idempotent-consumer (b). What must the deduplication key contain, and why is the determinism of the processing
+needed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-windows (d), restoring the checkpoint and reprocessing from its offsets reproduces the run without failure,
+so the results emitted while the input of the last $200\,\mathrm{s}$ was processed are emitted again, with the same
+values and in the same order: the windows closed and the late updates of those $200\,\mathrm{s}$. Each view enters the
+increments once, in its window's closing or, if it is late, in its own update. In a steady stream the watermark
+advances like the arrival time, so about $200/60$ windows close during those $200\,\mathrm{s}$, carrying about $200\lambda
+= 1.2 \times 10^7$ views, up to a window's worth. For a crash at a uniform time between checkpoints the mean is
+$\lambda\tau/2 = 8.7 \times 10^6$, and since at most $\tau/L + 1$ windows close in an interval, the largest is about
+$\lambda(\tau + L) = 2.1 \times 10^7$.
+
+(b) Write the results of the run without failure as $R_1R_2R_3$, where $R_2$ are those of (a); the run with the crash
+emits $R_1R_2R_2R_3$. A row of the upsert table ends with the total of the last result for it. If the row has a result
+in $R_3$, its last is the same in both sequences; if not but in $R_2$, its last in the second copy of $R_2$ is its last
+in $R_2$; otherwise it is in $R_1$. So the table ends as without failure, as overwriting a partition does. The daily
+table adds the increments of $R_2$ a second time: the views of (a) are counted twice.
+
+(c) Give each result the key (photo, window, revision), and let the daily table, in one atomic step, skip a result whose
+key it has recorded and otherwise add the increment and record the key. By @prp-idempotent-consumer (b) the final table
+is that of the first copies in order, $R_1R_2R_3$: the run without failure. The revision must be in the key, since an
+update of a window is a distinct result with its own increment, which a key (photo, window) would skip. Determinism is
+needed because the second copy must carry the same key and value as the first, which @prp-windows (d) gives only for
+deterministic processing; a processor that closed windows by its own clock could renumber the revisions on replay, and
+the keys would no longer identify the same results.
+
+## Python
+
+Check on an hour of views at $50$ per second, with a crash $200\,\mathrm{s}$ after the checkpoint at $1800\,\mathrm{s}$:
+the emitted results and the three sinks, against a run without failure.
+
+```{.python .run}
+import copy, random
+from collections import defaultdict
+L, delta, tau = 60, 30, 300                       # windows, watermark delay, checkpoint interval (s of input)
+random.seed(8)
+ev = [i / 50 for i in range(50 * 3600)]           # an hour of views at 50 per second, photos skewed
+log = sorted((e + random.expovariate(1 / 10), e, min(int(random.paretovariate(1.2)), 50)) for e in ev)
+def run(crash_at=None):
+    st = {"open": defaultdict(int), "closed": {}, "rev": defaultdict(int), "m": float("-inf")}
+    ckpt, out, i, crashed = (copy.deepcopy(st), 0), [], 0, False
+    while i < len(log):
+        arr, e, photo = log[i]
+        if crash_at is not None and not crashed and arr >= crash_at:
+            (st, i), crashed = copy.deepcopy(ckpt), True; continue      # restore state and offset
+        key = (photo, int(e // L))
+        if key in st["closed"]:                    # late: update the emitted result
+            st["closed"][key] += 1; st["rev"][key] += 1
+            out.append((i, key, st["rev"][key], st["closed"][key], 1))
+        else:
+            st["open"][key] += 1
+        st["m"] = max(st["m"], e)
+        for k in sorted(k for k in st["open"] if (k[1] + 1) * L <= st["m"] - delta):
+            v = st["open"].pop(k); st["closed"][k] = v; st["rev"][k] += 1
+            out.append((i, k, st["rev"][k], v, v))   # (offset, key, revision, total, increment)
+        i += 1
+        if i < len(log) and log[i][0] // tau != log[i - 1][0] // tau:
+            ckpt = (copy.deepcopy(st), i)          # state saved with its offset, atomically
+    return out
+ok, bad = run(), run(crash_at=2000)
+c0 = next(i for i, x in enumerate(log) if x[0] >= 1800)            # offset of the last checkpoint
+c1 = next(i for i, x in enumerate(log) if x[0] >= 2000)            # offset of the crash
+before = [r for r in ok if r[0] < c1]
+again = [r for r in ok if c0 <= r[0] < c1]
+print(f"results: {len(ok)} without failure, {len(bad)} with a crash at 2000 s; the {len(again)} results of the inputs"
+      f" since the checkpoint are emitted twice:", bad == before + again + [r for r in ok if r[0] >= c1])
+def sinks(out):
+    upsert, add, dedup, seen = {}, 0, 0, set()
+    for _, key, rev, total, inc in out:
+        upsert[key] = total; add += inc
+        if (key, rev) not in seen: seen.add((key, rev)); dedup += inc
+    return upsert, add, dedup
+(u0, a0, _), (u1, a1, d1) = sinks(ok), sinks(bad)
+print(f"upsert sink equal: {u1 == u0} | additive sink overcounts by {a1 - a0} views ="
+      f" the increments emitted twice ({sum(r[4] for r in again)}) | deduplicated by (photo, window, revision) equal: {d1 == a0}")
+print(f"at full scale, views double counted per crash: mean {5.8e4 * 300 / 2:.2g}, at most about {5.8e4 * (300 + 60):.2g}")
+```
+
+```{.text .run-output}
+results: 3929 without failure, 4135 with a crash at 2000 s; the 206 results of the inputs since the checkpoint are emitted twice: True
+upsert sink equal: True | additive sink overcounts by 9003 views = the increments emitted twice (9003) | deduplicated by (photo, window, revision) equal: True
+at full scale, views double counted per crash: mean 8.7e+06, at most about 2.1e+07
+```
+::::
+:::
+
+The ninth integrative exercise replays the views log through a new processor, the recomputation of the Kappa
+architecture of @sec-lambda-kappa, and finds that a watermark that serves the live stream fails during the replay. It
+combines the partitioned log of @sec-partitioned-log with the watermarks of @sec-stream-processing, and its part (b)
+proves a guarantee that no section states.
+
+::: {#exr-batch-and-stream-processing-int-replay-watermark}
+#### A watermark for the replay
+
+The views log has $N_p = 8$ partitions (@def-partitioned-log (1)); within each partition every event's disorder, as in
+@prp-windows (b) but computed over that partition's events, is at most $\delta_0 = 5\,\mathrm{s}$. A replay reads
+partition $i$ so that its event time advances by $v_i$ seconds per second, the $v_i$ spread evenly over $\pm 1\%$ around
+$17.24$, the replay of @exr-lk-replay-time. (a) With the watermark of @def-stream-processing (3) over all partitions and
+$\delta = 30\,\mathrm{s}$, show that an event of partition $i$ is late if and only if the largest event time read from
+any partition exceeds its own by more than $\delta$. Find, for a replay of $H$ seconds of event time, the fraction of
+partition $i$'s events that are late, and evaluate the overall fraction for $30$ days. (b) With the watermark $W =
+\min_im_i - \delta$, where $m_i$ is the largest event time read from partition $i$, prove that no event is late if
+$\delta \geq \delta_0$, and that each window's result is then the batch result. (c) Under this watermark, how far ahead
+of the slowest partition is the fastest after a $30$-day replay, and how many one-minute windows per photo are open?
+What should the replay do about it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-windows (b) an event is late if and only if its disorder exceeds $\delta$, and its disorder is the largest
+event time received before it, from any partition, minus its own. Up to the $\delta_0$ of disorder within a partition,
+an event of partition $i$ at event time $x$ is read at $x/v_i$, when the fastest partition, of rate $v_{\max}$, has
+reached $xv_{\max}/v_i$, as long as that is below $H$. Its lead is $x(v_{\max}/v_i - 1)$, so the event is late for $x >
+x_i = \delta v_i/(v_{\max} - v_i)$, and a fraction $1 - x_i/H$ of the partition's events is late; the fastest partition
+has only its own disorder, below $\delta$, and none. The slowest partition has $x_i = 30 \times 17.07/0.34 =
+1.5 \times 10^3\,\mathrm{s}$, the second fastest $x_i = 1.1 \times 10^4\,\mathrm{s}$, three hours. A $30$-day replay
+has $H = 2.6 \times 10^6\,\mathrm{s}$, so seven partitions are late almost from the start, and $87.4\%$ of all events
+are dropped: the replay recomputes an eighth of the views.
+
+(b) Let an event of time $e$ from partition $i$ arrive, and let $m_i^-$ be the largest event time read from partition
+$i$ before it. If there is none, some $m_k$ is still $-\infty$, so $W = -\infty$ and the event is not late. Otherwise its
+disorder within the partition is at most $\delta_0 \leq \delta$, so $m_i^- - e \leq \delta$, and the watermark it meets
+is
+$$
+W = \min_km_k - \delta \leq m_i^- - \delta \leq e:
+$$
+it is not late. Each $m_k$ never decreases, so neither does $W$. A window $[a, b)$ closes when $W \geq b$, and every
+event arriving later has a time $e \geq W \geq b$, so none has a time in $[a, b)$: the window's result is computed from
+exactly its events, the batch result, as in @prp-windows (c). With $\delta_0 = 5$ and $\delta = 30\,\mathrm{s}$ the
+replay drops nothing, however uneven the partitions' speeds.
+
+(c) When the fastest partition reaches $H$ the slowest is at $Hv_{\min}/v_{\max}$, behind by $H(1 - v_{\min}/v_{\max})
+= 0.0198H$: $14.3$ hours after $30$ days. $W$ follows the slowest partition, so the windows between it and the fastest
+stay open, $855$ one-minute windows for every photo viewed in those hours, against one or two in the live stream; the
+state grows with the length of the replay. The replay should read the partitions aligned in event time, pausing a
+partition that is ahead of the slowest by more than a bound, so that both the drops of (a) and the state stay as small
+as in the live stream.
+
+## Python
+
+Check on a replay of $6$ hours of $8$ partitions with $10$ events per second each and disorder at most $5\,\mathrm{s}$
+within a partition: the late fractions under both watermarks, with the formula of (a), and the largest lead.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(9)
+Np, rate, T, delta, L = 8, 10, 6 * 3600, 30, 60   # partitions, events/s of event time each, hours replayed
+speed = 17.24 * (1 + np.linspace(-0.01, 0.01, Np))  # event-seconds read per second of replay
+parts = []
+for i in range(Np):
+    pos = np.sort(rng.uniform(0, T, rate * T))      # the partition's log, read in this order
+    e = pos + rng.uniform(-2.5, 2.5, pos.size)      # event times: disorder within a partition at most 5 s
+    parts.append((pos / speed[i], e, np.full(e.size, i)))   # (read time, event time, partition)
+read, e, part = (np.concatenate(x) for x in zip(*parts))
+order = np.argsort(read, kind="stable"); e, part = e[order], part[order]
+m_all, m_p = -np.inf, np.full(Np, -np.inf)
+late_global = late_min = 0
+lead = 0.0
+for x, i in zip(e, part):
+    late_global += x < m_all - delta
+    late_min += x < m_p.min() - delta
+    m_all = max(m_all, x); m_p[i] = max(m_p[i], x)
+    if m_p.min() > -np.inf: lead = max(lead, m_all - m_p.min())
+v = speed; pred = lambda T: np.mean([max(0, 1 - delta * v[i] / ((v.max() - v[i]) * T)) if v[i] < v.max() else 0 for i in range(Np)])
+print(f"late fraction: global watermark {late_global / e.size:.3f} (predicted {pred(T):.3f}), minimum of the partitions' {late_min / e.size:.3f}")
+print(f"predicted for a 30-day replay: {pred(30 * 86400):.3f}")
+gap = 1 - v.min() / v.max()
+print(f"largest lead of the fastest partition {lead:.0f} s, predicted {gap * T:.0f} s; over 30 days {gap * 30 * 86400 / 3600:.1f} h,"
+      f" {gap * 30 * 86400 / L:.0f} open one-minute windows per photo")
+```
+
+```{.text .run-output}
+late fraction: global watermark 0.724 (predicted 0.717), minimum of the partitions' 0.000
+predicted for a 30-day replay: 0.874
+largest lead of the fastest partition 429 s, predicted 428 s; over 30 days 14.3 h, 855 open one-minute windows per photo
+```
+::::
+:::
+
+The tenth integrative exercise spans the chapter: hourly count-min sketches built by every host are added by a
+MapReduce-style reduction with a combiner, and the week's sketch is queried for the heavy hitters, the photos with at
+least a fixed share of the week's views. It ends in a guarantee that no section contains, on the photos reported
+falsely, and in the depth that the guarantee requires.
+
+::: {#exr-batch-and-stream-processing-int-weekly-heavy-hitters}
+#### Heavy hitters of the week
+
+Each of $100$ hosts keeps a count-min sketch of its views for each hour, all with the same $w$, $d$ and hash functions;
+the week has $\lVert a\rVert_1 = 3.5 \times 10^{10}$ views of $n = 10^8$ photos. The weekly report lists every photo with
+$\hat a_i \geq \theta\lVert a\rVert_1$, $\theta = 10^{-5}$, by a point query for each photo of the week. (a) Show that
+adding the $168 \times 100$ sketches, the combiner adding each host's $168$ and reduce adding the hosts', gives the sketch
+of the week's views, and that $\lVert a\rVert_1$ can be read from it exactly (@thm-count-min (d), @prp-mapreduce (b)).
+How much does the combiner save in the shuffle? (b) Let $\varepsilon = \theta/2$, $w = \lceil e/\varepsilon\rceil$ and
+let $d$ be the depth. Show that every photo with $a_i \geq \theta\lVert a\rVert_1$ is reported, that a photo with $a_i <
+(\theta - \varepsilon)\lVert a\rVert_1$ is reported with probability at most $e^{-d}$, and that the expected number of
+such false reports is at most $ne^{-d}$. (c) Choose $d$ so that this is at most $1$, and give the memory of a sketch with
+$8$-byte counters and the work of the report (@thm-count-min (c)). How many photos can be reported apart from the false
+reports?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Each sketch is that of one host's views in one hour. By @thm-count-min (d) the sum of two sketches is the sketch of
+the combined stream, and by induction the sum of all $16\,800$ is the sketch of all the week's views. Counter-wise
+addition is commutative and associative, so the grouping does not matter: as a job whose map emits (week, sketch), whose
+combiner adds a host's sketches and whose reduce adds the rest, the output is unchanged by @prp-mapreduce (b). Every
+update $(i, c)$ adds $c$ to exactly one counter of each row, so the counters of any row add up to $\lVert a\rVert_1$.
+The combiner leaves one sketch per host to shuffle instead of $168$: with the sizes of (c), $100 \times 83\,\mathrm{MB}
+= 8.3\,\mathrm{GB}$ instead of $1.4\,\mathrm{TB}$.
+
+(b) By @thm-count-min (a), $\hat a_i \geq a_i \geq \theta\lVert a\rVert_1$ for a heavy photo, which is therefore
+reported. A photo with $a_i < (\theta - \varepsilon)\lVert a\rVert_1$ is reported only if $\hat a_i \geq \theta\lVert
+a\rVert_1 > a_i + \varepsilon\lVert a\rVert_1$. With $\delta = e^{-d}$ we have $d = \lceil\ln(1/\delta)\rceil$ and $w =
+\lceil e/\varepsilon\rceil$, so by @thm-count-min (b) this has probability at most $e^{-d}$. The number $F$ of false
+reports is the sum, over the photos below $(\theta - \varepsilon)\lVert a\rVert_1$, of the indicators of being reported,
+so by the linearity of the expectation, item 2 of
+[Expectation](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-expectation),
+$\mathbb EF \leq ne^{-d}$, with no independence needed between the photos.
+
+(c) $ne^{-d} \leq 1$ if and only if $d \geq \ln n = 18.4$, so $d = 19$, with $\mathbb EF \leq 0.56$. Then $w = \lceil
+2e/10^{-5}\rceil = 543\,657$, and $19 \times 543\,657 = 1.03 \times 10^7$ counters of $8$ bytes, needed since weekly
+counts can exceed $2^{32}$: $83\,\mathrm{MB}$. By @thm-count-min (c) each of the $10^8$ point queries reads $19$
+counters, $1.9 \times 10^9$ reads for the report. Every other photo reported has $a_i \geq (\theta -
+\varepsilon)\lVert a\rVert_1$, and since the $a_i$ add up to $\lVert a\rVert_1$ there are at most $1/(\theta -
+\varepsilon) = 2 \times 10^5$ such photos, at most $1/\theta = 10^5$ of them heavy. The depth grows only like $\ln n$:
+ten times as many photos need at most $3$ more rows.
+
+## Python
+
+The sizes of (a) and (c), and a check on $10^7$ Zipf-distributed views of $10^5$ photos with $\theta = 10^{-3}$, over
+$30$ independent choices of the hash functions: the sum of two hosts' sketches, the heavy photos missed and the false
+reports against the bound $ne^{-d}$ on their mean.
+
+```{.python .run}
+import math
+import numpy as np
+n, total, theta, hosts, sketch_hours = 1e8, 3.5e10, 1e-5, 100, 168
+eps, d = theta / 2, math.ceil(math.log(n))
+w = math.ceil(math.e / eps); size = w * d * 8
+print(f"week: d = {d}, n e^-d = {n * math.exp(-d):.2f}, w = {w}, {size / 1e6:.0f} MB per sketch;"
+      f" shuffle {hosts * size / 1e9:.1f} GB with the combiner, {hosts * sketch_hours * size / 1e12:.1f} TB without;"
+      f" at most {1 / (theta - eps):.0f} photos reported besides false reports")
+n, theta = 10**5, 1e-3                                       # the check: Zipf views of 10^5 photos
+eps, d = theta / 2, math.ceil(math.log(n)); w = math.ceil(math.e / eps)
+rng = np.random.default_rng(10)
+p = 1 / np.arange(1, n + 1); p /= p.sum()
+a = rng.multinomial(10**7, p); total = a.sum()
+heavy, light = a >= theta * total, a < (theta - eps) * total
+sketch = lambda h, c: np.stack([np.bincount(h[j], weights=c, minlength=w) for j in range(d)])
+false, missed, merged_ok = [], 0, True
+for seed in range(30):                                       # 30 independent choices of the hash functions
+    h = np.random.default_rng(1000 + seed).integers(0, w, size=(d, n))
+    half = rng.binomial(a, 0.5)                              # two hosts' streams
+    S = sketch(h, half) + sketch(h, a - half)
+    merged_ok &= np.array_equal(S, sketch(h, a)) and S[0].sum() == total
+    reported = S[np.arange(d)[:, None], h].min(axis=0) >= theta * total
+    missed += int((heavy & ~reported).sum()); false.append(int((light & reported).sum()))
+print(f"check: n = {n}, d = {d}, w = {w}, {heavy.sum()} heavy photos; added sketches equal the whole, row sum = total: {merged_ok}")
+print(f"30 runs: heavy photos missed {missed}; false reports per run: mean {np.mean(false):.2f}, largest {max(false)},"
+      f" bound on the mean n e^-d = {n * math.exp(-d):.2f}")
+```
+
+```{.text .run-output}
+week: d = 19, n e^-d = 0.56, w = 543657, 83 MB per sketch; shuffle 8.3 GB with the combiner, 1.4 TB without; at most 200000 photos reported besides false reports
+check: n = 100000, d = 12, w = 5437, 82 heavy photos; added sketches equal the whole, row sum = total: True
+30 runs: heavy photos missed 0; false reports per run: mean 0.00, largest 0, bound on the mean n e^-d = 0.61
 ```
 ::::
 :::
