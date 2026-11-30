@@ -16,4 +16,4 @@
 
 ## 3. Site
 
-- [ ] 3.1 Render the site; verify `check_page_weight.py` and `check_links.py` pass and that every exercises page shows ten exercises open with solutions folded
+- [x] 3.1 Render the site; verify `check_page_weight.py` and `check_links.py` pass and that every exercises page shows ten exercises open with solutions folded
