@@ -459,7 +459,9 @@ replica holds the same maximal versions.
 
 ## Python
 
-The simulation; versions are dictionaries of per-coordinator counters.
+The simulation; versions are dictionaries of per-coordinator counters. Each ordinary write first reads the key and
+carries the merged version vector of what it read (read-modify-write), so successive writes are ordered; the two writes to
+`cart` carry no context and are therefore concurrent.
 
 ```{.python .run}
 import random, zlib
@@ -488,12 +490,18 @@ def get(key, down):
     healthy = [n for n in pref(key) if n not in down][:R]
     vs = [x for n in healthy for x in store[n].get(key, [])]
     return [x for x in vs if not any(leq(x[0], y[0]) and x[0] != y[0] for y in vs)]
+def context(key, down):                                # merge of the version vectors a read returns
+    ctx = {}
+    for vv, _ in get(key, down):
+        for k, c in vv.items():
+            ctx[k] = max(ctx.get(k, 0), c)
+    return ctx
 latest, stale = {}, 0
 for t in range(1000):
     down = {2} if 300 <= t < 500 else set()
     key = f"k{random.randrange(20)}"
     if random.random() < 0.5:
-        latest[key] = put(key, t, random.choice([n for n in nodes if n not in down]), {}, down)
+        latest[key] = put(key, t, random.choice([n for n in nodes if n not in down]), context(key, down), down)
     elif key in latest:
         stale += not any(leq(latest[key], x[0]) for x in get(key, down))
     if t == 400:                                        # two concurrent writes to one key
