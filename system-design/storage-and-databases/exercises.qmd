@@ -464,8 +464,8 @@ compare with storing each row as its own file (@exr-st-master-memory)? (b) Each 
 per key and $k = 7$. How much memory do the filters take, and how many SSTables does a lookup read on average for a
 missing row and at most for a row in the oldest of a tablet's $L = 8$ SSTables (@prp-bloom-false-positive (c))? (c) The
 row key is `user_id#(max_time - taken)` (@exr-dm-row-keys), so a profile page is a scan of one user's range. Why do the
-filters not help the scan, and how many of the $8$ SSTables does it read if each was flushed from a memtable of $2000$
-uploads by $1000$ users chosen uniformly?
+filters not help the scan, and how many of the $8$ SSTables does it read if each was flushed from a memtable of $64\,000$
+uploads, one chunk, by the tablet's $32\,000$ users chosen uniformly (an assumption)?
 :::
 
 ::: {.callout-note .solution collapse="true" title="Solution"}
@@ -487,14 +487,14 @@ $1 + 7f = 1.057$ on average.
 (c) A filter answers whether one key may be in its SSTable; a scan asks for every key in a range, whose keys are not known
 in advance, so the filters cannot rule a table out. Extended to a range, the read rule of @def-storage-engine (3) reads
 every SSTable that holds rows of the range and merges them, newest version first. An SSTable contains at least one of the user's uploads with probability
-$1 - (1 - 1/1000)^{2000} = 0.865$, so the scan touches $8 \times 0.865 = 6.92$ SSTables on average, and one after a major
+$1 - (1 - 1/32\,000)^{64\,000} = 0.865$, so the scan touches $8 \times 0.865 = 6.92$ SSTables on average, and one after a major
 compaction. Point lookups are cheap in an LSM store with filters; range scans pay for the number of SSTables, which is
 what compaction keeps small.
 
 ## Python
 
-The estimates, a simulation of the filters of $8$ SSTables of $2000$ keys, and the count of SSTables that a user's range
-meets.
+The estimates, a simulation of the filters of $8$ SSTables of $2000$ keys (the false-positive rate depends on the bits per
+key, not on the number of keys), and the count of SSTables that a user's range meets.
 
 ```{.python .run}
 import math, numpy as np, zlib
@@ -518,16 +518,14 @@ for j in range(L):
     filters.append(bits)
 reads = [sum(b[positions(f"absent{q}", BITS * n)].all() for b in filters) for q in range(5000)]
 print(f"(b) simulated: {np.mean(reads):.3f} SSTable reads per missing key")
-import random
-random.seed(7)
-MAX, t, tables = 10**10, 0, []
+rng = np.random.default_rng(7)
+USERS, ROWS = 32_000, 64_000
+present = np.zeros((L, USERS), bool)
 for j in range(L):
-    rows = []
-    for _ in range(n):
-        t += 1; rows.append(f"{random.randrange(1000):06d}#{MAX - t:010d}")
-    tables.append(sorted(rows))
-touched = [sum(any(k.startswith(f"{u:06d}#") for k in tb) for tb in tables) for u in range(1000)]
-print(f"(c) a user's range touches {np.mean(touched):.2f} of {L} SSTables on average (expected {L * (1 - (1 - 1 / 1000)**n):.2f}); "
+    present[j, rng.integers(0, USERS, ROWS)] = True      # users with a row in SSTable j
+touched = present.sum(axis=0)
+print(f"(c) a user's range touches {np.mean(touched):.2f} of {L} SSTables on average "
+      f"(expected {L * (1 - (1 - 1 / USERS)**ROWS):.2f}); "
       f"after a major compaction 1")
 ```
 
@@ -535,7 +533,7 @@ print(f"(c) a user's range touches {np.mean(touched):.2f} of {L} SSTables on ave
 (a) data 36.5 TB, 109.5 TB in replicas; 5.70e+05 SSTables of one chunk; master <= 36.5 MB; one file per record: 2.3 TB of namespace
 (b) filters 45.6 GB; f = 0.0082; missing key 0.066 SSTable reads, present key in the oldest <= 1.057
 (b) simulated: 0.067 SSTable reads per missing key
-(c) a user's range touches 6.90 of 8 SSTables on average (expected 6.92); after a major compaction 1
+(c) a user's range touches 6.92 of 8 SSTables on average (expected 6.92); after a major compaction 1
 ```
 ::::
 :::
