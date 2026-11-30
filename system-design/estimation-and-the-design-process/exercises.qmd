@@ -5,8 +5,147 @@ pagetitle: "Estimation and the design process: exercises"
 # Exercises {#sec-estimation-and-the-design-process-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the six sections. The first follows the upload path of the photo-sharing
-service from its requirements to its cost.
+The ten integrative exercises below combine the six sections of the chapter, in increasing difficulty. The first two
+join neighbouring sections: the feed in bits and microseconds, and the price of a nine of availability. The middle five
+follow the upload path from requirements to cost, take a deep dive on the feed cache, design a sharded search, weigh client
+retries, and turn a chat estimate into a robust decision. The last three ask how certain the monthly bill is, add a
+second region for European users, and choose the number of zones of the application tier, with a proof that more zones
+lose availability.
+
+The first integrative exercise combines two neighbouring sections. @sec-estimating-load turns the feed of the
+photo-sharing service into a peak rate and a bandwidth, and @sec-units-and-latency converts them into bits on the
+network and into the time that one page takes to read and send.
+
+::: {#exr-estimation-and-the-design-process-int-feed-network}
+#### The feed in bits and microseconds
+
+The feed of @exm-req-workload-assumptions sends pages of ten $30\,\mathrm{kB}$ thumbnails from the servers' own storage.
+(a) Give the peak feed rate and the peak outgoing bandwidth in $\mathrm{Gb/s}$ (@def-load-estimate, items 1 and 2). (b) A
+network card sends $25\,\mathrm{Gb/s}$ and is planned at $\rho_{\max} = 0.6$. How many pages per second can one card send,
+and how many cards does the peak need (item 4)? (c) A page is served in three stages: a round trip within the data centre,
+reading the ten thumbnails, and sending $300\,\mathrm{kB}$ through the card. With the latencies of @sec-units-and-latency,
+give the mean time of a page when the thumbnails are read from memory, sequentially from an SSD, or from a disk with one
+seek per thumbnail (@prp-latency-budget (a)), and, in the last case, the number of disks the peak keeps busy at $\rho_{\max}
+= 0.6$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $\lambda_{\text{feed}} = 10^8 \times 50/86\,400 = 57\,870$ per second and $\kappa\lambda_{\text{feed}} = 1.74 \times 10^5$
+at peak. The peak bandwidth is $\kappa\beta_{\text{feed}} = 1.74 \times 10^5 \times 3 \times 10^5\,\mathrm B/\mathrm s = 5.21
+\times 10^{10}\,\mathrm{B/s}$, and with $1\,\mathrm B = 8\,\mathrm b$ this is $417\,\mathrm{Gb/s}$.
+
+(b) A card sends $25 \times 10^9/8 = 3.125 \times 10^9\,\mathrm{B/s}$, so $\mu = 3.125 \times 10^9/(3 \times 10^5) = 10\,417$
+pages per second. Item 4 gives $c = \lceil 1.74 \times 10^5/(0.6 \times 10\,417)\rceil = \lceil 27.8\rceil = 28$ cards.
+
+(c) Sending takes $2.4 \times 10^6\,\mathrm b/(25 \times 10^9\,\mathrm{b/s}) = 96\,\mu\mathrm s$. Reading $0.3\,\mathrm{MB}$
+takes $0.3 \times 10\,\mu\mathrm s = 3\,\mu\mathrm s$ from memory and $0.3 \times 200\,\mu\mathrm s = 60\,\mu\mathrm s$ from an
+SSD; from a disk it takes $10 \times 2\,\mathrm{ms} + 0.3 \times 1\,\mathrm{ms} = 20.3\,\mathrm{ms}$. Taking these figures as the
+stages' means, part (a) of @prp-latency-budget adds them to the $0.5\,\mathrm{ms}$ round trip: $0.599\,\mathrm{ms}$,
+$0.656\,\mathrm{ms}$ and $20.9\,\mathrm{ms}$. From memory or an SSD the round trip dominates, and from a disk the seeks do.
+A disk that is busy for $20.3\,\mathrm{ms}$ per page serves $\mu = 1/0.0203 = 49.3$ pages per second, so the peak needs
+$\lceil 1.74 \times 10^5/(0.6 \times 49.3)\rceil = 5874$ disks. This is why the thumbnails are kept in memory or in the
+content delivery network.
+
+## Python
+
+The three parts.
+
+```{.python .run}
+from math import ceil
+peak = 3 * 1e8 * 50 / 86400
+page_bytes = 10 * 30e3
+print(f"(a) peak {peak:.3g} pages/s, {peak * page_bytes * 8 / 1e9:.0f} Gb/s")
+mu_card = 25e9 / 8 / page_bytes
+print(f"(b) {mu_card:.0f} pages/s per card, {ceil(peak / (0.6 * mu_card))} cards")
+send_ms = page_bytes * 8 / 25e9 * 1e3
+for source, read_ms in [("memory", 0.3 * 10e-3), ("SSD", 0.3 * 0.2), ("disk", 10 * 2 + 0.3 * 1)]:
+    print(f"(c) {source:6s}: mean {0.5 + read_ms + send_ms:.3f} ms")
+mu_disk = 1 / 20.3e-3
+print(f"(c) disks at the peak: {ceil(peak / (0.6 * mu_disk))}")
+```
+
+```{.text .run-output}
+(a) peak 1.74e+05 pages/s, 417 Gb/s
+(b) 10417 pages/s per card, 28 cards
+(c) memory: mean 0.599 ms
+(c) SSD   : mean 0.656 ms
+(c) disk  : mean 20.896 ms
+(c) disks at the peak: 5874
+```
+::::
+:::
+
+The second integrative exercise combines the last two sections, which are also neighbours. @sec-availability-arithmetic
+says how many replicas a target needs and @sec-estimating-cost what each of them costs, and a shared component shows a
+nine that no number of replicas can buy.
+
+::: {#exr-estimation-and-the-design-process-int-price-of-nines}
+#### The price of a nine
+
+A metadata database is a group of $r$ replicas, any one of which can serve, each available $99.5\%$ of the time with
+independent failures. Each replica is a server bought for $8000$ with a useful life of $48$ months and $60$ a month of
+running costs, as in @exm-cost-capex-opex. (a) Give the monthly error budgets, in minutes, of the SLOs $99.9\%$, $99.99\%$
+and $99.999\%$ over a 30-day month (@def-availability). (b) Give the smallest $r$ that meets each SLO and the monthly cost
+of the group (@prp-series-parallel-availability (b), @def-total-cost-of-ownership item 1). (c) All replicas share the
+network of one zone, up $99.999\%$ of the time independently of the replicas. Which SLOs can still be met, and with how
+many replicas? Why does no number of replicas meet the last one?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The error budget is $(1 - A^*) \times 43\,200$ minutes: $43.2$, $4.32$ and $0.432$ minutes.
+
+(b) By part (b) of @prp-series-parallel-availability the group is down with probability $0.005^r$: $5 \times 10^{-3}$ for
+$r = 1$, $2.5 \times 10^{-5}$ for $r = 2$ and $1.25 \times 10^{-7}$ for $r = 3$. Three nines and four nines need $r = 2$, five
+nines $r = 3$. A replica costs $8000/48 + 60 = 226.67$ a month, so the group costs $453$, $453$ and $680$ a month: the fifth
+nine costs one more server.
+
+(c) The network is in series with the group, so by part (a) $A = 0.99999\,(1 - 0.005^r)$: $0.99499$ for $r = 1$, $0.999965$
+for $r = 2$ and $0.99998988$ for $r = 3$. Three and four nines are met with $r = 2$, as before. Five nines are never met: $1 -
+0.005^r < 1$ for every $r$, so $A < 0.99999$, in accordance with $A \leq \min_iA_i$. A third replica, $226.67$ a month, buys
+nothing towards the target; only a structural change, replicas in two zones, removes the shared component.
+
+## Python
+
+The budgets, the replica counts with and without the shared network (up to $20$ replicas, in exact arithmetic), and the
+costs.
+
+```{.python .run}
+from fractions import Fraction as Q
+monthly = 8000 / 48 + 60
+for target in (0.999, 0.9999, 0.99999):
+    r = 1
+    while 1 - 0.005**r < target:
+        r += 1
+    # exact rational arithmetic, so that rounding cannot fake the fifth nine
+    shared = [Q("0.99999") * (1 - Q("0.005")**k) >= Q(str(target)) for k in range(1, 21)]
+    r_shared = shared.index(True) + 1 if any(shared) else None
+    print(f"{target}: budget {(1 - target) * 43200:.3f} min, r = {r}, cost {r * monthly:.0f}; "
+          f"with the shared network r = {r_shared}")
+for k in (1, 2, 3, 4):
+    print(f"r = {k:2d}: A = {0.99999 * (1 - 0.005**k):.9f}")
+```
+
+```{.text .run-output}
+0.999: budget 43.200 min, r = 2, cost 453; with the shared network r = 2
+0.9999: budget 4.320 min, r = 2, cost 453; with the shared network r = 2
+0.99999: budget 0.432 min, r = 3, cost 680; with the shared network r = None
+r =  1: A = 0.994990050
+r =  2: A = 0.999965000
+r =  3: A = 0.999989875
+r =  4: A = 0.999989999
+```
+::::
+:::
+
+The third integrative exercise follows the upload path of the photo-sharing service from its requirements to its
+cost. It combines the load estimate of @sec-estimating-load, the series and parallel rules of
+@sec-availability-arithmetic and the error factors and prices of @sec-estimating-cost.
 
 ::: {#exr-estimation-and-the-design-process-int-1}
 #### The upload path, end to end
@@ -58,7 +197,77 @@ print(f"(c) {cost:,.0f} per month, interval [{cost / 3:,.0f}, {cost * 3:,.0f}]")
 ::::
 :::
 
-The second integrative exercise designs a search service that fans out to shards. It combines the latency budgets of
+The fourth integrative exercise is a deep dive of the design process on the feed cache. It uses the server count of
+@sec-estimating-load, the mean latency of @sec-units-and-latency and the prices of @sec-estimating-cost to justify the
+decision record of @sec-architectural-characteristics, and then tests the governance clause of that record.
+
+::: {#exr-estimation-and-the-design-process-int-cache-deep-dive}
+#### A deep dive on the feed cache
+
+Each feed request of @exm-load-photoshare-rates reads its metadata once, at a peak of $1.74 \times 10^5$ reads per second.
+A database replica serves $\mu = 500$ reads per second and a cache node $10^5$, both planned at $\rho_{\max} = 0.6$; a
+replica costs $292$ a month and a cache node $876$. A cache lookup takes $0.5\,\mathrm{ms}$ and a database read
+$2.5\,\mathrm{ms}$. (a) Give the replicas and the monthly cost of the read path without a cache, and with a cache of hit
+ratio $h = 0.95$ through which every read passes, the misses going on to the database (@def-load-estimate item 4,
+@def-total-cost-of-ownership). (b) Give the mean read time with and without the cache (@prp-latency-budget (a)). (c) Which
+architectural characteristic does the cache degrade, and why is it a structural decision (@def-architectural-characteristic)?
+Write the deep dive as step 6 of @def-design-process. (d) The decision record of @exm-char-adr alerts when the hit ratio
+falls below $90\%$. Below which hit ratio do the replicas of (a) run above their planned utilisation, and below which are
+they overloaded ($\rho > 1$)? Is $90\%$ the right threshold?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Without a cache, item 4 gives $\lceil 1.736 \times 10^5/(0.6 \times 500)\rceil = \lceil 578.7\rceil = 579$ replicas, $579
+\times 292 = 169\,068$ a month. With the cache the database receives the misses, $(1 - h) \times 1.736 \times 10^5 = 8681$
+per second, so $\lceil 28.9\rceil = 29$ replicas, and the cache tier receives every read, so $\lceil 1.736 \times 10^5/(0.6
+\times 10^5)\rceil = 3$ nodes. The read path costs $29 \times 292 + 3 \times 876 = 8468 + 2628 = 11\,096$ a month, fifteen
+times less.
+
+(b) With the cache a read has two stages: the lookup, $0.5\,\mathrm{ms}$, and the time in the database, $2.5\,\mathrm{ms}$ on a
+miss and $0$ on a hit, with mean $(1 - h) \times 2.5 = 0.125\,\mathrm{ms}$. By part (a) of @prp-latency-budget the mean read
+time is $0.625\,\mathrm{ms}$, against $2.5\,\mathrm{ms}$ without the cache.
+
+(c) The cache degrades consistency: a cached feed can lag the database, which @exm-req-staleness allows, and it adds a
+component to operate. It satisfies condition 2 of @def-architectural-characteristic because it adds a component and a path
+to the diagram, and the performance and cost that it improves are critical by condition 3; it is therefore a trade-off of
+consistency against performance and cost. As step 6 of @def-design-process: the risk is the database tier, which the
+estimates show would need $579$ replicas; the alternatives are those replicas or a cache in front of $29$; the decision
+is the cache, for a fifteenth of the cost and a quarter of the mean read time, at the price of stale feeds.
+
+(d) The $29$ replicas stay within their planned utilisation while $(1 - h) \times 1.736 \times 10^5 \leq 29 \times 300 =
+8700$, that is $h \geq 0.9499$, and they are not overloaded while it is at most $29 \times 500 = 14\,500$, that is $h \geq
+0.9165$. At $h = 0.90$ they receive $17\,361$ reads per second, $\rho = 1.20$: the alert of the record fires after the
+database is already overloaded. Its threshold should be about $95\%$, the hit ratio that the replica count assumes, and the
+record is revised accordingly, an iteration of the process.
+
+## Python
+
+The two read paths, their mean times and the thresholds of part (d).
+
+```{.python .run}
+from math import ceil
+peak, h = 3 * 1e8 * 50 / 86400, 0.95
+no_cache = ceil(peak / 300)
+replicas, nodes = ceil((1 - h) * peak / 300), ceil(peak / 6e4)
+print(f"(a) without: {no_cache} replicas, {no_cache * 292:,}; "
+      f"with: {replicas} replicas + {nodes} nodes, {replicas * 292 + nodes * 876:,}")
+print(f"(b) mean read {0.5 + (1 - h) * 2.5:.3f} ms with the cache, 2.5 ms without")
+print(f"(d) planned utilisation needs h >= {1 - replicas * 300 / peak:.4f}; "
+      f"overload below h = {1 - replicas * 500 / peak:.4f}; rho at h = 0.90: {0.1 * peak / (replicas * 500):.2f}")
+```
+
+```{.text .run-output}
+(a) without: 579 replicas, 169,068; with: 29 replicas + 3 nodes, 11,096
+(b) mean read 0.625 ms with the cache, 2.5 ms without
+(d) planned utilisation needs h >= 0.9499; overload below h = 0.9165; rho at h = 0.90: 1.20
+```
+::::
+:::
+
+The fifth integrative exercise designs a search service that fans out to shards. It combines the latency budgets of
 @sec-units-and-latency with the availability and fan-out rules of @sec-availability-arithmetic.
 
 ::: {#exr-estimation-and-the-design-process-int-2}
@@ -107,7 +316,88 @@ for r in (1, 2, 3):
 ::::
 :::
 
-The third integrative exercise starts from requirements and ends with a decision that survives the uncertainty of the
+The sixth integrative exercise adds client retries to a request path. Retries are redundancy in time, so
+@sec-availability-arithmetic gives what they add; they lengthen the tail that @sec-units-and-latency budgets and raise
+the load of @sec-estimating-load, which makes a retry policy a trade-off in the sense of
+@sec-architectural-characteristics.
+
+::: {#exr-estimation-and-the-design-process-int-retries}
+#### What retries buy and cost
+
+A client sends a request up to $m$ times. Each attempt fails independently with probability $p = 0.02$, and a failed attempt
+is abandoned at a timeout of $100\,\mathrm{ms}$; a successful attempt takes at most $40\,\mathrm{ms}$ with probability $0.999$,
+independently of the failures. (a) Give the request-based availability and the expected number of attempts per request
+for $m = 1, 2, 3$ (@prp-series-parallel-availability (b)). (b) For $m = 3$, bound $t_{0.99}$ of the request's latency by
+splitting it into the time lost in failed attempts and the time of the successful one (@prp-latency-budget (b)). Which
+timeouts meet $t_{0.99} \leq 120\,\mathrm{ms}$? (c) The service receives $10^4$ requests per second at peak, and a server
+handles $500$ attempts per second at $\rho_{\max} = 0.6$. How many servers does $m = 3$ need, and how many when the service
+is down and every attempt fails (@def-load-estimate item 4)? (d) Why do retries not help in that case, and which
+characteristics does a retry policy trade against each other (@def-architectural-characteristic)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The request fails exactly when all its attempts fail, so the attempts are components in parallel and, by part (b) of
+@prp-series-parallel-availability, $A = 1 - p^m$: $0.98$, $0.9996$ and $0.999992$. Attempt $j$ is made exactly when the
+first $j - 1$ fail, with probability $p^{j - 1}$, so the expected number of attempts is $1 + p + \dots + p^{m - 1}$: $1$,
+$1.02$ and $1.0204$.
+
+(b) Write $T = T_1 + T_2$, with $T_1$ the $100\,\mathrm{ms}$ of each failed attempt and $T_2$ the time of the successful
+attempt ($0$ if there is none). $T_1 > 100\,\mathrm{ms}$ only if the first two attempts fail, so $\mathbb P(T_1 > 100) = p^2
+= 4 \times 10^{-4}$, and $\mathbb P(T_2 > 40) \leq 0.001$. Part (b) of @prp-latency-budget gives $\mathbb P(T > 140) \leq
+1.4 \times 10^{-3} \leq 0.01$, so $t_{0.99} \leq 140\,\mathrm{ms}$. With a timeout $\theta$ the same argument gives
+$t_{0.99} \leq \theta + 40$, so $\theta \leq 80\,\mathrm{ms}$ meets $120\,\mathrm{ms}$. Since $\theta > 40$, an attempt
+counts as failed by the timeout only with probability at most $0.001$, which raises $p$ to at most $0.021$ and $p^2$ to
+$4.4 \times 10^{-4}$, still far inside the budget. No allocation can give $T_1$ a budget of $0$, since $\mathbb P(T_1 > 0) =
+0.02 > 0.01$.
+
+(c) The servers receive $1.0204 \times 10^4$ attempts per second, so $c = \lceil 10\,204/300\rceil = \lceil 34.01\rceil = 35$,
+against $34$ without retries. When every attempt fails, each request makes three attempts, $3 \times 10^4$ per second, and
+the tier would need $100$ servers: retries triple the load exactly when the service is weakest.
+
+(d) Part (b) of @prp-series-parallel-availability needs the attempts to fail independently. When the service is down they
+fail together, all three with probability $1$ instead of $p^3$, and part (d) promises only $A \geq \max_iA_i$, the
+availability of one attempt. A retry policy therefore trades availability and the tail of latency against load and cost,
+and it influences structure (condition 2 of @def-architectural-characteristic) through the capacity it forces the tier to
+keep or the limits, such as a budget of retries, that the clients need.
+
+## Python
+
+The formulas of (a) and (c), and $10^6$ simulated requests for (b), with lognormal successful attempts whose $99.9$th
+percentile is $40\,\mathrm{ms}$.
+
+```{.python .run}
+from math import ceil, exp
+from statistics import NormalDist
+import numpy as np
+p = 0.02
+for m in (1, 2, 3):
+    print(f"(a) m = {m}: A = {1 - p**m:.6f}, attempts {sum(p**j for j in range(m)):.4f}")
+rng = np.random.default_rng(3)
+n = 10**6
+failed = rng.random((n, 3)) < p
+lost = np.where(failed.all(axis=1), 3, failed.argmin(axis=1))
+median = 40 / exp(0.5 * NormalDist().inv_cdf(0.999))
+success = np.where(lost < 3, median * np.exp(0.5 * rng.standard_normal(n)), 0.0)
+T = 100 * lost + success
+print(f"(b) P(T > 140 ms) = {(T > 140).mean():.2e} (bound 1.4e-03); simulated t_0.99 = {np.quantile(T, 0.99):.1f} ms")
+print(f"(c) servers: {ceil(1e4 * (1 + p + p**2) / 300)} with retries, {ceil(1e4 / 300)} without, "
+      f"{ceil(3e4 / 300)} when every attempt fails")
+```
+
+```{.text .run-output}
+(a) m = 1: A = 0.980000, attempts 1.0000
+(a) m = 2: A = 0.999600, attempts 1.0200
+(a) m = 3: A = 0.999992, attempts 1.0204
+(b) P(T > 140 ms) = 4.25e-04 (bound 1.4e-03); simulated t_0.99 = 108.6 ms
+(c) servers: 35 with retries, 34 without, 100 when every attempt fails
+```
+::::
+:::
+
+The seventh integrative exercise starts from requirements and ends with a decision that survives the uncertainty of the
 estimate. It uses the chat service of @exr-load-chat.
 
 ::: {#exr-estimation-and-the-design-process-int-3}
@@ -153,6 +443,242 @@ print(f"(c) at most {int(budget / 2 / (0.05 * 5))} deployments a month")
 ```{.text .run-output}
 (b) connections in [5.56e+06, 5.00e+07]; servers in [6, 50]; with a spare zone: 75
 (c) at most 43 deployments a month
+```
+::::
+:::
+
+The eighth integrative exercise asks how certain the monthly bill of the photo-sharing service is. It propagates the
+error factors of @sec-estimating-load through the cost estimate of @sec-estimating-cost, first in the worst case and then
+with independent errors, and ends with a decision that the two views judge differently.
+
+::: {#exr-estimation-and-the-design-process-int-cost-uncertainty}
+#### How certain is the delivery bill?
+
+The delivery of the feed in @exm-cost-egress costs $0.02$ per gigabyte of the monthly volume $U\nu_{\text{feed}}s_{\text{feed}}
+\times 30$ days, where $s_{\text{feed}} = 300\,\mathrm{kB}$ is the size of a page. Let $U$ be known within a factor $1.5$,
+$\nu_{\text{feed}}$ within $2$ and $s_{\text{feed}}$ within $1.5$. (a) Give the central estimate and the worst-case interval
+of the delivery bill (@prp-estimate-error (a)), and the interval of the whole monthly bill if the compute of
+@exm-cost-compute is known within $2$ and the storage of @exm-cost-storage within $3$ (part (b)). (b) Let the three
+log-errors be independent and uniform on $[-\ln\phi_i, \ln\phi_i]$. Give the standard deviation $\sigma$ of the log-error of
+the delivery volume (part (c)) and the factors $e^\sigma$ and $e^{2\sigma}$. (c) A delivery contract charges $0.012$ per
+gigabyte with a commitment of $3 \times 10^7\,\mathrm{GB}$ a month, paid whether used or not. For which true volumes is it
+cheaper than $0.02$ on demand? Is signing it robust in the sense of @exm-error-decision, and what does Cantelli's
+inequality, part 3 of [Chebyshev's
+inequality](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-chebyshev-inequality), say
+about the probability that it loses under the model of (b)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The volume is $10^8 \times 50 \times 3 \times 10^5\,\mathrm B \times 30 = 4.5 \times 10^{17}\,\mathrm B = 4.5 \times
+10^7\,\mathrm{GB}$, and the bill $900\,000$ a month. It is a product of three estimated factors and a known price, so by part
+(a) of @prp-estimate-error it is known within $\Phi = 1.5 \times 2 \times 1.5 = 4.5$: between $200\,000$ and $4\,050\,000$. The
+whole bill, $900\,000 + 42\,632 + 292\,000 = 1\,234\,632$, is a sum of terms known within $4.5$, $2$ and $3$, so by part (b) it
+is known within $4.5$: between $274\,363$ and $5\,555\,844$. Delivery is the largest term and also the least certain.
+
+(b) A uniform variable on $[-a, a]$ has mean $0$ and standard deviation $a/\sqrt3$, so $\sigma_i = 0.234$, $0.400$ and
+$0.234$. By part (c), $\sigma = \sqrt{0.234^2 + 0.400^2 + 0.234^2} = 0.519$, and $e^\sigma = 1.68$, $e^{2\sigma} = 2.83$,
+against the worst case $4.5$.
+
+(c) With true volume $V$ the contract costs $0.012\max(V, 3 \times 10^7)$ and demand pricing $0.02V$. For $V \geq 3 \times
+10^7$ the contract is cheaper; for $V < 3 \times 10^7$ it is cheaper exactly when $360\,000 < 0.02V$, that is $V > 1.8 \times
+10^7\,\mathrm{GB}$. The worst-case interval of $V$ reaches down to $4.5 \times 10^7/4.5 = 10^7$, so the decision is not robust.
+With $L = \ln(\hat V/V)$, the contract loses when $V < 1.8 \times 10^7$, that is when $L > \ln 2.5 = 0.916$. $L$ is a sum of
+three independent uniform variables, so Cantelli's inequality applies with mean $0$ and variance $\sigma^2 = 0.270$:
+$\mathbb P(L \geq 0.916) \leq 0.270/(0.270 + 0.840) = 0.24$. The bound uses only the standard deviation; the simulation
+below gives about $4\%$ for the uniform model. Whether to sign depends on whether a one-in-four (or one-in-twenty-five)
+chance of paying up to $360\,000 - 0.02 \times 10^7 = 160\,000$ too much is acceptable against a saving of $360\,000$ at the
+central estimate; refining $\nu_{\text{feed}}$, the factor with the largest $\sigma_i$, would narrow it most.
+
+## Python
+
+The intervals, the standard deviation, and $10^6$ draws of the uniform log-errors for the probability of part (c).
+
+```{.python .run}
+import numpy as np
+phi = np.array([1.5, 2.0, 1.5])
+volume = 1e8 * 50 * 3e5 * 30 / 1e9
+bill, Phi = volume * 0.02, phi.prod()
+total = bill + 42632 + 292000
+print(f"(a) delivery {bill:,.0f} in [{bill / Phi:,.0f}, {bill * Phi:,.0f}]; total {total:,.0f} in "
+      f"[{total / 4.5:,.0f}, {total * 4.5:,.0f}]")
+sigma = np.sqrt(((np.log(phi) / np.sqrt(3))**2).sum())
+print(f"(b) sigma = {sigma:.3f}, e^sigma = {np.exp(sigma):.2f}, e^(2 sigma) = {np.exp(2 * sigma):.2f}")
+t = np.log(volume / 1.8e7)
+rng = np.random.default_rng(8)
+L = (rng.uniform(-1, 1, (10**6, 3)) * np.log(phi)).sum(axis=1)
+print(f"(c) loses if L > {t:.3f}; Cantelli bound {sigma**2 / (sigma**2 + t**2):.3f}; simulated {(L > t).mean():.3f}")
+```
+
+```{.text .run-output}
+(a) delivery 900,000 in [200,000, 4,050,000]; total 1,234,632 in [274,363, 5,555,844]
+(b) sigma = 0.519, e^sigma = 1.68, e^(2 sigma) = 2.83
+(c) loses if L > 0.916; Cantelli bound 0.243; simulated 0.037
+```
+::::
+:::
+
+The ninth integrative exercise is an iteration of the design process forced by a latency requirement. The bound of
+@sec-units-and-latency rules out a single region, @sec-availability-arithmetic says what a second region adds and how
+failover enters the latency budget, and @sec-estimating-load and @sec-estimating-cost price the change.
+
+::: {#exr-estimation-and-the-design-process-int-second-region}
+#### A second region for Europe
+
+The photo-sharing service runs in California, and its specification gains the requirement ($t_{0.99}$ of the feed for
+users in the Netherlands, $\leq$, $200\,\mathrm{ms}$). A feed request on a new connection needs two sequential round trips
+between the client and the region. (a) Show that no design in California alone meets the requirement
+(@prp-latency-budget), and say to which step of @def-design-process the result sends the design back. (b) A second region
+is placed near the European users; each round trip to it takes at most $25\,\mathrm{ms}$ with probability $0.999$. Each
+region is up $99.9\%$ of the time, independently, and European requests fail over to California when Europe is down. Give
+the availability seen by European users (@prp-series-parallel-availability (b)), and the level at which the stages inside
+the European region must meet the $150\,\mathrm{ms}$ left after the two round trips (@prp-latency-budget (b)). (c) Each
+region keeps a full billed copy of the photos and must carry the whole peak if the other fails (@exm-load-zone-headroom);
+uploads are copied across at $0.02$ per gigabyte. Give the added monthly cost at the end of the first year, from
+@exm-cost-storage and @exm-cost-compute. (d) If European users make $30\%$ of the $1.5 \times 10^{11}$ monthly feed views,
+what does the change cost per thousand European views, and what share is it of an advertising revenue of $0.50$ per
+thousand (@def-total-cost-of-ownership)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Each round trip between California and the Netherlands takes at least $150\,\mathrm{ms}$, so every request has $T \geq
+300\,\mathrm{ms}$: $\mathbb P(T \leq 200) = 0$ and $t_q(T) \geq 300\,\mathrm{ms}$ for every level $q$. No choice of components
+inside California changes the two round trips, so the estimates of step 3 show that the high-level design of step 4
+cannot meet the requirement, and step 4 is revised (or step 1, if the requirement can be renegotiated).
+
+(b) The European users are served when either region is up: $A = 1 - 0.001^2 = 0.999999$ by part (b) of
+@prp-series-parallel-availability. For the latency, let $E$ be the event that Europe is down, $R_1$, $R_2$ the round trips
+and $S$ the time inside the European region. On $E$ the request goes to California and takes at least $300\,\mathrm{ms}$;
+off $E$, $T = R_1 + R_2 + S$. Hence $\{T > 200\} \subseteq E \cup \{R_1 > 25\} \cup \{R_2 > 25\} \cup \{S > 150\}$, and the
+union bound behind part (b) of @prp-latency-budget gives $\mathbb P(T > 200) \leq 0.001 + 0.001 + 0.001 + \mathbb P(S >
+150)$. The requirement holds if $\mathbb P(S > 150) \leq 0.007$: the in-region path must meet $150\,\mathrm{ms}$ at its
+$99.3$th percentile. Failover costs a tenth of the latency budget.
+
+(c) The second copy of the photos costs $292\,000$ a month after a year, as in @exm-cost-storage. Copying the $40\,\mathrm{TB}$ of
+daily uploads across costs $30 \times 4 \times 10^4\,\mathrm{GB} \times 0.02 = 24\,000$ a month. Each region must carry the
+whole peak, so the $146$ servers become $2 \times 146 = 292$, the factor $z/(z - 1) = 2$ of @exm-load-zone-headroom, at
+$146 \times 292 = 42\,632$ more a month. The change adds $358\,632$ a month.
+
+(d) The European views are $0.3 \times 1.5 \times 10^{11} = 4.5 \times 10^{10}$, so the change costs $358\,632/(4.5 \times
+10^7) = 0.0080$ per thousand of them, $1.6\%$ of the advertising revenue. Storage, not compute or transfer, is most of
+it, so a cheaper variant would keep in Europe only the photos that European users read.
+
+## Python
+
+The lower bound of (a), the availability and in-region level of (b), and the costs of (c) and (d).
+
+```{.python .run}
+print(f"(a) two round trips to California: at least {2 * 150} ms")
+print(f"(b) A = {1 - 0.001**2:.6f}; in-region exceedance allowed {0.01 - 3 * 0.001:.3f}, "
+      f"level {1 - (0.01 - 3 * 0.001):.3f}")
+storage, transfer, compute = 292000, 30 * 4e4 * 0.02, 146 * 292
+added = storage + transfer + compute
+per_thousand = added / (0.3 * 1.5e11 / 1e3)
+print(f"(c) storage {storage:,} + transfer {transfer:,.0f} + compute {compute:,} = {added:,.0f} a month")
+print(f"(d) {per_thousand:.4f} per thousand European views, {per_thousand / 0.50:.1%} of revenue")
+```
+
+```{.text .run-output}
+(a) two round trips to California: at least 300 ms
+(b) A = 0.999999; in-region exceedance allowed 0.007, level 0.993
+(c) storage 292,000 + transfer 24,000 + compute 42,632 = 358,632 a month
+(d) 0.0080 per thousand European views, 1.6% of revenue
+```
+::::
+:::
+
+The tenth integrative exercise spans the chapter and ends in a choice that no section makes: the number of zones over
+which the application tier is spread. More zones need less headroom (@sec-estimating-load) but more fixed overhead
+(@sec-estimating-cost) and lose availability (@sec-availability-arithmetic), a trade-off between characteristics
+(@sec-architectural-characteristics) whose answer also depends on the error of the load estimate.
+
+::: {#exr-estimation-and-the-design-process-int-zones}
+#### How many zones?
+
+The application tier of @exm-load-servers receives a peak of $P = 1.743 \times 10^5$ requests per second, and a server
+carries $1200$ at $\rho_{\max} = 0.6$. The tier is spread evenly over $z \geq 2$ zones, each up with probability $a = 0.999$
+independently, and it must carry the peak with any one zone lost. A server costs $292$ a month and each zone $4000$ a month
+of fixed overhead. (a) Give the number of servers $c_z$ and the monthly cost for $z = 2, \dots, 6$ (@def-load-estimate
+item 4, @exm-load-zone-headroom, @def-total-cost-of-ownership). (b) The tier is up when at least $z - 1$ zones are up. Give
+its unavailability $1 - A_z$ (@prp-series-parallel-availability (c)), and prove that $1 - A_z \leq \binom z2(1 - a)^2$ and
+that $A_z$ decreases strictly as $z$ grows. (c) The tier may lose at most $10^{-5}$ of availability to zone failures. Which
+$z$ are allowed, and which is the cheapest? (d) If $P$ is known only within a factor $2$ (@prp-estimate-error), redo the
+choice for $2P$. Is the choice robust, and what should decide it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) With one zone lost the other $z - 1$ carry $P$, so each zone needs $n_z = \lceil P/(1200(z - 1))\rceil$ servers and
+$c_z = zn_z$. With $P/1200 = 145.25$: $n_z = 146, 73, 49, 37, 30$ and $c_z = 292, 219, 196, 185, 180$ for $z = 2, \dots, 6$.
+The cost $292c_z + 4000z$ is $93\,264$, $75\,948$, $73\,232$, $74\,020$ and $76\,560$ a month. The headroom factor $z/(z - 1)$
+falls towards $1$ while the overhead grows linearly, so the cost has an interior minimum.
+
+(b) By part (c) of @prp-series-parallel-availability with $n = z$ and $k = z - 1$, $A_z = a^z + za^{z - 1}(1 - a)$, so
+$1 - A_z = 1 - a^z - za^{z - 1}(1 - a)$. For the bound, let $D_i$ be the event that zone $i$ is down. The tier is down
+exactly when at least two zones are down, that is on $\bigcup_{i < j}(D_i \cap D_j)$. Each of the $\binom z2$ events has
+probability $(1 - a)^2$ by independence, and the union bound, part 3 of the [rules of
+probability](../../fundamentals-of-mathematics-for-physicists/probability/probability-spaces.qmd#prp-probability-rules), gives $1 - A_z \leq \binom z2(1 - a)^2$. For the monotonicity, take $z + 1$ independent zones and compare the tier on
+the first $z$ with the tier on all $z + 1$. The event "at least two of the first $z$ are down" is contained in "at least two
+of the $z + 1$ are down", and the difference contains "exactly one of the first $z$ is down and zone $z + 1$ is down", of
+probability $za^{z - 1}(1 - a)^2 > 0$. By monotonicity (part (1) of the same rules), $1 - A_{z + 1} > 1 - A_z$.
+
+(c) The exact values are $1.0 \times 10^{-6}$, $3.0 \times 10^{-6}$, $6.0 \times 10^{-6}$, $9.98 \times 10^{-6}$ and $1.50
+\times 10^{-5}$. The bound alone shows that $z \leq 5$ is allowed, since $\binom52 \times 10^{-6} = 10^{-5}$, and the exact
+value rules out $z = 6$; by (b) every larger $z$ is ruled out too. Among $z = 2, \dots, 5$ the cheapest is $z = 4$, at
+$73\,232$ a month.
+
+(d) For $2P$, $2P/1200 = 290.5$ gives $c_z = 582, 438, 388, 365$ for $z = 2, \dots, 5$, at $177\,944$, $139\,896$, $129\,296$
+and $126\,580$: now $z = 5$ is cheapest. The choice is not robust, but the stakes are small: $z = 4$ at $2P$ costs $2.1\%$ more
+than the best, and $z = 5$ at $P$ costs $1.1\%$ more. Both costs are well inside the factor $2$ of the load estimate, so cost
+cannot settle the choice. Availability can: $z = 4$ uses $60\%$ of the allowance of (c), while $z = 5$ uses $99.8\%$ of it
+and fails if a zone is up only $99.89\%$ of the time. A designer who ranks availability above a $1\%$ to $2\%$ saving
+chooses $z = 4$ and records the reason, as @exm-char-adr does.
+
+## Python
+
+The costs, the exact unavailabilities against the bound, and the choice for $P$ and $2P$; then a check of the
+monotonicity on $a = 0.99$ and a zone availability of $0.9989$ for $z = 5$.
+
+```{.python .run}
+from math import ceil, comb
+P, a, limit = 1.743e5, 0.999, 1e-5
+def unavailability(z, a):
+    return 1 - a**z - z * a**(z - 1) * (1 - a)
+for scale in (1, 2):
+    costs = {}
+    for z in range(2, 7):
+        c = z * ceil(scale * P / (1200 * (z - 1)))
+        costs[z] = 292 * c + 4000 * z
+        print(f"{scale}P, z = {z}: c = {c}, cost {costs[z]:,}, 1 - A = {unavailability(z, a):.3e}, "
+              f"bound {comb(z, 2) * (1 - a)**2:.1e}")
+    allowed = [z for z in costs if unavailability(z, a) <= limit]
+    print(f"{scale}P: allowed {allowed}, cheapest z = {min(allowed, key=costs.get)}")
+print("decreasing for a = 0.99:", all(unavailability(z + 1, 0.99) > unavailability(z, 0.99) for z in range(2, 20)))
+print(f"z = 5 at a = 0.9989: 1 - A = {unavailability(5, 0.9989):.3e}")
+```
+
+```{.text .run-output}
+1P, z = 2: c = 292, cost 93,264, 1 - A = 1.000e-06, bound 1.0e-06
+1P, z = 3: c = 219, cost 75,948, 1 - A = 2.998e-06, bound 3.0e-06
+1P, z = 4: c = 196, cost 73,232, 1 - A = 5.992e-06, bound 6.0e-06
+1P, z = 5: c = 185, cost 74,020, 1 - A = 9.980e-06, bound 1.0e-05
+1P, z = 6: c = 180, cost 76,560, 1 - A = 1.496e-05, bound 1.5e-05
+1P: allowed [2, 3, 4, 5], cheapest z = 4
+2P, z = 2: c = 582, cost 177,944, 1 - A = 1.000e-06, bound 1.0e-06
+2P, z = 3: c = 438, cost 139,896, 1 - A = 2.998e-06, bound 3.0e-06
+2P, z = 4: c = 388, cost 129,296, 1 - A = 5.992e-06, bound 6.0e-06
+2P, z = 5: c = 365, cost 126,580, 1 - A = 9.980e-06, bound 1.0e-05
+2P, z = 6: c = 354, cost 127,368, 1 - A = 1.496e-05, bound 1.5e-05
+2P: allowed [2, 3, 4, 5], cheapest z = 5
+decreasing for a = 0.99: True
+z = 5 at a = 0.9989: 1 - A = 1.207e-05
 ```
 ::::
 :::
