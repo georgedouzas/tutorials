@@ -5,7 +5,14 @@ pagetitle: "Case studies: infrastructure services: exercises"
 # Exercises {#sec-case-studies-infrastructure-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first sizes the shared services the photo service uses.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first four size the shared services the photo service uses, compose their
+availabilities along one click, store the shortener's table in the key-value store, and follow a viral photo through the CDN, the counters and the notifications. The middle three
+write a crawler's politeness as a token bucket, move a rate limiter's keys when a host fails, and ask which aliases a redirect cache should hold and whether the top-K service can find
+them. The last three keep the notification service's deduplication records in the quorum store, count a hot video's views in that store without losing increments, and simulate a
+burst of SMS through a provider's rate limit, with and without the sender's own bucket.
+
+The first integrative exercise sizes the services that the photo service shares with other products. It applies the estimate of @sec-estimating-load to @sec-url-shortener,
+@sec-notification-service, @sec-cdn-case and @sec-rate-limiter-case at once.
 
 ::: {#exr-case-studies-infrastructure-int-1}
 #### Shared infrastructure for the photo service
@@ -37,7 +44,8 @@ limiter 5787 11574
 ::::
 :::
 
-The second exercise composes services along one request. Availabilities multiply.
+The second integrative exercise composes services along one request, a click on a share link. It multiplies the availabilities of @sec-cdn-case, @sec-url-shortener,
+@sec-kv-store-case and @sec-rate-limiter-case in series, and asks which one a failing-open limiter removes from the product.
 
 ::: {#exr-case-studies-infrastructure-int-2}
 #### Composing the services
@@ -67,7 +75,74 @@ print(round(0.9999 * 0.9995 * 0.9999, 5))
 ::::
 :::
 
-The third exercise follows a viral photo through the services. Counts, notifications, cache and limits.
+The third integrative exercise puts the shortener's mapping table into the key-value store, joining @sec-url-shortener with @sec-kv-store-case. It sizes the store from the
+shortener's estimate, asks which quorums let a new link work at once, and uses the balance of consistent hashing to choose the number of nodes.
+
+::: {#exr-case-studies-infrastructure-int-shortener-on-kv-store}
+#### The shortener's table in the key-value store
+
+Store the mappings of @exm-url-estimate ($1157$ writes and $11\,574$ reads a second on average, peak factor $2$, $126\,\mathrm{TB}$ with three replicas) in the store of @def-kv-store-design, behind the redirect cache of
+@exm-url-cache (hit ratio $0.9$). Each write touches $N = 3$ replicas and each store read $R = 2$, a node does $3 \times 10^4$ operations a second at $70\%$ utilisation (@exm-kvs-estimate) and holds at most $2\,\mathrm{TB}$. (a) How
+many nodes do the peak operations need, and how many the storage? (b) A user shortens a link and clicks it at once, after the write has been acknowledged. For which of $(N, R, W) = (3, 2, 2)$, $(3, 1, 2)$ and $(3, 1, 1)$ does
+the click always find the alias, and how often does it miss otherwise (@thm-quorum-intersection)? (c) Take a node's data to be its share $S$ of the ring times $126\,\mathrm{TB}$, and choose the number of nodes $n$ so that a node
+three standard deviations above the mean share still fits in $2\,\mathrm{TB}$ (@thm-consistent-hashing (d)), with $v = 1$ and with $v = 100$ positions per node.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) At the peak the shortener writes $2 \times 1157 = 2315$ mappings a second, each stored on $N = 3$ replicas, $6944$ replica writes. Of its $2 \times 11\,574 = 23\,148$ redirects a second the cache answers $90\%$, so the store
+receives $2315$ reads a second (@prp-cache-load (a)), each answered by $R = 2$ replicas, $4630$ replica reads. The total, $11\,574$ operations a second, is about half of one node's $0.7 \times 3 \times 10^4 = 21\,000$. The storage needs
+$126/2 = 63$ nodes. Storage, not throughput, sizes this store.
+
+(b) The click's read starts after the write has completed. With $(3, 2, 2)$, $R + W = 4 > 3$, so every read set meets the write set and the click sees the mapping (@thm-quorum-intersection (a)). With $(3, 1, 2)$ and $(3, 1, 1)$,
+$R + W \leq 3$, and under the random choice of part (c) the read misses with probability $\binom{N - W}R/\binom NR$: $\binom11/\binom31 = 1/3$ and $\binom21/\binom31 = 2/3$. A miss answers $404$ for a link the user has just received;
+the redirect must not cache that answer, or the miss outlives the replication.
+
+(c) By @thm-consistent-hashing (d) a node's share has mean $1/n$ and standard deviation $\sigma(n)/n$ with $\sigma(n) = \sqrt{(n - 1)/(nv + 1)}$. The condition is $(126/n)(1 + 3\sigma(n)) \leq 2$. With $v = 1$, $\sigma \approx 1$ and the
+mean must be about a quarter of the capacity: the smallest $n$ is $252$, four times the $63$ of part (a). With $v = 100$, $\sigma(82) = 0.0994$ and $(126/82) \times 1.298 = 1.995 \leq 2$, while $n = 81$ gives $2.02$: $82$ nodes, a third
+more than the bare $63$. Virtual nodes are what make the storage estimate of part (a) usable.
+
+## Python
+
+Parts (a) to (c), and a check of (c) on $300$ random rings of $82$ nodes with $100$ positions each.
+
+```{.python .run}
+import math, numpy as np
+from math import comb
+w, r = 2 * 1e8 / 86400, 2 * 10 * 1e8 / 86400                 # peak writes and redirects a second
+ops = 3 * w + 2 * (1 - 0.9) * r
+print("replica operations a second:", round(ops), " nodes for them:", math.ceil(ops / (0.7 * 3e4)), " nodes for 126 TB:", math.ceil(126 / 2))
+for N, R, W in ((3, 2, 2), (3, 1, 2), (3, 1, 1)): print((N, R, W), "miss probability", round(comb(N - W, R) / comb(N, R), 3))
+sigma = lambda n, v: math.sqrt((n - 1) / (n * v + 1))
+for v in (1, 100):
+    n = next(n for n in range(2, 1000) if 126 / n * (1 + 3 * sigma(n, v)) <= 2)
+    print(f"v = {v}: {n} nodes, relative standard deviation {sigma(n, v):.4f}")
+rng, shares = np.random.default_rng(1420), []
+for _ in range(300):
+    pos = rng.random(82 * 100); owner = np.repeat(np.arange(82), 100)
+    order = np.argsort(pos); p = pos[order]
+    arcs = np.diff(np.concatenate(([p[-1] - 1], p)))           # each position owns the arc before it
+    shares.append(np.bincount(owner[order], weights=arcs, minlength=82))
+shares = np.array(shares)
+print(f"simulated relative standard deviation {shares.std() * 82:.4f}, mean largest node {shares.max(axis=1).mean() * 126:.2f} TB")
+```
+
+```{.text .run-output}
+replica operations a second: 11574  nodes for them: 1  nodes for 126 TB: 63
+(3, 2, 2) miss probability 0.0
+(3, 1, 2) miss probability 0.333
+(3, 1, 1) miss probability 0.667
+v = 1: 252 nodes, relative standard deviation 0.9960
+v = 100: 82 nodes, relative standard deviation 0.0994
+simulated relative standard deviation 0.0984, mean largest node 1.94 TB
+```
+::::
+:::
+
+The fourth integrative exercise follows one viral photo through three services. It bounds the origin load of @sec-cdn-case, chooses a counter of @sec-top-k for its views, and
+limits the notifications of @sec-notification-service that announce it.
 
 ::: {#exr-case-studies-infrastructure-int-3}
 #### A popular photo
@@ -93,6 +168,403 @@ print(200 * (3600 / 3600 + 1), round(1e7 / 3600))
 
 ```{.text .run-output}
 400.0 2778
+```
+::::
+:::
+
+The fifth integrative exercise joins the crawler's politeness rule to the limiters of @sec-rate-limiter-case. It shows that the politeness delay of @sec-web-crawler is a token
+bucket of capacity one, and uses a larger bucket to model a site that allows bursts, against the bounds of @prp-crawl-rate.
+
+::: {#exr-case-studies-infrastructure-int-politeness-token-bucket}
+#### Politeness as a token bucket
+
+(a) Show that a schedule of fetches of one host is polite with delay $\delta$ (@def-web-crawler (4)) if and only if every fetch is admitted by a token bucket of capacity $b = 1$ and refill rate $r = 1/\delta$ that starts full
+(@def-overload (2)), and compare @thm-rate-limits (a) for this bucket with the host term of @prp-crawl-rate (b). (b) A site of $n = 10^6$ pages allows $10$ fetches a second (@exm-pol-big-site); model it as a bucket with $b = r =
+10$. With $W$ workers and $\tau = 0.5\,\mathrm{s}$ per fetch, show that the crawl of the site takes at least $\max\bigl((n - b)/r + \tau,\ n\tau/W\bigr)$, and compare with $\delta = 1\,\mathrm{s}$. How many fetches are in flight on
+average at the rate $r$ (@thm-littles-law)? (c) Should the crawler ask the shared service of @def-rate-limiter-service for these decisions, and should it fail open or closed?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The bucket holds at most one token and gains $1/\delta$ tokens per unit time. If it admits a fetch at time $t$, it is empty just after $t$ and holds $(t' - t)/\delta$ tokens at a time $t' \leq t + \delta$, less than one before
+$t + \delta$: the next admitted fetch starts at $t + \delta$ or later, so the admitted schedule is polite. Conversely, let the schedule be polite. The first fetch finds the bucket full. If a fetch was admitted at $t$, the next
+starts at $t' \geq t + \delta$, when the bucket has regained $\min(1, (t' - t)/\delta) = 1$ token, so it is admitted too; by induction every fetch is. For this bucket @thm-rate-limits (a) bounds the fetches of an interval
+of length $t$ by $b + rt = 1 + t/\delta$, the bound per host that @prp-crawl-rate (b) multiplies by $H$.
+
+(b) Let the last fetch start at $t_n$. The fetches in $[0, t_n]$ number $n \leq b + rt_n$ by @thm-rate-limits (a), so $t_n \geq (n - b)/r$ and the crawl lasts at least $(n - b)/r + \tau$. Each fetch occupies a worker for
+$\tau$, so $W$ workers need at least $n\tau/W$, the workers' term of @prp-crawl-rate (a). For $n = 10^6$ the first bound is $99\,999.5\,\mathrm{s} = 27.8\,\mathrm{h}$, the $28$ hours of @exm-pol-big-site, against $(n - 1) \times
+1 + 0.5\,\mathrm{s} = 11.6$ days for $\delta = 1$. At the rate $r = 10$ a second, with each fetch lasting $\tau$, Little's law gives $L = r\tau = 5$ fetches in flight: with fewer than $5$ workers for the site, $n\tau/W$ exceeds
+$n/r$ and the workers set the duration. The initial burst of $b$ needs more workers only during the first second.
+
+(c) The decisions do not need the shared service. The crawler already sends each host to one back queue on one machine (@def-web-crawler (4), @exm-crw-distributed), so that machine is the natural owner of the host's bucket, the
+sharding of @def-rate-limiter-service (3) without a network hop; a round trip of $0.5\,\mathrm{ms}$ (@exm-rls-latency) would be only $0.1\%$ of $\tau$, but adds a dependency for nothing. Whatever holds the bucket, a crawler must
+fail closed (@def-overload (6)): failing open would fetch a host as fast as the workers allow, the overload that politeness exists to prevent, and the site would block the crawler.
+
+## Python
+
+Check on one host of $1000$ pages: a scheduler that starts each fetch when a worker is free and the bucket holds a token, with $(b, r, W) = (1, 1, 20)$, $(10, 10, 20)$ and $(10, 10, 4)$. It reports the finish, the bound of part
+(b), the smallest gap between two starts and the most starts in any $10\,\mathrm{s}$, against $b + 10r$.
+
+```{.python .run}
+import heapq, bisect
+def bucket_crawl(n, workers, tau, b, r):
+    """A free worker starts the next page as soon as the host's bucket holds a token."""
+    free = [0.0] * workers; level, t_last, starts = float(b), 0.0, []
+    for _ in range(n):
+        s = heapq.heappop(free)
+        level = min(b, level + r * (s - t_last)); t_last = s
+        if level < 1: s += (1 - level) / r; level, t_last = 1.0, s
+        level -= 1; starts.append(s); heapq.heappush(free, s + tau)
+    return starts
+def most_in(starts, t): return max(bisect.bisect_right(starts, x + t) - i for i, x in enumerate(starts))
+n, tau = 1000, 0.5
+for b, r, W in ((1, 1.0, 20), (10, 10.0, 20), (10, 10.0, 4)):
+    st = bucket_crawl(n, W, tau, b, r)
+    print(f"b={b} r={r:.0f} W={W}: finish {st[-1] + tau:.1f} s, bound {max((n - b) / r + tau, n * tau / W):.1f},",
+          f"smallest gap {min(y - x for x, y in zip(st, st[1:])):.3f}, most in 10 s {most_in(st, 10)} <= {b + 10 * r:.0f}")
+print("10^6 pages:", round(((10**6 - 1) + tau) / 86400, 2), "days at delta = 1;", round(((10**6 - 10) / 10 + tau) / 3600, 1), "hours with b = r = 10")
+```
+
+```{.text .run-output}
+b=1 r=1 W=20: finish 999.5 s, bound 999.5, smallest gap 1.000, most in 10 s 11 <= 11
+b=10 r=10 W=20: finish 99.5 s, bound 99.5, smallest gap 0.000, most in 10 s 110 <= 110
+b=10 r=10 W=4: finish 125.0 s, bound 125.0, smallest gap 0.000, most in 10 s 84 <= 110
+10^6 pages: 11.57 days at delta = 1; 27.8 hours with b = r = 10
+```
+::::
+:::
+
+The sixth integrative exercise moves a rate limiter's keys when one of its hosts fails. It combines the sharded counters of @sec-rate-limiter-case with the ring of
+@sec-kv-store-case, and asks what the bounds of @thm-rate-limits become across the move.
+
+::: {#exr-case-studies-infrastructure-int-limiter-failover}
+#### A limiter host fails
+
+Token buckets ($b$, $r$) are sharded by key over $16$ hosts on a consistent-hashing ring (@def-rate-limiter-service (3), @exm-rls-shard). A host fails at time $f$; its keys move to their successors on the ring, which create a bucket
+for each moved key. (a) If the new bucket starts full, show that a client may be admitted up to $2b + rt$ times in an interval of length $t$ containing $f$, and that this is attained up to rounding. What fraction of the keys can
+gain this extra burst (@thm-consistent-hashing (b))? (b) Show that a new bucket that starts empty restores the bound $b + rt$ of @thm-rate-limits (a). What does it cost a client, and what would replicating every bucket to a
+second host cost instead? (c) Check (a) and (b) with $b = 10$, $r = 1$ a second and $t = 10\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Let the interval be $[s, s + t]$ with $s \leq f \leq s + t$. Before $f$ the client's key lives in the old bucket, which by @thm-rate-limits (a), applied to $[s, f)$, admits at most $b + r(f - s)$. From $f$ on it lives in a
+new bucket that holds at most $b$ tokens at every time, so it admits at most $b + r(s + t - f)$ in $[f, s + t]$. The sum is at most $2b + rt$. A client that sends $b$ requests just before $f$ from a full old bucket, $b$ more at $f$
+from the full new one, and then one every $1/r$, is admitted $2b + \lfloor r(t - \epsilon)\rfloor$ times in $[f - \epsilon, f - \epsilon + t]$, where $\epsilon$ is the gap before $f$: the bound up to rounding. Each host owns on
+average a fraction $1/16$ of the keys (@thm-consistent-hashing (b)), so a failure lets about a sixteenth of the clients double their burst once; with $k$ failovers in one interval the bound becomes $(k + 1)b + rt$.
+
+(b) A bucket that starts with no tokens admits in $[f, f + u]$ at most the tokens it gains, $ru$, by the argument of @thm-rate-limits (a) with initial content $0$. Then $[s, s + t]$ admits at most $b + r(f - s) + r(s + t - f) = b + rt$,
+the bound without a failure. The cost is that a moved client is rejected until its first token, $1/r$ after the move, and gets its burst back only after $b/r$; it is a short fail-closed period for a sixteenth of the keys. Replicating
+each bucket to its successor instead makes every decision a write to two hosts, doubling the limiter's write load, and, if the decision waits for the copy, adds a round trip of $0.5\,\mathrm{ms}$ (@exm-rls-latency) to every request
+to save a burst of $b$ once per failure. The empty start is the cheaper choice.
+
+(c) The run below gives $20$ in any $10\,\mathrm{s}$ without a failover, $29 = 2b + \lfloor r(t - 0.1)\rfloor$ with a full restart and $19 = b + \lfloor r(t - 0.1)\rfloor$ with an empty one, for a client that sends its burst $0.1\,\mathrm{s}$
+before $f$.
+
+## Python
+
+A client with a full bucket sends $10$ requests at $29.9\,\mathrm{s}$ and then one every $10\,\mathrm{ms}$; the host fails at $f = 30\,\mathrm{s}$. The code counts the most admissions in any closed interval of $10\,\mathrm{s}$.
+
+```{.python .run}
+import bisect
+def admitted(b, r, fail_at, restart, offers):
+    """Token bucket of one key; at fail_at the key moves to a host whose new bucket starts full or empty."""
+    level, t_last, moved, out = float(b), 0.0, False, []
+    for t in offers:
+        if not moved and t >= fail_at: level, t_last, moved = (float(b) if restart == "full" else 0.0), fail_at, True
+        level = min(b, level + r * (t - t_last)); t_last = t
+        if level >= 1 - 1e-9: level -= 1; out.append(t)
+    return out
+def most_in(times, t): return max(bisect.bisect_right(times, x + t) - i for i, x in enumerate(times))
+b, r, f, t = 10, 1.0, 30.0, 10.0
+offers = [29.9] * 10 + [30.0 + k / 100 for k in range(6001)]
+for restart in ("none", "full", "empty"):
+    print(f"{restart:5}: most admitted in any {t:.0f} s: {most_in(admitted(b, r, f if restart != 'none' else float('inf'), restart, offers), t)}")
+print("b + rt =", b + r * t, " 2b + rt =", 2 * b + r * t)
+```
+
+```{.text .run-output}
+none : most admitted in any 10 s: 20
+full : most admitted in any 10 s: 29
+empty: most admitted in any 10 s: 19
+b + rt = 20.0  2b + rt = 30.0
+```
+::::
+:::
+
+The seventh integrative exercise asks which aliases the shortener's redirect cache should hold. It joins the cache of @sec-url-shortener to the counting service of @sec-top-k, and
+finds that the count-min sketch, made for heavy hitters, cannot rank two per cent of a billion aliases.
+
+::: {#exr-case-studies-infrastructure-int-alias-cache-top-k}
+#### Which aliases to cache
+
+Let clicks follow a Zipf law over $M = 10^9$ live aliases (@exm-url-cache): the alias of rank $i$ receives the fraction $p_i = 1/(iH_M)$ of clicks, with $H_n = \sum_{i \leq n}1/i = \ln n + \gamma + O(1/n)$ and $\gamma = 0.5772$. (a) What
+hit ratio does a cache holding the $C = 2 \times 10^7$ most clicked aliases reach, what does the store then see at the peak of $23\,148$ redirects a second (@prp-cache-load (a)), and how many aliases give $0.9$? (b) The streaming path
+of @def-topk-dashboard (2) would rank aliases by a count-min sketch. How wide must it be for @thm-count-min (b) to keep the error on the alias of rank $C$ below half its count, and what should rank the aliases instead? (c) Check (a)
+and (b) at small scale: $m = 10^5$ aliases, $2 \times 10^6$ clicks a day, the top $2000$ chosen from one day's exact counts or from sketches of $4$ rows, and the hit ratio measured on the next day.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The cache answers the clicks on the aliases of rank $1$ to $C$, the fraction $\sum_{i \leq C}p_i = H_C/H_M = (\ln(2 \times 10^7) + \gamma)/(\ln 10^9 + \gamma) = 17.39/21.30 = 0.816$. The store then receives $(1 - 0.816) \times 23\,148
+= 4251$ reads a second, not the $2315$ of a ratio of $0.9$. A ratio of $0.9$ needs $\ln C + \gamma = 0.9H_M$, $C = 1.2 \times 10^8$, twelve per cent of the aliases: under this law the most popular $2\%$ serve most clicks, as
+@exm-url-cache says, but not nine tenths.
+
+(b) The alias of rank $C$ receives $p_C = 1/(CH_M) = 2.35 \times 10^{-9}$ of the clicks. @thm-count-min (b) bounds the error by $\varepsilon\lVert a\rVert_1$, so the error stays below half its count, $p_C\lVert a\rVert_1/2$, only if $\varepsilon
+\leq p_C/2$, that is $w = \lceil e/\varepsilon\rceil \geq 2e/p_C = 2.3 \times 10^9$ counters in each row: more counters than there are aliases. Exact counts are cheaper: the batch path of @def-topk-dashboard (2) counts the day's
+clicks per alias by MapReduce, $10^9$ counters of $16$ bytes, $16\,\mathrm{GB}$, as in @exm-tpk-estimate, and the cache is loaded from the top $C$. The sketch suits the dashboard's heavy hitters instead: the alias of rank $100$
+receives $4.7 \times 10^{-4}$ of the clicks, far above the $\varepsilon = 10^{-5}$ of @exm-tpk-sketch-size.
+
+(c) The run below gives $H_{2000}/H_{10^5} = 0.676$ from exact counts and from the formula. Sketches of width $500$ and $2000$ lose $17$ and $8$ points, because their error bounds, $10\,873$ and $2718$ clicks, dwarf the $83$ clicks
+of the alias of rank $2000$; width $20\,000$ recovers the ratio with $8 \times 10^4$ counters, close to the $10^5$ exact ones. A sketch that ranks the long tail is as large as exact counting.
+
+## Python
+
+Part (a), and the small-scale check of (b): two days of Zipf clicks, the top $2000$ by exact counts and by count-min estimates with hash functions $((ax + c) \bmod p) \bmod w$.
+
+```{.python .run}
+import math, numpy as np
+H = lambda n: math.log(n) + 0.5772156649 + 1 / (2 * n)
+h = H(2e7) / H(1e9)
+print(f"hit ratio {h:.3f}, store reads at the peak {23148 * (1 - h):.0f}, aliases for 0.9: {math.exp(0.9 * H(1e9) - 0.5772156649):.1e}")
+print(f"share of rank 2e7: {1 / (2e7 * H(1e9)):.2e}, width needed: {2 * math.e * 2e7 * H(1e9):.1e}, share of rank 100: {1 / (100 * H(1e9)):.1e}")
+rng = np.random.default_rng(2024)
+m, c, n = 10**5, 2000, 2 * 10**6
+p = 1 / np.arange(1, m + 1); p /= p.sum()
+day1, day2 = (np.bincount(rng.choice(m, n, p=p), minlength=m) for _ in range(2))
+def count_min(counts, w, d, seed, P=2**31 - 1):
+    r, items, est = np.random.default_rng(seed), np.arange(m), np.full(m, np.inf)
+    for _ in range(d):
+        cell = ((r.integers(1, P) * items + r.integers(0, P)) % P) % w
+        est = np.minimum(est, np.bincount(cell, weights=counts, minlength=w)[cell])
+    return est
+hit = lambda est: day2[np.argsort(-est, kind="stable")[:c]].sum() / n
+print(f"formula {H(c) / H(m):.3f}, exact counts {hit(day1):.3f}, count of rank 2000 {n / (c * H(m)):.0f}")
+for w in (500, 2000, 20000): print(f"count-min, width {w}: hit ratio {hit(count_min(day1, w, 4, 7)):.3f}, error bound {math.e / w * n:.0f}")
+```
+
+```{.text .run-output}
+hit ratio 0.816, store reads at the peak 4251, aliases for 0.9: 1.2e+08
+share of rank 2e7: 2.35e-09, width needed: 2.3e+09, share of rank 100: 4.7e-04
+formula 0.676, exact counts 0.676, count of rank 2000 83
+count-min, width 500: hit ratio 0.504, error bound 10873
+count-min, width 2000: hit ratio 0.597, error bound 2718
+count-min, width 20000: hit ratio 0.675, error bound 272
+```
+::::
+:::
+
+The eighth integrative exercise keeps the notification service's deduplication records in the key-value store. It joins the at-least-once delivery of @sec-notification-service to
+the quorums of @sec-kv-store-case, and prices the duplicates and the availability of each choice of $(N, R, W)$.
+
+::: {#exr-case-studies-infrastructure-int-dedupe-store-quorum}
+#### Deduplication records in a quorum store
+
+A worker of @def-notification-service (3) gets the event identifier from the store of @def-kv-store-design; if it is absent, the worker calls the provider, puts the identifier, and acknowledges the message. A crash after the put and
+before the acknowledgement redelivers the message, for $5\%$ of notifications (@exm-ntf-core). (a) For $(N, R, W) = (3, 2, 2)$, $(3, 1, 2)$, $(3, 2, 1)$ and $(3, 1, 1)$, what fraction of notifications reach the user twice through
+such redeliveries (@thm-quorum-intersection)? Which duplicates does no choice remove? (b) With $n_a = 3$ attempts and $t_0 = 1$ minute (@prp-retry-dlq (b)), how long must identifiers be kept, and how much do $24$ hours take with
+three replicas (@exm-ntf-dedupe-store)? (c) If each replica is up with probability $0.999$, independently, how available are the get and the put with $(3, 2, 2)$ and with $(3, 1, 1)$ (@prp-series-parallel-availability), and what
+does a sloppy quorum change?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The redelivered copy's get starts after the put has completed. If $R + W > N$, only $(3, 2, 2)$ here, the get meets the put's replicas and finds the identifier (@thm-quorum-intersection (a)): no duplicate. Otherwise, under
+part (c)'s random choice, it misses with probability $\binom{3 - W}R/\binom3R$: $1/3$ for $(3, 1, 2)$ and $(3, 2, 1)$, $2/3$ for $(3, 1, 1)$, so $0.05/3 = 1.7\%$ and $0.05 \times 2/3 = 3.3\%$ of notifications are sent twice. No choice
+removes the duplicate of a crash between the provider's call and the put: the provider has sent the message and the store does not know it. The check and the send are not one atomic step, as @prp-idempotent-consumer (b) requires,
+which is why delivery stays at least once.
+
+(b) A message that keeps failing waits $t_0(2^{n_a - 1} - 1) = 3$ minutes in all before the DLQ (@prp-retry-dlq (b)), but a message resubmitted from the DLQ after an outage may come hours later, so the TTL must cover the
+resubmission delay, not only the retry chain; @exm-ntf-dedupe-store's $24$ hours do. At $1.6 \times 10^7$ identifiers a day of $32$ bytes the store holds $512\,\mathrm{MB}$, $1.5\,\mathrm{GB}$ with $N = 3$.
+
+(c) A get with $R = 2$ needs two of the three replicas up, so by @prp-series-parallel-availability (c) it is available with probability $3a^2(1 - a) + a^3 = 1 - 3.0 \times 10^{-6}$, and so is the put; by part (d) the pair is
+available with probability at least $1 - 6.0 \times 10^{-6}$, whatever the dependence. With $(3, 1, 1)$ each call needs one replica, $1 - 10^{-9}$. The strict quorum costs a few millionths of availability to remove $3.3\%$ of
+duplicates; when it is unavailable the worker can wait or send without the check. A sloppy quorum (@def-kv-store-design (4)) keeps the put available by storing it on a stand-in with a hint, but the stand-in is not among the
+$N$ fixed replicas that @thm-quorum-intersection assumes, so a get may miss the identifier until the hint is delivered.
+
+## Python
+
+Check of (a) on $10^6$ notifications, with random write and read sets, and the numbers of (b) and (c).
+
+```{.python .run}
+import numpy as np
+from math import comb
+rng, n, N = np.random.default_rng(1408), 10**6, 3
+for R, W in ((2, 2), (1, 2), (2, 1), (1, 1)):
+    k = int((rng.random(n) < 0.05).sum())                              # redelivered after the put
+    wsets = np.argsort(rng.random((k, N)), axis=1)[:, :W]
+    rsets = np.argsort(rng.random((k, N)), axis=1)[:, :R]
+    miss = ~(rsets[:, :, None] == wsets[:, None, :]).any(axis=(1, 2))
+    print((N, R, W), f"duplicates {miss.sum() / n:.4f}, formula {0.05 * comb(N - W, R) / comb(N, R):.4f}")
+a = 0.999
+up = lambda k: sum(comb(3, j) * a**j * (1 - a)**(3 - j) for j in range(k, 4))
+print(f"unavailability of a call: R = 2 {1 - up(2):.2e}, R = 1 {1 - up(1):.0e};  retry chain {1 * (2**2 - 1)} min;  24 h x 3: {3 * 1.6e7 * 32 / 1e9:.2f} GB")
+```
+
+```{.text .run-output}
+(3, 2, 2) duplicates 0.0000, formula 0.0000
+(3, 1, 2) duplicates 0.0165, formula 0.0167
+(3, 2, 1) duplicates 0.0168, formula 0.0167
+(3, 1, 1) duplicates 0.0332, formula 0.0333
+unavailability of a call: R = 2 3.00e-06, R = 1 1e-09;  retry chain 3 min;  24 h x 3: 1.54 GB
+```
+::::
+:::
+
+The ninth integrative exercise counts a hot video's views in the key-value store, which has no row locks. It joins the hot counters of @sec-top-k with the last-write-wins versions and
+quorum reads of @sec-kv-store-case, and proves how many increments a read-modify-write loses.
+
+::: {#exr-case-studies-infrastructure-int-sharded-view-counter}
+#### A view counter without lost increments
+
+Liu's hot video receives $\lambda = 500$ views a second (@exm-tpk-hot). Each view reads the counter from the store of @def-kv-store-design and writes the value plus one a time $d = 5\,\mathrm{ms}$ later, under last-write-wins
+(@def-kv-store-design (3)); let views start as a Poisson process (@def-poisson-process). (a) Show that, in the long run, the counter counts a fraction $1/(1 + \lambda d)$ of the views, and evaluate it for one counter and for
+the three sub-counters of @def-topk-dashboard (4), each taking a third of the views. (b) Design sub-counters that lose no increments and count each event once (@prp-idempotent-consumer). (c) A read sums the three sub-counters
+by quorum reads with $R = 2$ of $N = 3$, each replica slower than $5\,\mathrm{ms}$ with probability $0.01$, independently (@exm-kvs-latency). How often is the sum slow (@prp-fan-out-tail)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Let the views start at $t_1 < t_2 < \cdots$; view $i$ writes at $t_i + d$, so writes happen in the order of the starts. Define blocks: $c_1 = 1$, and $c_{j + 1}$ is the first view starting at or after $t_{c_j} + d$; block $j$
+consists of the views starting in $[t_{c_j}, t_{c_{j + 1}})$, all of which start in $[t_{c_j}, t_{c_j} + d)$ by the choice of $c_{j + 1}$. We show by induction that every view of block $j$ reads $j - 1$ and writes $j$. In block $1$
+no write has happened before $t_{c_1} + d$, so its views read $0$. For a view $i$ of block $j \geq 2$: the write of $c_{j - 1}$, at $t_{c_{j - 1}} + d \leq t_{c_j} \leq t_i$, has happened; no write of block $j$ has, since those come at
+$t_{c_j} + d$ or later and $t_i < t_{c_j} + d$; and the writes of block $j - 1$ come after all earlier ones. So the last write before $t_i$ belongs to block $j - 1$ and is $j - 1$, and view $i$ writes $j$. The counter therefore
+ends at the number of blocks. A block lasts $d$ plus the wait from $t_{c_j} + d$ to the next start, which by the no-memory property of @def-poisson-process (1) is $\operatorname{Exp}(\lambda)$, independent of the earlier blocks,
+with mean $1/\lambda$. By the [strong law of large
+numbers](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-strong-law-large-numbers) the blocks per unit time tend to $1/(d + 1/\lambda)$, while views arrive at rate $\lambda$
+(@def-poisson-process (5)): the counted fraction tends to $1/(1 + \lambda d)$. For one counter $\lambda d = 2.5$ and it counts $28.6\%$ of the views; each of three sub-counters has $\lambda d = 0.83$ and counts $54.5\%$. Sharding alone
+does not cure lost updates.
+
+(b) Give each sub-counter a single writer: the log's views are partitioned over three stream workers, and worker $j$ alone writes sub-counter $j$, so no two read-modify-writes of one key overlap. The worker records the
+event identifiers of the views it has applied and skips repeats, so by @prp-idempotent-consumer (b) its count is the number of distinct views it has received, whatever the redeliveries. It writes each new value with a version
+that it increases, and replicas keep the value of the highest version, so by @prp-idempotent-consumer (d) a replayed or delayed write never sets the counter back. Three workers at $200$ writes a second each meet the
+$500$ a second, as in @exm-tpk-hot; a worker can also batch increments and write once per batch.
+
+(c) A quorum read with $R = 2$ waits for the second reply, so it is slow exactly when at least two of the three replicas are: $3p^2(1 - p) + p^3 = 2.98 \times 10^{-4}$ with $p = 0.01$ (@exm-kvs-latency). The sum waits for all
+three sub-counters, so by @prp-fan-out-tail (a) it is slow with probability $1 - (1 - 2.98 \times 10^{-4})^3 = 8.9 \times 10^{-4}$, still eleven times better than one replica's $10^{-2}$.
+
+## Python
+
+Check of (a) on ten minutes of Poisson views, applying the reads and writes in time order, and of (c) on $3 \times 10^6$ simulated sums.
+
+```{.python .run}
+import numpy as np
+def lww_fraction(lam, d, T, rng):
+    """Each view reads the counter and writes the value + 1 after d; returns the final value over the views."""
+    t = np.cumsum(rng.exponential(1 / lam, int(lam * T * 1.2))); t = t[t < T]
+    done = np.searchsorted(t + d, t, side="right")         # writes completed when each view reads
+    val = np.zeros(len(t), dtype=np.int64)
+    for i in range(len(t)): val[i] = val[done[i] - 1] + 1 if done[i] else 1
+    return val[-1] / len(t)
+rng = np.random.default_rng(1417)
+for lam in (500, 500 / 3): print(f"rate {lam:.0f}/s: counted {lww_fraction(lam, 0.005, 600, rng):.4f}, formula {1 / (1 + lam * 0.005):.4f}")
+p = 0.01; q = 3 * p**2 * (1 - p) + p**3
+slow = (rng.random((3 * 10**6, 3, 3)) < p).sum(axis=2) >= 2   # (read, sub-counter, replica)
+print(f"quorum read slow {q:.2e}; sum slow {1 - (1 - q)**3:.2e}, simulated {slow.any(axis=1).mean():.2e}")
+```
+
+```{.text .run-output}
+rate 500/s: counted 0.2857, formula 0.2857
+rate 167/s: counted 0.5447, formula 0.5455
+quorum read slow 2.98e-04; sum slow 8.94e-04, simulated 8.63e-04
+```
+::::
+:::
+
+The tenth integrative exercise sends a burst of SMS through a provider's rate limit and spans three sections. It combines the retries and dead letters of
+@sec-notification-service, the token buckets of @sec-rate-limiter-case and the backlog of a queue, and ends in a simulation that compares a sender with and without its own bucket.
+
+::: {#exr-case-studies-infrastructure-int-sms-campaign}
+#### A burst of SMS through a provider's limit
+
+A burst of $n = 10^5$ SMS enters the SMS queue at once. The provider accepts $100$ calls a second per account (@exm-ntf-providers), modelled as a bucket with $b = r = 100$; an accepted call fails with probability $q = 0.1$
+(@exm-ntf-core); a worker makes at most $n_a = 3$ attempts, $1$ and $2\,\mathrm{s}$ apart, and $50$ workers make calls of $0.1\,\mathrm{s}$. (a) If the sender paces its calls with its own bucket at the provider's rate, how many calls
+and dead letters do you expect (@prp-retry-dlq (a)), and how long does the burst take at least (@thm-rate-limits (a))? (b) Estimate the mean delivery time, and the number of accounts that deliver the burst within five minutes.
+(c) Without the sender's bucket, the provider rejects the calls it has no token for, and a rejection counts as a failed attempt. Estimate the dead letters and the calls (@prp-retry-load (a)), and check (a) to (c) by simulating a
+burst of $2 \times 10^4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) With the sender's bucket every call is accepted and fails only with probability $q$, independently. By @prp-retry-dlq (a) a message makes $(1 - q^3)/(1 - q) = 1.11$ attempts on average and reaches the DLQ with probability $q^3 =
+10^{-3}$: $111\,000$ calls and $100$ dead letters. The calls that start in $[0, t]$ number at most $b + rt$ (@thm-rate-limits (a)), so the last of $A$ calls starts at $(A - b)/r$ or later: about $(111\,000 - 100)/100 = 1109\,\mathrm{s}$,
+$18.5$ minutes, against the $17$ of @exm-ntf-providers without failures. The $50$ workers are not the limit: by Little's law $100$ calls a second of $0.1\,\mathrm{s}$ keep only $10$ busy.
+
+(b) The calls go out at the constant rate $r$, so the backlog of undelivered SMS falls about linearly from $n$ to $0$ over the $T = 1109\,\mathrm{s}$, the fluid picture of @prp-backlog, and the mean delivery time is about $T/2 =
+555\,\mathrm{s}$. With $k$ accounts used in parallel, each with its own bucket, the calls in $[0, t]$ number at most $k(b + rt)$; delivering $111\,000$ calls within $300\,\mathrm{s}$ needs $k(100 + 30\,000) \geq 111\,000$, so $k \geq 3.7$:
+four accounts, finishing after about $(111\,000 - 400)/400 = 277\,\mathrm{s}$.
+
+(c) The $50$ workers now offer $500$ calls a second and the provider accepts $100$, so about $80\%$ of the calls are rejected and an attempt fails with probability $q' \approx 1 - 0.2 \times 0.9 = 0.82$. By @prp-retry-dlq (a) a message
+reaches the DLQ with probability $q'^3 \approx 0.55$ and makes $(1 - q'^3)/(1 - q') \approx 2.5$ attempts (@prp-retry-load (a)): more than half the burst becomes dead letters, after two and a half times as many calls, while the provider's
+limit delivers no faster. The sender's bucket of @def-overload (2), at the provider's rate, turns rejections into waiting. The run below scales the burst to $2 \times 10^4$ ($22\,200$ calls and $20$ dead letters expected, and
+$T \approx 221\,\mathrm{s}$): it gives $22\,120$ calls, $21$ dead letters, a last call at $220.3\,\mathrm{s}$ and a mean delivery of $110\,\mathrm{s} \approx T/2$; four accounts finish in $56\,\mathrm{s}$; without the bucket $39\,656$ of $49\,686$
+calls are rejected and $10\,962$ SMS, $55\%$, reach the DLQ.
+
+## Python
+
+A SimPy simulation of the burst: a FIFO queue, $50$ workers, a sender's bucket per account (optional) and the provider's bucket per account, retries scheduled after $1$ and $2\,\mathrm{s}$.
+
+```{.python .run}
+import random, simpy
+class Bucket:
+    """Token bucket of capacity b and rate r (@def-overload (2))."""
+    def __init__(self, b, r): self.b, self.r, self.level, self.t = b, r, float(b), 0.0
+    def refill(self, now): self.level = min(self.b, self.level + self.r * (now - self.t)); self.t = now
+    def reserve(self, now):                       # the sender's bucket: wait for the next token
+        self.refill(now); self.level -= 1
+        return 0.0 if self.level >= 0 else -self.level / self.r
+    def try_take(self, now):                      # the provider's bucket: reject without a token
+        self.refill(now)
+        if self.level >= 1 - 1e-9: self.level -= 1; return True
+        return False
+def campaign(n, accounts, sender_bucket, workers=50, call=0.1, q=0.1, attempts=3, t0=1.0, seed=1410):
+    env, rnd = simpy.Environment(), random.Random(seed)
+    queue, done, st = simpy.Store(env), [], dict(calls=0, rejected=0, dlq=0, last_call=0.0)
+    mine, provider = ([Bucket(100, 100.0) for _ in range(accounts)] for _ in range(2))
+    for m in range(n): queue.put((m, 1))
+    def retry_later(m, a):
+        yield env.timeout(t0 * 2 ** (a - 1)); yield queue.put((m, a + 1))
+    def worker(i):
+        acct = i % accounts
+        while True:
+            m, a = yield queue.get()
+            if sender_bucket and (wait := mine[acct].reserve(env.now)): yield env.timeout(wait)
+            st["calls"] += 1; st["last_call"] = env.now
+            accepted = provider[acct].try_take(env.now); st["rejected"] += not accepted
+            ok = accepted and rnd.random() >= q
+            yield env.timeout(call)
+            if ok: done.append(env.now)
+            elif a < attempts: env.process(retry_later(m, a))
+            else: st["dlq"] += 1
+    for i in range(workers): env.process(worker(i))
+    env.run()
+    return st, sum(done) / len(done)
+n, q = 2 * 10**4, 0.1
+print("expected calls", round(n * (1 - q**3) / (1 - q)), " expected DLQ", round(n * q**3))
+for acc, sb in ((1, True), (4, True), (1, False)):
+    st, mean = campaign(n, acc, sb)
+    bound = f" >= {(st['calls'] - 100 * acc) / (100 * acc):.1f}" if sb else ""
+    print(f"accounts {acc}, sender bucket {sb}: calls {st['calls']}, rejected {st['rejected']}, DLQ {st['dlq']},",
+          f"last call {st['last_call']:.1f} s{bound}, mean delivery {mean:.0f} s")
+```
+
+```{.text .run-output}
+expected calls 22200  expected DLQ 20
+accounts 1, sender bucket True: calls 22120, rejected 0, DLQ 21, last call 220.3 s >= 220.2, mean delivery 110 s
+accounts 4, sender bucket True: calls 22120, rejected 0, DLQ 21, last call 55.9 s >= 54.3, mean delivery 27 s
+accounts 1, sender bucket False: calls 49686, rejected 39656, DLQ 10962, last call 99.3 s, mean delivery 49 s
 ```
 ::::
 :::
