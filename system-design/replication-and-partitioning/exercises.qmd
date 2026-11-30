@@ -5,7 +5,72 @@ pagetitle: "Replication and partitioning: exercises"
 # Exercises {#sec-replication-and-partitioning-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first sizes the photo service's metadata cluster.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first three read semi-synchronous replication as a quorum, size the photo service's
+metadata cluster, and count the keys that false suspicions of a heartbeat detector would move around a ring. The middle four partition time-ordered identifiers, follow the preference lists
+of a ring when a node joins, run a leader failover with identifiers, and count the writes an asynchronous failover loses against what semi-synchronous replication costs. The last three
+simulate a leaderless store through a node failure, build Snowflake identifiers that respect happens-before, and prove that strict quorums with version vectors never hide a completed write.
+
+The first integrative exercise is the shortest bridge in the chapter. It reads the acknowledgement rule of @sec-leader-follower as a write quorum of @sec-leaderless, and finds that the
+condition for reading the latest write and the condition of @prp-failover-loss (c) for a safe failover are the same inequality.
+
+::: {#exr-replication-and-partitioning-int-semi-sync-quorum}
+#### Semi-synchronous replication as a quorum
+
+A leader with $f$ followers replicates semi-synchronously, acknowledging a write once it and $k$ followers have stored it (@def-leader-follower (2)), and the log index orders the versions. Just after
+an acknowledgement, before any other follower has stored the entry, a client reads $R$ of the $N = f + 1$ replicas chosen uniformly at random. (a) Find the probability that the read misses the write,
+using @thm-quorum-intersection (c). (b) Find the smallest $R$ for which no read after an acknowledgement can miss it (@thm-quorum-intersection (a), (b)), and compare it with the number of followers
+@prp-failover-loss (c) must reach at failover. (c) Evaluate (a) for $f = 4$ and $k = 1, 2$ and every $R$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) At the acknowledgement the entry is on a write set $B$ of $W = k + 1$ replicas: the leader and $k$ followers. The read set is uniform among the $\binom NR$ sets of size $R$ and independent of
+$B$, and for each fixed $B$ exactly $\binom{N - W}R$ of them avoid it, so, as in @thm-quorum-intersection (c),
+$$
+\mathbb P(\text{miss}) = \binom{f - k}{R}\Big/\binom{f + 1}{R}.
+$$
+Only the read set needs to be uniform here; the write set always contains the leader.
+
+(b) Versions are log indexes, totally ordered, and a replica applies entries in log order, so it never replaces a version by an older one; the hypotheses of @thm-quorum-intersection hold. By part (a)
+of the theorem a read cannot miss when $R + W > N$, that is $R > f - k$, and by part (b) it can when $R \leq f - k$. The smallest safe read is $R = f - k + 1$. @prp-failover-loss (c) asks for the
+same number: the promoted follower must be the longest among more than $f - k$ followers. In both cases a set of more than $f - k$ replicas must meet the $k$ followers (or the $k + 1$ replicas) that
+hold the entry, the counting argument that the remark after @prp-failover-loss calls the first appearance of quorums.
+
+(c) For $f = 4$, $k = 1$ ($W = 2$ of $N = 5$): $R = 1, 2, 3$ miss with probabilities $3/5$, $3/10$ and $1/10$, and $R = 4$ never misses. For $k = 2$ ($W = 3$): $2/5$ and $1/10$ for $R = 1, 2$, and
+$R \geq 3$ never misses. One more synchronous follower saves one replica on every safe read.
+
+## Python
+
+The probabilities of (a) on $10^5$ random write and read sets for each case of (c), against the formula.
+
+```{.python .run}
+import random
+from math import comb
+random.seed(51)
+def miss(f, k, R, trials=100_000):
+    misses = 0
+    for _ in range(trials):
+        write = {0} | set(random.sample(range(1, f + 1), k))     # the leader 0 and k followers
+        read = random.sample(range(f + 1), R)
+        misses += not write.intersection(read)
+    return misses / trials
+f = 4
+for k in (1, 2):
+    row = [f"R={R}: {miss(f, k, R):.3f} (exact {comb(f - k, R) / comb(f + 1, R):.3f})" for R in range(1, f + 1)]
+    print(f"k = {k}, smallest safe R = {f - k + 1} |", " ".join(row))
+```
+
+```{.text .run-output}
+k = 1, smallest safe R = 4 | R=1: 0.603 (exact 0.600) R=2: 0.301 (exact 0.300) R=3: 0.101 (exact 0.100) R=4: 0.000 (exact 0.000)
+k = 2, smallest safe R = 3 | R=1: 0.399 (exact 0.400) R=2: 0.101 (exact 0.100) R=3: 0.000 (exact 0.000) R=4: 0.000 (exact 0.000)
+```
+::::
+:::
+
+The second integrative exercise sizes the photo service's metadata cluster. It combines the balance of consistent hashing from @sec-partitioning with the quorums of @sec-leaderless and the
+availability arithmetic of the first chapter.
 
 ::: {#exr-replication-and-partitioning-int-1}
 #### Sizing the metadata cluster
@@ -45,7 +110,335 @@ print(f"(a) n = {n} (relative sd {sd:.3f}); (b) availability {avail:.6f}; (c) mo
 ::::
 :::
 
-The second exercise simulates a leaderless store through a node failure. It combines quorums, hinted handoff, version vectors and anti-entropy.
+The third integrative exercise asks what a false suspicion costs on a ring. It combines the heartbeat detector of @sec-failure-detection, which bounds how often a live node is suspected,
+with @thm-consistent-hashing of @sec-partitioning, which says how many keys move when a node leaves and returns, and it ends by showing that the detector's bound is nearly exact.
+
+::: {#exr-replication-and-partitioning-int-false-removals}
+#### What a false suspicion moves
+
+The photo metadata, $K = 3.65 \times 10^{10}$ keys, lies on a ring of $n = 20$ nodes with $v = 256$ positions each. A membership service monitors every node with heartbeats every $\Delta_{\mathrm{hb}} = 1\,\mathrm{s}$,
+delays at most $D = 0.1\,\mathrm{s}$ and independent losses with probability $q = 0.01$, and removes a suspected node from the ring until its next heartbeat arrives, when it returns with the same positions.
+(a) Choose $\theta$ for $k = 3$ in @prp-heartbeat-detector (b) and bound the detection time by part (a). (b) Bound the expected number of false suspicions a day by @prp-heartbeat-detector (c), and the
+expected number of keys moved a day by @thm-consistent-hashing (b) and (d). (c) Show that if $\Delta_{\mathrm{hb}} \geq 2D$ the suspicions that begin are exactly the maximal runs of at least $k$ lost
+heartbeats, so that their expected number is about $H(1 - q)q^k$, and check this against the bound $Hq^k$ on a lossy link with $q = 0.2$ and $H = 10^6$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) @prp-heartbeat-detector (b) needs $\theta \geq k\Delta_{\mathrm{hb}} + D$; take $\theta = 3 \times 1 + 0.1 = 3.1\,\mathrm{s}$. By part (a) a crash is suspected within $D + \theta = 3.2\,\mathrm{s}$.
+
+(b) Each node sends $H = 86\,400$ heartbeats a day, so by @prp-heartbeat-detector (c) and linearity over the $20$ nodes the expected number of false suspicions is at most $20 \times 86\,400 \times 10^{-6}
+= 1.73$ a day. A removal sends the node's keys to the owners of the following positions, and its return sends the same keys back, since keys move only to and from the node whose positions change
+(@thm-consistent-hashing (b)). A node owns $K/n$ keys on average, so each false suspicion moves $2K/n = 3.65 \times 10^9$ keys in expectation; the losses are independent of the ring, so the expected
+number moved a day is at most $1.73 \times 3.65 \times 10^9 = 6.3 \times 10^9$, about $6\,\mathrm{TB}$ of $1\,\mathrm{kB}$ records. By part (d) one event deviates from $2K/n$ by about
+$\sqrt{19/5121} = 6\%$, so every event is of this size. A suspicion should therefore not change the ring: the store should route around the node with hinted handoff
+(@def-quorum-replication (3)) and change the ring only on an explicit decision, as Dynamo does.
+
+(c) Let heartbeats $i < j$ be received consecutively, with $r = j - i - 1$ lost between them. Their arrival times differ by $(j - i)\Delta_{\mathrm{hb}} + d_j - d_i$, with $|d_j - d_i| < D$ (for delays with a
+continuous law in $[0, D]$, equality has probability zero), and a suspicion begins between them exactly when this gap exceeds $\theta = k\Delta_{\mathrm{hb}} + D$. If $r \leq k - 1$ the gap is less
+than $k\Delta_{\mathrm{hb}} + D$, so no suspicion begins. If $r \geq k$ it exceeds $(k + 1)\Delta_{\mathrm{hb}} - D \geq k\Delta_{\mathrm{hb}} + D$, since $\Delta_{\mathrm{hb}} \geq 2D$, so exactly one
+begins. The onsets are thus the maximal
+runs of at least $k$ losses (up to the ends of the period). Such a run starts at a heartbeat when that heartbeat and the next $k - 1$ are lost and the one before is received, with probability
+$(1 - q)q^k$, so the expected number is about $H(1 - q)q^k$, and the bound $Hq^k$ of @prp-heartbeat-detector (c) is exact up to the factor $1 - q$. Here $\Delta_{\mathrm{hb}} = 1 \geq 0.2$; with
+$q = 0.2$ and $H = 10^6$ the expected count is $6400$, the bound $8000$, and the Poisson-like spread of the count, about $\sqrt{6400} = 80$, is far below the gap of $1600$.
+
+## Python
+
+Parts (a) and (b), then a million heartbeats with $q = 0.2$: the gaps between arrivals longer than $\theta$, the runs of at least three losses, and the bound.
+
+```{.python .run}
+import numpy as np
+from math import sqrt
+n, v, K, q, k, DT, D = 20, 256, 3.65e10, 0.01, 3, 1.0, 0.1
+theta = k * DT + D
+onsets = n * 86_400 * q**k
+print(f"(a) theta = {theta:.1f} s, detection within {theta + D:.1f} s")
+print(f"(b) false suspicions per day <= {onsets:.3f}; keys moved per day <= {onsets * 2 * K / n:.2e}"
+      f" (relative sd per event {sqrt((n - 1) / (n * v + 1)):.3f})")
+rng = np.random.default_rng(52)
+H, q2 = 10**6, 0.2
+sent = np.arange(H) * DT
+got = rng.random(H) >= q2
+got[0] = True                                              # o has received a first heartbeat
+arrive = np.sort(sent[got] + rng.uniform(0, D, got.sum()))
+count = int(np.sum(np.diff(arrive) > theta))
+edges = np.flatnonzero(np.diff(np.concatenate(([0], (~got).astype(int), [0]))))
+runs = edges[1::2] - edges[0::2]                           # lengths of the maximal runs of losses
+print(f"(c) q = {q2}: onsets {count}, runs of >= {k} losses {int(np.sum(runs >= k))},"
+      f" H(1-q)q^k = {(1 - q2) * q2**k * H:.0f}, bound Hq^k = {q2**k * H:.0f}")
+```
+
+```{.text .run-output}
+(a) theta = 3.1 s, detection within 3.2 s
+(b) false suspicions per day <= 1.728; keys moved per day <= 6.31e+09 (relative sd per event 0.061)
+(c) q = 0.2: onsets 6447, runs of >= 3 losses 6447, H(1-q)q^k = 6400, bound Hq^k = 8000
+```
+::::
+:::
+
+The fourth integrative exercise puts the identifiers of @sec-unique-ids into the partitions of @sec-partitioning. Time-ordered keys are what make an index fast on one machine, and the exercise
+shows what they do to range and hash partitions and to the scatter-gather queries of @sec-request-routing.
+
+::: {#exr-replication-and-partitioning-int-time-ordered-keys}
+#### Partitioning time-ordered keys
+
+The photo service issues a Snowflake identifier (@def-unique-id (4)) for each of its $2 \times 10^7$ uploads a day and stores the photos in $n = 16$ partitions keyed by identifier. (a) With range
+partitioning whose boundaries split the first day's identifiers into $16$ equal parts (@def-partitioning (2)), which partitions take the later writes? Compare with consistent hashing of the identifier
+with $v = 256$, using @thm-consistent-hashing (d) with a margin of three standard deviations. (b) A query for the photos of the last ten minutes reads one partition under range partitioning, and every
+partition under hashing (@def-request-routing (1)). If each partition answers in a time $\operatorname{Exp}$ of mean $5\,\mathrm{ms}$, independently, find the p99 of the scatter-gather by
+@prp-fan-out-tail (b). (c) Would a global secondary index on the upload hour (@def-request-routing (2)) remove the scatter-gather without bringing back the problem of (a)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Snowflake identifiers are time-ordered (@def-unique-id (5)): the 41-bit timestamp occupies the most significant bits after the sign, so every identifier issued after the first day exceeds every
+boundary, and all later writes go to the last range, a hotspot (@def-partitioning (5)) that splitting only moves to the new last range. The write rate itself, $2 \times 10^7/86\,400 = 231$ a second, is
+small; the point is that adding partitions adds no write capacity. Under consistent hashing the hash of an identifier is unrelated to its time, the busiest of the $16$ nodes has share about $(1 +
+3\sqrt{15/4097})/16 = 0.074$ against a mean of $0.0625$, and the writes follow the shares.
+
+(b) By @prp-fan-out-tail (b) the p99 of the maximum of $16$ independent times is the $0.99^{1/16}$-quantile of one, and for $\operatorname{Exp}$ of mean $m$ the $p$-quantile is $-m\ln(1 - p)$. So the
+scatter-gather has p99 $-5\ln(1 - 0.99^{1/16}) = 36.9\,\mathrm{ms}$, against $5\ln 100 = 23.0\,\mathrm{ms}$ for the single range partition: hashing spreads the writes and pays for it on queries by time.
+
+(c) No. The index entries of one hour all have the same indexed value, so they live in one index partition, and every upload of the hour writes to it: the hotspot of (a) moves from the table to its
+index. The usual compromise keeps hashing for the table and a local index on upload time in each partition (@def-request-routing (1)), so that the time query is a scatter-gather of $16$ short range scans,
+each of which, by @exm-id-locality, reads adjacent index entries.
+
+## Python
+
+Snowflake identifiers for one day and the following ten minutes, the two partitionings, and a million simulated scatter-gathers.
+
+```{.python .run}
+import hashlib, numpy as np
+from math import log, sqrt
+rng = np.random.default_rng(54)
+n, v, rate = 16, 256, 2e7 / 86_400
+def snowflake_ids(t0_ms, seconds):                         # machine 1; sequence = rank within the millisecond
+    ms = t0_ms + np.sort(rng.integers(0, seconds * 1000, int(rate * seconds)))
+    seq = np.arange(len(ms)) - np.searchsorted(ms, ms)
+    return (ms << 22) | (1 << 12) | seq
+day, recent = snowflake_ids(0, 86_400), snowflake_ids(86_400_000, 600)
+bounds = np.quantile(day, np.arange(1, n) / n)             # 16 ranges of equal count over the first day
+by_range = np.bincount(np.searchsorted(bounds, recent), minlength=n)
+H = lambda x: int.from_bytes(hashlib.sha256(str(int(x)).encode()).digest()[:8], "big") / 2**64
+pos = rng.random(n * v); order = np.argsort(pos); owner = np.repeat(np.arange(n), v)[order]; pos = pos[order]
+by_hash = np.bincount(owner[np.searchsorted(pos, [H(x) for x in recent]) % (n * v)], minlength=n)
+print(f"(a) {len(recent)} uploads in ten minutes, ids distinct: {len(set(recent)) == len(recent)}; busiest range"
+      f" partition takes {by_range.max() / len(recent):.3f}, busiest hash partition {by_hash.max() / len(recent):.4f}"
+      f" (1/n = {1 / n:.4f}, three sd {(1 + 3 * sqrt((n - 1) / (n * v + 1))) / n:.4f})")
+mean, Q = 5.0, 10**6
+lat = rng.exponential(mean, (Q, n)).max(axis=1)
+print(f"(b) p99 of one partition {mean * log(100):.2f} ms; 16-way scatter-gather: theory"
+      f" {-mean * log(1 - 0.99**(1 / n)):.2f} ms, simulated {np.quantile(lat, 0.99):.2f} ms")
+```
+
+```{.text .run-output}
+(a) 138888 uploads in ten minutes, ids distinct: True; busiest range partition takes 1.000, busiest hash partition 0.0707 (1/n = 0.0625, three sd 0.0738)
+(b) p99 of one partition 23.03 ms; 16-way scatter-gather: theory 36.87 ms, simulated 36.89 ms
+```
+::::
+:::
+
+The fifth integrative exercise follows a join from the ring to the replicas. @thm-consistent-hashing of @sec-partitioning counts the keys whose owner changes; the exercise extends the count
+to the preference lists of @sec-leaderless by a symmetry argument, and reads the result as stale routing (@sec-request-routing) and as data to copy.
+
+::: {#exr-replication-and-partitioning-int-preference-list-join}
+#### Preference lists when a node joins
+
+A key's preference list is the first $N$ distinct physical nodes met clockwise from $h(x)$ on a ring of $n$ nodes with $v$ positions each, all positions independent and uniform as in
+@thm-consistent-hashing, and a new node joins with $v$ such positions. (a) Find the expected fraction of keys whose coordinator (the first node of the list) changes, and the extra hops of a
+partition-aware client with the old map whose requests are forwarded by the node they reach (@def-request-routing (3)). (b) Show that the new list is the old one if the new node is not in it, and
+otherwise the old one with the new node inserted and the old $N$-th member dropped; deduce that a key's list changes with probability $N/(n + 1)$. (c) For the photo metadata, $K = 3.65 \times
+10^{10}$ keys of $1\,\mathrm{kB}$ with $N = 3$ on $n = 20$ nodes, estimate the data the new node must receive, and check (a) and (b) on rings with $v = 128$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @thm-consistent-hashing (b) a key's owner changes only when the new node takes it, and the expected fraction is $1/(n + 1)$. The client's map sends those requests to the old owner, which forwards
+them, so a fraction $1/(n + 1)$ of requests takes one extra hop until the map is refreshed; the other requests are unaffected.
+
+(b) Read the ring clockwise from $h(x)$ and write down the physical node of each position, deleting repeats. Deleting the new node's positions from the new ring gives the old ring, so the old sequence
+of distinct nodes is the new one with the new node deleted. If the new node is not among the first $N$ entries of the new sequence, both sequences start with the same $N$ nodes; if it is, the other
+$N - 1$ entries of the new list are the first $N - 1$ of the old one, in order, and the old $N$-th member drops out. For the probability, the $n + 1$ nodes of the new ring have independent, identically
+distributed sets of positions, so permuting their labels does not change the joint law, and each node is in the key's list with the same probability $p$. The list has exactly $N$ members (for $n + 1
+\geq N$), so summing the indicators over the nodes gives $(n + 1)p = N$, and $p = N/(n + 1)$. By the first part the list changes exactly when the new node is in it, with probability $N/(n + 1)$. For
+$N = 1$ this is the $1/(n + 1)$ of (a).
+
+(c) Each changed key gives the new node one replica, so it receives $NK/(n + 1) = 3 \times 3.65 \times 10^{10}/21 = 5.2 \times 10^9$ replicas, about $5.2\,\mathrm{TB}$, which is its expected load of
+$N$ replicas of a share $1/(n + 1)$; no replica moves between old nodes. The predicted fractions are $1/21 = 0.0476$ and $3/21 = 0.1429$.
+
+## Python
+
+Twenty rings of $20$ nodes with $v = 128$ and $2 \times 10^4$ keys each, before and after a join: the fractions of (a) and (b), and the structure of (b) on every key.
+
+```{.python .run}
+import numpy as np
+n, v, N, K, rings = 20, 128, 3, 20_000, 20
+rng = np.random.default_rng(53)
+def pref_lists(pos, owner, keys):
+    order = np.argsort(pos); pos, owner = pos[order], owner[order]
+    lists = []
+    for s in np.searchsorted(pos, keys) % len(pos):
+        seen, i = [], s
+        while len(seen) < N:
+            if owner[i] not in seen: seen.append(owner[i])
+            i = (i + 1) % len(pos)
+        lists.append(seen)
+    return lists
+first, changed, structure = [], [], True
+for _ in range(rings):
+    pos, owner, keys = rng.random(n * v), np.repeat(np.arange(n), v), rng.random(K)
+    old = pref_lists(pos, owner, keys)
+    new = pref_lists(np.concatenate((pos, rng.random(v))), np.concatenate((owner, np.full(v, n))), keys)
+    first.append(np.mean([a[0] != b[0] for a, b in zip(old, new)]))
+    changed.append(np.mean([a != b for a, b in zip(old, new)]))
+    structure &= all([x for x in b if x != n] == (a[:N - 1] if n in b else a) for a, b in zip(old, new))
+print(f"coordinator changes {np.mean(first):.4f} (1/(n+1) = {1 / (n + 1):.4f}); list changes {np.mean(changed):.4f}"
+      f" (N/(n+1) = {N / (n + 1):.4f}); structure of (b) on every key: {structure}")
+```
+
+```{.text .run-output}
+coordinator changes 0.0477 (1/(n+1) = 0.0476); list changes 0.1421 (N/(n+1) = 0.1429); structure of (b) on every key: True
+```
+::::
+:::
+
+The sixth integrative exercise runs a leader failover end to end. It combines the detection of @sec-failure-detection, the failover rule of @sec-leader-follower and the identifiers of
+@sec-unique-ids.
+
+::: {#exr-replication-and-partitioning-int-3}
+#### A failover with identifiers
+
+A metadata leader issues Snowflake identifiers (@def-unique-id) and replicates semi-synchronously to two followers with $k = 1$ (@def-leader-follower). Heartbeats every $0.25\,\mathrm{s}$ with $k = 3$
+(@prp-heartbeat-detector) detect its crash. (a) Bound the detection time with $D = 0.05\,\mathrm{s}$. (b) Which follower must be promoted (@prp-failover-loss), and what must the new leader do so that it never issues
+an identifier the old leader issued? (c) Simulate the log, the crash and the promotion, and check that no acknowledged write is lost and no identifier repeats.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $\theta = 3 \times 0.25 + 0.05 = 0.8\,\mathrm{s}$, so detection within $0.85\,\mathrm{s}$. (b) The follower with the longer log, compared across both since $|F| > f - k = 1$. The new leader runs on a different
+machine identifier, so by @prp-id-collision (c) its identifiers differ from the old leader's whatever the clocks say; reusing the old machine identifier would need its last timestamp from the log. (c) The run
+checks both properties.
+
+## Python
+
+The log, two followers, a crash after a random acknowledged prefix, and identifiers from two machine numbers.
+
+```{.python .run}
+import random
+random.seed(48)
+EPOCH = 0
+def snowflake(machine):
+    last, seq = -1, 0
+    def nxt(ms):
+        nonlocal last, seq
+        ms = max(ms, last); seq = seq + 1 if ms == last else 0; last = ms
+        return (ms << 22) | (machine << 12) | seq
+    return nxt
+gen = snowflake(1); log, f = [], [0, 0]; acked = 0; ids = []
+for i in range(1, 501):
+    pid = gen(i // 4); log.append(pid); ids.append(pid)
+    j = random.randrange(2); f[j] = i                          # k = 1: one follower stores it before the ack
+    if random.random() < 0.5: f[1 - j] = max(f[1 - j], random.randint(f[1 - j], i))
+    acked = i
+new = max(range(2), key=lambda j: f[j])
+print("acknowledged", acked, "| promoted follower has", f[new], "| lost acknowledged writes:", acked - f[new])
+gen2 = snowflake(2)
+ids += [gen2(i // 4) for i in range(500, 700)]
+print("identifiers issued", len(ids), "| repeats", len(ids) - len(set(ids)))
+```
+
+```{.text .run-output}
+acknowledged 500 | promoted follower has 500 | lost acknowledged writes: 0
+identifiers issued 700 | repeats 0
+```
+::::
+:::
+
+The seventh integrative exercise prices asynchronous replication. It joins the lag of @sec-leader-follower, modelled as an M/M/1 queue as in @exr-lf-lag-queue, to @prp-failover-loss (b) for the
+writes a failover loses and to @prp-heartbeat-detector of @sec-failure-detection for how often failovers happen, and compares the result with the latency semi-synchronous replication adds.
+
+::: {#exr-replication-and-partitioning-int-async-loss}
+#### What an asynchronous failover loses
+
+The metadata leader appends writes as a Poisson process of rate $\lambda = 500$ per second and replicates asynchronously ($k = 0$) to one follower, which stores entries one at a time in log order with
+independent $\operatorname{Exp}(\mu)$ times, $\mu = 1000$ per second. Failovers happen at times independent of this process. (a) Using @thm-mm1 for the entries not yet stored at the follower, find the
+law and the mean of the number of acknowledged writes lost by a failover (@prp-failover-loss (b)). (b) Heartbeats every $0.25\,\mathrm{s}$ with $q = 0.01$, $D = 0.05\,\mathrm{s}$ and $\theta =
+k\Delta_{\mathrm{hb}} + D$ trigger a failover on every suspicion. Bound the false failovers a year and the writes they lose for $k = 3$ and $k = 5$, with the detection time of each (@prp-heartbeat-detector).
+(c) With $k = 1$ in the sense of @def-leader-follower (2) no write is lost (@prp-failover-loss (c)); find the mean and the p99 of the time a write then waits for the follower.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The entries the leader has appended but the follower has not stored form an M/M/1 queue with $\rho = \lambda/\mu = 0.5$: arrivals are Poisson, the follower serves them one at a time in order with
+exponential times. A failover at a time independent of the queue finds it in its stationary law, $\pi_m = (1 - \rho)\rho^m$ (@thm-mm1 (a), with the long-run time averages quoted there). The follower's
+prefix is the log minus these $m$ entries, all of them acknowledged since $k = 0$, so by @prp-failover-loss (b) the failover loses exactly $m$ writes: $\mathbb P(\text{loss} \geq m) = \rho^m$, a mean of
+$\rho/(1 - \rho) = 1$ write (@thm-mm1 (b)), at least one with probability $0.5$ and five or more with probability $1/32 = 0.031$.
+
+(b) A year has $H = 365 \times 86\,400/0.25 = 1.26 \times 10^8$ heartbeats. By @prp-heartbeat-detector (c) the expected number of suspicions of the live leader is at most $Hq^k$: $126$ a year for $k = 3$
+and $0.0126$ for $k = 5$. Each loses one write on average by (a), since the moment of a false suspicion is set by the losses of heartbeats, independent of the log: about $126$ acknowledged writes a year
+against $0.013$. The price is detection: by @prp-heartbeat-detector (a) a crash is found within $D + \theta = 3 \times 0.25 + 0.1 = 0.85\,\mathrm{s}$ for $k = 3$ and $5 \times 0.25 + 0.1 =
+1.35\,\mathrm{s}$ for $k = 5$. A false failover also risks split brain (@def-leader-follower (4)) unless the old leader is fenced, whatever $k$ is.
+
+(c) With its only follower in the acknowledgement, every write waits for its entry to pass the follower's queue, that is for its response time in the M/M/1 queue of (a). By @thm-mm1 (c) and (d) this
+is $\operatorname{Exp}(\mu - \lambda)$, of mean $1/500\,\mathrm{s} = 2\,\mathrm{ms}$ and p99 $\ln 100/500 = 9.2\,\mathrm{ms}$. Asynchronous replication trades one lost write per failover for these $2\,\mathrm{ms}$
+on every write; the trade depends on $\rho$, since the loss $\rho/(1 - \rho)$ and the wait $1/(\mu - \lambda)$ both grow without bound as $\rho \to 1$.
+
+## Python
+
+A SimPy simulation of the follower's queue for $1000\,\mathrm{s}$, read at $10^5$ independent failover times, with the bounds of (b).
+
+```{.python .run}
+import simpy, numpy as np
+LAM, MU, T_END = 500.0, 1000.0, 1000.0
+rng = np.random.default_rng(55)
+env = simpy.Environment()
+follower = simpy.Resource(env, capacity=1)               # stores entries one at a time
+changes, lag, sojourn = [(0.0, 0)], [0], []
+def entry():
+    t = env.now; lag[0] += 1; changes.append((env.now, lag[0]))
+    with follower.request() as r:
+        yield r
+        yield env.timeout(rng.exponential(1 / MU))
+    lag[0] -= 1; changes.append((env.now, lag[0])); sojourn.append(env.now - t)
+def leader():
+    while True:
+        yield env.timeout(rng.exponential(1 / LAM))
+        env.process(entry())
+env.process(leader()); env.run(until=T_END)
+times, values = np.array(changes).T
+crash = rng.uniform(10, T_END, 100_000)                    # failovers at times independent of the log
+lost = values[np.searchsorted(times, crash, side="right") - 1]
+rho = LAM / MU
+print(f"(a) lost per failover: mean {lost.mean():.3f} (theory {rho / (1 - rho):.3f}),"
+      f" P(>= 1) {np.mean(lost >= 1):.3f} ({rho:.3f}), P(>= 5) {np.mean(lost >= 5):.4f} ({rho**5:.4f})")
+H = 365 * 86_400 / 0.25
+print(f"(b) false failovers per year <= {H * 0.01**3:.1f} (k = 3, detection {3 * 0.25 + 0.1:.2f} s),"
+      f" {H * 0.01**5:.4f} (k = 5, detection {5 * 0.25 + 0.1:.2f} s)")
+s = np.array(sojourn)
+print(f"(c) semi-synchronous wait: mean {s.mean() * 1000:.3f} ms (theory {1000 / (MU - LAM):.3f}),"
+      f" p99 {np.quantile(s, 0.99) * 1000:.2f} ms (theory {1000 * np.log(100) / (MU - LAM):.2f})")
+```
+
+```{.text .run-output}
+(a) lost per failover: mean 1.001 (theory 1.000), P(>= 1) 0.503 (0.500), P(>= 5) 0.0307 (0.0312)
+(b) false failovers per year <= 126.1 (k = 3, detection 0.85 s), 0.0126 (k = 5, detection 1.35 s)
+(c) semi-synchronous wait: mean 1.999 ms (theory 2.000), p99 9.21 ms (theory 9.21)
+```
+::::
+:::
+
+The eighth integrative exercise simulates a leaderless store through a node failure. It combines the quorums, hinted handoff and anti-entropy of @sec-leaderless with the version vectors of
+@sec-ordering-events.
 
 ::: {#exr-replication-and-partitioning-int-2}
 #### A failure in a leaderless store
@@ -127,55 +520,183 @@ replicas agree after handoff and anti-entropy: True
 ::::
 :::
 
-The third exercise runs a leader failover end to end. It combines detection, failover and identifiers.
 
-::: {#exr-replication-and-partitioning-int-3}
-#### A failover with identifiers
+The ninth integrative exercise asks whether a time-ordered identifier can also respect causality. It shows how clock skew breaks the order of Snowflake identifiers from @sec-unique-ids, and
+repairs it with the receive rule of the Lamport clock from @sec-ordering-events, keeping @prp-id-collision (c) for uniqueness.
 
-A metadata leader issues Snowflake identifiers (@def-unique-id) and replicates semi-synchronously to two followers with $k = 1$ (@def-leader-follower). Heartbeats every $0.25\,\mathrm{s}$ with $k = 3$
-(@prp-heartbeat-detector) detect its crash. (a) Bound the detection time with $D = 0.05\,\mathrm{s}$. (b) Which follower must be promoted (@prp-failover-loss), and what must the new leader do so that it never issues
-an identifier the old leader issued? (c) Simulate the log, the crash and the promotion, and check that no acknowledged write is lost and no identifier repeats.
+::: {#exr-replication-and-partitioning-int-hybrid-ids}
+#### Snowflake identifiers that respect happens-before
+
+Every event of a machine issues a Snowflake identifier (@def-unique-id (4)), compared as an integer, and a message carries the identifier of its send event. (a) Machine $1$ has an exact clock, machine $2$'s
+clock is $5\,\mathrm{ms}$ slow, and a message from $1$ to $2$ takes a delay uniform in $[0, 10]\,\mathrm{ms}$, sent at a time whose fractional millisecond is uniform. Show that the receive event gets a
+smaller identifier than the send event with probability $0.45$, so that ordering by identifier does not extend $\to$ (@def-happens-before (1)). (b) Change the generator: at each event, with $c$ the
+millisecond its clock reads, $\ell$ its last timestamp and $r$ the timestamp field of the received identifier ($r = -1$ for other events), take the timestamp $\max(c, \ell, r + 1)$, the sequence number
+of $\ell$ plus one if the timestamp equals $\ell$ and $0$ otherwise, and on reaching $4096$ the next millisecond with sequence $0$. Prove that $e \to e'$ implies $\mathrm{id}(e) < \mathrm{id}(e')$ and that
+identifiers never repeat. (c) Check (a) and (b) by simulation with three machines whose clocks are off by $0$, $-5$ and $+3\,\mathrm{ms}$.
 :::
 
-::: {.callout-note .solution collapse="true" title="Solution"}
+::: {.callout-note .solution collapse="true" title="Proof"}
 :::: {.panel-tabset .solution-tabs}
-## Solution
+## Proof
 
-(a) $\theta = 3 \times 0.25 + 0.05 = 0.8\,\mathrm{s}$, so detection within $0.85\,\mathrm{s}$. (b) The follower with the longer log, compared across both since $|F| > f - k = 1$. The new leader runs on a different
-machine identifier, so by @prp-id-collision (c) its identifiers differ from the old leader's whatever the clocks say; reusing the old machine identifier would need its last timestamp from the log. (c) The run
-checks both properties.
+(a) Let the send happen at true time $t$ with fractional millisecond $u$, uniform on $[0, 1)$, and write $\lfloor t\rfloor = s$. The receive happens at $t + d$, when machine $2$'s clock reads $t + d - 5$.
+With no other recent events the timestamps are $s$ and $\lfloor t + d - 5\rfloor$, and since machine $2$ has the larger machine field, the receive's identifier is smaller exactly when $\lfloor t + d - 5
+\rfloor < s$, that is $u + d < 5$. Its probability is
+$$
+\frac1{10}\int_0^{10}\mathbb P(u < 5 - d)\,dd = \frac1{10}\Bigl(\int_0^4 1\,dd + \int_4^5(5 - d)\,dd\Bigr) = \frac{4 + 1/2}{10} = 0.45 .
+$$
+The send happens before the receive, so an order by identifier that put the receive first would not extend $\to$; plain Snowflake is time-ordered only up to the skew.
+
+(b) Write $\mathrm{id} = (\text{timestamp}, \text{machine}, \text{sequence})$, which compares lexicographically because the fields are packed from the most significant bits down. As in the proof of
+@thm-logical-clocks (a), it suffices that each generating pair of @def-happens-before (1) increases the identifier, since $<$ is transitive. For consecutive events $e, e'$ of one machine, the timestamp
+of $e'$ is at least $\ell = $ that of $e$; if it is larger, $\mathrm{id}(e') > \mathrm{id}(e)$, and if it equals $\ell$ the machine field is the same and the sequence number is larger (the overflow case
+takes a larger timestamp instead). For a send $e$ received at $e'$, the timestamp of $e'$ is at least $r + 1$, larger than the timestamp $r$ of $\mathrm{id}(e)$, so $\mathrm{id}(e') > \mathrm{id}(e)$
+whatever the other fields. Hence $e \to e'$ implies $\mathrm{id}(e) < \mathrm{id}(e')$. Uniqueness: the identifiers of one machine strictly increase by the first case, so the machine never repeats one,
+and two machines differ in the machine field, so by @prp-id-collision (c) no two identifiers are equal. Ordering by identifier is therefore a total order extending $\to$, like $(C(e), i)$ in
+@thm-logical-clocks (a), and the timestamp is never behind the machine's own clock, so it stays time-ordered up to the skew. The price is that a machine that hears from a faster clock issues timestamps
+ahead of its own clock, by about the difference of the two clocks.
+
+(c) The simulation should find a fraction near $0.45$ for the plain generator, none for the new one, no repeats, and a lead of the timestamp over the local clock of about the largest clock difference,
+$8\,\mathrm{ms}$, plus a millisecond of rounding.
 
 ## Python
 
-The log, two followers, a crash after a random acknowledged prefix, and identifiers from two machine numbers.
+Check on two machines exchanging $10^5$ messages for (a), and on three skewed machines with $2 \times 10^5$ random events and messages for (b).
 
 ```{.python .run}
-import random
-random.seed(48)
-EPOCH = 0
-def snowflake(machine):
-    last, seq = -1, 0
-    def nxt(ms):
-        nonlocal last, seq
-        ms = max(ms, last); seq = seq + 1 if ms == last else 0; last = ms
-        return (ms << 22) | (machine << 12) | seq
-    return nxt
-gen = snowflake(1); log, f = [], [0, 0]; acked = 0; ids = []
-for i in range(1, 501):
-    pid = gen(i // 4); log.append(pid); ids.append(pid)
-    j = random.randrange(2); f[j] = i                          # k = 1: one follower stores it before the ack
-    if random.random() < 0.5: f[1 - j] = max(f[1 - j], random.randint(f[1 - j], i))
-    acked = i
-new = max(range(2), key=lambda j: f[j])
-print("acknowledged", acked, "| promoted follower has", f[new], "| lost acknowledged writes:", acked - f[new])
-gen2 = snowflake(2)
-ids += [gen2(i // 4) for i in range(500, 700)]
-print("identifiers issued", len(ids), "| repeats", len(ids) - len(set(ids)))
+import math, random
+random.seed(56)
+class Gen:                                                  # Snowflake fields; hybrid=True applies the rule of (b)
+    def __init__(self, machine, offset, hybrid):
+        self.m, self.off, self.hybrid, self.ms, self.seq = machine, offset, hybrid, -1, 0
+    def issue(self, now, r=-1):
+        ms = max(math.floor(now + self.off), self.ms, r + 1 if self.hybrid else -1)
+        self.seq = self.seq + 1 if ms == self.ms else 0
+        if self.seq == 4096: ms, self.seq = ms + 1, 0
+        self.ms = ms
+        return (ms << 22) | (self.m << 12) | self.seq
+for hybrid in (False, True):                               # (a): one message a second from machine 1 to machine 2
+    A, B, bad = Gen(1, 0.0, hybrid), Gen(2, -5.0, hybrid), 0
+    for i in range(100_000):
+        t = 1000.0 * i + random.random() * 1000
+        s = A.issue(t)
+        bad += B.issue(t + random.uniform(0, 10), s >> 22) < s
+    print(f"(a) {'rule of (b)' if hybrid else 'plain Snowflake'}: the receive gets the smaller id in {bad / 100_000:.4f} of messages")
+gens = [Gen(i + 1, off, True) for i, off in enumerate((0.0, -5.0, 3.0))]
+now, ids, inflight, violations, lead, last = 0.0, [], [], 0, 0, [None] * 3
+for step in range(200_000):
+    now += random.expovariate(1.0)
+    inflight.sort()
+    if inflight and inflight[0][0] <= now:                   # deliver the earliest message
+        _, dst, sid = inflight.pop(0)
+        new = gens[dst].issue(now, sid >> 22); violations += new <= sid
+    else:                                                  # a local event, which sends a message half the time
+        dst = random.randrange(3); new = gens[dst].issue(now)
+        if random.random() < 0.5:
+            inflight.append((now + random.uniform(0, 10), random.choice([j for j in range(3) if j != dst]), new))
+    violations += last[dst] is not None and new <= last[dst]
+    last[dst] = new; ids.append(new)
+    lead = max(lead, (new >> 22) - math.floor(now + gens[dst].off))
+print(f"(c) {len(ids)} events: order violations {violations}, repeated ids {len(ids) - len(set(ids))},"
+      f" largest lead of the timestamp over the local clock {lead} ms")
 ```
 
 ```{.text .run-output}
-acknowledged 500 | promoted follower has 500 | lost acknowledged writes: 0
-identifiers issued 700 | repeats 0
+(a) plain Snowflake: the receive gets the smaller id in 0.4474 of messages
+(a) rule of (b): the receive gets the smaller id in 0.0000 of messages
+(c) 200000 events: order violations 0, repeated ids 0, largest lead of the timestamp over the local clock 9 ms
+```
+::::
+:::
+
+The tenth integrative exercise proves what a leaderless store with version vectors guarantees. @thm-quorum-intersection of @sec-leaderless assumes totally ordered versions; with concurrent writes
+the versions of @sec-ordering-events are only partially ordered, and the exercise shows that strict quorums still never hide a completed write, while sloppy ones can until their hints are delivered.
+
+::: {#exr-replication-and-partitioning-int-version-vector-quorum}
+#### Quorums with version vectors
+
+A key has $N$ fixed replicas. A write coordinated by replica $i$ with context $X$ (the versions its client last read) gets the version vector $u$ with $u[j] = \max_{x \in X}x[j]$ for $j \neq i$ and
+$u[i]$ the next value of a counter kept by $i$ (@def-happens-before (4)). Each replica keeps the set of maximal vectors among those it has received, and a read returns the maximal vectors among
+the sets of the $R$ replicas that answer (@def-quorum-replication (2)). (a) Prove that if $R + W > N$ with strict quorums, a read that starts after a write of vector $u$ has completed returns some
+vector $x \geq u$: it may also return siblings, but never only versions older than or concurrent with the write. (b) Give an execution with $N = 3$, $R = W = 2$ and a sloppy quorum
+(@def-quorum-replication (3)) in which such a read returns only an older version. (c) Show that once every hint of the write has been delivered, the conclusion of (a) holds again, and check (a) to (c)
+by simulation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+First two facts about the vectors. A new vector exceeds every vector of its context: $u[j] \geq x[j]$ for $j \neq i$, and every value an $i$-th entry takes is a value that the counter of $i$ has
+taken, so $x[i]$ is at most the counter before the write and $u[i] > x[i]$; distinct writes get distinct vectors, since the pair $(i, u[i])$ is never reused. So a write supersedes what its client read,
+and two writes with $u \parallel u'$ are the conflicting siblings of @def-happens-before (4). Next, for a finite set $S$ of vectors with the order of
+@def-happens-before (3), every $y \in S$ lies below some maximal element of $S$: follow strictly larger elements from $y$, which must stop since $S$ is finite. Call $S$ *above* $u$ if some $x \in S$ has
+$x \geq u$.
+
+(a) The write stored $u$ on a set $B$ of $W$ replicas and the read asks a set $A$ of $R$; by @thm-quorum-intersection (a), whose counting part uses nothing about versions, some replica $r$ is in both.
+When $r$ received $u$ its set became the maximal elements of $S \cup \{u\}$, which is above $u$ by the second fact. Each later update replaces $S$ by the maximal elements of $S \cup \{y\}$; if $S$ had
+$x \geq u$, the new set has an element $\geq x \geq u$, so $r$'s set stays above $u$ forever. The read returns the maximal elements of a union containing $r$'s set, which again is above $u$. The answer
+may contain other vectors concurrent with $x$, the siblings a client must merge; it cannot consist only of versions $< u$ or $\parallel u$.
+
+(b) Let the preference list be $A, B, C, D, \dots$ with strict replicas $A, B, C$, all holding a version $(1, 0, 0)$. While $A$ and $B$ are down, a client writes with that context through $C$, giving
+$(1, 0, 1)$, stored on $C$ and on the substitute $D$ with a hint for $A$ ($W = 2$). $A$ and $B$ return before the hint is delivered, and a read sent to $A, B, C$ is answered first by $A$ and $B$
+($R = 2$): it returns $(1, 0, 0)$, older than the completed write. The write and read sets met only outside the strict replicas.
+
+(c) In a sloppy quorum the first $N$ healthy nodes of the list take the place of the strict replicas, and we take, as in the hinted handoff of @def-quorum-replication (3), that each substitute's
+hint names a different unavailable strict replica. The write's $W$ copies
+are on strict replicas or on substitutes; when every hint is delivered, each substitute's copy reaches a distinct strict replica that did not take part, so at least $W$ distinct strict replicas have
+received $u$, and by the argument of (a) each of their sets stays above $u$. A strict read of $R$ replicas meets them since $R + W > N$, and returns a vector $\geq u$. This is why hinted handoff, and
+anti-entropy where hints are lost, restores the quorum guarantee that the sloppy quorum suspends.
+
+## Python
+
+Check on $1000$ random traces of $60$ operations for each of five configurations, three clients reading and writing with stale contexts, and on the execution of (b) before and after the handoff.
+
+```{.python .run}
+import random
+random.seed(57)
+leq = lambda u, v: all(a <= b for a, b in zip(u, v))
+def maximal(vs):                                           # the vectors no other one strictly exceeds
+    vs = set(vs)
+    return {u for u in vs if not any(u != w and leq(u, w) for w in vs)}
+def run(N, R, W, ops=60, clients=3):
+    store = [set() for _ in range(N)]
+    counter, ctx, done, bad, sib = [0] * N, [set() for _ in range(clients)], [], 0, 0
+    for _ in range(ops):
+        c = random.randrange(clients)
+        if random.random() < 0.5:                          # a write through coordinator i with the client's context
+            i = random.randrange(N); counter[i] += 1
+            u = tuple(max([x[j] for x in ctx[c]] + [0]) if j != i else counter[i] for j in range(N))
+            for r in random.sample(range(N), W):
+                store[r] = maximal(store[r] | {u})
+            done.append(u)
+        else:
+            got = maximal(set().union(*(store[r] for r in random.sample(range(N), R))))
+            bad += any(not any(leq(w, x) for x in got) for w in done)
+            ctx[c] = got; sib += len(got) > 1
+    return bad, sib
+for N, R, W in ((3, 2, 2), (5, 3, 3), (5, 2, 4), (3, 1, 2), (5, 2, 3)):
+    res = [run(N, R, W) for _ in range(1000)]
+    print(f"N={N} R={R} W={W}: reads missing a completed write {sum(b for b, _ in res)}, reads with siblings {sum(s for _, s in res)}")
+A, B, C, D = (set() for _ in range(4))
+old, new = (1, 0, 0), (1, 0, 1)
+for s in (A, B, C): s.add(old)
+C = maximal(C | {new}); D.add(new)                         # (b): W = 2 on C and on D, which holds a hint for A
+read = maximal(A | B)                                      # R = 2: A and B answer first
+print("(b) the sloppy read returns", read, "| some vector >= the write:", any(leq(new, x) for x in read))
+A = maximal(A | D)                                         # (c): the hint is delivered to A
+read = maximal(A | B)
+print("(c) after handoff the same read returns", read, "| some vector >= the write:", any(leq(new, x) for x in read))
+```
+
+```{.text .run-output}
+N=3 R=2 W=2: reads missing a completed write 0, reads with siblings 18539
+N=5 R=3 W=3: reads missing a completed write 0, reads with siblings 19790
+N=5 R=2 W=4: reads missing a completed write 0, reads with siblings 20206
+N=3 R=1 W=2: reads missing a completed write 16432, reads with siblings 18935
+N=5 R=2 W=3: reads missing a completed write 6290, reads with siblings 20406
+(b) the sloppy read returns {(1, 0, 0)} | some vector >= the write: False
+(c) after handoff the same read returns {(1, 0, 1)} | some vector >= the write: True
 ```
 ::::
 :::
