@@ -5,7 +5,14 @@ pagetitle: "Distributed transactions: exercises"
 # Exercises {#sec-distributed-transactions-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first chooses how an upload keeps its blob, its row and its event together.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first three order the writes of an upload across two
+stores, design the print order end to end, and ask whether the feed needs Spanner's timestamps. The middle four choose between two-phase commit and a saga for the
+print order, make compensations safe under concurrent writes, repair a saga whose hold can expire before its confirmation, and end holds by TrueTime. The last three run
+the print saga over outboxes, order its events by physical and hybrid clocks, and prove that an outbox relay can publish in commit-timestamp order without skipping a
+row, at the price of blocking behind transactions in doubt.
+
+The first integrative exercise keeps an upload's blob, row and event together without a distributed transaction. It combines the reasons against two-phase commit
+from @sec-atomic-commit with the outbox of @sec-outbox, and closes with the reconciliation that removes what a crash leaves behind.
 
 ::: {#exr-distributed-transactions-int-1}
 #### An upload across two stores
@@ -50,7 +57,8 @@ fail after 2 steps: broken visible state, orphan = (False, False)
 ::::
 :::
 
-The second exercise builds the print order. It combines sagas, holds, unique slots and the outbox.
+The second integrative exercise builds the print order from the pieces of the chapter. It combines the saga and its pivot from @sec-sagas, the holds and unique
+slots of @sec-cross-service and the outbox of @sec-outbox, and counts the slots that abandoned holds keep idle.
 
 ::: {#exr-distributed-transactions-int-2}
 #### The print order end to end
@@ -81,7 +89,8 @@ print(2 * 0.7 * 120)
 ::::
 :::
 
-The third exercise asks whether the photo feed needs Spanner's timestamps. It weighs external consistency against its cost.
+The third integrative exercise asks whether the photo feed needs Spanner's timestamps. It weighs the external consistency and commit wait of @sec-spanner against
+Lamport's cheaper remedy, a timestamp carried by the user, and prices both at the upload rate of the photo service.
 
 ::: {#exr-distributed-transactions-int-3}
 #### Global order for the feed
@@ -111,6 +120,636 @@ print("added by commit wait:", max(0, 2 * eps - paxos), "ms")
 
 ```{.text .run-output}
 added by commit wait: 0 ms
+```
+::::
+:::
+
+The fourth integrative exercise asks whether the print order should be one distributed transaction or a saga. It combines the availability, cost and blocking of
+two-phase commit from @sec-atomic-commit with the pivot of @sec-sagas and the availability arithmetic of the estimation chapter, and counts what each design refuses
+and what it exposes.
+
+::: {#exr-distributed-transactions-int-two-phase-or-saga}
+#### Two-phase commit or a saga for the print order
+
+The print order of @exm-sg-print touches three services, the print shop, the payment service and the printer. Each is up at the instant it is needed with
+probability $a = 0.999$, independently of the others; orders arrive at $2$ per second, round trips take $2\,\mathrm{ms}$ and a forced log write $1\,\mathrm{ms}$. The
+service that takes the order acts as coordinator or orchestrator and is not counted. (a) If the order is one distributed transaction under 2PC (@def-atomic-commit (2)),
+find the probability that it can commit when it arrives, the orders refused a day, and its messages and forced writes (@prp-series-parallel-availability (a),
+@thm-two-phase-commit (c)). What does a crash of the coordinator do to the shop's slot row, and what does a group of five coordinators change
+(@thm-two-phase-commit (b), (d))? (b) If the order is the saga of @exm-sg-print, with the charge as pivot, find the orders refused a day, using @prp-saga (d). (c) Compare
+what other requests see of a pending order in the two designs (@def-atomic-commit (3), @def-saga (4)), with the in-doubt time of @exr-ac-in-doubt-time and a saga open
+for $30\,\mathrm{s}$ (@exm-sgp-time), and choose.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Under 2PC the order commits only if every participant votes yes (validity, @def-atomic-commit (1)), and a participant that is down cannot vote; the commit is a
+series system of the three participants, so by @prp-series-parallel-availability (a) it can commit with probability $a^3 = 0.997003$. Of $2 \times 86\,400 = 172\,800$
+orders a day, $172\,800 \times (1 - a^3) = 518$ are refused. By @thm-two-phase-commit (c) each order costs $4n = 12$ messages and $n + 1 = 4$ forced writes. If the
+coordinator crashes after the votes and before the decision reaches the shop, the shop is in doubt and keeps the slot row locked for as long as the crash lasts
+(@def-atomic-commit (3)), and by @thm-two-phase-commit (b) no rule lets it decide alone. With the decision taken by a group of five replicas, the shop learns it whenever
+at most two replicas are down (@thm-two-phase-commit (d)); the group is unavailable with probability $1.0 \times 10^{-8}$ by @prp-series-parallel-availability (c), as in
+@exm-tpc-groups, against $10^{-3}$ for one coordinator.
+
+(b) In the saga the reservation and the charge run when the order arrives; a service that is down fails its step, and by @prp-saga (a) the saga compensates the steps
+before it, so the order is refused with probability $1 - a^2 = 0.001999$, $345$ a day. Printing comes after the pivot: a down printer is retried until it is up, and by
+@prp-saga (d) the saga still commits, so the printer's downtime delays orders and never refuses them. The saga refuses $173$ fewer orders a day, a third fewer.
+
+(c) Under 2PC a pending order is invisible: its slot row is prepared and locked, and requests for the slot wait. Without failures the shop is in doubt for about
+$3\,\mathrm{ms}$ (@exr-ac-in-doubt-time), so by Little's law (@thm-littles-law) $2 \times 0.003 = 0.006$ rows are locked on average, but one crash of a single
+coordinator locks them for its whole length. The saga has no isolation (@def-saga (4)): a slot reserved for an order whose charge will fail is seen as taken until it is
+released, and $2 \times 30 = 60$ orders are half-done at any time (@exm-sgp-time). Shown as "held", which the shop already does for holds
+(@def-cross-service-concurrency (4)), such a slot misleads nobody. 2PC would moreover need the card processor to implement XA, which an external payment provider does
+not (@exm-ac-xa). The saga refuses fewer orders, never waits for a coordinator and needs no common protocol, so it is the design to choose.
+
+## Python
+
+The formulas, then $10^7$ simulated orders with the three services up or down independently.
+
+```{.python .run}
+import numpy as np
+from math import comb
+a, lam, day = 0.999, 2.0, 86400
+orders = lam * day
+group = sum(comb(5, j) * a ** j * (1 - a) ** (5 - j) for j in range(3, 6))     # prp-series-parallel-availability (c)
+print(f"2PC: commit possible {a ** 3:.6f}, refused {orders * (1 - a ** 3):.0f}/day; 12 messages, 4 forced writes")
+print(f"     coordinator down: single {1 - a:.0e}, group of 5 {1 - group:.1e}")
+print(f"saga: refused {orders * (1 - a ** 2):.0f}/day (printer down only delays)")
+print(f"exposure: 2PC rows locked in doubt {lam * 0.003:.3f} on average | saga orders half-done {lam * 30:.0f}")
+rng = np.random.default_rng(52)
+shop, pay, printer = (rng.random(10**7) < a for _ in range(3))                  # up at the order's steps
+print(f"10^7 simulated orders: 2PC refused {1 - (shop & pay & printer).mean():.5f} (formula {1 - a ** 3:.5f}),"
+      f" saga refused {1 - (shop & pay).mean():.5f} (formula {1 - a ** 2:.5f})")
+```
+
+```{.text .run-output}
+2PC: commit possible 0.997003, refused 518/day; 12 messages, 4 forced writes
+     coordinator down: single 1e-03, group of 5 1.0e-08
+saga: refused 345/day (printer down only delays)
+exposure: 2PC rows locked in doubt 0.006 on average | saga orders half-done 60
+10^7 simulated orders: 2PC refused 0.00302 (formula 0.00300), saga refused 0.00201 (formula 0.00200)
+```
+::::
+:::
+
+The fifth integrative exercise makes the compensations of the print saga safe while other requests change the same counter. It combines the additive compensations of
+@prp-saga (c) from @sec-sagas with the conditional writes of @sec-cross-service, and shows that a compensation which restores an old value cannot be retried until it
+succeeds.
+
+::: {#exr-distributed-transactions-int-additive-compensation}
+#### Compensations through conditional writes
+
+The print shop keeps its paper stock $x$, initially $x_0 = 1000$ sheets, as one item with a version (@def-cross-service-concurrency (3)). Ten print sagas each take
+$\delta_i$ sheets in their step $T_i$, three of them abort and run their compensations $C_i$, and four deliveries add $\gamma_j$ sheets. Every change is a conditional
+write "set $x$ to $y + d$ if the version is still $w$", where $(y, w)$ was read just before, repeated after a fresh read until it succeeds. (a) Show that, whatever the
+interleaving, the final stock is $x_0 + \sum_j\gamma_j - \sum_{i\ \text{committed}}\delta_i$ if each $C_i$ adds $\delta_i$, using @prp-reservation (a) and
+@prp-saga (c). (b) Let $C_i$ instead restore the value $y_i$ that $T_i$'s write replaced, either unconditionally or by a conditional write on the version $w_i$ that
+$T_i$ wrote. Show that the first can lose a delivery, and that the second is correct when it succeeds but, once refused, is refused for ever, so that it is not a
+compensation that can be retried until it succeeds, as @prp-saga requires. (c) If the fourteen writers all read at once and retry in rounds, and the three
+compensations then contend in the same way, how many attempts are made (@prp-reservation (d))? Simulate random interleavings.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Let $u_1, \dots, u_r$ be the successful conditional writes in the order in which the store executes them, $u_j$ adding $d_j$ to the value its request read. By
+@prp-reservation (a), $u_j$ replaces exactly the value its request read, which is therefore the value written by $u_{j-1}$, or $x_0$ for $j = 1$. By induction on $j$ the
+value after $u_j$ is $x_0 + d_1 + \cdots + d_j$. Each change is repeated until it succeeds and stops after its success, so the successful writes are one per change:
+$-\delta_i$ for each $T_i$, $+\delta_i$ for each compensation and $+\gamma_j$ for each delivery. The final value is
+$$
+x_0 + \sum_j\gamma_j - \sum_i\delta_i + \sum_{i\ \text{aborted}}\delta_i = x_0 + \sum_j\gamma_j - \sum_{i\ \text{committed}}\delta_i ,
+$$
+which is @prp-saga (c): the conditional writes make every change an addition to the current value, whatever the interleaving. A plain read followed by an unconditional
+write of $y + d$ would not, since two such requests can read the same $y$ and one effect is lost (@def-cross-service-concurrency (1)).
+
+(b) The unconditional restore writes $y_i$ whatever happened after $T_i$; if a delivery of $\gamma$ succeeded between $T_i$ and $C_i$, the final value lacks $\gamma$, the
+second claim of @prp-saga (c). The conditional restore succeeds only if the version is still $w_i$. Every write increases the version, so the version is $w_i$ exactly when
+no write has followed $T_i$; the store then holds $y_i - \delta_i$, and writing $y_i$ adds $\delta_i$, which is correct. If it is refused, some write followed $T_i$ and the
+version exceeds $w_i$; versions never decrease, so every retry is refused as well. The hypothesis of @prp-saga, compensations retried until they succeed, fails for such
+a $C_i$, and it must fall back to adding $\delta_i$; with that fallback the final value is again the one of (a).
+
+(c) In rounds, @prp-reservation (d) gives $14 \times 15/2 = 105$ attempts for the fourteen writers and $3 \times 4/2 = 6$ for the compensations, $111$ attempts for
+$17$ successful writes. In $10^4$ random interleavings of reads and conditional writes the additive compensations always give the value of (a); the unconditional restore
+gives it only in the schedules where it happens to lose nothing, and the conditional restore, with its fallback, always gives it, being refused in about half of its
+attempts.
+
+## Python
+
+A scheduler interleaves the reads and writes of the seventeen changes at random, $10^4$ times for each kind of compensation.
+
+```{.python .run}
+import random
+random.seed(51)
+def run(policy):
+    store = {"x": 1000, "v": 0}
+    deltas = [random.randint(5, 20) for _ in range(10)]           # sheets taken by ten sagas
+    aborts = set(random.sample(range(10), 3))                      # three of them abort
+    gammas = [random.choice([100, 250, 500]) for _ in range(4)]    # four deliveries
+    stats = {"restored": 0, "refused": 0}
+    def cas_add(d):                                                # read, then conditional write, retried
+        while True:
+            x, v = store["x"], store["v"]
+            yield
+            if store["v"] == v:
+                store["x"], store["v"] = x + d, v + 1
+                return x, v + 1                                    # the value replaced, the version written
+    def saga(i):
+        before, mine = yield from cas_add(-deltas[i])              # T_i
+        if i not in aborts: return
+        if policy == "add": yield from cas_add(deltas[i])          # C_i adds delta_i back
+        elif policy == "restore":                                  # C_i writes the value T_i replaced
+            yield; store["x"], store["v"] = before, store["v"] + 1
+        elif policy == "conditional restore":                      # ... only if T_i's version is still current
+            yield
+            if store["v"] == mine: store["x"], store["v"] = before, mine + 1; stats["restored"] += 1
+            else: stats["refused"] += 1; yield from cas_add(deltas[i])   # refused for ever: add instead
+    agents = [saga(i) for i in range(10)] + [cas_add(g) for g in gammas]
+    while agents:
+        a = random.choice(agents)
+        try: next(a)
+        except StopIteration: agents.remove(a)
+    expected = 1000 + sum(gammas) - sum(d for i, d in enumerate(deltas) if i not in aborts)
+    return store["x"] == expected, stats
+for policy in ("add", "restore", "conditional restore"):
+    res = [run(policy) for _ in range(10000)]
+    ok = sum(r[0] for r in res)
+    line = f"{policy:20s}: final stock x0 + sum(gamma) - sum(committed delta) in {ok} of 10000 schedules"
+    if policy == "conditional restore":
+        line += f"; restores accepted {sum(r[1]['restored'] for r in res)}, refused {sum(r[1]['refused'] for r in res)}"
+    print(line)
+print("attempts in rounds: 14 contenders", 14 * 15 // 2, "| then 3 compensations", 3 * 4 // 2)
+```
+
+```{.text .run-output}
+add                 : final stock x0 + sum(gamma) - sum(committed delta) in 10000 of 10000 schedules
+restore             : final stock x0 + sum(gamma) - sum(committed delta) in 1383 of 10000 schedules
+conditional restore : final stock x0 + sum(gamma) - sum(committed delta) in 10000 of 10000 schedules; restores accepted 14205, refused 15795
+attempts in rounds: 14 contenders 105 | then 3 compensations 6
+```
+::::
+:::
+
+The sixth integrative exercise follows a hold that runs out while the customer is still paying. It combines the holds and conditional confirmations of
+@sec-cross-service with the pivot and retriable steps of @sec-sagas, and uses the exponential distribution of the queueing chapter to price the two orders of the
+steps.
+
+::: {#exr-distributed-transactions-int-hold-outlasts-saga}
+#### A hold that ends before the saga
+
+Customers of the print shops hold a slot for $h = 120\,\mathrm{s}$ (@def-cross-service-concurrency (4)). Holds are placed at $\lambda_h = 2$ per second; a fraction
+$c = 0.3$ of the customers pay at once, and the others abandon. The charge, with its card authentication, takes a time $D \sim \operatorname{Exp}(1/m)$ of mean
+$m = 20\,\mathrm{s}$ (@def-poisson-process) and succeeds with probability $0.95$. A hold is confirmed by the conditional update of @exr-bk-hold-confirm, which succeeds only
+while the hold has not expired. (a) In the saga $T_1$ hold, $T_2$ charge (pivot), $T_3$ confirm, $T_4$ print, show that $T_3$ is not retriable in the sense of
+@def-saga (2), so that @prp-saga (d) does not apply, and find how many customers a day are charged without a slot. (b) Reorder the steps so that @prp-saga (d) applies.
+(c) How long must $h$ be in (a) for fewer than one customer a day to be charged without a slot, and how many slots does each design leave idle on average
+(@prp-reservation (c))? Simulate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The confirmation succeeds only if the hold's expiry lies after the store's current time. If $D > h$, $T_3$ runs after the expiry, and each retry runs later still, so
+the condition is false at every retry: $T_3$ can fail for good, and is not retriable in the sense of @def-saga (2). The hypothesis of @prp-saga (d)
+fails, and so does its conclusion: with the charge committed and $T_3$ failed, the run is neither outcome of @prp-saga (a), and only a refund after the pivot, outside
+the saga, repairs it. By @def-poisson-process, $\mathbb P(D > h) = e^{-h/m} = e^{-6} = 0.00248$. The customers who pay and are charged number
+$\lambda_h c \times 0.95 \times 86\,400 = 49\,248$ a day, so $49\,248 \times 0.00248 = 122$ a day are charged without a slot.
+
+(b) Confirm before charging: $T_1$ hold, $T_2$ confirm, booking the slot, with the compensation "release it if it is booked for this order", $T_3$ charge (pivot), $T_4$
+print (retriable). The confirmation runs as soon as the customer pays, while the hold is valid, and does not wait for the charge; if it is refused, the saga compensates
+$T_1$, which is harmless. $T_1$ and $T_2$ are compensable, $T_3$ is the pivot and $T_4$ is retriable, since printing a booked slot does not depend on any expiry. By
+@prp-saga (d) the saga commits if and only if the charge commits, and no compensation runs after it: a refused card releases the slot, and a successful charge leads to a
+print.
+
+(c) In (a), $49\,248\,e^{-h/m} < 1$ requires $h > m\ln 49\,248 = 216.1\,\mathrm{s}$. The abandoned holds then keep $\lambda_h(1 - c)h = 2 \times 0.7 \times 216.1 = 302.5$
+slots idle on average by @prp-reservation (c). In (b) the hold has only to cover the customer's decision, and with $h = 120\,\mathrm{s}$ the abandoned holds idle $168$
+slots; the slots booked for charges that fail stay idle for the charge's duration, by Little's law (@thm-littles-law) $\lambda_hc \times 0.05 \times m = 0.6$ more, the same in
+both designs. Confirming before the pivot frees about $134$ slots and removes the failure mode instead of making it rare.
+
+## Python
+
+The formulas; then $10^7$ simulated charge durations, and $2 \times 10^5\,\mathrm{s}$ of holds in design (b), as in @exm-bk-sim-holds.
+
+```{.python .run}
+import numpy as np
+lam_h, c, m, h, ok, day = 2.0, 0.3, 20.0, 120.0, 0.95, 86400
+paying = lam_h * c * day
+print(f"confirm after the charge: P(D > h) = {np.exp(-h / m):.5f}, charged without a slot {paying * ok * np.exp(-h / m):.0f}/day")
+h_min = m * np.log(paying * ok)
+print(f"h for fewer than one a day: {h_min:.1f} s, idle slots {lam_h * (1 - c) * h_min:.1f}")
+print(f"confirm before the charge, h = {h:.0f} s: idle slots {lam_h * (1 - c) * h:.1f} + {lam_h * c * (1 - ok) * m:.1f} booked for failed charges")
+rng = np.random.default_rng(53)
+D = rng.exponential(m, 10**7)                                    # charge durations of 10^7 paying orders
+print(f"10^7 simulated charges: fraction longer than h {np.mean(D > h):.5f}")
+T = 200000                                                       # holds over 2 x 10^5 s, as in exm-bk-sim-holds
+starts = np.cumsum(rng.exponential(1 / lam_h, int(1.1 * lam_h * T))); starts = starts[starts < T]
+u = rng.random(len(starts))
+abandoned = starts[u >= c]                                       # held for h, never bought
+failed = starts[(u < c) & (rng.random(len(starts)) > ok)]       # booked, released after the charge fails
+busy = (np.minimum(abandoned + h, T) - abandoned).sum() + (np.minimum(failed + rng.exponential(m, len(failed)), T) - failed).sum()
+print(f"time-average slots idle in the simulation: {busy / T:.1f} (formula {lam_h * (1 - c) * h + lam_h * c * (1 - ok) * m:.1f})")
+```
+
+```{.text .run-output}
+confirm after the charge: P(D > h) = 0.00248, charged without a slot 122/day
+h for fewer than one a day: 216.1 s, idle slots 302.5
+confirm before the charge, h = 120 s: idle slots 168.0 + 0.6 booked for failed charges
+10^7 simulated charges: fraction longer than h 0.00248
+time-average slots idle in the simulation: 168.9 (formula 168.6)
+```
+::::
+:::
+
+The seventh integrative exercise ends a hold by TrueTime instead of one server's clock. It combines the intervals and the waiting argument of @thm-commit-wait (b) from
+@sec-spanner with the holds and conditional writes of @sec-cross-service, and shows that the promise of a hold is kept across servers for the price of a few
+milliseconds per hold.
+
+::: {#exr-distributed-transactions-int-truetime-hold}
+#### A hold that ends by TrueTime
+
+The slot table moves to a store whose servers have TrueTime (@def-truetime (3)), with intervals of half-width at most $\varepsilon_{\max} = 7\,\mathrm{ms}$. A hold for
+customer $A$ is written by a transaction that commits at absolute time $t_0$ and records the expiry $E = \mathit{latest} + h$, with $\mathit{latest}$ from a call
+$\mathrm{TT.now}()$ at $t_0$ and $h = 120\,\mathrm{s}$. Any server confirms $A$'s hold only if $\mathrm{TT.before}(E)$, and gives the slot to another customer only if
+$\mathrm{TT.after}(E)$, each by a conditional write on the hold (@prp-reservation (a)). (a) Show that, whichever servers act, every accepted confirmation happens before
+absolute time $E$, every grant to another customer after it, and $E \geq t_0 + h$. (b) Show that a confirmation made before $t_0 + h - 2\varepsilon_{\max}$ is accepted
+and that a server that keeps asking gives the slot again by $t_0 + h + 4\varepsilon_{\max}$; find the exact times for intervals $[t - \varepsilon, t + \varepsilon]$, as
+in @thm-commit-wait (b). (c) Contrast with servers that compare plain clocks of skew below $\varepsilon = 4\,\mathrm{ms}$ (@def-truetime (1)) with $E = C_X(t_0) + h$,
+find what TrueTime costs in idle slots with $2$ holds a second of which $30\%$ are confirmed (@prp-reservation (c)), and simulate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Let a confirmation be accepted at absolute time $t_1$. Then $\mathrm{TT.before}(E)$ held, $\mathit{latest} < E$, for an interval that contains $t_1$
+(@def-truetime (3)), so $t_1 \leq \mathit{latest} < E$. Let a grant to another customer be made at $t_2$; then $\mathrm{TT.after}(E)$ held, $E < \mathit{earliest} \leq t_2$.
+So $t_1 < E < t_2$, whatever servers made the two calls, because every interval contains the true time. The interval read at $t_0$ also contains $t_0$, so
+$E = \mathit{latest} + h \geq t_0 + h$: nobody else gets the slot before $A$ has had $h$ of absolute time. The conditional writes add that at most one of a confirmation
+and a grant that read the same version succeeds (@prp-reservation (a)), so the slot is never both confirmed for $A$ and given to someone else.
+
+(b) An interval contains its call's time and has width at most $2\varepsilon_{\max}$, so a call at $t$ has $t \leq \mathit{latest} \leq t + 2\varepsilon_{\max}$ and
+$t - 2\varepsilon_{\max} \leq \mathit{earliest} \leq t$. A confirmation at $t_1 < t_0 + h - 2\varepsilon_{\max}$ has $\mathit{latest} < t_0 + h \leq E$ and is accepted,
+the hold being still $A$'s by (a). Since $E \leq t_0 + 2\varepsilon_{\max} + h$, a call at $t_2 > t_0 + h + 4\varepsilon_{\max}$ has
+$\mathit{earliest} \geq t_2 - 2\varepsilon_{\max} > E$, and the grant goes through. For intervals $[t - \varepsilon, t + \varepsilon]$, $E = t_0 + \varepsilon + h$; a confirmation is
+accepted if and only if $t_1 + \varepsilon < E$, that is $t_1 < t_0 + h$, and a grant is possible if and only if $t_2 - \varepsilon > E$, that is $t_2 > t_0 + h + 2\varepsilon$.
+$A$ gets exactly $h$, and the slot waits $2\varepsilon$ more: the commit wait of @thm-commit-wait (b), at the end of a hold.
+
+(c) With plain clocks, server $X$ writes $E = C_X(t_0) + h$ and confirms while $C_X(t_1) < E$, about until $t_0 + h$ (its drift over the hold, $\kappa h = 0.12\,\mathrm{ms}$
+for $\kappa = 10^{-6}$, aside). Server $Y$ gives the slot away once $C_Y(t_2) > E$, and $C_Y$ may be ahead of $C_X$ by up to $\varepsilon$: $Y$ can do so up to $4\,\mathrm{ms}$
+before $A$'s time is over at $X$. The conditional writes still prevent a double booking (@prp-reservation (a), (b)), but $A$, within its promised time by $X$'s clock, is
+refused, or $B$'s grant fails. Plain clocks need a margin, $Y$ waiting until $C_Y > E + \varepsilon$, or a single clock that decides, the store's
+(@exr-bk-clock-hold); TrueTime builds the margin into its intervals. Its price is that an unconfirmed hold keeps its slot $2\varepsilon$ longer, at most
+$4\varepsilon_{\max}$; by @prp-reservation (c) with $h + 2\varepsilon$ in place of $h$ this adds $2 \times 0.7 \times 0.008 = 0.011$ idle slots, at most
+$2 \times 0.7 \times 0.028 = 0.039$, against $168$.
+
+## Python
+
+$10^5$ holds with random intervals of half-width between $1$ and $7\,\mathrm{ms}$ that contain the true time: a confirmation near the end of each hold, and a server
+that asks every $0.1\,\mathrm{ms}$ to give the slot away; then the same holds with plain clocks.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(54)
+h, emax, n = 120.0, 0.007, 10**5
+def tt(t):                                       # an interval of half-width at most emax that contains t
+    e = rng.uniform(0.001, emax, np.shape(t)); x = rng.uniform(0, 2 * e)
+    return t - x, t - x + 2 * e
+t0 = rng.uniform(0, 1e6, n)                      # absolute times at which the holds commit
+E = tt(t0)[1] + h                                # expiry: latest at the hold, plus h
+t1 = t0 + h + rng.uniform(-0.03, 0.03, n)        # A's confirmation, near the end
+accepted = tt(t1)[1] < E                         # TT.before(E)
+t2 = t0 + h - 0.03                               # B's grant, tried every 0.1 ms until TT.after(E)
+granted = np.full(n, np.nan)
+while np.isnan(granted).any():
+    todo = np.isnan(granted); ok = todo & (tt(t2)[0] > E)
+    granted[ok] = t2[ok]; t2 = t2 + 1e-4
+print(f"accepted confirmations after a grant: {np.sum(accepted & (t1 >= granted))};"
+      f" grants before t0 + h: {np.sum(granted < t0 + h)}; confirmations refused before t0 + h - 2 emax: {np.sum(~accepted & (t1 < t0 + h - 2 * emax))}")
+print(f"slot idle after t0 + h until the grant: mean {np.mean(granted - t0 - h) * 1e3:.2f} ms, largest {np.max(granted - t0 - h) * 1e3:.2f} ms (bound 4 emax plus the 0.1 ms step = {4 * emax * 1e3 + 0.1:.1f} ms)")
+eps = 0.004                                      # plain clocks, skew below eps, no uncertainty reported
+oX, oY = rng.uniform(-eps / 2, eps / 2, n), rng.uniform(-eps / 2, eps / 2, n)
+grant_plain = t0 + h + oX - oY                   # Y's clock passes X's expiry C_X(t0) + h
+print(f"plain clocks: grants before t0 + h in {np.mean(grant_plain < t0 + h):.1%} of holds, by up to {np.max(t0 + h - grant_plain) * 1e3:.2f} ms")
+print(f"extra idle slots: symmetric {2 * 0.7 * 2 * eps:.4f}, worst case {2 * 0.7 * 4 * emax:.4f}, against {2 * 0.7 * h:.0f}")
+```
+
+```{.text .run-output}
+accepted confirmations after a grant: 0; grants before t0 + h: 0; confirmations refused before t0 + h - 2 emax: 0
+slot idle after t0 + h until the grant: mean 4.94 ms, largest 16.10 ms (bound 4 emax plus the 0.1 ms step = 28.1 ms)
+plain clocks: grants before t0 + h in 49.8% of holds, by up to 3.99 ms
+extra idle slots: symmetric 0.0112, worst case 0.0392, against 168
+```
+::::
+:::
+
+The eighth integrative exercise runs the print saga by choreography, with every event published through an outbox. It combines the saga outcomes of @sec-sagas, the
+relay guarantees of @sec-outbox and the deduplicating consumer of the messaging chapter, and counts what each missing piece costs.
+
+::: {#exr-distributed-transactions-int-choreography-outbox}
+#### The print saga over outboxes
+
+The print order is choreographed (@def-saga (3)). The shop reserves the slot and writes the event "reserved" to its outbox in the same local transaction
+(@def-outbox (1)). The payment service consumes it, charges the card or records the refusal, and writes "charged" or "charge-failed" to its outbox; the printer consumes
+"charged" and prints, and the shop consumes "charge-failed" and releases the slot. Every service publishes through a polling relay that marks a row after its
+acknowledgement (@def-outbox (2)), and every consumer applies an event's effect and records the event's identifier in one local transaction, skipping identifiers it has
+recorded (@prp-idempotent-consumer (b)). (a) Show that if the relays eventually run without crashing and the broker gives out each message until it is acknowledged,
+every order ends in an outcome of @prp-saga (a) with each step and compensation applied exactly once (@prp-outbox (a), (b), @prp-idempotent-consumer (a), (b)). (b) A
+relay crashes between a publication and its mark with probability $q$, independently at each publication. Show that an event is published $1/(1 - q)$ times on
+average, and find the duplicates a day at $2$ orders a second with $q = 10^{-4}$, and the customers charged twice a day without deduplication, if charges succeed with
+probability $0.95$. (c) If each outbox is replaced by a dual write that loses an event with probability $f$ (@prp-outbox (d)), how many orders are stuck? Simulate with
+$q = 0.2$ and $f = 0.01$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Follow one order. $T_1$ commits together with its outbox row, so by @prp-outbox (a) "reserved" is published at least once, and no event of an aborted local
+transaction ever is. The broker gives the event to the payment service until it is acknowledged, and a consumer that applies an effect before acknowledging applies it
+at least once if from some time on it does not crash (@prp-idempotent-consumer (a)); the copies after the first carry a recorded identifier and are skipped
+(@prp-idempotent-consumer (b)), so $T_2$ takes effect exactly once. A refused card is the failure of $T_2$ in the sense of the saga, but the payment service still commits
+a local transaction that records the refusal with its "charge-failed" row, so the failure is announced by the same mechanism as a success. The same argument applied to
+the second event gives exactly one print ($T_3$) after "charged" and exactly one release ($C_1$) after "charge-failed". Every order ends with $T_1, T_2, T_3$
+committed, or with $T_1$ committed, $T_2$ failed and $C_1$ committed: the outcomes of @prp-saga (a), with $k = 2$.
+
+(b) After each publication the relay crashes before the mark with probability $q$, and the next poll then publishes the row again (@prp-outbox (b)). The number $G$ of
+publications of a row has $\mathbb P(G = j) = q^{j - 1}(1 - q)$ for $j \geq 1$, so
+$$
+\mathbb E[G] = (1 - q)\sum_{j \geq 1}jq^{j - 1} = \frac{1 - q}{(1 - q)^2} = \frac1{1 - q} ,
+$$
+and an event has $q/(1 - q)$ duplicates on average. An order has two events, so $172\,800$ orders a day give $2 \times 172\,800 \times q/(1 - q) = 34.6$ duplicates a day,
+all skipped. Without deduplication every copy of "reserved" charges again, and a customer is charged twice or more when "reserved" is published at least twice,
+probability $\mathbb P(G \geq 2) = q$, and the card works: $172\,800 \times 0.95 \times 10^{-4} = 16.4$ customers a day. Duplicates of "charged" print twice; duplicates of
+"charge-failed" release twice, which is harmless when the release is the idempotent "release if booked for this order" (@prp-idempotent-consumer (c)).
+
+(c) A lost "reserved" leaves a slot reserved and never charged, a lost "charged" a paid order never printed, a lost "charge-failed" a slot never released; none of these is
+an outcome of @prp-saga (a). An order loses its first event with probability $f$, and otherwise its second with probability $f$, so by linearity of expectation the
+expected number of stuck orders among $N$ is $fN + (1 - f)fN = fN(2 - f)$, which is @prp-outbox (d) for the $N + (1 - f)N$ second writes: $398$ for $N = 2 \times 10^4$.
+Reconciliation (@def-outbox (3)), or the supervisor's scan of @exr-sg-supervisor-scan, can find them afterwards; the outbox prevents them.
+
+## Python
+
+$2 \times 10^4$ orders, each run through outboxes, relays that crash before the mark with probability $0.2$, a broker topic and the three consumers, with and without
+deduplication; then with dual writes.
+
+```{.python .run}
+import random
+random.seed(55)
+orders_day, q, ok = 2 * 86400, 1e-4, 0.95
+print(f"q = {q:g}: {orders_day * 2 * q / (1 - q):.1f} duplicate events a day; without deduplication"
+      f" {orders_day * ok * q:.1f} orders charged twice a day")
+def saga(o, q, f, outbox, dedupe):
+    db = {"shop": {"slot": None, "seen": set()}, "pay": {"charges": 0, "seen": set()}, "printer": {"jobs": 0, "seen": set()}}
+    outboxes = {s: [] for s in db}                                # rows [event, sent]
+    topic, published = [], 0
+    def emit(service, event):                                     # in the same local transaction as the change
+        if outbox: outboxes[service].append([event, False])
+        elif random.random() >= f: topic.append(event)            # dual write: the publication may be lost
+    def relay():                                                  # polling relay, marks after the acknowledgement
+        nonlocal published
+        for s, rows in outboxes.items():
+            for row in rows:
+                while not row[1]:
+                    topic.append(row[0]); published += 1
+                    if random.random() >= q: row[1] = True        # else: crash before the mark, publish again
+    def consume(service, event, effect):                          # apply, record the key, in one local transaction
+        st = db[service]
+        if dedupe and event in st["seen"]: return
+        st["seen"].add(event); effect()
+    card = random.random() < ok
+    db["shop"]["slot"] = o; emit("shop", ("reserved", o))         # T1
+    while True:
+        relay()
+        if not topic: break
+        ev = topic.pop(0)
+        if ev[0] == "reserved":
+            def charge():
+                if card: db["pay"]["charges"] += 1; emit("pay", ("charged", o))
+                else: emit("pay", ("charge-failed", o))           # T2 refused: committed as a refusal
+            consume("pay", ev, charge)
+        elif ev[0] == "charged": consume("printer", ev, lambda: db["printer"].__setitem__("jobs", db["printer"]["jobs"] + 1))
+        else: consume("shop", ev, lambda: db["shop"].__setitem__("slot", None))      # C1
+    first = card and db["pay"]["charges"] == 1 and db["printer"]["jobs"] == 1
+    second = not card and db["shop"]["slot"] is None and db["pay"]["charges"] == 0
+    return first or second, db["pay"]["charges"] > 1, published
+N = 20000
+for name, outbox, dedupe in (("outbox, dedupe", True, True), ("outbox, no dedupe", True, False), ("dual write, dedupe", False, True)):
+    res = [saga(o, 0.2, 0.01, outbox, dedupe) for o in range(N)]
+    good = sum(r[0] for r in res)
+    extra = f"; {sum(r[2] for r in res) / (2 * N):.3f} publications per event" if dedupe and outbox else ""
+    print(f"{name:19s}: {good} of {N} orders in an outcome of prp-saga (a), each effect once; {N - good} not;"
+          f" {sum(r[1] for r in res)} charged twice or more{extra}")
+print(f"expected: 1/(1 - q) = {1 / 0.8:.3f} publications per event; N ok q = {N * ok * 0.2:.0f} charged twice; fN(2 - f) = {N * 0.01 * 1.99:.0f} stuck")
+```
+
+```{.text .run-output}
+q = 0.0001: 34.6 duplicate events a day; without deduplication 16.4 orders charged twice a day
+outbox, dedupe     : 20000 of 20000 orders in an outcome of prp-saga (a), each effect once; 0 not; 0 charged twice or more; 1.249 publications per event
+outbox, no dedupe  : 13270 of 20000 orders in an outcome of prp-saga (a), each effect once; 6730 not; 3747 charged twice or more
+dual write, dedupe : 19593 of 20000 orders in an outcome of prp-saga (a), each effect once; 407 not; 0 charged twice or more
+expected: 1/(1 - q) = 1.250 publications per event; N ok q = 3800 charged twice; fN(2 - f) = 398 stuck
+```
+::::
+:::
+
+The ninth integrative exercise orders the events of the print saga by the clocks of the services that commit them. It combines Lamport's condition of
+@thm-commit-wait (c) from @sec-spanner with the choreography of @sec-sagas and the relays of @sec-outbox, and borrows the Lamport clocks of the replication chapter to
+build stamps that respect the saga's order for any skew.
+
+::: {#exr-distributed-transactions-int-physical-stamps}
+#### Ordering a saga's events by their clocks
+
+A read model shows each print order's status by last-write-wins on the events of its saga (@def-happens-before (5)): $e_1$ "reserved" at the shop, $e_2$ "charged" or
+"charge-failed" at the payment service, and $e_3$ "printed" at the printer or "released" at the shop. Each event is stamped with its service's physical clock when its
+local transaction commits and is passed on through outboxes and a broker (@def-outbox (2)), and at least $\mu = 1\,\mathrm{ms}$ passes from the commit of an event to the
+commit of the event it causes. The clocks have drift below $\kappa = 10^{-6}$, skew below $\varepsilon$, and are never set back (@def-truetime (1)). (a) Show that
+$\varepsilon/(1 - \kappa) \leq \mu$ implies $C(e_1) < C(e_2) < C(e_3)$, so that the read model ends with the right status (@thm-commit-wait (c)), and that for
+$\varepsilon = 10\,\mathrm{ms}$ it can end wrong. (b) Let each service stamp an event caused by an event of stamp $H$ with $\max(C_i(t), H + \delta)$, $\delta = 1\,\mu\mathrm s$,
+as a Lamport clock treats a message (@def-happens-before (2)). Show that the stamps increase along the saga for every $\varepsilon$, and that a stamp exceeds the clock of
+its own service by less than $\varepsilon + 2\delta$. (c) Simulate $10^5$ sagas for $\varepsilon = 10\,\mathrm{ms}$ and $0.9\,\mathrm{ms}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The events form a chain $e_1 \to e_2 \to e_3$: each is committed by a local transaction that consumed the event before it. $e_1$ and $e_2$ belong to different
+services, and so do $e_2$ and $e_3$, the payment service and the printer or the shop; each relation takes at least $\mu$, so by @thm-commit-wait (c) the condition
+$\varepsilon/(1 - \kappa) \leq \mu$ gives $C(e_1) < C(e_2)$ and $C(e_2) < C(e_3)$. Last-write-wins keeps the version with the largest stamp, $e_3$, the last status, in
+whatever order the read model receives the events. For $\varepsilon = 10\,\mathrm{ms}$, let the payment service's clock be $4\,\mathrm{ms}$ ahead of the printer's, which the
+skew bound allows, and let "printed" commit $2\,\mathrm{ms}$ after "charged". Then $C(e_3) \approx C(e_2) - 4 + 2\,\mathrm{ms} < C(e_2)$, the drift over $2\,\mathrm{ms}$
+being negligible, and the read model keeps "charged" for ever: the order looks paid and never printed.
+
+(b) The stamps are $H(e_1) = C_{i_1}(t_1)$ and $H(e_j) = \max(C_{i_j}(t_j), H(e_{j - 1}) + \delta)$, so $H(e_j) \geq H(e_{j - 1}) + \delta > H(e_{j - 1})$ for any clocks:
+the clock condition of @thm-logical-clocks (a) along the saga's chain, which needs no bound on the skew. For the second claim, show by induction that
+$$
+H(e_j) \leq \max_{k \leq j}\bigl(C_{i_k}(t_k) + (j - k)\delta\bigr) .
+$$
+It holds for $j = 1$, and if it holds for $j - 1$, then $H(e_{j - 1}) + \delta$ is at most the maximum over $k \leq j - 1$ of $C_{i_k}(t_k) + (j - k)\delta$, and
+$C_{i_j}(t_j)$ is the term $k = j$. For $k < j$, $t_k < t_j$; if $i_k \neq i_j$, the skew bound and the monotone clocks give
+$C_{i_k}(t_k) < C_{i_j}(t_k) + \varepsilon \leq C_{i_j}(t_j) + \varepsilon$, and if $i_k = i_j$, $C_{i_k}(t_k) \leq C_{i_j}(t_j)$. Hence
+$H(e_j) < C_{i_j}(t_j) + \varepsilon + (j - 1)\delta \leq C_{i_j}(t_j) + \varepsilon + 2\delta$ for $j \leq 3$. The stamps stay physical times, within the skew of each service's
+clock, so that the read model can still answer "orders between 10:00 and 10:05", which counters could not.
+
+(c) With $\varepsilon = 10\,\mathrm{ms}$ physical stamps misorder about a third of the sagas and leave a wrong final status in a fifth; with $\varepsilon = 0.9\,\mathrm{ms}$,
+which satisfies the condition of (a), none, as the proof requires of every run; the stamps of (b) misorder none at $\varepsilon = 10\,\mathrm{ms}$, and exceed their
+service's clock by less than $\varepsilon + 2\delta$.
+
+## Python
+
+Three clocks per saga with drift below $\kappa$ and skew below $\varepsilon$ over $100\,\mathrm{s}$; each relation takes $\mu$ plus an exponential delay of mean
+$4\,\mathrm{ms}$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(56)
+kappa, mu, delta, T, n = 1e-6, 1e-3, 1e-6, 100.0, 10**5
+def clocks(eps):                                    # three clocks with drift below kappa and skew below eps on [0, T]
+    d = rng.uniform(-kappa, kappa, (n, 3)); o = rng.uniform(-(eps / 2 - kappa * T), eps / 2 - kappa * T, (n, 3))
+    return lambda i, t: t * (1 + d[:, i]) + o[:, i]
+def run(eps, hybrid):
+    C = clocks(eps)
+    card = rng.random(n) < 0.95
+    t1 = rng.uniform(0, T - 1, n)                   # e1: slot reserved at the shop (process 0)
+    t2 = t1 + mu + rng.exponential(0.004, n)        # e2: charged or charge-failed at payment (1), through outbox and broker
+    t3 = t2 + mu + rng.exponential(0.004, n)        # e3: printed at the printer (2) or released at the shop (0)
+    p3 = np.where(card, 2, 0)
+    c1, c2 = C(0, t1), C(1, t2)
+    c3 = np.where(card, C(2, t3), C(0, t3))
+    h1 = c1
+    h2 = np.maximum(c2, h1 + delta) if hybrid else c2
+    h3 = np.maximum(c3, h2 + delta) if hybrid else c3
+    wrong = (h2 <= h1) | (h3 <= h2)                 # a pair of the chain out of order
+    lww = np.argmax(np.c_[h1, h2, h3], axis=1) != 2 # last-write-wins keeps a status other than the last
+    excess = max((h2 - c2).max(), (h3 - c3).max())
+    return wrong.sum(), lww.sum(), excess
+for eps, hybrid in ((10e-3, False), (0.9e-3, False), (10e-3, True)):
+    w, l, ex = run(eps, hybrid)
+    cond = eps / (1 - kappa) <= mu
+    print(f"eps = {eps * 1e3:4.1f} ms, {'hybrid  ' if hybrid else 'physical'} stamps (eps/(1 - kappa) <= mu: {cond}):"
+          f" {w} sagas misordered, {l} wrong final statuses; stamp above own clock by at most {ex * 1e3:.3f} ms")
+```
+
+```{.text .run-output}
+eps = 10.0 ms, physical stamps (eps/(1 - kappa) <= mu: False): 36066 sagas misordered, 20461 wrong final statuses; stamp above own clock by at most 0.000 ms
+eps =  0.9 ms, physical stamps (eps/(1 - kappa) <= mu: True): 0 sagas misordered, 0 wrong final statuses; stamp above own clock by at most 0.000 ms
+eps = 10.0 ms, hybrid   stamps (eps/(1 - kappa) <= mu: False): 0 sagas misordered, 0 wrong final statuses; stamp above own clock by at most 8.575 ms
+```
+::::
+:::
+
+The tenth integrative exercise publishes an outbox in commit-timestamp order across all the servers of a store with TrueTime. It combines external consistency from
+@sec-spanner, the relay and its high-water mark from @sec-outbox and the blocking of @sec-atomic-commit, and ends in a proof that no section contains: a high-water mark
+on timestamps that never skips a row, with the price that one transaction in doubt holds back all the rows behind it.
+
+::: {#exr-distributed-transactions-int-timestamp-watermark}
+#### Publishing in timestamp order
+
+The photo metadata moves to a store with TrueTime (@def-truetime (3), (4)), with intervals of half-width at most $\varepsilon_{\max} = 7\,\mathrm{ms}$, and every change
+writes an outbox row carrying its transaction's commit timestamp $s$. A coordinator chooses $s$ by the start rule and, in the same atomic step, enters the transaction
+with $s$ in a table of pending transactions; it removes it when the transaction's data become visible, after commit wait, or when it aborts. The relay polls every
+$5\,\mathrm{ms}$: it calls $\mathrm{TT.now}()$, then reads the pending table, sets $w = \min(\mathit{earliest}, \min_{\text{pending}}s)$, then publishes the visible
+rows with $\mathit{hwm} \leq s < w$ in increasing $s$, and sets $\mathit{hwm} := \max(\mathit{hwm}, w)$. (a) Show that, if every transaction eventually leaves the pending table, this relay publishes
+every committed row, unlike the identifier high-water mark of @prp-outbox (c), each once if it does not crash, and in timestamp order; and deduce from
+@thm-commit-wait (a) that if $T_1$ commits before $T_2$ starts, $T_1$'s event is published first. (b) Show that if every transaction stays pending at most $D$ after its
+commit request arrives, every row is published within $\max(D, 2\varepsilon_{\max})$ plus one poll of becoming visible. What does a participant in doubt for the
+$10$ minutes of a coordinator crash do to the relay at $231$ uploads a second (@def-atomic-commit (3), @thm-two-phase-commit (b), (d), @thm-littles-law)? (c) Simulate a
+minute at $231$ transactions a second, $0.2\%$ of them in doubt for $D = 0.5\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Consider a poll that calls $\mathrm{TT.now}()$ at absolute time $t_a$, reads the pending table at $t_b > t_a$ and computes $w$. *Every transaction with $s < w$ has
+committed and become visible, or aborted, by $t_b$.* If it had not entered the pending table by $t_b$, it entered it at some $t_r > t_b$ with
+$s \geq \mathit{latest} \geq t_r > t_a \geq \mathit{earliest} \geq w$ by the start rule (@def-truetime (3), (4)), since its interval contains $t_r$ and the relay's contains
+$t_a$; if it was pending at $t_b$, then $w \leq s$. Either way $s \geq w$, so a transaction with $s < w$ entered the table and left it before $t_b$, which happens only
+when it becomes visible or aborts. The relay reads the rows after $t_b$, so it sees every committed row with $s < w$, and no later row will ever have $s < w$.
+
+Now show by induction that after each poll every committed row with $s < \mathit{hwm}$ has been published. Before the first poll there is none. At a poll, the rows with
+$s$ below the old $\mathit{hwm}$ are published by the hypothesis, and those with $\mathit{hwm} \leq s < w$ are visible by the claim and published now; the new
+$\mathit{hwm}$ is the larger of the two bounds. If every transaction eventually leaves the pending table, then, since $\mathit{earliest} \geq t - 2\varepsilon_{\max}$ grows without
+bound, every committed row eventually has $s < w$: none is skipped. A poll publishes only rows with $s \geq \mathit{hwm}$ and then raises $\mathit{hwm}$ to at least $w$, above all
+of them, so later polls never select them again: each row is published once. Within a poll the rows go out in increasing $s$, and every later poll publishes only rows
+above them, so the whole sequence is in timestamp order (ties, if any, broken by identifier). If $T_1$ commits before $T_2$ starts, @thm-commit-wait (a) gives
+$s_1 < s_2$, so $T_1$'s row is published first: the order of publication extends the real-time order of transactions on all servers, which the identifier high-water mark
+cannot even keep from skipping rows (@prp-outbox (c)).
+
+(b) Let a row $r$ become visible at $v_r$. Commit wait made it visible only once $\mathrm{TT.after}(s_r)$ held, so $s_r < \mathit{earliest} \leq v_r$. A pending
+transaction $k$ with $s_k \leq s_r$ entered the table at $a_k \leq s_k \leq s_r < v_r$ (start rule), and leaves it by $a_k + D < v_r + D$; a transaction that enters after
+$v_r$ has $s > v_r > s_r$. So at any poll at $t \geq v_r + \max(D, 2\varepsilon_{\max})$ no pending transaction has $s \leq s_r$, and $\mathit{earliest} \geq t - 2\varepsilon_{\max}
+\geq v_r > s_r$: $s_r < w$, and $r$ is published at that poll if not before. The first such poll comes at most $5\,\mathrm{ms}$ later. A participant in doubt keeps its
+transaction pending (@def-atomic-commit (3)), so during a coordinator crash of $10$ minutes $w$ stays below its timestamp and the relay publishes nothing that committed
+after it. The rows held back grow at $231$ a second, to $1.39 \times 10^5$ after $600\,\mathrm{s}$, all released at once when the coordinator returns; a row
+waits $300\,\mathrm{s}$ on average, so, as Little's law $L = \lambda W$ gives, $231 \times 300 = 6.9 \times 10^4$ rows are held back on average over the outage. By @thm-two-phase-commit (b) nothing in the relay can decide for the participant; a coordinator group (@thm-two-phase-commit (d)) bounds $D$ by a failover time.
+A relay that selects unsent rows by their mark (@prp-outbox (c)) holds nothing back, but publishes out of timestamp order: total order costs head-of-line blocking.
+
+(c) In the simulated minute every committed row is published, once and in timestamp order, and external consistency holds for every pair; the identifier high-water
+mark, with identifiers assigned when transactions insert their rows, a mean of $20\,\mathrm{ms}$ before their commit requests, skips about half of the rows. The rows
+behind no in-doubt transaction are published within the bound of (b) for the longest ordinary transaction, and those behind one within $\max(D, 2\varepsilon_{\max})$ plus a
+poll, $505\,\mathrm{ms}$.
+
+## Python
+
+A minute of transactions with random intervals that contain the true time, commit wait, $2\%$ aborts and $0.2\%$ in doubt for $0.5\,\mathrm{s}$; the relay of the
+exercise and an identifier high-water mark poll every $5\,\mathrm{ms}$.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(57)
+lam, horizon, emax, poll, D = 231.0, 60.0, 0.007, 0.005, 0.5
+def tt(t):                                            # TT.now() at absolute t: half-width at most emax, contains t
+    e = rng.uniform(0.001, emax, np.shape(t)); x = rng.uniform(0, 2 * e)
+    return t - x, t - x + 2 * e
+a = np.cumsum(rng.exponential(1 / lam, int(1.2 * lam * horizon))); a = a[a < horizon]; n = len(a)
+s = tt(a)[1]                                          # start rule: s = latest, assigned and registered at a
+work = np.where(rng.random(n) < 0.002, D, 0.009)     # Paxos round, or 0.5 s in doubt in two-phase commit
+v = a + work
+while True:                                           # commit wait: visible once TT.after(s)
+    late = tt(v)[0] <= s
+    if not late.any(): break
+    v[late] += 1e-4
+committed = rng.random(n) > 0.02
+ident = np.argsort(np.argsort(a - rng.exponential(0.02, n)))   # identifiers assigned at insertion, before commit
+pub_ts, pub_id, hwm, hwm_id = [], [], -np.inf, -1
+when = np.full(n, np.nan)
+for t in np.arange(0, horizon + 2, poll):
+    earliest = tt(t)[0]                               # TT.now() first, then the pending set
+    pending = (a <= t) & (v > t)
+    w = min(earliest, s[pending].min()) if pending.any() else earliest
+    ready = np.flatnonzero(committed & (v <= t) & (s >= hwm) & (s < w))
+    for i in ready[np.argsort(s[ready])]: pub_ts.append(i); when[i] = t
+    hwm = max(hwm, w)
+    ready = np.flatnonzero(committed & (v <= t) & (ident > hwm_id))
+    for i in ready[np.argsort(ident[ready])]: pub_id.append(i)
+    if len(ready): hwm_id = ident[ready].max()
+pub_ts = np.array(pub_ts)
+print(f"{n} transactions, {committed.sum()} committed; timestamp watermark: published {len(pub_ts)},"
+      f" distinct {len(set(pub_ts))}, in timestamp order {bool(np.all(np.diff(s[pub_ts]) > 0))}")
+print(f"identifier watermark: published {len(set(pub_id))}, skipped {committed.sum() - len(set(pub_id))}")
+order = np.argsort(v); prefmax = np.maximum.accumulate(s[order])
+k = np.searchsorted(v[order], a)                      # transactions visible before each one's request arrived
+print("external consistency: every T1 visible before T2 arrives has s1 < s2:", bool(np.all((k == 0) | (prefmax[np.maximum(k - 1, 0)] < s))))
+lag = when - v
+doubt = np.flatnonzero(work == D)
+behind = np.zeros(n, bool)                            # rows that an in-doubt transaction with a smaller timestamp outlived
+for k in doubt: behind |= (s[k] <= s) & (v[k] > v) & (np.arange(n) != k)
+ordinary = (v - a)[work != D].max()                   # longest time an ordinary transaction stays pending
+for name, rows, bound in (("no in-doubt blocker", committed & ~behind, max(ordinary, 2 * emax) + poll),
+                          ("behind an in-doubt one", committed & behind, max(D, 2 * emax) + poll)):
+    print(f"{name}: {rows.sum()} rows, largest lag {lag[rows].max() * 1e3:.1f} ms (bound {bound * 1e3:.1f} ms)")
+```
+
+```{.text .run-output}
+13853 transactions, 13556 committed; timestamp watermark: published 13556, distinct 13556, in timestamp order True
+identifier watermark: published 6804, skipped 6752
+external consistency: every T1 visible before T2 arrives has s1 < s2: True
+no in-doubt blocker: 11184 rows, largest lag 5.1 ms (bound 32.3 ms)
+behind an in-doubt one: 2372 rows, largest lag 488.4 ms (bound 505.0 ms)
 ```
 ::::
 :::
