@@ -5,7 +5,110 @@ pagetitle: "Caching: exercises"
 # Exercises {#sec-caching-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first sizes the feed cache end to end.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first three compare validation with expiry, keep a cache consistent through a leader
+failover, and size the feed cache from its requirements. The middle four protect a hot key with local caches, replay one trace through LRU, TTL and coalescing, spread the expiries of a warmed
+server with jitter, and follow the store through the failure of a cache server. The last three price strict consistency for a hot key, derive the hit ratio of a cache that is both invalidated
+and expired, and prove that a cache governed by a TTL alone does no better than the static cache of its mean size.
+
+The first integrative exercise is the shortest bridge in the chapter. It reads the HTTP directives of @sec-http-caching through the load and latency of @prp-cache-load from
+@sec-cache-patterns and the expiring cache of the web-stack chapter, and asks when validating every reuse costs fewer bytes than expiring after a fixed time.
+
+::: {#exr-caching-int-validate-or-expire}
+#### Validate every time or expire
+
+An edge cache receives requests for one object at $\lambda = 20$ per second. A full response has $B = 50\,\mathrm{kB}$ and a 304 response $b = 0.3\,\mathrm{kB}$, a reuse at the edge takes $t_c = 2\,\mathrm{ms}$
+and a round trip to the origin $t_o = 80\,\mathrm{ms}$, and the object does not change during the period considered. Three policies are compared: `no-cache` with an entity tag; a freshness lifetime
+$\Delta = 10\,\mathrm{s}$ with a full fetch at each expiry; and the same lifetime followed by validation with the entity tag. (a) Find the origin's request rate and bytes per second under each, using
+@def-http-caching (1), (2) and @prp-cdn-ttl-hit-ratio (b). (b) Find the mean latency of each by @prp-cache-load (a), and its staleness bound by @prp-cache-load (c). (c) Find the lifetimes $\Delta$ for
+which `no-cache` sends fewer bytes than the full fetch at expiry, and show that validation at expiry sends $1 + \lambda\Delta$ times fewer requests and bytes than `no-cache`, whatever $\Delta > 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Under `no-cache`, @def-http-caching (2) requires a validation before every reuse, so each request sends a conditional request (@def-http-caching (1)) and, the object being unchanged, receives a 304: after
+the first full response the origin sees $\lambda = 20$ requests and $\lambda b = 6\,\mathrm{kB}$ a second. With a freshness lifetime the edge contacts the origin only when its copy has expired, and a contact
+gives it a copy fresh for $\Delta$ more, a full one or one renewed by a 304. These are the misses of @prp-cdn-ttl-hit-ratio, which in its slot model come at the rate
+$\lambda/(1 + \lambda\Delta) = 20/201 = 0.0995$ per second. A full fetch brings $B$ each time, $4.98\,\mathrm{kB}$ a second; a validation brings $b$, $0.030\,\mathrm{kB}$ a second.
+
+(b) In @prp-cache-load (a), a hit is a reuse without contacting the origin, of cost $t_c$, and a contact costs $t_c + t_o$ ($t_s = t_o$, $t_w = 0$). Under `no-cache` every request contacts the origin,
+so $h = 0$ and the mean latency is $t_c + t_o = 82\,\mathrm{ms}$: validation saves bytes but not the round trip. With a lifetime, $1 - h = 1/(1 + \lambda\Delta) = 1/201$ and the mean latency is
+$2 + 80/201 = 2.40\,\mathrm{ms}$ for both policies. Under `no-cache` the origin confirms the value during each request, so it is never stale by more than the round trip. With a lifetime, the copy is
+renewed only by the origin's answer, a full response or a 304 confirming the value, and expires $\Delta$ after it; by @prp-cache-load (c) a served value was the origin's value at some instant less than
+$\Delta = 10\,\mathrm{s}$ before, for the two policies alike.
+
+(c) `no-cache` sends fewer bytes than the full fetch when $\lambda b < \lambda B/(1 + \lambda\Delta)$, that is $\Delta < (B/b - 1)/\lambda = 8.28\,\mathrm{s}$; at $\Delta = 10\,\mathrm{s}$ it sends more,
+$6$ against $4.98\,\mathrm{kB}$ a second, and $201$ times as many requests. Validation at expiry sends $\lambda/(1 + \lambda\Delta)$ requests of $b$ bytes each, against $\lambda$ requests of $b$ bytes
+for `no-cache`: both ratios are $1 + \lambda\Delta$, here $201$, for every $\Delta > 0$. The lifetime buys latency and origin load, the entity tag buys bytes, and the price of both is the staleness bound.
+
+## Python
+
+The three policies, then $2 \times 10^6$ requests of the slot model of @prp-cdn-ttl-hit-ratio (b) with slots of $1\,\mathrm{ms}$, against the hit ratio $\lambda\Delta/(1 + \lambda\Delta)$.
+
+```{.python .run}
+import numpy as np
+lam, Delta, B, b, tc, to = 20.0, 10.0, 50.0, 0.3, 2.0, 80.0      # requests/s, s, kB, kB, ms, ms
+miss = lam / (1 + lam * Delta)                                  # contacts per second, prp-cdn-ttl-hit-ratio (b)
+print(f"no-cache:         origin {lam:.2f} req/s, {lam * b:.2f} kB/s, mean latency {tc + to:.1f} ms")
+print(f"max-age, refetch: origin {miss:.4f} req/s, {miss * B:.2f} kB/s, mean latency {tc + miss / lam * to:.2f} ms")
+print(f"max-age, ETag:    origin {miss:.4f} req/s, {miss * b:.3f} kB/s, mean latency {tc + miss / lam * to:.2f} ms")
+print(f"no-cache sends fewer bytes than refetching iff Delta < {(B / b - 1) / lam:.2f} s")
+rng = np.random.default_rng(1)
+k = 10_000                                                      # Delta in slots of 1 ms
+slots = np.cumsum(rng.geometric(lam * 1e-3, 2_000_000))         # the slots that hold a request
+last, misses = -10**12, 0
+for s in slots.tolist():
+    if s - last > k: misses += 1; last = s
+print(f"slot model: hit ratio {1 - misses / len(slots):.5f} (formula {lam * Delta / (1 + lam * Delta):.5f})")
+```
+
+```{.text .run-output}
+no-cache:         origin 20.00 req/s, 6.00 kB/s, mean latency 82.0 ms
+max-age, refetch: origin 0.0995 req/s, 4.98 kB/s, mean latency 2.40 ms
+max-age, ETag:    origin 0.0995 req/s, 0.030 kB/s, mean latency 2.40 ms
+no-cache sends fewer bytes than refetching iff Delta < 8.28 s
+slot model: hit ratio 0.99503 (formula 0.99502)
+```
+::::
+:::
+
+The second integrative exercise keeps a cache consistent through a failover of the metadata leader. It combines the version checks on put of @sec-invalidation with the fencing tokens
+of the consensus chapter, and reads the cache as one more resource that the tokens protect.
+
+::: {#exr-caching-int-3}
+#### A cache across a leader failover
+
+The metadata leader writes through a cache with version checks on put (@exr-inv-race-fix). After a failover the new leader holds a larger fencing token (@def-coordination). Show that a write by the old leader that reaches the cache after the
+new leader's write of the same key cannot overwrite it if the cache rejects smaller tokens, and simulate it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The cache keeps, per key, the largest token it has accepted; the old leader's write carries the smaller token and is refused once the new leader's has been accepted, by @prp-lease-fencing (b) applied to the cache as a protected resource.
+
+## Python
+
+The cache as a fenced resource.
+
+```{.python .run}
+cache = {}
+def put(k, v, token):
+    if k in cache and token < cache[k][1]: return "refused"
+    cache[k] = (v, token); return "ok"
+print(put("feed:42", "new", 18), put("feed:42", "stale", 17), cache["feed:42"])
+```
+
+```{.text .run-output}
+ok refused ('new', 18)
+```
+::::
+:::
+
+The third integrative exercise sizes the feed cache end to end, from the request rate to the number of servers. It combines the store load of @sec-cache-patterns, the bound of
+@sec-eviction, the freshness of a TTL and the servers of @sec-distributed-caches.
 
 ::: {#exr-caching-int-1}
 #### The feed cache from requirements
@@ -41,7 +144,66 @@ h >= 0.920, C >= 2.17e+07 entries, 67 GB, servers for memory 5
 ::::
 :::
 
-The second exercise replays one trace through the chapter's mechanisms. LRU, TTL and coalescing together.
+The fourth integrative exercise protects a hot key with local caches instead of replicas. It combines the local caches of @sec-distributed-caches with the TTL arithmetic of
+@sec-cache-patterns and the web-stack chapter, and proves that staleness adds up across two layers of expiring caches.
+
+::: {#exr-caching-int-local-hot-key}
+#### Local caches in front of a hot key
+
+A hot key is read $\lambda = 3 \times 10^5$ times per second, evenly over $P = 200$ application processes, and its cache server serves $5 \times 10^4$ reads per second, to be kept under half of that as in
+@exr-dc-hot-replicas. Each process keeps the key in a local cache (@def-distributed-cache (3)) with TTL $\Delta_1$, loaded from the partitioned cache, whose entries are loaded from the store and expire
+$\Delta_2 = 5\,\mathrm{s}$ after the store read that produced them (@def-cache-patterns (4)). (a) Find the smallest $\Delta_1$ for which the mean load on the server is under $2.5 \times 10^4$ per second,
+applying @prp-cdn-ttl-hit-ratio (b) in each process, and the smallest for which the load stays under it for any arrival pattern, by @prp-cdn-ttl-hit-ratio (a). (b) Show that a value served from a local
+cache was the store's value at some instant less than $\Delta_1 + \Delta_2$ before, extending @prp-cache-load (c) to two layers. (c) Simulate the slot model with $\Delta_1 = 10\,\mathrm{ms}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Each process sees $\lambda/P = 1500$ reads per second, and every miss of its local cache is one read of the cache server. By @prp-cdn-ttl-hit-ratio (b) a process misses at the rate
+$(\lambda/P)/(1 + \lambda\Delta_1/P)$, so the server receives $\lambda/(1 + \lambda\Delta_1/P)$. This is at most $2.5 \times 10^4$ when $1 + 1500\,\Delta_1 \geq 12$, that is
+$\Delta_1 \geq 7.33\,\mathrm{ms}$. Part (a) of the same proposition holds for any request times: a process misses at most $T/\Delta_1 + 1$ times in an interval of length $T$, so the server receives at
+most $P/\Delta_1$ reads per second in the long run, and $P/\Delta_1 \leq 2.5 \times 10^4$ needs $\Delta_1 \geq 8\,\mathrm{ms}$. With $\Delta_1 = 10\,\mathrm{ms}$ the load is $18\,750$ per second
+on average and at most $20\,000$ whatever the arrivals. One server and $200$ tiny entries do the work of the $12$ replicas of @exr-dc-hot-replicas.
+
+(b) Let a local copy be served at time $\tau$. It was loaded from the partitioned cache at some $t'' > \tau - \Delta_1$, since it expires $\Delta_1$ after loading. At $t''$ the partitioned cache either
+served an entry, which by @prp-cache-load (c) was the store's value at some instant $t' > t'' - \Delta_2$, or missed and read the store at $t' = t''$. In both cases the served value was the store's value at
+$t' > t'' - \Delta_2 > \tau - \Delta_1 - \Delta_2$. With $\Delta_1 = 10\,\mathrm{ms}$ the bound is $5.01\,\mathrm{s}$: the local layer adds its own TTL and nothing more. The argument repeats for any number
+of layers, each adding its TTL.
+
+## Python
+
+Part (a), then $200$ processes for $10\,\mathrm{s}$ in slots of $0.1\,\mathrm{ms}$, built from the cycles of the proof of @prp-cdn-ttl-hit-ratio (b): a miss, a window of $\Delta_1$ of hits, and a
+geometric wait for the next request.
+
+```{.python .run}
+import numpy as np
+lam, P, cap = 3e5, 200, 0.5 * 5e4
+lp = lam / P
+print(f"per process {lp:.0f}/s; smallest TTL: {1e3 * (lam / cap - 1) / lp:.2f} ms on average, {1e3 * P / cap:.2f} ms for any arrivals")
+d1, d2 = 0.01, 5.0
+print(f"TTL {1e3 * d1:.0f} ms: load {lam / (1 + lp * d1):.0f}/s (bound {P / d1:.0f}/s), staleness < {d1 + d2:.2f} s")
+rng = np.random.default_rng(4)
+delta, T = 1e-4, 10.0
+k, nslots, pr = round(d1 / delta), round(T / delta), lp * delta
+total = 0
+for _ in range(P):                                               # the slots of the misses of one process
+    starts = rng.geometric(pr) + np.cumsum(np.r_[0, k + rng.geometric(pr, 2000)])
+    total += np.count_nonzero(starts <= nslots)
+print(f"simulated load on the server {total / T:.0f}/s; at most {P * (T / d1 + 1) / T:.0f}/s by prp-cdn-ttl-hit-ratio (a)")
+```
+
+```{.text .run-output}
+per process 1500/s; smallest TTL: 7.33 ms on average, 8.00 ms for any arrivals
+TTL 10 ms: load 18750/s (bound 20000/s), staleness < 5.01 s
+simulated load on the server 18756/s; at most 20020/s by prp-cdn-ttl-hit-ratio (a)
+```
+::::
+:::
+
+The fifth integrative exercise replays one trace through three of the chapter's mechanisms at once. It combines LRU eviction from @sec-eviction with the TTL and request coalescing of
+@sec-invalidation, and counts the store requests that coalescing saves.
 
 ::: {#exr-caching-int-2}
 #### One trace, three mechanisms
@@ -85,35 +247,358 @@ store requests without coalescing: 18096 | with: 17377
 ::::
 :::
 
-The third exercise keeps a cache consistent through a failover. Caches, leases and tokens.
+The sixth integrative exercise warms a new cache server and asks what happens when the warmed entries expire. It combines cache warming from @sec-http-caching, the spare capacity of
+the store from @sec-cache-patterns, and TTL jitter and coalescing from @sec-invalidation, and its simulation shows what part (c) of @prp-stampede bounds and what it does not.
 
-::: {#exr-caching-int-3}
-#### A cache across a leader failover
+::: {#exr-caching-int-warm-then-jitter}
+#### Warming, then jitter
 
-The metadata leader writes through a cache with version checks on put (@exr-inv-race-fix). After a failover the new leader holds a larger fencing token (@def-coordination). Show that a write by the old leader that reaches the cache after the
-new leader's write of the same key cannot overwrite it if the cache rejects smaller tokens, and simulate it.
+A new cache server is warmed (@def-http-caching (3)) at time $0$ with the $K = 10^4$ hottest keys of its share, which carry $\Lambda = 5 \times 10^4$ reads per second, and every entry gets a TTL drawn
+independently and uniformly from $[\Delta, \Delta + J]$ with $\Delta = 300\,\mathrm{s}$ (@def-invalidation (4)). Regenerating a value takes $r = 0.5\,\mathrm{s}$, and the keys are so hot that the
+first request after an expiry follows it at once. The store serves $\mu = 2 \times 10^4$ reads per second, and the rest of the traffic, $\lambda = 1.74 \times 10^5$ reads per second at $h = 0.9$, keeps
+loading it. (a) Find the store's spare capacity by @prp-cache-load (a), and the store requests the first expiries cause if $J = 0$, with and without coalescing (@prp-stampede (a), (b)). (b) Find the
+smallest $J$ for which the expected number of store requests caused by the expiries of any one-second window fits the spare capacity, with and without coalescing, using @prp-stampede (c). (c) Simulate
+the expiries for $J = 4$ and $5\,\mathrm{s}$ with coalescing, and explain why the busiest second can exceed the spare capacity although $K/J$ is below it.
 :::
 
 ::: {.callout-note .solution collapse="true" title="Solution"}
 :::: {.panel-tabset .solution-tabs}
 ## Solution
 
-The cache keeps, per key, the largest token it has accepted; the old leader's write carries the smaller token and is refused once the new leader's has been accepted, by @prp-lease-fencing (b) applied to the cache as a protected resource.
+(a) By @prp-cache-load (a) the rest of the traffic sends $(1 - h)\lambda = 17\,400$ reads per second to the store, which leaves $2600$ per second. With $J = 0$ all $K$ entries expire at $\Delta$. With
+coalescing each expiry costs exactly one store request (@prp-stampede (b)), $10^4$ at once, a backlog of almost four seconds of spare capacity. Without, the expiry of key $k$, read at rate $\lambda_k$,
+costs $1 + M_k$ requests with $\mathbb E[M_k] = \lambda_kr$ (@prp-stampede (a)), so $K + \Lambda r = 35\,000$ in expectation, all within half a second.
+
+(b) By the proof of @prp-stampede (c), each key expires in a given window of length $w \leq J$ with probability at most $w/J$. With coalescing each expiry is one store request, so the expected number in
+any one-second window is at most $K/J$, which fits when $J \geq K/2600 = 3.85\,\mathrm{s}$. Without coalescing, the requests during key $k$'s regeneration come from its request process, which is
+independent of its TTL, so the expected number of store requests caused by expiries in the window is
+$\sum_k\mathbb P(k \text{ expires in it})(1 + \lambda_kr) \leq (K + \Lambda r)/J$, and $J \geq 35\,000/2600 = 13.46\,\mathrm{s}$. Coalescing makes the required jitter $3.5$ times shorter.
+
+(c) For a window inside $[\Delta, \Delta + J]$ the bound is attained: the count is binomial with $K$ trials of probability $1/J$, of mean $K/J$ and standard deviation
+$\sqrt{K(1/J)(1 - 1/J)}$, $43$ for $J = 4$. Part (c) bounds the expectation in each fixed window, but the busiest second of a run is the maximum over all windows, and the expectation of a maximum is at
+least the maximum of the expectations: the simulation finds the busiest second of $[\Delta - 1, \Delta + J]$ at about $2584$ on average for $J = 4$, above the spare capacity in about a quarter of the runs,
+while $J = 5$ keeps it near $2080$ and never above. The condition of (b) needs a margin of a few standard deviations of the count; $J = 5\,\mathrm{s}$ gives one of fifteen.
 
 ## Python
 
-The cache as a fenced resource.
+The numbers of (a) and (b), then $2000$ runs of the $K$ expiry times for each $J$: the count in the fixed window $[\Delta + 1, \Delta + 2)$, against its exact mean $K/J$, and the busiest one-second
+window on a $10\,\mathrm{ms}$ grid.
 
 ```{.python .run}
-cache = {}
-def put(k, v, token):
-    if k in cache and token < cache[k][1]: return "refused"
-    cache[k] = (v, token); return "ok"
-print(put("feed:42", "new", 18), put("feed:42", "stale", 17), cache["feed:42"])
+import numpy as np
+lam, h, mu = 1.74e5, 0.9, 2e4
+K, Lam, r, Delta = 10_000, 5e4, 0.5, 300.0
+spare = mu - (1 - h) * lam                                       # prp-cache-load (a)
+print(f"spare capacity {spare:.0f}/s; J = 0: {K} store requests at once with coalescing, {K + Lam * r:.0f} without")
+print(f"smallest J: {K / spare:.2f} s with coalescing, {(K + Lam * r) / spare:.2f} s without")
+rng = np.random.default_rng(6)
+for J in (4.0, 5.0):
+    fixed, busiest = [], []
+    for _ in range(2000):
+        t = np.sort(Delta + J * rng.random(K))
+        fixed.append(np.count_nonzero((t >= Delta + 1) & (t < Delta + 2)))
+        starts = np.arange(Delta - 1, Delta + J, 0.01)            # windows [a, a + 1)
+        busiest.append((np.searchsorted(t, starts + 1) - np.searchsorted(t, starts)).max())
+    fixed, busiest = np.array(fixed), np.array(busiest)
+    print(f"J = {J}: fixed window mean {fixed.mean():.1f} (exact {K / J:.0f}, standard error {fixed.std() / np.sqrt(2000):.1f});"
+          f" busiest second mean {busiest.mean():.0f}, above {spare:.0f} in {np.mean(busiest > spare):.1%} of runs")
 ```
 
 ```{.text .run-output}
-ok refused ('new', 18)
+spare capacity 2600/s; J = 0: 10000 store requests at once with coalescing, 35000 without
+smallest J: 3.85 s with coalescing, 13.46 s without
+J = 4.0: fixed window mean 2500.1 (exact 2500, standard error 0.9); busiest second mean 2584, above 2600 in 22.9% of runs
+J = 5.0: fixed window mean 2000.9 (exact 2000, standard error 0.9); busiest second mean 2082, above 2600 in 0.0% of runs
+```
+::::
+:::
+
+The seventh integrative exercise follows the store through the failure of a cache server. It combines the static cache of @prp-irm-bound from @sec-eviction, the partitioned cache
+of @sec-distributed-caches on the ring of consistent hashing, and coalescing from @sec-invalidation, and finds that without coalescing the store stays overloaded for exactly one regeneration time
+longer.
+
+::: {#exr-caching-int-server-failure}
+#### The store after a cache server fails
+
+Reads arrive at $\lambda = 1.74 \times 10^5$ per second under the IRM with a Zipf law of exponent $s = 1$ over $K = 10^6$ keys, in continuous time: the requests for key $k$ form independent Poisson processes
+of rates $\lambda_k = \lambda p_k$ (@def-eviction (2), (3), @def-poisson-process). A cache holds the $C = 2 \times 10^5$ most popular keys (@prp-irm-bound (b)), partitioned over $n = 10$ servers by
+consistent hashing with $v = 256$ (@def-distributed-cache (1), @thm-consistent-hashing). The store serves $\mu = 2.2 \times 10^4$ reads per second, and regenerating a value takes $r = 0.5\,\mathrm{s}$.
+One server fails at time $0$, and each of its keys, the set $F$, is reloaded onto another server when its first fetch completes (@def-distributed-cache (4)). (a) Find the store's expected load just after
+the failure, averaged over the ring, by @prp-irm-bound (c) and @thm-consistent-hashing (b). (b) Show that the expected rate of store requests for the keys of $F$ at time $t$ is
+$E_F(t) = \sum_{k \in F}\lambda_ke^{-\lambda_kt}$ with coalescing and $E_F\bigl((t - r)^+\bigr)$ without, so that the store is overloaded exactly $r$ longer without coalescing, and that the expected
+totals are $|F|$ and $|F| + r\sum_{k \in F}\lambda_k$ (@prp-stampede (a), (b)). (c) Simulate one ring and compare.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Before the failure the store receives the misses of the keys outside the cache, $(1 - P_C)\lambda$, with $P_C = H_{C,1}/H_{K,1} = 0.888$ by @prp-irm-bound (c): $19\,457$ reads per second. A key's
+point on the ring is uniform and independent of its popularity, so it lies on the failed server with probability $\mathbb E[S] = 1/n$ (@thm-consistent-hashing (b)), and by linearity the expected extra
+load is $P_C\lambda/n = 15\,454$ per second: $34\,911$ in all, far above $\mu$. The average hides the ring's variance in traffic: the hottest key alone carries $p_1 = 6.9\%$ of the reads, so the server
+that holds it loses much more than $1/n$ of the hits, whereas @thm-consistent-hashing (d) controls only the share of the key space.
+
+(b) Fix $F$ and $k \in F$, and let $t_0 \sim \operatorname{Exp}(\lambda_k)$ be the first request for $k$ after the failure. With coalescing, only that request reaches the store: the requests in
+$(t_0, t_0 + r)$ wait for its fetch (@prp-stampede (b)) and later ones hit. The expected number of store requests in $[t, t + dt]$ is therefore $\mathbb P(t_0 \in [t, t + dt]) = \lambda_ke^{-\lambda_kt}\,dt$.
+Without coalescing, a request at time $t$ reaches the store exactly when the value is not yet back, $t < t_0 + r$, that is when no request came in $[0, (t - r)^+]$. By the independent increments of the
+Poisson process the requests in $[t, t + dt]$ are independent of those in $[0, (t - r)^+]$, so the expected number of store requests in $[t, t + dt]$ is $\lambda_k e^{-\lambda_k(t - r)^+}\,dt$.
+Summing over $F$ gives $E_F(t)$ and $E_F\bigl((t - r)^+\bigr)$. The function $E_F$ decreases, so if $t^*$ is the time after which $(1 - P_C)\lambda + E_F(t) \leq \mu$ with coalescing, the curve
+without coalescing is the same curve delayed by $r$, and crosses $\mu$ at exactly $t^* + r$. Integrating, $\int_0^\infty E_F(t)\,dt = |F|$, one request per key, and the delayed curve adds the rectangle
+$r\,E_F(0) = r\sum_{k \in F}\lambda_k$; these are the sums over $F$ of $1$ and of $1 + \lambda_kr$ in @prp-stampede (b) and (a).
+
+(c) In the simulated ring the failed server holds the hottest key, and its share of the cached traffic is $14.8\%$, not $10\%$: the extra load at $t = 0$ is $22\,857$ reads per second. The store is back
+under $\mu$ at $t^* = 0.91\,\mathrm{s}$ with coalescing and $1.41\,\mathrm{s}$ without, and the binned rates of a simulation follow the two formulas within their noise. Coalescing turns half a second
+of $4.2 \times 10^4$ reads per second at the store into a spike of first requests that decays at once.
+
+## Python
+
+A ring of $2560$ positions, the cached keys hashed onto it, and the failed server's keys; then the first request of each lost key and, without coalescing, the requests during its regeneration,
+binned against the integrals of the two formulas over each bin.
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(7)
+K, C, n, v, lam, mu, r = 10**6, 2 * 10**5, 10, 256, 1.74e5, 2.2e4, 0.5
+p = 1 / np.arange(1, K + 1); p /= p.sum()
+base = (1 - p[:C].sum()) * lam                                   # prp-irm-bound (c), prp-cache-load (a)
+print(f"P_C {p[:C].sum():.4f}: store {base:.0f}/s before, {base + p[:C].sum() * lam / n:.0f}/s expected after")
+pos = rng.random(n * v); owner = np.repeat(np.arange(n), v)      # the ring of thm-consistent-hashing
+order = np.argsort(pos); pos, owner = pos[order], owner[order]
+lost = owner[np.searchsorted(pos, rng.random(C)) % (n * v)] == 0
+lk = lam * p[:C][lost]
+print(f"failed server: {lost.sum()} keys, hottest rank {np.argmax(lost) + 1}, share of cached traffic {lk.sum() / (lam * p[:C].sum()):.3f}")
+E = lambda t: (lk * np.exp(-lk * t)).sum()
+lo, hi = 0.0, 100.0
+for _ in range(60):
+    lo, hi = (lo, (lo + hi) / 2) if base + E((lo + hi) / 2) <= mu else ((lo + hi) / 2, hi)
+print(f"store under {mu:.0f}/s after t* = {hi:.2f} s with coalescing, {hi + r:.2f} s without")
+t0 = rng.exponential(1 / lk)                                     # first request of each lost key
+m = rng.poisson(lk * r)                                          # requests during its regeneration
+more = np.repeat(t0, m) + r * rng.random(m.sum())
+w, edges = 0.25, np.arange(0, 2.01, 0.25)
+with_c = np.histogram(t0, edges)[0] / w
+without = with_c + np.histogram(more, edges)[0] / w
+for a, b, x, y in zip(edges[:-1], edges[1:], with_c, without):
+    f1 = (np.exp(-lk * a) - np.exp(-lk * b)).sum() / w
+    f2 = (lk.sum() * (min(b, r) - min(a, r)) + (np.exp(-lk * max(a - r, 0)) - np.exp(-lk * max(b - r, 0))).sum()) / w
+    print(f"[{a:.2f}, {b:.2f}) s: with {x:6.0f} (formula {f1:6.0f}) | without {y:6.0f} (formula {f2:6.0f})")
+print(f"store requests in all: with {len(t0)} = |F|, without {len(t0) + m.sum()} (expected {len(lk) + r * lk.sum():.0f})")
+```
+
+```{.text .run-output}
+P_C 0.8882: store 19457/s before, 34911/s expected after
+failed server: 17734 keys, hottest rank 1, share of cached traffic 0.148
+store under 22000/s after t* = 0.91 s with coalescing, 1.41 s without
+[0.00, 0.25) s: with   4788 (formula   4978) | without  22636 (formula  22857)
+[0.25, 0.50) s: with   3540 (formula   3472) | without  23164 (formula  22857)
+[0.50, 0.75) s: with   3116 (formula   2932) | without   5108 (formula   4978)
+[0.75, 1.00) s: with   2536 (formula   2586) | without   3432 (formula   3472)
+[1.00, 1.25) s: with   2320 (formula   2332) | without   2960 (formula   2932)
+[1.25, 1.50) s: with   2260 (formula   2132) | without   2752 (formula   2586)
+[1.50, 1.75) s: with   1944 (formula   1969) | without   2320 (formula   2332)
+[1.75, 2.00) s: with   1904 (formula   1832) | without   2204 (formula   2132)
+store requests in all: with 17734 = |F|, without 29204 (expected 29163)
+```
+::::
+:::
+
+The eighth integrative exercise prices strict consistency for the hot key of the fourth exercise. It combines the strictly consistent cache of @sec-invalidation, the replicas and
+local caches of @sec-distributed-caches and the exponential distribution of the queueing chapter, and compares the write latency it costs with the staleness bound that expiry gives for free.
+
+::: {#exr-caching-int-strict-hot-key}
+#### The price of a strictly consistent hot key
+
+The hot key of @exr-caching-int-local-hot-key has copies on $r = 12$ replicas (@def-distributed-cache (2)) and in the local caches of $P = 200$ processes (@def-distributed-cache (3)), and is made strictly
+consistent (@def-invalidation (2)): a write completes when all $N = r + P$ copies have acknowledged its invalidation. The acknowledgement delays are independent and $\operatorname{Exp}(\mu)$ with
+$1/\mu = 1\,\mathrm{ms}$ (@def-poisson-process). (a) Show that the write latency $T_N$ satisfies $\mathbb P(T_N \leq t) = (1 - e^{-\mu t})^N$, has mean $H_{N,1}/\mu$ and $q$-quantile
+$-\ln(1 - q^{1/N})/\mu$, and evaluate these for $N = 212$ and $N = 1$. (b) Each copy is unreachable at a write independently with probability $u = 10^{-4}$, and a write that meets an unreachable copy
+waits for that copy's lease, $\Delta_{\mathrm{lease}} = 1\,\mathrm{s}$, to run out, as in @exm-inv-chubby. Bound the mean write latency, and show that its $0.99$-quantile is at least a second.
+(c) Compare with the expiring design of @exr-caching-int-local-hot-key, and simulate (a).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $T_N$ is the largest of $N$ independent delays $D_1, \dots, D_N$, and $T_N \leq t$ exactly when every $D_i \leq t$, so $\mathbb P(T_N \leq t) = \prod_i\mathbb P(D_i \leq t) = (1 - e^{-\mu t})^N$.
+For a nonnegative variable, $\mathbb E[T_N] = \int_0^\infty\mathbb P(T_N > t)\,dt$; substituting $x = 1 - e^{-\mu t}$, $dt = dx/(\mu(1 - x))$,
+$$
+\mathbb E[T_N] = \frac1\mu\int_0^1\frac{1 - x^N}{1 - x}\,dx = \frac1\mu\int_0^1\sum_{j = 0}^{N - 1}x^j\,dx = \frac{H_{N,1}}\mu .
+$$
+Solving $(1 - e^{-\mu t})^N = q$ gives the quantile. For $N = 212$: mean $5.94\,\mathrm{ms}$ and $0.99$-quantile $9.96\,\mathrm{ms}$; for one copy, $1$ and $4.61\,\mathrm{ms}$. The mean grows
+only like $\ln N$, as $H_{N,1} \leq 1 + \ln N$ (the comparison with an integral used for @prp-irm-bound (c)), but every write pays for its slowest copy.
+
+(b) Let $E$ be the event that some copy is unreachable, of probability $1 - (1 - u)^N = 0.0210$. The write waits for the reachable copies' acknowledgements and, on $E$, for at most one lease, so its
+latency is at most $T_N + \Delta_{\mathrm{lease}}\mathbf 1_E$ and its mean at most $5.94 + 0.0210 \times 1000 = 26.9\,\mathrm{ms}$. On $E$ it is at least $\Delta_{\mathrm{lease}}$, and
+$\mathbb P(E) > 0.01$, so the $0.99$-quantile is at least $1\,\mathrm{s}$: with $212$ copies, rare unreachable copies set the tail of every write.
+
+(c) The expiring design of @exr-caching-int-local-hot-key never waits for the copies: a write completes at the store's speed, and a read is stale by less than $\Delta_1 + \Delta_2 = 5.01\,\mathrm{s}$.
+Strict consistency removes the staleness at the price of about $6\,\mathrm{ms}$ on the mean write, a tail of a second, and $212$ invalidation messages per write. For a feed, the bounded staleness is
+the better bargain; Chubby pays the price because its clients cache locks and configuration that must not be stale.
+
+## Python
+
+The formulas of (a) and the bound of (b), then $10^5$ simulated writes, each the largest of $212$ exponential delays.
+
+```{.python .run}
+import numpy as np
+r, P, mu, u, lease = 12, 200, 1.0, 1e-4, 1000.0                   # rate per ms; lease in ms
+N = r + P
+H = (1 / np.arange(1, N + 1)).sum()
+print(f"N = {N}: mean {H / mu:.2f} ms, p99 {-np.log(1 - 0.99 ** (1 / N)) / mu:.2f} ms; one copy: mean {1 / mu:.2f} ms, p99 {np.log(100) / mu:.2f} ms")
+blocked = 1 - (1 - u) ** N
+print(f"P(some copy unreachable) {blocked:.4f}; mean write latency <= {H / mu + blocked * lease:.1f} ms")
+acks = np.random.default_rng(8).exponential(1 / mu, (100_000, N)).max(axis=1)
+print(f"simulated, 1e5 writes: mean {acks.mean():.2f} ms, p99 {np.quantile(acks, 0.99):.2f} ms")
+```
+
+```{.text .run-output}
+N = 212: mean 5.94 ms, p99 9.96 ms; one copy: mean 1.00 ms, p99 4.61 ms
+P(some copy unreachable) 0.0210; mean write latency <= 26.9 ms
+simulated, 1e5 writes: mean 5.93 ms, p99 9.92 ms
+```
+::::
+:::
+
+The ninth integrative exercise derives the hit ratio of a cache that is both invalidated on writes and expired by a TTL. It combines the write patterns of @sec-cache-patterns with
+the explicit invalidation and expiry of @sec-invalidation, and extends the cycle argument of the web-stack chapter from one stream of requests to a race between reads and writes.
+
+::: {#exr-caching-int-invalidate-and-expire}
+#### Invalidation and expiry together
+
+A key is read as a Poisson process of rate $\lambda_r$ and written as an independent Poisson process of rate $\lambda_w$ (@def-poisson-process). The cache is cache-aside, and writes go around it
+(@def-cache-patterns (2), (3)): a write goes to the store and deletes the cached copy (write-invalidate, @def-invalidation (1)), and an entry also expires $\Delta$ after it was loaded. Loads and deletions
+take no time. (a) Show that the hit ratio is
+$$
+h = \frac{\lambda_r\bar\Delta}{1 + \lambda_r\bar\Delta}, \qquad \bar\Delta = \frac{1 - e^{-\lambda_w\Delta}}{\lambda_w},
+$$
+and that it tends to the hit ratio $\lambda_r\Delta/(1 + \lambda_r\Delta)$ of @prp-cdn-ttl-hit-ratio (b) as $\lambda_w \to 0$. (b) Show that a hit never returns a stale value (@def-cache-patterns (4)), and
+find the store's load, reads and writes, using @prp-cache-load (a). (c) Evaluate for $\lambda_r = 2$ per second, $\Delta = 300\,\mathrm{s}$ and $\lambda_w = 1/600$ and $0.5$ per second, compare with the
+TTL alone, and replay.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Call a cycle the time from one miss to the next. A miss at time $\tau$ loads the value, which stays until $\tau + L$ with $L = \min(\Delta, Y)$, where $Y$ is the time from $\tau$ to the next write. The
+time $\tau$ is set by the reads, which are independent of the writes, so by the absence of memory (@def-poisson-process (1)) and the independent increments of the writes, $Y \sim \operatorname{Exp}(\lambda_w)$,
+independent of everything before $\tau$. The reads in $(\tau, \tau + L]$ are hits, and after $\tau + L$ the key is absent, so the next read is a miss and starts the next cycle. The reads after $\tau$ are a
+Poisson process independent of $L$, so given $L$ the number $H$ of hits in the cycle is $\operatorname{Poisson}(\lambda_rL)$ (@def-poisson-process (4)), and
+$$
+\mathbb E[H] = \lambda_r\mathbb E[L] = \lambda_r\int_0^\Delta\mathbb P(Y > t)\,dt = \lambda_r\int_0^\Delta e^{-\lambda_wt}\,dt = \lambda_r\bar\Delta .
+$$
+Each cycle uses only the increments of the two processes after its starting miss, so the hit counts $H_1, H_2, \dots$ of successive cycles are independent and identically distributed, with moments of
+every order since $H$ is at most a $\operatorname{Poisson}(\lambda_r\Delta)$ count. As in the proof of @prp-cdn-ttl-hit-ratio (b), the strong law of large numbers gives, with probability one, the fraction
+of hits among the reads of the first $N$ cycles
+$$
+\frac{\frac1N\sum_{i \leq N}H_i}{1 + \frac1N\sum_{i \leq N}H_i} \to \frac{\lambda_r\bar\Delta}{1 + \lambda_r\bar\Delta} .
+$$
+As $\lambda_w \to 0$, $1 - e^{-\lambda_w\Delta} = \lambda_w\Delta + O(\lambda_w^2)$, so $\bar\Delta \to \Delta$ and $h$ tends to the hit ratio of the TTL alone.
+
+(b) A hit at time $t$ lies in $(\tau, \tau + L]$ with $L \leq Y$, so no write happened between the load at $\tau$ and $t$: the store still holds the loaded value, which is not stale. (With loads that take
+time, the race of @exr-cp-race breaks this.) By @prp-cache-load (a) the store receives $(1 - h)\lambda_r$ reads per second, and the writes add $\lambda_w$.
+
+(c) For $\lambda_w = 1/600$, $\bar\Delta = 600(1 - e^{-1/2}) = 236\,\mathrm{s}$ and $h = 0.99789$, against $0.99834$ for the TTL alone: invalidation costs $27\%$ more store reads of this key and
+removes staleness of up to five minutes. For $\lambda_w = 0.5$, $\bar\Delta \approx 1/\lambda_w = 2\,\mathrm{s}$ and $h = 0.8$, whereas the TTL alone would keep $0.998$ by serving values up to
+$300\,\mathrm{s}$ old of a key that changes every two seconds. The store then receives $0.4$ reads and $0.5$ writes per second for the key: with frequent writes, the writes set the load and the cache
+helps little, whatever the TTL.
+
+## Python
+
+The formula, against a replay of independent Poisson reads and writes: $2 \times 10^6$ reads for the rarely written key, $2 \times 10^5$ for the other.
+
+```{.python .run}
+import numpy as np
+def h_formula(lr, lw, D):
+    Dbar = (1 - np.exp(-lw * D)) / lw
+    return lr * Dbar / (1 + lr * Dbar)
+def replay(lr, lw, D, T, rng):
+    reads = np.cumsum(rng.exponential(1 / lr, int(lr * T)))
+    writes = np.r_[np.cumsum(rng.exponential(1 / lw, int(2 * lw * T) + 100)), np.inf]
+    j, until, hits = 0, -1.0, 0                                  # until: end of the cached period
+    for t in reads.tolist():
+        while writes[j] <= t:                                    # a write deletes the cached copy
+            until = min(until, writes[j]); j += 1
+        if t <= until: hits += 1
+        else: until = t + D                                      # a miss loads the value for D
+    return hits / len(reads)
+rng = np.random.default_rng(9)
+for lr, lw, D, T in ((2.0, 1 / 600, 300.0, 1e6), (2.0, 0.5, 300.0, 1e5)):
+    h, h_ttl = h_formula(lr, lw, D), lr * D / (1 + lr * D)
+    print(f"writes {lw:.4f}/s: h = {h:.5f} (replay {replay(lr, lw, D, T, rng):.5f}), TTL alone {h_ttl:.5f}; store {(1 - h) * lr:.4f} reads/s + {lw:.4f} writes/s")
+```
+
+```{.text .run-output}
+writes 0.0017/s: h = 0.99789 (replay 0.99789), TTL alone 0.99834; store 0.0042 reads/s + 0.0017 writes/s
+writes 0.5000/s: h = 0.80000 (replay 0.79897), TTL alone 0.99834; store 0.4000 reads/s + 0.5000 writes/s
+```
+::::
+:::
+
+The tenth integrative exercise asks whether a cache with no capacity limit, governed by a TTL alone, can beat the bound of @prp-irm-bound. It combines the independent reference
+model of @sec-eviction with the expiring cache of @sec-cache-patterns, through the hit ratio proved in the web-stack chapter, and ends in a bound that no section proves: a TTL cache does no better
+than the static cache of its mean size.
+
+::: {#exr-caching-int-ttl-against-static}
+#### A TTL cache against the static cache
+
+Under the IRM of @def-eviction (2) with $p_1 \geq \dots \geq p_K > 0$, let there be one request per slot, so that slot $i$ is a request for key $k$ with probability $p_k$, independently of the other
+slots. A cache with no capacity limit loads a key at a miss and keeps it fresh for the next $\ell$ slots, a TTL of $\ell$ slots (@def-eviction (1)). (a) Show that the fraction of the requests for key $k$
+that hit, and the long-run fraction of slots in which $k$ is cached, both tend to $q_k = \ell p_k/(1 + \ell p_k)$, using @prp-cdn-ttl-hit-ratio (b); deduce the hit ratio $h = \sum_kp_kq_k$ and the mean
+number of cached keys $\bar C = \sum_kq_k$. (b) With $j = \lfloor\bar C\rfloor$, show that $h \leq P_j + (\bar C - j)p_{j+1} \leq P_{\lceil\bar C\rceil}$: the TTL cache, which @prp-irm-bound (a) does not
+cover because its occupancy is unbounded, does no better than the static cache of @prp-irm-bound (b) with $\lceil\bar C\rceil$ keys. (c) Evaluate for a Zipf law with $s = 1$, $K = 10^4$ and
+$\ell = 1000$, and replay $2 \times 10^6$ requests.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The slots that hold a request for $k$ are independent Bernoulli trials with probability $p_k$, which is the slot model of @prp-cdn-ttl-hit-ratio (b) with $p = p_k$ and a copy fresh for the next $\ell$
+slots. Its first conclusion gives the fraction of hits among the requests for $k$, $\ell p_k/(1 + \ell p_k) = q_k$. Its second gives $p_k/(1 + \ell p_k)$ misses per slot. Each miss starts a window of
+$\ell$ slots in which $k$ is cached, and the next miss comes after the window, so the windows are disjoint and fill a fraction $\ell \cdot p_k/(1 + \ell p_k) = q_k$ of the slots. These limits hold along
+the misses of $k$, and they extend to all times because one cycle holds a vanishing share of the slots and requests. By the strong law, a fraction $p_k$ of all requests are for $k$, so the hits among the
+first $n$ requests, $\sum_k(\text{hits of }k)$, divided by $n$, tend to $\sum_kp_kq_k = h$; the number of keys cached in a slot is $\sum_k\mathbf 1\{k\text{ cached}\}$, whose time average tends to
+$\bar C = \sum_kq_k$.
+
+(b) Each $q_k$ lies in $(0, 1)$, so $\bar C < K$ and $j + 1 \leq K$. Let $q_k^* = 1$ for $k \leq j$, $q_{j+1}^* = \bar C - j$ and $q_k^* = 0$ for $k > j + 1$, so that $\sum_kq_k^* = \bar C = \sum_kq_k$,
+and let $c = p_{j+1}$. Then
+$$
+\sum_kp_kq_k^* - \sum_kp_kq_k = \sum_k(p_k - c)(q_k^* - q_k) + c\sum_k(q_k^* - q_k) = \sum_k(p_k - c)(q_k^* - q_k) .
+$$
+For $k \leq j$ both factors are $\geq 0$, since $p_k \geq c$ and $q_k^* = 1 \geq q_k$; for $k = j + 1$ the first factor is $0$; for $k > j + 1$ both are $\leq 0$, since $p_k \leq c$ and $q_k^* = 0 \leq q_k$.
+So $h \leq \sum_kp_kq_k^* = P_j + (\bar C - j)p_{j+1}$, and this is at most $P_j + p_{j+1} = P_{j+1} = P_{\lceil\bar C\rceil}$ when $\bar C$ is not an integer, and equal to $P_j = P_{\bar C}$ when it
+is. The inequality is strict when $j \geq 1$ and $p_1 > p_{j+1}$, because the term $k = 1$ is then $(p_1 - c)(1 - q_1) > 0$. The argument is the fractional form of the one of @prp-irm-bound (a): the cache spreads its mean occupancy over all keys,
+while the static cache puts it on the most popular ones.
+
+(c) With $s = 1$, $K = 10^4$ and $\ell = 1000$, $\bar C = 468.9$ and $h = 0.531$, while $P_{469} = 0.688$: the TTL cache keeps the popular keys only part of the time and wastes slots on unpopular keys
+that are requested once and never again before expiry. The replay agrees with $h$ and $\bar C$, and stays far below the bound, by about $0.16$ against a sampling error of the order of $10^{-3}$.
+
+## Python
+
+The formulas of (a) and the bound of (b), then a replay of $2 \times 10^6$ requests, with the occupancy sampled every $1000$ slots.
+
+```{.python .run}
+import numpy as np, math
+K, ell, n = 10**4, 1000, 2 * 10**6
+p = 1 / np.arange(1, K + 1); p /= p.sum()
+q = ell * p / (1 + ell * p)
+Cbar, h = q.sum(), (p * q).sum()
+j = math.floor(Cbar)
+print(f"Cbar {Cbar:.1f}, h {h:.4f}, bound P_j + (Cbar - j) p_(j+1) = {p[:j].sum() + (Cbar - j) * p[j]:.5f} <= P_{j + 1} = {p[:j + 1].sum():.5f}")
+keys = np.random.default_rng(10).choice(K, n, p=p)
+last, hits, occ = np.full(K, -10**9), 0, []
+for i, k in enumerate(keys.tolist()):
+    if i - last[k] <= ell: hits += 1                             # fresh for the ell slots after the miss
+    else: last[k] = i
+    if i % 1000 == 0: occ.append(np.count_nonzero(i - last <= ell))
+print(f"replay: h {hits / n:.4f}, mean occupancy {np.mean(occ):.1f}")
+```
+
+```{.text .run-output}
+Cbar 468.9, h 0.5311, bound P_j + (Cbar - j) p_(j+1) = 0.68746 <= P_469 = 0.68749
+replay: h 0.5317, mean occupancy 468.5
 ```
 ::::
 :::
