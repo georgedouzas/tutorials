@@ -5,7 +5,188 @@ pagetitle: "Architecture styles: exercises"
 # Exercises {#sec-architecture-styles-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first chooses the photo service's style.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first three read a layered monolith as a dependency graph,
+compare three designs for the print shops, and time an upload that calls four services in sequence and in parallel. The middle four choose a style for the photo
+service, run the print shops as serverless functions, compare the three database topologies of an event-driven system and plan the split of the monolith. The last
+three follow a lazy migration to its backfill, find the order of a strangler fig that makes the fewest network calls, and prove how many deployments a new event
+format needs on a topic with several consumers.
+
+The first integrative exercise is the shortest bridge in the chapter. It reads the layered architecture of @sec-layered as a dependency graph, applies to it the
+coupling metrics and the count of network calls of @sec-components, and prices its physical tiers with the chain of calls of @sec-microservices.
+
+::: {#exr-architecture-styles-int-layers-graph}
+#### Layers as a dependency graph
+
+The photo service is built as a layered monolith with closed layers (@def-layered (1)): Presentation calls Workflow, which calls Persistence, which queries the
+Database. Every request passes all four, taking $2$, $5$, $1$ and $3\,\mathrm{ms}$ in them. (a) Find $C_a$, $C_e$, $C_t$ and $I$ of the four components and the
+system's total coupling (@def-components (2), @prp-coupling (a), (b)). (b) Which components can a change of Persistence's interface require changing (@prp-coupling
+(c))? A new field in user profiles, shown in the feed, touches every layer and the schema (@exm-lay-smear); which modules of a modular monolith of the six components
+of the running example (@def-layered (3)) can it require changing? (c) Deploy the layers two-tier and three-tier (@def-layered (2)), with every application unit up
+with probability $0.999$, the database with $0.9995$, and a round trip of $d = 0.5\,\mathrm{ms}$ per network call. Find the network calls per request
+(@prp-coupling (d)), the latency and the probability that a request succeeds (@prp-service-calls (a)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The graph has the three edges Presentation → Workflow → Persistence → Database. Presentation has $C_a = 0$, $C_e = 1$, so $C_t = 1$ and $I = 1$; Workflow and
+Persistence have $C_a = C_e = 1$, $C_t = 2$ and $I = 1/2$; the Database has $C_a = 1$, $C_e = 0$, $C_t = 1$ and $I = 0$. The total coupling is $1 + 2 + 2 + 1 = 6 =
+2|E|$, as @prp-coupling (a) says, and the instabilities lie in $[0, 1]$ with the end values at the two ends of the chain, as in @prp-coupling (b).
+
+(b) By @prp-coupling (c), a change to Persistence can require changes only in the components with a directed path to it, Workflow and Presentation; the Database is
+not affected. The profile field is a change of the Accounts domain. In the layered monolith it touches all four components, and each of them holds the code of all six
+domains, so the change passes through code that every team shares. In the modular monolith it changes the Accounts module, and if Accounts' interface changes, by
+@prp-coupling (c) the modules with a path to Accounts in the photo graph, Upload, Feed and Prints: at most four of six modules, and Feed, which shows the field, for
+certain. Search and Notify cannot be affected.
+
+(c) Two-tier puts the three layers in one unit beside the database, so only Persistence → Database crosses units, and by @prp-coupling (d) a request makes $1$ network
+call; three-tier puts every layer in its own unit, and all $3$ edges cross. The request is a chain of calls, so, as in @prp-service-calls (a), it succeeds only if every
+unit on the chain is up and takes the sum of the times plus one round trip per network call. Two-tier: $0.999 \times 0.9995 = 0.9985$ and $11 + 0.5 = 11.5\,\mathrm{ms}$.
+Three-tier: $0.999^3 \times 0.9995 = 0.9965$ and $11 + 1.5 = 12.5\,\mathrm{ms}$. The tiers buy separate scaling of each layer at the price of two units more in series
+(@exr-lay-tiers-availability).
+
+## Python
+
+The coupling metrics, the components that reach Persistence and Accounts, and the two deployments.
+
+```{.python .run}
+def coupling(edges, nodes):
+    Ca = {v: sum(1 for a, b in edges if b == v) for v in nodes}
+    Ce = {v: sum(1 for a, b in edges if a == v) for v in nodes}
+    return {v: (Ca[v], Ce[v], Ca[v] + Ce[v], Ce[v] / (Ca[v] + Ce[v]) if Ca[v] + Ce[v] else 0.0) for v in nodes}
+def ancestors(edges, v):
+    found, todo = set(), [v]
+    while todo:
+        x = todo.pop()
+        for a, b in edges:
+            if b == x and a not in found: found.add(a); todo.append(a)
+    return sorted(found)
+layers = ["Presentation", "Workflow", "Persistence", "Database"]
+L = list(zip(layers, layers[1:]))
+for v, (ca, ce, ct, i) in coupling(L, layers).items(): print(f"{v:12s} Ca {ca} Ce {ce} Ct {ct} I {i:.2f}")
+print("total coupling", sum(m[2] for m in coupling(L, layers).values()), "| reach Persistence:", ancestors(L, "Persistence"))
+photo = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+print("modules that reach Accounts:", ancestors(photo, "Accounts"))
+times, d = [2, 5, 1, 3], 0.5
+for name, units in (("two-tier", [0, 0, 0, 1]), ("three-tier", [0, 1, 2, 3])):
+    calls = sum(units[i] != units[i + 1] for i in range(3))
+    avail = 0.999 ** (len(set(units)) - 1) * 0.9995
+    print(f"{name}: {calls} network calls, {sum(times) + calls * d:.1f} ms, success {avail:.4f}")
+```
+
+```{.text .run-output}
+Presentation Ca 0 Ce 1 Ct 1 I 1.00
+Workflow     Ca 1 Ce 1 Ct 2 I 0.50
+Persistence  Ca 1 Ce 1 Ct 2 I 0.50
+Database     Ca 1 Ce 0 Ct 1 I 0.00
+total coupling 6 | reach Persistence: ['Presentation', 'Workflow']
+modules that reach Accounts: ['Feed', 'Prints', 'Upload']
+two-tier: 1 network calls, 11.5 ms, success 0.9985
+three-tier: 3 network calls, 12.5 ms, success 0.9965
+```
+::::
+:::
+
+The second integrative exercise compares three designs for the print shops, from plugins in the core's process to services behind the gateway. It combines the
+microkernel of @sec-microkernel with the parallel calls of @prp-service-calls from @sec-microservices, and asks which design fits a function that varies by shop.
+
+::: {#exr-architecture-styles-int-3}
+#### Prints as a microkernel or services
+
+Print shops can be (a) encapsulated plugins of a core (@def-microkernel), (b) distributed plugins called by the core, or (c) separate services called through a gateway. For $8$ shops each of availability $0.995$, quotes
+requested from all in parallel: compare the latency and the probability that all quotes arrive, and say which design fits.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Microseconds, no network failures. (b) and (c) the maximum of eight network calls, and all eight arrive with probability $0.995^8 = 0.961$ (@prp-service-calls (b)); the core should accept partial quotes. Shops that run
+their own systems force (b) or (c); (b) keeps the contract in one core, which suits a single variable function.
+
+## Python
+
+The probability.
+
+```{.python .run}
+print(round(0.995 ** 8, 3))
+```
+
+```{.text .run-output}
+0.961
+```
+::::
+
+The third integrative exercise times the upload as a workflow between services. It takes from @sec-components the calls the upload makes in the photo graph, times
+them with the sequential and parallel calls of @prp-service-calls from @sec-microservices, extends the mean of the slowest call from equal to unequal service times, and
+replaces part of the workflow by an event of @sec-event-driven.
+
+::: {#exr-architecture-styles-int-upload-in-parallel}
+#### The upload, in sequence and in parallel
+
+In the six-service deployment Upload plays the role of the gateway of @prp-service-calls: it is up with probability $a_g = 0.999$ and calls its four dependencies of
+the photo graph (@exm-cpl-sums), Accounts, Feed, Search and Notify, each up with probability $0.999$. Their times are independent and exponential with means $4$, $6$,
+$10$ and $3\,\mathrm{ms}$, and each network call adds $d = 1\,\mathrm{ms}$. (a) Find the probability that an upload succeeds and its mean latency when the four calls
+are made one after another (@prp-service-calls (a)). (b) Accounts must answer first, since it checks the user, and Feed, Search and Notify are then called in
+parallel. Derive the mean of the slowest of the three from @prp-service-calls (b), and find the mean latency. (c) Replace the three parallel calls by one event
+(@def-event-driven (1)) on a broker of availability $b = 0.9999$ that accepts it in $1\,\mathrm{ms}$. Find the success probability, the mean latency and the network
+calls per upload (@prp-coupling (d), @prp-service-calls (d)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-service-calls (a) the upload succeeds with probability $a_g\prod_ia_i = 0.999^5 = 0.99501$ and takes $\sum_it_i + 4d$, of mean $4 + 6 + 10 + 3 + 4 =
+27\,\mathrm{ms}$.
+
+(b) The success condition is unchanged, every service up, so the probability is still $0.99501$. The time is $d + t_A$ for Accounts, then, by @prp-service-calls (b),
+$d + M$ with $M = \max(t_F, t_S, t_N)$. With $e_i(x) = e^{-x/m_i}$ and means $m_F = 6$, $m_S = 10$, $m_N = 3$, part (b) gives
+$$
+\mathbb P(M > x) = 1 - \prod_i\bigl(1 - e_i(x)\bigr) = \sum_ie_i(x) - \sum_{i < j}e_i(x)e_j(x) + e_F(x)e_S(x)e_N(x) .
+$$
+The mean of a non-negative variable is the integral of its tail, as in the proof of @prp-cold-start (b), and $\int_0^\infty e^{-x(1/m_i + 1/m_j)}\,dx = 1/(1/m_i +
+1/m_j)$, so
+$$
+\mathbb E M = \sum_im_i - \sum_{i < j}\frac1{1/m_i + 1/m_j} + \frac1{1/m_F + 1/m_S + 1/m_N} = 19 - (3.75 + 2 + 2.308) + 1.667 = 12.61\,\mathrm{ms},
+$$
+between the largest mean, $10$, and the sum of the means, $19$. The mean latency is $2d + 4 + 12.61 = 18.61\,\mathrm{ms}$, against $27$ in sequence.
+
+(c) The upload now needs Upload, Accounts and the broker: as in the proofs of @prp-service-calls (a) and (d), it succeeds with probability $0.999^2 \times 0.9999 =
+0.99790$, and Feed, Search and Notify affect only when their work is done. It takes $d + t_A$ and then $d + 1$ to publish, of mean $1 + 4 + 1 + 1 = 7\,\mathrm{ms}$. It
+makes $2$ network calls, to Accounts and to the broker, against $4$: by @prp-coupling (d), the three edges that the event replaces no longer carry calls during the
+request.
+
+## Python
+
+The three formulas, then $10^6$ seeded samples of the service times for (a) and (b).
+
+```{.python .run}
+import numpy as np
+from itertools import combinations
+mA, m, d = 4.0, [6.0, 10.0, 3.0], 1.0
+EM = sum(m) - sum(1 / (1 / x + 1 / y) for x, y in combinations(m, 2)) + 1 / sum(1 / x for x in m)
+print(f"(a) success {0.999 ** 5:.5f}, mean {mA + sum(m) + 4 * d:.1f} ms")
+print(f"(b) E max {EM:.3f} ms, mean {2 * d + mA + EM:.2f} ms")
+print(f"(c) success {0.999 ** 2 * 0.9999:.5f}, mean {2 * d + mA + 1:.1f} ms, network calls 2 instead of 4")
+rng = np.random.default_rng(31)
+t = rng.exponential([mA] + m, (1_000_000, 4))
+print(f"simulated: sequence {t.sum(axis=1).mean() + 4 * d:.1f} ms, Accounts then parallel {2 * d + t[:, 0].mean() + t[:, 1:].max(axis=1).mean():.1f} ms")
+```
+
+```{.text .run-output}
+(a) success 0.99501, mean 27.0 ms
+(b) E max 12.609 ms, mean 18.61 ms
+(c) success 0.99790, mean 7.0 ms, network calls 2 instead of 4
+simulated: sequence 27.0 ms, Accounts then parallel 18.6 ms
+```
+::::
+:::
+
+The fourth integrative exercise chooses a style for the whole photo service. It combines the network calls of @prp-coupling (d), the availability of synchronous calls
+and of events of @prp-service-calls, and the cost crossover of @prp-cold-start (d), and ends in a recommendation rather than a number.
 
 ::: {#exr-architecture-styles-int-1}
 #### A style for the photo service
@@ -35,7 +216,139 @@ calls 0 vs 7 | availability 0.995 vs 0.9989
 ::::
 :::
 
-The second exercise plans the split. It combines coupling, the strangler fig and phased migrations.
+The fifth integrative exercise runs the distributed plugins of @sec-microkernel as the functions of @sec-serverless. Because the core sends every quote request to every
+shop, the functions' cold starts are not independent, and the exercise shows how much that changes a request's chance of meeting one before it prices the design
+against a server.
+
+::: {#exr-architecture-styles-int-plugins-as-functions}
+#### Print shops as functions
+
+The print core asks all $m = 8$ shops for a quote on every request; the shops are distributed plugins (@def-microkernel (3)), each deployed as one function
+(@def-serverless (1)). Quote requests arrive as a Poisson process of rate $\lambda = 1/120$ per second, the platform keeps a copy warm for $\tau = 600\,\mathrm{s}$ after
+each invocation, a warm invocation takes $s = 50\,\mathrm{ms}$ and a cold start adds $1.5\,\mathrm{s}$. (a) Find the fraction of each function's invocations that start
+cold (@prp-cold-start (a)). (b) Show that a request meets a cold start with probability $e^{-\lambda\tau}$, not $1 - (1 - e^{-\lambda\tau})^8$ as for independent
+functions, and find the mean time until the last quote arrives, network time aside. (c) With $c_r = 2 \times 10^{-7}$ per invocation and $c_e = 1.7 \times 10^{-5}$ per
+second of execution (@exm-cold-crossover), find the cost of the eight functions over $30$ days, and the request rate above which one server at $0.05$ an hour, running the
+shops as encapsulated plugins, is cheaper (@prp-cold-start (d)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Every request invokes every shop once, so each function's invocations form the same Poisson process of rate $\lambda$. With $s = 0.05\,\mathrm{s}$ negligible
+against gaps of mean $120\,\mathrm{s}$, @prp-cold-start (a) gives a cold fraction of $e^{-\lambda\tau} = e^{-5} = 0.00674$ for each function.
+
+(b) By the proof of @prp-cold-start (a), request $n$ finds function $i$ cold if and only if the gap $Y_n$ since request $n - 1$, the last invocation of every function,
+exceeds $\tau$. The event does not depend on $i$: a request finds all eight functions cold or none. The long-run fraction of requests that meet a cold start is therefore
+the fraction of gaps longer than $\tau$, $e^{-5} = 0.0067$, by the same law of large numbers. Eight independent functions would give $1 - (1 - e^{-5})^8 = 0.0526$,
+almost eight times as many. All quotes take $s$ when warm and $s + 1.5\,\mathrm{s}$ when cold, together, so the last one arrives after $50 + 1500e^{-5} =
+60.1\,\mathrm{ms}$ on average. The same correlation hurts in the other direction: when a request is cold, every shop is slow, so the core's partial-quote fallback of
+@exr-architecture-styles-int-3 does not help.
+
+(c) An invocation costs $c_r + c_es = 2 \times 10^{-7} + 8.5 \times 10^{-7} = 1.05 \times 10^{-6}$. The functions are invoked $8\lambda = 0.0667$ times a second,
+$1.728 \times 10^5$ times in $30$ days, for $0.18$, against $36$ for the server. By @prp-cold-start (d), with the invocation rate $8\lambda$, the functions are cheaper if
+and only if $8\lambda < C/(c_r + c_es)$ with $C = 0.05/3600$ per second, that is $\lambda < 1.65$ requests a second, about $6000$ an hour, assuming the server carries
+that load. At thirty requests an hour the functions cost two hundred times less than the server, and the price is the one request in $150$ that waits $1.5\,\mathrm{s}$.
+
+## Python
+
+The formulas, then $10^6$ seeded requests, each function keeping its own warm deadline.
+
+```{.python .run}
+import numpy as np
+import math
+lam, tau, m, s, cold = 1 / 120, 600.0, 8, 0.05, 1.5
+p = math.exp(-lam * tau)
+print(f"(a) cold fraction {p:.5f} | (b) any cold {p:.4f}, independent {1 - (1 - p) ** m:.4f}, mean last quote {1000 * (s + cold * p):.1f} ms")
+c_r, c_e, C = 2e-7, 1.7e-5, 0.05 / 3600
+print(f"(c) 30 days {m * lam * 30 * 86400 * (c_r + c_e * s):.3f} vs server {0.05 * 720:.0f} | crossover {C / (m * (c_r + c_e * s)):.2f} requests/s")
+rng = np.random.default_rng(55)
+a = np.cumsum(rng.exponential(1 / lam, 1_000_000))
+warm_until = a[:-1, None] + tau * np.ones(m)          # each function: warm until tau after its last invocation
+cold_fn = a[1:, None] > warm_until                    # which functions request n finds cold
+print(f"simulated: per function {cold_fn.mean():.4f}, any cold {cold_fn.any(axis=1).mean():.4f}, all or none {np.all(cold_fn.all(axis=1) == cold_fn.any(axis=1))}")
+```
+
+```{.text .run-output}
+(a) cold fraction 0.00674 | (b) any cold 0.0067, independent 0.0526, mean last quote 60.1 ms
+(c) 30 days 0.181 vs server 36 | crossover 1.65 requests/s
+simulated: per function 0.0067, any cold 0.0067, all or none True
+```
+::::
+:::
+
+The sixth integrative exercise compares the three database topologies of @sec-event-driven. It draws every database as a component of the dependency graph of
+@sec-components, as @exm-cpl-hidden requires, and combines the reach of a change with the availability of series systems used in @sec-microservices, to show that a
+topology moves outages between services rather than removing them.
+
+::: {#exr-architecture-styles-int-database-topologies}
+#### Three database topologies
+
+The six services of the photo service communicate by events, and their data follows one of the topologies of @def-event-driven (3): one monolithic database; three
+domain-partitioned databases, for content (Upload, Feed, Search), people (Accounts, Notify) and orders (Prints); or one database per service. Every database is up
+independently with probability $a = 0.999$; the services are taken as always up, and coupled otherwise only through event contracts. (a) Draw every database as a
+component with an edge from each service that uses it. Find the total coupling of these edges and how many services a schema change of each database can require
+changing (@prp-coupling (a), (c)). (b) A service works while its database is up. For each topology find the expected number of services that do not work, the probability
+that at least one does not, and the probability that none works. (c) A page needs the data of Upload, Search and Accounts, read synchronously (@prp-service-calls (a)).
+Find the probability that the reads succeed in each topology, and say which topology satisfies @def-microservices (1).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Each service uses exactly one database, so every topology has six edges and, by @prp-coupling (a), a total coupling of $12$; moving a service to another database is a
+redirection, which leaves the total unchanged. What changes is where the afferent coupling sits. With only these edges, the components with a path to a database are the
+services that use it, so by @prp-coupling (c) a schema change can require changing all $6$ services with one database, $3$, $2$ or $1$ with the domain databases, and $1$
+with a database per service.
+
+(b) Let database $D$ serve $n_D$ services, with $\sum_Dn_D = 6$. The number of services that do not work is $\sum_Dn_D\mathbf 1[D \text{ down}]$, of expectation $\sum_Dn_D(1
+- a) = 6(1 - a) = 0.006$ by linearity, in every topology. At least one service fails unless all $K$ databases are up, probability $1 - a^K$ by
+@prp-series-parallel-availability (a): $0.001$, $0.0030$ and $0.0060$ for $K = 1, 3, 6$. None works only if all $K$ are down, probability $(1 - a)^K$: $10^{-3}$,
+$10^{-9}$ and $10^{-18}$. Splitting the database does not reduce the expected outage; it turns rare total outages into more frequent partial ones, as redirecting edges in
+@prp-coupling (a) moves coupling without removing it.
+
+(c) The page needs every database that holds one of the three services' data, in series (@prp-service-calls (a)): one database with the monolithic topology, $a = 0.999$;
+two (content and people) with the domain topology, $a^2 = 0.9980$; three with one per service, $a^3 = 0.9970$. Only the database per service lets each service own its data
+(@def-microservices (1)); the shared database, best for this page, is the one that couples all six services through its schema (@exm-cpl-hidden).
+
+## Python
+
+All $2^K$ states of the databases, with their probabilities, for the three topologies.
+
+```{.python .run}
+from itertools import product
+services = ["Upload", "Feed", "Search", "Accounts", "Notify", "Prints"]
+topologies = {"monolithic": {s: "all" for s in services},
+              "domain": {"Upload": "content", "Feed": "content", "Search": "content", "Accounts": "people", "Notify": "people", "Prints": "orders"},
+              "per service": {s: s for s in services}}
+a = 0.999
+for name, db in topologies.items():
+    dbs = sorted(set(db.values()))
+    reach = {D: sum(db[s] == D for s in services) for D in dbs}
+    exp_down = p_any = p_all = p_page = 0.0
+    for state in product([True, False], repeat=len(dbs)):
+        up = dict(zip(dbs, state))
+        prob = 1.0
+        for u in state: prob *= a if u else 1 - a
+        down = sum(not up[db[s]] for s in services)
+        exp_down += prob * down; p_any += prob * (down > 0); p_all += prob * (down == 6)
+        p_page += prob * all(up[db[s]] for s in ("Upload", "Search", "Accounts"))
+    print(f"{name:11s} edges 6, total coupling 12, reach {sorted(reach.values(), reverse=True)} | E down {exp_down:.4f}, "
+          f"P(any) {p_any:.4f}, P(all) {p_all:.0e} | page {p_page:.4f}")
+```
+
+```{.text .run-output}
+monolithic  edges 6, total coupling 12, reach [6] | E down 0.0060, P(any) 0.0010, P(all) 1e-03 | page 0.9990
+domain      edges 6, total coupling 12, reach [3, 2, 1] | E down 0.0060, P(any) 0.0030, P(all) 1e-09 | page 0.9980
+per service edges 6, total coupling 12, reach [1, 1, 1, 1, 1, 1] | E down 0.0060, P(any) 0.0060, P(all) 1e-18 | page 0.9970
+```
+::::
+:::
+
+The seventh integrative exercise plans the split of the monolith into services. It combines the afferent coupling of @sec-components with the strangler fig and the
+phased format change of @sec-evolving, and names the signs of a distributed monolith that would undo the split.
 
 ::: {#exr-architecture-styles-int-2}
 #### Splitting the monolith
@@ -66,32 +379,220 @@ True
 ::::
 :::
 
-The third exercise compares two designs for printing. It combines microkernel, microservices and serverless.
+The eighth integrative exercise follows a lazy migration to its end. It combines the four versions and the lazy conversion of @prp-phased-migration from @sec-evolving with
+the cost crossover of @prp-cold-start from @sec-serverless, because the records that are rarely written decide both how long the migration lasts and what its backfill
+costs.
 
-::: {#exr-architecture-styles-int-3}
-#### Prints as a microkernel or services
+::: {#exr-architecture-styles-int-lazy-backfill}
+#### A lazy migration and its backfill
 
-Print shops can be (a) encapsulated plugins of a core (@def-microkernel), (b) distributed plugins called by the core, or (c) separate services called through a gateway. For $8$ shops each of availability $0.995$, quotes
-requested from all in parallel: compare the latency and the probability that all quotes arrive, and say which design fits.
+The feed's $N = 10^8$ stored entries change format from $X$ to $J$ by the four versions of @prp-phased-migration (a), and from version $V_2$ on every entry is rewritten in
+$J$ when it is written. A fraction $f = 0.2$ of the entries is hot, written on a given day with probability $p_h = 0.3$, and the rest is cold, with $p_c = 0.01$,
+independently. (a) Find the expected fraction still in $X$ after $t$ days of $V_2$, and the first day on which it is below $1\%$ (@prp-phased-migration (c)). (b) After
+$30$ days a backfill converts the remaining entries in batches of $1000$. Find the expected number of batches, and compare its cost as function invocations of $s =
+2\,\mathrm{s}$, with $c_r$ and $c_e$ of @exm-cold-crossover, with that of a server at $0.05$ an hour converting $2000$ entries a second (@prp-cold-start (d)). (c) Why
+must the backfill run while $V_2$ is deployed, and finish before $V_3$?
 :::
 
 ::: {.callout-note .solution collapse="true" title="Solution"}
 :::: {.panel-tabset .solution-tabs}
 ## Solution
 
-(a) Microseconds, no network failures. (b) and (c) the maximum of eight network calls, and all eight arrive with probability $0.995^8 = 0.961$ (@prp-service-calls (b)); the core should accept partial quotes. Shops that run
-their own systems force (b) or (c); (b) keeps the contract in one core, which suits a single variable function.
+(a) By @prp-phased-migration (c), a hot entry is still in $X$ after $t$ days with probability $(1 - p_h)^t$ and a cold one with probability $(1 - p_c)^t$. By linearity of
+expectation the expected fraction is
+$$
+g(t) = f(1 - p_h)^t + (1 - f)(1 - p_c)^t = 0.2 \times 0.7^t + 0.8 \times 0.99^t .
+$$
+The hot entries are converted within two weeks ($0.2 \times 0.7^{14} = 1.4 \times 10^{-3}$); the cold ones decide the rest. Since $g(t) > 0.8 \times 0.99^t$, the
+fraction is above $1\%$ while $0.99^t > 0.0125$, that is for $t \leq 436$ ($\ln 0.0125/\ln 0.99 = 436.01$); at $t = 437$ the cold term is $0.00990$ and the hot term
+$0.2 \times 0.7^{437}$ is far below the remaining margin, so the first day below $1\%$ is day $437$. A lazy migration alone takes well over a year.
+
+(b) After $30$ days the expected fraction left is $g(30) = 0.2 \times 2.3 \times 10^{-5} + 0.8 \times 0.740 = 0.592$, so $5.92 \times 10^7$ entries, about $59\,200$
+batches. As functions each batch costs $c_r + c_es = 2 \times 10^{-7} + 3.4 \times 10^{-5} = 3.42 \times 10^{-5}$, in all $2.02$. The server needs $5.92 \times
+10^7/2000 = 29\,600\,\mathrm{s}$, $8.2$ hours, for $0.41$. This is @prp-cold-start (d) at the server's own pace: the server processes $2$ batches a second, above the
+crossover $C/(c_r + c_es) = (0.05/3600)/(3.42 \times 10^{-5}) = 0.41$, so it is cheaper, here by the factor $2/0.41 = 4.9$. The functions can run many batches at once
+and finish in minutes; the cost does not depend on how many run together.
+
+(c) Under $V_1$ the service still writes $X$, and $V_1$ must stay compatible with $V_0$, which reads only $X$ (@prp-phased-migration (a)): a backfill writing $J$ under
+$V_1$ would make a rollback to $V_0$, or a $V_0$ instance beside $V_1$, fail on the converted entries. Under $V_2$, which reads both formats and writes $J$, the backfill
+does what the writes already do. $V_3$ reads only $J$, so every entry must be in $J$ before it runs; without the backfill that never happens, since an entry that is never
+written is never converted (@prp-phased-migration (c)) and $g(t) > 0$ for every $t$.
 
 ## Python
 
-The probability.
+The expected fraction and the first day below $1\%$, then $10^6$ seeded entries whose first write after the switch falls on a geometric day, and the two costs.
 
 ```{.python .run}
-print(round(0.995 ** 8, 3))
+import numpy as np
+N, f, ph, pc = 1e8, 0.2, 0.3, 0.01
+g = lambda t: f * (1 - ph) ** t + (1 - f) * (1 - pc) ** t
+day = next(t for t in range(1, 2000) if g(t) < 0.01)
+print(f"g(14) hot part {f * 0.7 ** 14:.1e} | first day below 1%: {day}, g({day - 1}) = {g(day - 1):.5f}, g({day}) = {g(day):.5f}")
+rng = np.random.default_rng(8)
+n = 1_000_000
+hot = rng.random(n) < f
+first_write = np.where(hot, rng.geometric(ph, n), rng.geometric(pc, n))
+print(f"after 30 days: simulated {np.mean(first_write > 30):.3f}, formula {g(30):.3f}")
+left = N * g(30); batches = left / 1000
+c_r, c_e, s, C = 2e-7, 1.7e-5, 2.0, 0.05 / 3600
+print(f"batches {batches:.0f} | functions {batches * (c_r + c_e * s):.2f} | server {left / 2000 / 3600:.1f} h, {left / 2000 * C:.2f} "
+      f"| crossover {C / (c_r + c_e * s):.2f} batches/s")
 ```
 
 ```{.text .run-output}
-0.961
+g(14) hot part 1.4e-03 | first day below 1%: 437, g(436) = 0.01000, g(437) = 0.00990
+after 30 days: simulated 0.592, formula 0.592
+batches 59176 | functions 2.02 | server 8.2 h, 0.41 | crossover 0.41 batches/s
+```
+::::
+:::
+
+The ninth integrative exercise chooses the order in which a strangler fig extracts the six components. It combines the network calls of @prp-coupling (d) from
+@sec-components with the routing of @prp-phased-migration (d) from @sec-evolving, which makes every order safe, and finds the order with the fewest network calls by a
+bound that no section contains.
+
+::: {#exr-architecture-styles-int-strangler-order}
+#### The cheapest order for a strangler fig
+
+The photo monolith is migrated by a strangler fig (@def-evolution (2)) that extracts one component per stage into its own service, the rest staying in the monolith,
+until after five stages every component runs alone. Requests use the edges of the photo graph with the counts $r_e$ of @exm-cpl-calls, $2$ for Upload → Search and $1$
+for the six other edges. (a) Show that after a set $S$ of components has been extracted the requests make $\sum_{e \text{ touching } S}r_e$ network calls
+(@prp-coupling (d)), and that every order is safe (@prp-phased-migration (d)). (b) Call the cost of an order the sum of the network calls after each of its five stages.
+Show that every order costs at least $24$ and find one that costs $24$. (c) Find the cost of the order of @exr-mig-order-contracts, Upload, Feed, Search, Accounts, then
+Notify, and say what each order minimises.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) After extracting $S$, the deployment units are the components of $S$, each alone, and the monolith holding $V \setminus S$. An edge with both ends in $V \setminus S$
+stays inside the monolith; an edge with an end $u \in S$ crosses, since $u$ is alone in its unit. By @prp-coupling (d) the requests make $\sum_{e \text{ touching } S}r_e$
+network calls. Each extraction moves the contracts of one component from the monolith to its service, one route at a time, so by @prp-phased-migration (d) every request is
+served by exactly one implementation at every moment, whatever the order.
+
+(b) Let $R = \sum_er_e = 8$ and, for a set $T$, let $\rho(T)$ be the sum of $r_e$ over the edges with both ends in $T$. After stage $k$ the monolith is $T_k = V
+\setminus S_k$, with $6 - k$ components, and the calls are $R - \rho(T_k)$. Let $M_j$ be the largest $\rho(T)$ over the sets of $j$ components; then the cost is at least
+$\sum_{k=1}^5(R - M_{6-k})$. With the weighted degrees $w(v) = \sum_{e \ni v}r_e$, Upload $5$, Accounts $3$, and $2$ for Feed, Search, Notify and Prints:
+
+- $M_5 = R - \min_vw(v) = 8 - 2 = 6$;
+- $M_4 = R - \min_{u \neq v}(w(u) + w(v) - r_{uv})$, where $r_{uv}$ is the count on an edge between $u$ and $v$, or $0$. Every $w \geq 2$ and $r_{uv} \leq 1$
+  except for Upload and Search, whose sum is $5 + 2 - 2 = 5$; so the minimum is at least $3$, attained by Notify and Prints, joined by Prints → Notify, and $M_4 = 5$;
+- $M_3 = 3$: Search has a single edge, the one from Upload with count $2$, so a set of three holding both adds at most the edge from its third member to Upload,
+  $\rho \leq 2 + 1$; any other set of three holds at most three edges, each of count $1$; Upload, Feed and Accounts attain $3$;
+- $M_2 = 2$, the largest count, and $M_1 = 0$.
+
+The cost is therefore at least $(8 - 6) + (8 - 5) + (8 - 3) + (8 - 2) + (8 - 0) = 24$. The bound is attained if the monoliths $T_1 \supset \dots \supset T_5$ attain
+every $M_j$: $T_1 = V \setminus \{\text{Prints}\}$ ($\rho = 6$), $T_2 = \{\text{Upload, Feed, Search, Accounts}\}$ ($\rho = 5$), $T_3 = \{\text{Upload, Search,
+Accounts}\}$ ($\rho = 3$), $T_4 = \{\text{Upload, Search}\}$ ($\rho = 2$) and $T_5 = \{\text{Upload}\}$. The order Prints, Notify, Feed, Accounts, Search makes
+$2, 3, 5, 6, 8$ calls, in all $24$.
+
+(c) Upload, Feed, Search, Accounts, Notify makes $5$ calls after the first stage (all of Upload's edges), then $6$, $6$, $7$ and $8$: $32$, a third more. The order of
+@exr-mig-order-contracts minimises the blast radius of each step, by extracting first the components on which nothing depends (@prp-coupling (c)); but Upload is the
+busiest caller, and moving it first puts its five calls on the network from the first stage. The cheapest order extracts first the components with few calls, Prints and
+Notify, and last the pair that talks most, Upload and Search. Both orders are safe by (a); the choice is between the risk of each step and the latency the migration adds
+while it lasts.
+
+## Python
+
+Check on the photo graph: the bounds $M_j$ by enumeration, and the cost of all $720$ orders.
+
+```{.python .run}
+from itertools import combinations, permutations
+nodes = ["Upload", "Feed", "Search", "Notify", "Accounts", "Prints"]
+edges = [("Upload", "Accounts"), ("Upload", "Feed"), ("Upload", "Search"), ("Upload", "Notify"),
+         ("Feed", "Accounts"), ("Prints", "Accounts"), ("Prints", "Notify")]
+r = {e: 1 for e in edges}; r[("Upload", "Search")] = 2
+calls = lambda S: sum(r[e] for e in edges if e[0] in S or e[1] in S)
+rho = lambda T: sum(r[e] for e in edges if e[0] in T and e[1] in T)
+M = {j: max(rho(set(T)) for T in combinations(nodes, j)) for j in range(1, 6)}
+print("M_j:", M, "| lower bound", sum(8 - M[6 - k] for k in range(1, 6)))
+cost = lambda order: sum(calls(set(order[:k])) for k in range(1, 6))
+costs = {o: cost(o) for o in permutations(nodes)}
+best = min(costs.values())
+print("minimum over all orders", best, "| optimal orders", sum(c == best for c in costs.values()))
+for o in (("Prints", "Notify", "Feed", "Accounts", "Search", "Upload"), ("Upload", "Feed", "Search", "Accounts", "Notify", "Prints")):
+    print(o[:5], [calls(set(o[:k])) for k in range(1, 6)], cost(o))
+```
+
+```{.text .run-output}
+M_j: {1: 0, 2: 2, 3: 3, 4: 5, 5: 6} | lower bound 24
+minimum over all orders 24 | optimal orders 8
+('Prints', 'Notify', 'Feed', 'Accounts', 'Search') [2, 3, 5, 6, 8] 24
+('Upload', 'Feed', 'Search', 'Accounts', 'Notify') [5, 6, 6, 7, 8] 32
+```
+::::
+:::
+
+The tenth integrative exercise changes an event format on a topic with several consumers. It joins the event channels of @sec-event-driven, and the retained log they
+can be replayed from, to the phased format change of @prp-phased-migration from @sec-evolving, and proves a lower bound on the deployments that extends part (b) of that
+proposition from one service to a producer and $m$ consumers.
+
+::: {#exr-architecture-styles-int-event-format}
+#### A new event format on a shared topic
+
+Upload publishes its event on a topic read by $m$ consumers, such as Feed, Search and Notify (@def-event-driven (1)). The topic retains events for a period $T$ and a
+consumer may replay any retained event (@def-partitioned-log (2)), so at every moment every consumer must read every format present among the retained events. The
+producer writes one format $w$, consumer $i$ reads a set $R_i$, and the format changes from $X$ to $J$; a deployment changes one service's $w$ or $R_i$, and the producer
+publishes continuously. (a) Show that this schedule is safe and takes $2m + 1$ deployments: every consumer to $\{X, J\}$; the producer to $J$; after a wait of $T$,
+every consumer to $\{J\}$. (b) Prove that every safe schedule takes at least $2m + 1$ deployments, and at least the time $T$ from the producer's first $J$ event to its
+end. (c) Check (b) by searching all schedules for $m = 1, 2, 3$, and compare $m = 1$ with the four versions of @prp-phased-migration (a).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Let $L$ be the set of formats among the retained events. While the consumers move to $\{X, J\}$, $L = \{X\}$ and every $R_i$ contains $X$. When the producer switches,
+$J$ enters $L$ while the last $X$ events are still retained, so $L = \{X, J\}$, which every $R_i$ now contains. After $T$ the last $X$ event has expired and $L = \{J\}$,
+which both $\{X, J\}$ and $\{J\}$ contain, so the consumers can move to $\{J\}$ one by one. The schedule has $m + 1 + m$ deployments.
+
+(b) The producer must be deployed at least once, since $w$ changes. Let $t_p$ be the time of the producer's first $J$ event. From $t_p$ on, $J \in L$, so every $R_i$
+contains $J$ at $t_p$. Before $t_p$ the producer publishes continuously in $X$, so the events published just before $t_p$ are retained at $t_p$ and $X \in L$; hence
+every $R_i$ also contains $X$ at $t_p$, and $R_i(t_p) \supseteq \{X, J\}$. Consumer $i$ starts with $\{X\}$, which does not contain $J$, so it is deployed at least once
+before $t_p$; it ends with $\{J\}$, which differs from $R_i(t_p)$, so it is deployed at least once after $t_p$. That is two deployments for each consumer and one for the
+producer, $2m + 1$ in all. The last deployment of each consumer to $\{J\}$ needs $X \notin L$, which holds only once the last $X$ event, published no earlier than just
+before $t_p$, has expired, at least $T$ after $t_p$. For $m = 1$, with the producer and the consumer viewed as one service, this is the $n \geq 3$ of
+@prp-phased-migration (b).
+
+(c) The search below finds $3$, $5$ and $7$ deployments for $m = 1, 2, 3$, and every shortest schedule waits for the retention period. For $m = 1$ the three deployments
+are the three steps of @prp-phased-migration (a): the consumer learns to read $J$ ($V_1$), the producer starts writing it ($V_2$), and the consumer stops reading $X$ ($V_3$).
+The wait for the retention period plays the part of the backfill of @exr-architecture-styles-int-lazy-backfill: stored records keep their format until they are rewritten,
+while a log forgets its old events by itself after $T$.
+
+## Python
+
+Check for $m = 1, 2, 3$: a shortest-path search over the states $(w, L, R_1, \dots, R_m)$, in which a deployment costs $1$, waiting $T$ costs nothing and empties $L$ of
+every format but $w$, and only safe states are entered.
+
+```{.python .run}
+from collections import deque
+X, J = "X", "J"
+reads = [frozenset({X}), frozenset({X, J}), frozenset({J})]
+def search(m):
+    start = (X, frozenset({X}), (frozenset({X}),) * m, False)
+    goal = (J, frozenset({J}), (frozenset({J}),) * m)
+    safe = lambda L, R: all(L <= Ri for Ri in R)
+    dist, todo = {start: 0}, deque([start])
+    while todo:
+        state = todo.popleft(); w, L, R, waited = state
+        if (w, L, R) == goal: return dist[state], waited
+        moves = [((w, frozenset({w}), R, waited or L != {w}), 0)]                 # wait T
+        moves += [((v, L | {v}, R, waited), 1) for v in (X, J) if v != w]         # deploy the producer
+        moves += [((w, L, R[:i] + (Ri,) + R[i + 1:], waited), 1) for i in range(m) for Ri in reads if Ri != R[i]]
+        for nxt, c in moves:
+            if safe(nxt[1], nxt[2]) and (nxt not in dist or dist[state] + c < dist[nxt]):
+                dist[nxt] = dist[state] + c
+                (todo.appendleft if c == 0 else todo.append)(nxt)
+for m in (1, 2, 3):
+    n, waited = search(m)
+    print(f"m = {m}: fewest deployments {n} (2m + 1 = {2 * m + 1}), waits for T: {waited}")
+```
+
+```{.text .run-output}
+m = 1: fewest deployments 3 (2m + 1 = 3), waits for T: True
+m = 2: fewest deployments 5 (2m + 1 = 5), waits for T: True
+m = 3: fewest deployments 7 (2m + 1 = 7), waits for T: True
 ```
 ::::
 :::
