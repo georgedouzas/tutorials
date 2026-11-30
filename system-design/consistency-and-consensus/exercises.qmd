@@ -5,7 +5,150 @@ pagetitle: "Consistency and consensus: exercises"
 # Exercises {#sec-consistency-and-consensus-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first designs the coordination of the photo service's metadata leader.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first three
+follow one history across a partition, price the CAP choice in availability, and design the coordination of the photo
+service's metadata leader. The middle four compare three ways for the leader to answer a read, check two replicated
+stores for linearisability, give the two phases of Paxos quorums of different sizes, and build fencing tokens from the
+Raft log. The last three run Paxos and Raft under the same faults, build a register that tolerates a lying replica, and
+compute the expected time to elect a leader and the timeout interval that minimises it.
+
+The first integrative exercise combines the two neighbouring sections at the start of the chapter. It follows one
+history across a partition, classifies it with the consistency models of @sec-consistency-models, and reads the choice
+between answering and waiting through the CAP properties of @sec-cap.
+
+::: {#exr-consistency-and-consensus-int-partition-history}
+#### A history across a partition
+
+Five replicas of a register $x$, initially $0$, are split by a partition into $G_1 = \{1, 2, 3\}$ and $G_2 = \{4, 5\}$
+(@def-cap (3)). Client A writes $x = 1$ at replica $1$ during $[0, 1]$, and client B reads $x$ at replica $4$ during $[2,
+3]$. (a) Under an AP rule, a replica answers from its own state. What does B read, and is the history linearisable or
+sequentially consistent (@def-consistency-models (2), (3))? (b) Under a CP rule, an operation completes only when a
+majority of replicas has taken part (@exm-capt-majority). What happens to A's write and to B's read, and which property
+of @def-cap fails, at which replicas? (c) Now B reads at replica $2$ under the CP rule, and afterwards client C reads at
+replica $4$ under the AP rule during $[4, 5]$. Classify this history of three operations with @prp-linearisability (c).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Replica $4$ never receives the write, so B reads $0$. A's write precedes B's read in real time ($1 < 2$), so by
+@prp-linearisability (c) a linearisable history would have B return $1$: the history is not linearisable. It is
+sequentially consistent: the order "B reads $0$, then A writes $1$" is legal, and each client has a single operation, so
+it extends every client's own order (as in @exm-cmod-sequential). This is the history of the proof of @thm-cap
+(@exm-capt-script).
+
+(b) Replica $1$ reaches replicas $2$ and $3$, a majority of three with itself, so A's write completes. Replica $4$ reaches
+only replica $5$, two of five, so B's read waits and gets no response while the partition lasts. Availability
+(@def-cap (2)) fails at the replicas of $G_2$ and only there; consistency is kept, as @thm-cap (a) allows for one of the
+two, and by @exr-capt-groups all but at most one side of a partition must refuse.
+
+(c) B's majority $\{1, 2, 3\}$ (or any majority of $G_1$) meets the write's majority in a replica holding $1$
+(@prp-consensus-quorums (a)), so B reads $1$. C's AP read at replica $4$ returns $0$. B's read returned A's value and
+precedes C's read, so the second half of @prp-linearisability (c) requires C to return $1$: the history is not
+linearisable, although B and A used only the CP side. It is still sequentially consistent, with the legal order "C reads
+$0$, A writes $1$, B reads $1$". One AP replica in a CP store breaks linearisability for every client.
+
+## Python
+
+A brute-force search over the orders of each history, testing legality with the order of @def-consistency-models (2)
+(extends real-time precedence) and of item 3 (extends each client's order).
+
+```{.python .run}
+from itertools import permutations
+def legal(order):
+    x = 0
+    for c, k, v, inv, res in order:
+        if k == "w": x = v
+        elif v != x: return False
+    return True
+def linearisable(h):
+    return any(legal(p) for p in permutations(h)
+               if all(not (b[4] < a[3]) for i, a in enumerate(p) for b in p[i + 1:]))
+def sequential(h):
+    return any(legal(p) for p in permutations(h)
+               if all(not (a[0] == b[0] and b[3] < a[3]) for i, a in enumerate(p) for b in p[i + 1:]))
+A = ("A", "w", 1, 0, 1)
+for name, h in [("(a) AP read at G2", [A, ("B", "r", 0, 2, 3)]),
+                ("(c) CP read at G1", [A, ("B", "r", 1, 2, 3)]),
+                ("(c) then AP read at G2", [A, ("B", "r", 1, 2, 3), ("C", "r", 0, 4, 5)])]:
+    print(f"{name:23s}: linearisable {linearisable(h)}, sequentially consistent {sequential(h)}")
+```
+
+```{.text .run-output}
+(a) AP read at G2      : linearisable False, sequentially consistent True
+(c) CP read at G1      : linearisable True, sequentially consistent True
+(c) then AP read at G2 : linearisable False, sequentially consistent True
+```
+::::
+:::
+
+The second integrative exercise prices the CAP choice in availability. It combines the majority side of a partition from
+@sec-cap with the quorum bound of @sec-consensus and the $k$-out-of-$n$ availability of the first chapter, and finds that
+four replicas are worse than three.
+
+::: {#exr-consistency-and-consensus-int-quorum-availability}
+#### How much availability a majority costs
+
+Each of $n$ replicas is up independently with probability $a = 0.99$. A CP store answers when a majority of the
+replicas is up (@exm-capt-majority); an AP store answers whenever some replica is up, since clients retry at another
+replica. (a) Express the availability $A$ of each with @prp-series-parallel-availability. (b) Compute $1 - A$ for $n = 3$,
+$4$, $5$ and $7$, with the leading term of each. (c) Why does $n = 4$ do worse than $n = 3$ (@prp-consensus-quorums
+(b)), and what does the AP store give up for its extra nines (@thm-cap)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The CP store is up exactly when at least $k = \lfloor n/2\rfloor + 1$ replicas are up, so by
+@prp-series-parallel-availability (c), with the number of live replicas
+[binomial](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-binomial-distribution),
+$$
+A_{\mathrm{CP}} = \sum_{j = k}^n\binom nj a^j(1 - a)^{n - j}.
+$$
+The AP store is up when at least one replica is, a parallel system: $1 - A_{\mathrm{AP}} = (1 - a)^n$ by part (b).
+
+(b) The CP store fails when at least $n - k + 1$ replicas are down. For odd $n = 2f + 1$ that is $f + 1$ down, and the
+leading term is $\binom n{f + 1}(1 - a)^{f + 1}$: $3 \cdot 10^{-4}$ for $n = 3$, $10 \cdot 10^{-6}$ for $n = 5$ and $35
+\cdot 10^{-8}$ for $n = 7$; the exact values are $2.98 \cdot 10^{-4}$, $9.85 \cdot 10^{-6}$ and $3.42 \cdot 10^{-7}$. For $n = 4$,
+$k = 3$ and two failures suffice: $\binom42 10^{-4} = 6 \cdot 10^{-4}$, exactly $5.92 \cdot 10^{-4}$. The AP store has $1 - A =
+10^{-6}$, $10^{-8}$, $10^{-10}$ and $10^{-14}$.
+
+(c) By @prp-consensus-quorums (b), a majority survives $f$ crashes if and only if $n \geq 2f + 1$, so four replicas
+tolerate $f = 1$, like three (@exm-mq-even); but four replicas have $\binom42 = 6$ pairs whose failure stops the store
+against $\binom32 = 3$, so the unavailability doubles. Each added pair of replicas raises $f$ by one and divides the
+unavailability by about $30$ here. The AP store answers with one live replica, but by @thm-cap (a) a store available
+in every execution with losses cannot be atomically consistent: its replicas return stale values during partitions, as
+in part (a) of @exr-consistency-and-consensus-int-partition-history.
+
+## Python
+
+The sums of (a), checked by enumerating all $2^n$ up/down states of the replicas.
+
+```{.python .run}
+from itertools import product
+from math import comb, prod
+a = 0.99
+for n in (3, 4, 5, 7):
+    k = n // 2 + 1
+    cp = sum(comb(n, j) * a**j * (1 - a)**(n - j) for j in range(k, n + 1))
+    enum = sum(prod(a if u else 1 - a for u in s) for s in product((0, 1), repeat=n) if sum(s) >= k)
+    print(f"n = {n}: f = {(n - 1) // 2}, CP 1 - A = {1 - cp:.3g} (enumerated {1 - enum:.3g}), AP 1 - A = {(1 - a)**n:.0e}")
+```
+
+```{.text .run-output}
+n = 3: f = 1, CP 1 - A = 0.000298 (enumerated 0.000298), AP 1 - A = 1e-06
+n = 4: f = 1, CP 1 - A = 0.000592 (enumerated 0.000592), AP 1 - A = 1e-08
+n = 5: f = 2, CP 1 - A = 9.85e-06 (enumerated 9.85e-06), AP 1 - A = 1e-10
+n = 7: f = 3, CP 1 - A = 3.42e-07 (enumerated 3.42e-07), AP 1 - A = 1e-14
+```
+::::
+:::
+
+The third integrative exercise designs the coordination of the photo service's metadata leader. It puts the Raft
+cluster of @sec-raft, the quorum bound of @sec-consensus and the lock, lease and fencing token of @sec-coordination
+around one failover.
 
 ::: {#exr-consistency-and-consensus-int-1}
 #### Coordinating the metadata leader
@@ -37,7 +180,93 @@ election alone 0.15-0.3 s; with the lock, up to 12.0 s
 ::::
 :::
 
-The second exercise checks two stores for linearisability. The checker of @exm-cmod-checker decides.
+The fourth integrative exercise compares three ways for the Raft leader to answer a read. It takes the real-time
+condition of @sec-consistency-models, the read rule of @sec-raft and the lease of @sec-coordination, and proves with the
+quorum intersection of @sec-consensus that the lease makes the cheapest of them safe.
+
+::: {#exr-consistency-and-consensus-int-leader-reads}
+#### Three ways to read from the leader
+
+The metadata leader of a five-server Raft cluster (@def-raft) has round trips of $1$, $1$, $30$ and $30\,\mathrm{ms}$ to
+its four followers and sends heartbeats every $50\,\mathrm{ms}$. (a) The leader answers reads from its own state with no
+check. Construct a partition in which this breaks @prp-linearisability (c), and say why @thm-raft-safety (a) does not
+prevent it. (b) With item 5 of @def-raft, how long does a read wait, with all followers up and with the two nearby
+followers down? (c) Instead, a follower that receives a heartbeat promises not to vote for another candidate for $L =
+150\,\mathrm{ms}$ of its own clock (a master lease, @def-coordination (3)), and no follower's clock runs more than $1 + \rho$
+times as fast as the leader's, with $\rho = 0.01$. For how long after sending a heartbeat that two followers acknowledge
+may the leader answer reads alone? Prove with @prp-lease-fencing (a) and @prp-consensus-quorums (a) that no other leader
+is elected in that time.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Cut the old leader and one follower off from the other three. The three elect a leader of a later term, which commits
+$x = 1$ and acknowledges the write. A client on the old side then reads at the old leader, which has heard of no later
+term, still believes it leads, and returns $x = 0$. The write precedes the read in real time, so by
+@prp-linearisability (c) the read must return $1$: the history is not linearisable (@exm-lin-leader-reads). Election
+Safety speaks of one term; the two leaders belong to different terms, which @thm-raft-safety (a) allows.
+
+(b) Item 5 commits a no-op once per term and then, for each read, exchanges heartbeats with a majority: the leader and two
+followers. The leader waits for the second-fastest follower, $1\,\mathrm{ms}$; with the two nearby followers down it
+waits for both far ones, $30\,\mathrm{ms}$ (@exr-lin-read-cost).
+
+(c) Once both acknowledgements have arrived, the leader may answer reads alone until its own clock has advanced $L/(1 +
+\rho) = 148.5\,\mathrm{ms}$ since it sent the heartbeat. Let $A$ be the two followers that acknowledged it. Each $c \in A$
+received the heartbeat after it was sent and promised $L$ by its own clock, which runs at most $1 + \rho$ times as fast as the leader's; by @prp-lease-fencing (a),
+with $c$ in the place of the service and the leader in the place of the client, the leader stops answering reads no later
+than $c$'s promise ends. Now let a leader $U$ of a later term be elected; it has votes from three servers. If the old
+leader is one of them, it voted after adopting $U$'s larger term, so it had become a follower (@def-raft (1)) and no
+longer answered reads. Otherwise the three voters are among the four followers, and by @prp-consensus-quorums (a)
+applied to these four, they share at least $3 + 2 - 4 = 1$ server $c$ with $A$. That $c$ voted only after its promise
+ended, which is after the old leader stopped. So while the leader answers reads alone, no other leader exists, and with
+its no-op committed it holds every committed entry (@thm-raft-safety (c)). A heartbeat every $50\,\mathrm{ms}$ renews the
+lease, so reads cost no round trip at all, at the price of a timing assumption that the proofs of @sec-raft avoid
+(@exr-rafts-lease-reads).
+
+## Python
+
+Check of (c) on $10^5$ random cases: leader clock rates in $[0.9, 1.1]$, follower rates within a factor $1 + \rho$ of the
+leader's, heartbeat receipts within $5\,\mathrm{ms}$ and a random pair of acknowledging followers. The earliest
+possible election of another leader without the old one is the minimum, over sets of three followers, of the latest
+promise end among its acknowledging members. By (c) the margin is never negative when the drift bound holds; a drift of
+$5\%$ against an assumed $1\%$ breaks it.
+
+```{.python .run}
+import numpy as np
+from itertools import combinations
+rng = np.random.default_rng(3)
+L, rho = 150.0, 0.01
+print(f"lease reads for {L / (1 + rho):.1f} ms of the leader's clock after sending each heartbeat")
+def worst_margin(true_rho, trials=100_000):
+    worst = np.inf
+    for _ in range(trials):
+        r_lead = rng.uniform(0.9, 1.1)
+        r = r_lead * rng.uniform(1 / (1 + true_rho), 1 + true_rho, 4)    # follower clock rates
+        recv = rng.uniform(0, 5, 4)                                       # heartbeat receipt times, real ms
+        ack = rng.choice(4, 2, replace=False)                             # the two acknowledging followers
+        promise_end = np.where(np.isin(np.arange(4), ack), recv + L / r, 0.0)
+        new_leader = min(promise_end[list(m)].max() for m in combinations(range(4), 3))
+        worst = min(worst, new_leader - L / ((1 + rho) * r_lead))
+    return worst
+print(f"clocks within 1%: smallest margin, new leader minus end of lease reads = {worst_margin(0.01):.2f} ms")
+print(f"clocks within 5%: smallest margin = {worst_margin(0.05):.2f} ms")
+print("heartbeat read waits", sorted([0, 1, 1, 30, 30])[2], "ms; with the two nearby followers down", sorted([0, 30, 30])[2], "ms")
+```
+
+```{.text .run-output}
+lease reads for 148.5 ms of the leader's clock after sending each heartbeat
+clocks within 1%: smallest margin, new leader minus end of lease reads = 0.01 ms
+clocks within 5%: smallest margin = -6.19 ms
+heartbeat read waits 1 ms; with the two nearby followers down 30 ms
+```
+::::
+:::
+
+The fifth integrative exercise checks two replicated stores for linearisability by simulation. It records histories as
+in @sec-consistency-models, decides them with the checker of @exm-cmod-checker, and reads the result through the CAP
+theorem of @sec-cap.
 
 ::: {#exr-consistency-and-consensus-int-2}
 #### Checking two stores
@@ -103,7 +332,188 @@ leader         : linearisable 100% of histories
 ::::
 :::
 
-The third exercise runs both consensus algorithms side by side. Same safety, different structure.
+The sixth integrative exercise asks which property of majorities the safety of Paxos really uses. It reopens the proof
+of @sec-paxos with the overlap bound of @sec-consensus, lets the two phases use quorums of different sizes, and tests the
+result on the simulation of the section.
+
+::: {#exr-consistency-and-consensus-int-flexible-quorums}
+#### Paxos with quorums of two sizes
+
+Single-decree Paxos (@def-paxos) on $n = 5$ acceptors is changed so that a proposer's phase 1 waits for promises from any
+$q_1$ acceptors and a proposal is chosen once any $q_2$ acceptors have accepted it. (a) Show that every set of $q_1$
+acceptors meets every set of $q_2$ if and only if $q_1 + q_2 > n$ (@prp-consensus-quorums (a)), and that under this
+condition the proof of @thm-paxos-safety (b) and (c) holds with these quorums. For $q_1 + q_2 \leq n$, give a run that
+chooses two values. (b) Run the simulation of @exm-paxs-check over $1000$ seeds for $(q_1, q_2) = (3, 3)$, $(4, 2)$, $(3, 2)$ and
+$(2, 2)$; count the runs that choose two values, and the runs that choose a value when one or two acceptors are silent.
+(c) What does $(4, 2)$ buy for Multi-Paxos, and what does it cost (@exm-mq-unequal)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) If $q_1 + q_2 > n$, a $q_1$-set $S$ and a $q_2$-set $C$ satisfy $|S \cap C| \geq q_1 + q_2 - n \geq 1$ by
+@prp-consensus-quorums (a). If $q_1 + q_2 \leq n$, the first $q_1$ acceptors and the last $q_2$ are disjoint. In the proof
+of @thm-paxos-safety, part (a) takes for $S$ the acceptors whose promises the proposer used, now $q_1$ of them, and does
+not use their number. Part (b) uses the size of quorums once: the set $C$ that accepted the chosen $(m, v)$, now of at
+least $q_2$ acceptors, contains an acceptor $c \in S$. With $q_1 + q_2 > n$ such a $c$ exists, and the rest of the
+induction is unchanged; part (c) uses only (b) and the rule for issuing values. With $q_1 + q_2 \leq n$, say $(3, 2)$:
+proposer $p$ completes phase 1 for number $1$ with promises from $a_3, a_4, a_5$, which report nothing, and its accept
+request $(1, x)$ reaches $a_4$ and $a_5$, which accept it: $x$ is chosen. Its prepare to $a_1, a_2$ and its accept
+request to $a_3$ are lost. Proposer $q$ then prepares $2$ and gets promises from $a_1, a_2, a_3$, none of which has
+accepted a proposal, so it issues $(2, y)$, which $a_1$ and $a_2$ accept: $y$ is chosen too.
+
+(b) The runs give no double choice for $(3, 3)$ and $(4, 2)$, as (a) proves, and some for $(3, 2)$ and $(2, 2)$. With
+one silent acceptor every rule still decides; with two silent, $(4, 2)$ never completes phase 1 and decides in no run.
+
+(c) In Multi-Paxos phase 1 runs once per leader change and phase 2 once per command, so $(4, 2)$ lets each command wait
+only for the leader and its fastest peer: $0.5\,\mathrm{ms}$ instead of $0.6\,\mathrm{ms}$ for the round trips of
+@exr-cons-latency, and more when the second-nearest peer is far. The cost is that a leader change needs four live
+acceptors, so the cluster survives only one crash at that moment instead of two (@exm-mq-unequal).
+
+## Python
+
+The simulation of @exm-paxs-check with the two quorum sizes as parameters, and silent acceptors that never receive a
+prepare or an accept request.
+
+```{.python .run}
+import random
+def paxos_run(seed, q1, q2, n_acc=5, n_prop=3, steps=3000, loss=0.2, start=0.03, silent=()):
+    rng = random.Random(seed)
+    promised = [-1] * n_acc; accepted = [None] * n_acc
+    msgs, votes = [], {}
+    prop = [{"round": 0, "n": -1, "resp": {}, "sent": False, "v": f"v{p}"} for p in range(n_prop)]
+    for _ in range(steps):
+        if rng.random() < start:
+            p = rng.randrange(n_prop); P = prop[p]
+            P["round"] += 1; P["n"] = P["round"] * n_prop + p; P["resp"] = {}; P["sent"] = False
+            msgs += [("prepare", p, a, P["n"]) for a in range(n_acc)]
+        if not msgs:
+            continue
+        kind, frm, to, pay = msgs.pop(rng.randrange(len(msgs)))
+        if rng.random() < loss or (kind in ("prepare", "accept") and to in silent):
+            continue
+        if kind == "prepare" and pay > promised[to]:
+            promised[to] = pay; msgs.append(("promise", to, frm, (pay, accepted[to])))
+        elif kind == "promise":
+            n, acc = pay; P = prop[to]
+            if n == P["n"] and not P["sent"]:
+                P["resp"][frm] = acc
+                if len(P["resp"]) >= q1:                                  # phase 1 needs q1 promises
+                    prior = [x for x in P["resp"].values() if x]
+                    v = max(prior)[1] if prior else P["v"]
+                    P["sent"] = True; msgs += [("accept", to, a, (n, v)) for a in range(n_acc)]
+        elif kind == "accept":
+            n, v = pay
+            if n >= promised[to]:
+                promised[to] = n; accepted[to] = (n, v); votes.setdefault((n, v), set()).add(to)
+    return {v for (n, v), acc in votes.items() if len(acc) >= q2}           # chosen by q2 acceptances
+for q1, q2 in ((3, 3), (4, 2), (3, 2), (2, 2)):
+    res = [paxos_run(s, q1, q2) for s in range(1000)]
+    one = [paxos_run(s, q1, q2, silent=(4,)) for s in range(1000)]
+    two = [paxos_run(s, q1, q2, silent=(3, 4)) for s in range(1000)]
+    print(f"q1 = {q1}, q2 = {q2} (q1 + q2 {'>' if q1 + q2 > 5 else '<='} 5): two values chosen in {sum(len(c) > 1 for c in res):3d}/1000; "
+          f"a value chosen with one silent acceptor {sum(len(c) >= 1 for c in one)}/1000, with two {sum(len(c) >= 1 for c in two)}/1000")
+```
+
+```{.text .run-output}
+q1 = 3, q2 = 3 (q1 + q2 > 5): two values chosen in   0/1000; a value chosen with one silent acceptor 1000/1000, with two 991/1000
+q1 = 4, q2 = 2 (q1 + q2 > 5): two values chosen in   0/1000; a value chosen with one silent acceptor 998/1000, with two 0/1000
+q1 = 3, q2 = 2 (q1 + q2 <= 5): two values chosen in  13/1000; a value chosen with one silent acceptor 1000/1000, with two 1000/1000
+q1 = 2, q2 = 2 (q1 + q2 <= 5): two values chosen in  47/1000; a value chosen with one silent acceptor 1000/1000, with two 1000/1000
+```
+::::
+:::
+
+The seventh integrative exercise builds the fencing tokens of a lock service out of its Raft log. It joins the
+replicated state machine of @sec-consensus, the safety theorem of @sec-raft and the tokens of @sec-coordination, and
+shows which seemingly harmless shortcuts break the tokens.
+
+::: {#exr-consistency-and-consensus-int-log-index-tokens}
+#### Fencing tokens from the Raft log
+
+A lock service (@def-coordination (1)) runs its state machine on Raft (@def-raft) and gives each grant of a lock, as its
+fencing token, the log index of the grant entry. (a) Prove that if the service replies to an acquire only after the
+grant entry is committed, the tokens of a lock strictly increase in the order of its grants, across leader changes, as
+item 4 of @def-coordination requires, so that @prp-lease-fencing (b) applies (compare @exr-lease-restart). (b) Show that
+this fails if the leader replies as soon as it has appended the entry, and if the token is the leader's term instead
+of the index. (c) Simulate $40$ grants, with the leader crashing before a grant entry is committed with probability
+$0.1$ and three delayed writes per holder to a resource that checks tokens, over $2000$ seeds, for the three rules, and
+count the runs in which the resource accepts a write of an earlier holder after a write of a later one.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A grant takes effect when the state machine applies its entry, and every server applies the entries of its log in
+index order (@def-consensus (3), @def-raft (4)). By @thm-raft-safety (d) no two servers apply different entries at one
+index, so there is one sequence of applied entries, and the order of the grants of a lock is the order of their indices
+in it. A reply is sent only for a committed entry, which by @thm-raft-safety (c) is in the log of every later leader and
+is never replaced; so a client's token is the index of an entry that every server applies, and two grants never share
+an index. Hence each grant's token is larger than that of every earlier grant of the lock, whichever leader made it,
+which is item 4. A counter kept in a leader's memory has no such guarantee (@exr-lease-restart); the index is kept in the
+replicated state itself. By @prp-lease-fencing (b), once the resource has accepted a request of the current holder, it
+accepts none of an earlier holder.
+
+(b) If the leader replies on appending, it may append a grant to client $X$ at index $i$, reply with token $i$ and
+crash before any follower stores the entry. The entry was never committed, and the next leader's log need not contain
+it; that leader can grant the lock, which its state shows as free, to client $Y$ at the same index $i$. The resource
+accepts every token at least the largest it has seen, so it accepts the writes of $X$ and $Y$ in any interleaving, and a
+late write of $X$ after a write of $Y$. With the term as token, all grants made by one leader carry the same number, so
+again a late write of an earlier holder in the same term is accepted after its successor's.
+
+(c) The simulation gives no such run for the index replied after commit, and many for the other two rules, every run
+for the term, since most terms contain several grants.
+
+## Python
+
+The log is modelled by its committed length: other committed entries arrive between grants, a grant entry lost in a
+crash leaves the length unchanged, and the next grant then reuses its index. Each holder sends three writes at random
+times in its slot, delayed exponentially with mean $5$; the resource processes them in arrival order.
+
+```{.python .run}
+import random
+def run(seed, mode, grants=40, crash=0.1):
+    rng = random.Random(seed)
+    log_len, term, held = 0, 1, []                     # held: (grant order, token) of each client told it holds the lock
+    for g in range(grants):
+        log_len += rng.randrange(3)                    # other committed entries (sessions, other locks)
+        index = log_len + 1                            # the grant entry's position in the leader's log
+        if rng.random() < crash:                       # the leader crashes before the entry is committed: it is lost
+            term += 1
+            if mode == "reply before commit":
+                held.append((g, index))
+            continue
+        log_len = index
+        held.append((g, index if mode != "term" else term))
+    writes = []                                        # (arrival, grant order, token)
+    for g, tok in held:
+        for _ in range(3):
+            writes.append((10 * g + rng.uniform(0, 10) + rng.expovariate(1 / 5), g, tok))
+    top, last, bad = -1, -1, 0
+    for _, g, tok in sorted(writes):
+        if tok >= top:                                 # the resource's check (item 4)
+            top = tok
+            if g < last: bad += 1                      # an earlier holder accepted after a later one
+            last = max(last, g)
+    return bad
+for mode in ("index after commit", "reply before commit", "term"):
+    r = [run(s, mode) for s in range(2000)]
+    print(f"{mode:20s}: runs with an earlier holder accepted after a later one {sum(b > 0 for b in r)}/2000")
+```
+
+```{.text .run-output}
+index after commit  : runs with an earlier holder accepted after a later one 0/2000
+reply before commit : runs with an earlier holder accepted after a later one 731/2000
+term                : runs with an earlier holder accepted after a later one 2000/2000
+```
+::::
+:::
+
+The eighth integrative exercise runs both consensus algorithms side by side under the same message loss. It sets the
+safety theorems of @sec-paxos and @sec-raft against the quorum bound and the impossibility theorem of @sec-consensus:
+the same safety, a different structure.
 
 ::: {#exr-consistency-and-consensus-int-3}
 #### Paxos and Raft under the same faults
@@ -244,6 +654,178 @@ for loss in (0.1, 0.3):
 ```{.text .run-output}
 loss 0.1: Paxos chose in 300/300, two values in 0; Raft mean committed 65, runs with violations 0
 loss 0.3: Paxos chose in 300/300, two values in 0; Raft mean committed 43, runs with violations 0
+```
+::::
+:::
+
+The ninth integrative exercise builds a register that tolerates a lying replica and asks whether it is linearisable. It
+combines the Byzantine quorums and vouching of @sec-byzantine with the overlap bound of @sec-consensus and the real-time
+condition of @sec-consistency-models, and checks every case by enumeration.
+
+::: {#exr-consistency-and-consensus-int-byzantine-register}
+#### A register on Byzantine quorums
+
+A register is replicated on $n$ servers, at most $f = 1$ of them Byzantine (@def-byzantine (1)). A correct server keeps
+the value with the highest timestamp it has received; a write, with a timestamp larger than all earlier ones, completes
+when $q$ servers acknowledge it; a read takes the replies of $q$ servers and returns the value of highest timestamp
+among those vouched for (@def-byzantine (3)). (a) Prove that a read never returns a value that was not written (or the
+initial value). (b) For $n = 4$ and $q = 3$, a Byzantine quorum system (@def-byzantine (2)), give a read that begins
+after a write has completed, with no other write, and returns the older value, and conclude with
+@prp-linearisability (c) that the register is not linearisable. (c) Prove that for $n = 5$ and $q = 4$ such a read always
+returns the new value. Check (b) and (c) by enumerating the write quorum, the read quorum, the faulty server and its
+reply, and say how many crashes $q = 4$ leaves room for.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A vouched-for value is reported by at least $f + 1$ of the replying servers, of which at most $f$ are faulty, so at
+least one correct server reports it. A correct server reports only a value it received from a write, or the initial
+value.
+
+(b) Let servers $1, 2, 3$ acknowledge the write of "new" with timestamp $2$, the older value "old" having timestamp $1$,
+and let server $3$ be Byzantine: it acknowledges but keeps reporting "old". The read takes the replies of $2, 3, 4$:
+"new" from $2$, "old" from $3$ and from $4$, which never received the write. Only "old" has $f + 1 = 2$ reports, so the
+read returns it. The conditions of @def-byzantine (2) hold, $2 \cdot 3 - 4 = 2 \geq f + 1$ and $3 \leq n - f$, so a
+Byzantine quorum system is not enough. The write precedes the read in real time and the read returns an older value, so
+by @prp-linearisability (c) the history is not linearisable. Other cases of the enumeration vouch for nothing (replies
+"new", "old" and a forgery), so the read cannot return.
+
+(c) The write quorum $W$ and the read quorum $R$ share at least $2q - n = 3$ servers (@prp-consensus-quorums (a)). At most
+one is faulty, so at least $2 = f + 1$ correct servers in $R$ received the write and, no later write existing, report
+"new": it is vouched for. A value with a larger timestamp was not written, so by the argument of (a) only faulty servers
+report it, at most $f$ of them, and it is not vouched for. So the read returns "new". The condition $2q - n \geq 2f + 1$
+is that of @exr-byz-rw. A read or write needs $q = 4$ live servers, so the five servers tolerate one fault in all,
+crash or lie: $q \leq n - f$ holds with equality, against three servers for one crash (@prp-consensus-quorums (b)).
+
+## Python
+
+The enumeration: all write quorums, read quorums and faulty servers, with the faulty server reporting the old value,
+the new one or a forgery with a high timestamp.
+
+```{.python .run}
+from itertools import combinations
+from collections import Counter
+def read(replies, f):
+    votes = Counter(replies)                                    # replies are (timestamp, value)
+    vouched = [r for r, c in votes.items() if c >= f + 1]
+    return max(vouched) if vouched else None
+def outcomes(n, f, q):
+    old, new, fake = (1, "old"), (2, "new"), (9, "forged")
+    out = Counter()
+    for W in combinations(range(n), q):                         # the quorum that acknowledged the write of "new"
+        for R in combinations(range(n), q):                     # the quorum whose replies the reader uses
+            for bad in combinations(range(n), f):               # the Byzantine servers
+                for lie in (old, new, fake):
+                    replies = [lie if i in bad else (new if i in W else old) for i in R]
+                    v = read(replies, f)
+                    out[v[1] if v else "nothing vouched"] += 1
+    return out
+for n, q in ((4, 3), (5, 4)):
+    print(f"n = {n}, f = 1, q = {q}: overlap 2q - n = {2 * q - n}; reads return {dict(outcomes(n, 1, q))}")
+```
+
+```{.text .run-output}
+n = 4, f = 1, q = 3: overlap 2q - n = 2; reads return {'new': 144, 'old': 24, 'nothing vouched': 24}
+n = 5, f = 1, q = 4: overlap 2q - n = 3; reads return {'new': 375}
+```
+::::
+:::
+
+The tenth integrative exercise spans the chapter and ends in a computation that no section contains. It turns the
+split votes of @sec-raft into the expected time to elect a leader, chooses the timeout interval that minimises it, and
+reads what happens with too few servers through the quorum bound of @sec-consensus and the CAP theorem of @sec-cap.
+
+::: {#exr-consistency-and-consensus-int-election-time}
+#### The expected time to elect a leader
+
+A model of the election after the leader of the five-server cluster crashes: in each round the $k$ live followers draw
+election timeouts independently and uniformly from $[a, a + w]$ after the start of the round (@def-raft (2)); if the
+second-earliest comes at least $\delta$ after the earliest, the earliest wins $\delta$ after its timeout, and otherwise
+the vote splits (@exr-raft-split) and a new round starts $\delta$ after the earliest timeout. The live servers' logs are
+equally up-to-date. (a) Show that for $w > \delta$ the expected time to a new leader is
+$$
+E(w) = \frac{a + w/(k + 1) + \delta}{(1 - \delta/w)^k}.
+$$
+(b) For $a = 150\,\mathrm{ms}$ and $\delta = 10\,\mathrm{ms}$, evaluate $E$ for $k = 4$ and $w = 150\,\mathrm{ms}$, find the $w$
+that minimises $E$ for $k = 4$ and for $k = 3$, and the write unavailability per year with one leader crash a month
+(@exr-raft-downtime). (c) For which $k$ is the time finite, is it bounded, and what does the cluster do for smaller $k$
+(@prp-consensus-quorums (b), (d), @thm-cap)?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Let $X_r$ be the length of round $r$, the earliest of its timeouts plus $\delta$, and $N$ the first round that
+succeeds. The rounds are independent and identically distributed, and the time to a leader is $T = \sum_{r = 1}^NX_r$.
+The event $\{N \geq r\}$ depends only on rounds $1, \dots, r - 1$, so it is independent of $X_r$, and $\mathbb E\,X_r1_{N
+\geq r} = \mathbb E X\,\mathbb P(N \geq r)$. The terms are non-negative, so the expectation of the series is the series of
+the expectations ([expectation](../../fundamentals-of-mathematics-for-physicists/probability/random-variables.qmd#def-expectation)),
+and
+$$
+\mathbb E\,T = \sum_{r \geq 1}\mathbb E X\,\mathbb P(N \geq r) = \mathbb E X\,\mathbb E N.
+$$
+This is needed because a round's length and its success are not independent. The earliest of $k$ uniform timeouts
+exceeds $a + s$ with probability $(1 - s/w)^k$, so its mean is $a + \int_0^w(1 - s/w)^k\,ds = a + w/(k + 1)$, and
+$\mathbb E X = a + w/(k + 1) + \delta$. A round succeeds with probability $p = (1 - \delta/w)^k$ (@exr-raft-split), so $N$
+is geometric with $\mathbb E N = 1/p$, which gives $E(w)$.
+
+(b) For $k = 4$, $w = 150$: $p = (14/15)^4 = 0.759$ and $E = 190/0.759 = 250.4\,\mathrm{ms}$. Setting the derivative of
+$\ln E = \ln\bigl(a + \delta + w/(k + 1)\bigr) - k\ln(1 - \delta/w)$ to zero gives
+$$
+\frac1{(k + 1)(a + \delta) + w} = \frac{k\delta}{w(w - \delta)}, \qquad w^2 - (k + 1)\delta w - k(k + 1)\delta(a + \delta) = 0,
+$$
+whose positive root is the only critical point; as $E \to \infty$ both when $w \to \delta$ and when $w \to \infty$, it is
+the minimum. For $k = 4$: $w^\ast = (50 + \sqrt{2500 + 128000})/2 = 205.6\,\mathrm{ms}$ and $E = 245.5\,\mathrm{ms}$; for $k = 3$:
+$w^\ast = (40 + \sqrt{1600 + 76800})/2 = 160\,\mathrm{ms}$ and $E = 200/(15/16)^3 = 242.7\,\mathrm{ms}$. A narrow interval
+splits votes, a wide one waits for the first timeout; the optimum lies between and saves only a few milliseconds over
+$w = 150$. Twelve crashes a year at $250.4\,\mathrm{ms}$ cost about $3.0\,\mathrm{s}$ of writes per year; a lock lease of
+$12\,\mathrm{s}$ (@exr-consistency-and-consensus-int-1) would dominate this by far.
+
+(c) A candidate needs three votes, so $k \geq 3$ live servers are needed ($k = 3$ is the loss of the leader's zone of two
+in the placement $(2, 2, 1)$ of @exr-cons-zones). Then $E$ is finite, but $T$ is not bounded: every round splits with
+probability $1 - p > 0$, so $\mathbb P(N > r) = (1 - p)^r$ is positive for every $r$, and tends to $0$. This is the
+randomised way around @prp-consensus-quorums (d) of @exm-mq-random: termination with probability one, without a bound.
+With $k \leq 2$ no candidate can win, by @prp-consensus-quorums (b) with $n = 5$, $f = 2$ exceeded, and the cluster takes no
+writes until a server returns: the CP choice of @thm-cap, available again when a majority is.
+
+## Python
+
+The formula against $10^6$ simulated elections for $k = 4$ and $k = 3$, the minimising $w$ on a grid of $1\,\mathrm{ms}$ and
+from the quadratic, and the yearly unavailability.
+
+```{.python .run}
+import numpy as np
+a, d = 150.0, 10.0
+def E(w, k):
+    return (a + w / (k + 1) + d) / (1 - d / w)**k
+def simulate(w, k, runs, rng):
+    total = np.zeros(runs); open_ = np.ones(runs, bool)
+    while open_.any():
+        idx = np.flatnonzero(open_)
+        t = np.sort(rng.uniform(a, a + w, (len(idx), k)), axis=1)
+        total[idx] += t[:, 0] + d
+        open_[idx[t[:, 1] - t[:, 0] >= d]] = False
+    return total
+rng = np.random.default_rng(5)
+for k in (4, 3):
+    s = simulate(150, k, 10**6, rng)
+    print(f"k = {k}, w = 150: E = {E(150, k):.1f} ms, simulated {s.mean():.1f} ms (s.e. {s.std() / 1e3:.1f}), longest {s.max():.0f} ms")
+ws = np.arange(11, 1001)
+for k in (4, 3):
+    root = ((k + 1) * d + np.sqrt(((k + 1) * d)**2 + 4 * k * (k + 1) * d * (a + d))) / 2
+    print(f"k = {k}: grid minimum at w = {ws[np.argmin(E(ws, k))]} ms, root {root:.1f} ms, E = {E(root, k):.1f} ms")
+print(f"one crash a month, w = 150: {12 * E(150, 4) / 1000:.1f} s without writes per year")
+```
+
+```{.text .run-output}
+k = 4, w = 150: E = 250.4 ms, simulated 250.4 ms (s.e. 0.1), longest 2078 ms
+k = 3, w = 150: E = 242.9 ms, simulated 242.9 ms (s.e. 0.1), longest 1911 ms
+k = 4: grid minimum at w = 206 ms, root 205.6 ms, E = 245.5 ms
+k = 3: grid minimum at w = 160 ms, root 160.0 ms, E = 242.7 ms
+one crash a month, w = 150: 3.0 s without writes per year
 ```
 ::::
 :::
