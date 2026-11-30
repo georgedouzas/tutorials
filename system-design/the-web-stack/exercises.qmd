@@ -5,8 +5,148 @@ pagetitle: "The web stack: exercises"
 # Exercises {#sec-the-web-stack-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first follows one feed page of the photo
-service from a distant user to the origin and back.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first two put
+a load balancer and an edge server on the request path and ask what they change for the first byte and how popular a
+thumbnail must be; the third follows one feed page from a distant user to the origin and back. The middle four move the
+sessions out of the servers, deliver new posts by long polls with a cursor, size the notification servers and authorise a
+printing partner. The last three find the 99th percentile of a whole feed page, prove what keyset pagination still
+guarantees when pages come from an edge cache, and compute the share of feed requests that server crashes cost.
+
+The first integrative exercise puts the load balancer of @sec-load-balancing on the request path of @sec-request-path. It
+asks what the balancer's layer changes for the first byte of a new connection and for the spread of requests over the
+pool.
+
+::: {#exr-the-web-stack-int-balancer-path}
+#### The balancer on the request path
+
+A client at $\mathrm{RTT}_1 = 80\,\mathrm{ms}$ from the data centre opens a new TLS 1.3 connection to the feed; the
+balancer is at $\mathrm{RTT}_2 = 0.5\,\mathrm{ms}$ from the servers, adds no delay of its own, and the server takes
+$t_{\mathrm{srv}} = 30\,\mathrm{ms}$. (a) The balancer works at layer 7, terminates TLS and keeps persistent connections
+to the servers. Give the time to the first byte (@def-load-balancer (1), @exr-rtt-intermediary-proof). (b) Give it for a
+layer-4 balancer, and for a layer-7 balancer that opens a new TLS 1.3 connection to the server for every request
+(@prp-net-round-trips (a)). What does the layer save? (c) In one second at peak, $1.74 \times 10^5$ requests reach the
+$146$ servers. Give the counts per server under round robin per request at layer 7 (@prp-lb-random-assignment (a)), and
+describe them under round robin per connection at layer 4 if the requests arrive on $8700$ connections, each carrying an
+independent geometric number of requests with mean $20$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A layer-7 balancer that terminates TLS is an intermediary (@def-request-path), so @exr-rtt-intermediary-proof gives
+$T = 3\,\mathrm{RTT}_1 + \mathrm{RTT}_2 + t_{\mathrm{srv}} = 240 + 0.5 + 30 = 270.5\,\mathrm{ms}$.
+
+(b) A layer-4 balancer forwards the bytes unread, so the handshakes run end to end over a round-trip time of $\mathrm{RTT}_1
++ \mathrm{RTT}_2 = 80.5\,\mathrm{ms}$, and @prp-net-round-trips (a) gives $3 \times 80.5 + 30 = 271.5\,\mathrm{ms}$. A
+layer-7 balancer without a pool receives the client's request $2.5\,\mathrm{RTT}_1$ after the client's SYN, then needs
+$3\,\mathrm{RTT}_2 + t_{\mathrm{srv}}$ (@prp-net-round-trips (a) again) for the first byte of its own connection, which
+reaches the client $\mathrm{RTT}_1/2$ later: $3\,\mathrm{RTT}_1 + 3\,\mathrm{RTT}_2 + t_{\mathrm{srv}} = 271.5\,
+\mathrm{ms}$ as well. The pool saves $2\,\mathrm{RTT}_2 = 1\,\mathrm{ms}$; the $240\,\mathrm{ms}$ of handshakes are fixed
+by $\mathrm{RTT}_1$, and only a termination point near the user, such as an edge server, shortens them.
+
+(c) At layer 7, $1.74 \times 10^5 = 146 \times 1191 + 114$, so $114$ servers receive $1192$ requests and $32$ receive
+$1191$. At layer 4 round robin balances connections, not requests: $8700 = 146 \times 59 + 86$, so $86$ servers hold $60$
+connections and $60$ hold $59$. A geometric count with mean $20$ has variance $(1 - p)/p^2 = 380$ for $p = 1/20$, so a
+server with $60$ connections receives $1200$ requests on average with standard deviation $\sqrt{60 \times 380} = 151$:
+a spread of $13\%$ instead of one request, and the seeded run gives counts from below $800$ to above $1500$.
+
+## Python
+
+The three parts, with a seeded draw of the requests per connection for (c).
+
+```{.python .run}
+import numpy as np
+rtt1, rtt2, t_srv = 80, 0.5, 30
+print(f"(a) layer 7, pooled connection: {3 * rtt1 + rtt2 + t_srv} ms")
+print(f"(b) layer 4: {3 * (rtt1 + rtt2) + t_srv} ms; layer 7, new TLS per request: {3 * rtt1 + 3 * rtt2 + t_srv} ms")
+m, n = 174_000, 146
+rr = np.bincount(np.arange(m) % n, minlength=n)
+print(f"(c) layer 7: counts {rr.min()} to {rr.max()}, {np.sum(rr == rr.max())} servers at {rr.max()}")
+conns = np.bincount(np.arange(8700) % n, minlength=n)
+rng = np.random.default_rng(5)
+reqs = np.array([rng.geometric(1 / 20, size=c).sum() for c in conns])
+print(f"    layer 4: connections {conns.min()} to {conns.max()}; requests {reqs.min()} to {reqs.max()}, "
+      f"sd for 60 connections {np.sqrt(60 * 380):.0f}")
+```
+
+```{.text .run-output}
+(a) layer 7, pooled connection: 270.5 ms
+(b) layer 4: 271.5 ms; layer 7, new TLS per request: 271.5 ms
+(c) layer 7: counts 1191 to 1192, 114 servers at 1192
+    layer 4: connections 59 to 60; requests 780 to 1524, sd for 60 connections 151
+```
+::::
+:::
+
+The second integrative exercise follows a thumbnail through an edge server. It combines the round trips of
+@sec-request-path with the hit ratio of @sec-cdn to find how often a thumbnail must be requested for the edge to meet a
+latency target.
+
+::: {#exr-the-web-stack-int-edge-thumbnails}
+#### How popular must a thumbnail be?
+
+A phone holds an open connection to an edge at $\mathrm{RTT} = 20\,\mathrm{ms}$; the edge holds a persistent connection to
+the origin at $\mathrm{RTT} = 100\,\mathrm{ms}$, the origin answers in $t_{\mathrm{srv}} = 10\,\mathrm{ms}$, and the edge
+answers a hit at once. (a) Give the time to the first byte of a hit and of a miss, and the mean as a function of the hit
+ratio $h$ (@prp-net-round-trips (c), @def-cdn (3)). (b) The mean must be at most $25\,\mathrm{ms}$. Using
+@prp-cdn-ttl-hit-ratio (b), how many requests per lifetime must the thumbnail receive at this edge, and what rate is that
+for $\Delta = 1$ hour and for a versioned URL with $\Delta = 1$ year? (c) A thumbnail goes viral on $200$ edges. Bound the
+requests it sends to the origin in a day for $\Delta = 1$ hour and $\Delta = 1$ day (@prp-cdn-ttl-hit-ratio (a)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) On the open connection a hit costs one round trip, $20\,\mathrm{ms}$ (@prp-net-round-trips (c) with $t_{\mathrm{srv}}
+= 0$). A miss reaches the edge after $10\,\mathrm{ms}$, crosses the warm connection to the origin and back with the
+origin's time, $100 + 10\,\mathrm{ms}$, and returns in $10\,\mathrm{ms}$: $130\,\mathrm{ms}$. The mean is $20 + (1 -
+h) \times 110\,\mathrm{ms}$.
+
+(b) $20 + 110(1 - h) \leq 25$ holds when $1 - h \leq 1/22$, that is $h \geq 21/22 = 0.95455$. Since $h = \lambda\Delta/(1 +
+\lambda\Delta)$ is increasing in $\lambda\Delta$ and equals $21/22$ at $\lambda\Delta = 21$, the thumbnail needs at
+least $21$ requests per lifetime at this edge: $21$ per hour for $\Delta = 1$ hour, but only $21$ per year, $6.7 \times
+10^{-7}$ per second, with a versioned URL. A long lifetime turns rarely viewed photos into hits.
+
+(c) Each edge sends at most $T/\Delta + 1$ requests in a day: with $\Delta = 1$ hour, $200 \times 25 = 5000$; with
+$\Delta = 1$ day, $200 \times 2 = 400$, however many millions of views the photo has.
+
+## Python
+
+The three parts, with a seeded run of the slotted model of @prp-cdn-ttl-hit-ratio (b) at $21$ requests per hour.
+
+```{.python .run}
+import numpy as np
+hit, miss = 20, 20 + 100 + 10
+h_min = 1 - (25 - hit) / (miss - hit)
+x_min = h_min / (1 - h_min)
+print(f"(a) miss {miss} ms; (b) h >= {h_min:.5f}, lambda*Delta >= {x_min:.0f}: "
+      f"{x_min:.0f} per hour for Delta = 1 h, {x_min / (365 * 86400):.1e}/s for a year")
+k, p = 3600, 21 / 3600                       # slots of 1 s, Delta = 1 h, 21 requests per hour
+rng = np.random.default_rng(3)
+hits, fresh_until, times = 0, -1, np.flatnonzero(rng.random(20_000_000) < p)
+for s in times:
+    if s <= fresh_until:
+        hits += 1
+    else:
+        fresh_until = s + k
+print(f"    simulated hit ratio {hits / len(times):.4f}, mean time {hit + (1 - hits / len(times)) * (miss - hit):.2f} ms")
+for delta in (3600, 86400):
+    print(f"(c) Delta = {delta} s: at most {200 * (86400 / delta + 1):,.0f} origin requests a day")
+```
+
+```{.text .run-output}
+(a) miss 130 ms; (b) h >= 0.95455, lambda*Delta >= 21: 21 per hour for Delta = 1 h, 6.7e-07/s for a year
+    simulated hit ratio 0.9544, mean time 25.01 ms
+(c) Delta = 3600 s: at most 5,000 origin requests a day
+(c) Delta = 86400 s: at most 400 origin requests a day
+```
+::::
+:::
+
+The third integrative exercise follows one feed page of the photo service from a distant user to the origin and back.
+It combines the round trips of @sec-request-path, the hit ratio of @sec-cdn and the pagination of @sec-apis.
 
 ::: {#exr-the-web-stack-int-1}
 #### One feed page, end to end
@@ -61,8 +201,149 @@ print("(c) offset repeats", sorted(set(page1) & set(offset_page2), reverse=True)
 ::::
 :::
 
-The second integrative exercise designs the delivery of notifications. It combines real-time delivery, connection
-servers, load balancing and reconnection.
+The fourth integrative exercise follows the sessions of the feed from a sticky pool to a stateless one. It combines
+hashing in @sec-load-balancing, the shared store and autoscaling of @sec-stateless-scaling and the self-contained tokens of
+@sec-auth.
+
+::: {#exr-the-web-stack-int-stateless-sessions}
+#### From sticky sessions to tokens
+
+The feed's $146$ servers keep each client's login in memory, and the balancer sends client $x$ to server $g(x) \bmod n$
+(@def-load-balancer (2)). (a) Autoscaling adds a $147$-th server in the morning. What fraction of the logged-in clients
+lose their session, and how many sessions does one crash lose (@def-stateless-service (1)-(2), @exr-lb-modulo-rehash)?
+(b) The sessions move to a shared store. Between which sizes may the pool now vary over the day, and what does the store
+hold and serve at peak (@def-stateless-service (3), @exm-scale-session-store)? (c) The store is replaced by self-contained
+access tokens of lifetime $\ell$ for the $3 \times 10^7$ clients active in the peak hour. Give the issuer's renewal rate
+and the revocation delay for $\ell = 5$, $15$ and $60$ minutes (@def-auth-session-token (4), @exr-auth-token-lifetime).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @exr-lb-modulo-rehash a client keeps its server with probability $1/147$, so $146/147 = 99.3\%$ of the clients are
+sent to a server that does not hold their login: the pool is stateful (@def-stateless-service (2)), and scaling it out logs
+almost everyone out. A crash loses the sessions of one server, $10^8/146 = 6.8 \times 10^5$.
+
+(b) With every login in the store the pool is stateless, and item 3 sizes it freely: $\lceil 58\,101/1200\rceil = 49$
+servers at the mean of feed and uploads and $146$ at the peak (@exm-load-servers, @exm-scale-autoscaling). The store holds
+$10^8$ sessions of $1\,\mathrm{kB}$, $100\,\mathrm{GB}$, and serves one read per feed request, $1.74 \times 10^5$ per
+second at peak.
+
+(c) A self-contained token is checked without a lookup, so the store's reads disappear; in exchange a revoked user keeps
+access for up to $\ell$, and the issuer renews $3 \times 10^7/\ell$ tokens per second (@exr-auth-token-lifetime):
+$10^5$ per second for $5$ minutes, $33\,333$ for $15$ and $8333$ for $60$. The issuer's load and the revocation delay
+trade against each other; at $15$ minutes the issuer serves a fifth of the store's peak reads.
+
+## Python
+
+A count of the hash values that keep their server, then the sizes and rates.
+
+```{.python .run}
+from math import ceil
+n = 146
+kept = sum(1 for g in range(n * (n + 1)) if g % n == g % (n + 1))
+print(f"(a) {kept} of {n * (n + 1)} hash values keep their server: {kept / (n * (n + 1)):.5f} = 1/{n + 1}; "
+      f"{1 - kept / (n * (n + 1)):.1%} of sessions lost; one crash loses {1e8 / n:,.0f}")
+print(f"(b) pool {ceil((57_870 + 231) / 1200)} to {ceil((173_611 + 694) / 1200)} servers; "
+      f"store {1e8 * 1e3 / 1e9:.0f} GB, {174_000:,} reads/s at peak")
+for minutes in (5, 15, 60):
+    print(f"(c) lifetime {minutes:2d} min: {3e7 / (minutes * 60):,.0f} renewals/s, revocation within {minutes} min")
+```
+
+```{.text .run-output}
+(a) 146 of 21462 hash values keep their server: 0.00680 = 1/147; 99.3% of sessions lost; one crash loses 684,932
+(b) pool 49 to 146 servers; store 100 GB, 174,000 reads/s at peak
+(c) lifetime  5 min: 100,000 renewals/s, revocation within 5 min
+(c) lifetime 15 min: 33,333 renewals/s, revocation within 15 min
+(c) lifetime 60 min: 8,333 renewals/s, revocation within 60 min
+```
+::::
+:::
+
+The fifth integrative exercise delivers new posts by long polls that carry a keyset cursor. It combines the pagination of
+@sec-apis with the long polling of @sec-real-time, and shows which hypothesis of each the combination needs.
+
+::: {#exr-the-web-stack-int-cursor-long-poll}
+#### New posts by cursor
+
+The client sends long polls `GET /feed/new?after=c` with timeout $\theta$; the server holds a poll while no visible post
+has a key above $c$, and answers with the $b$ posts of smallest key above $c$, or all of them if fewer
+(@def-web-api (3), @def-real-time-delivery (2)). After a nonempty answer the client sets $c$ to the largest key received.
+Posts have distinct integer keys, are never deleted, and become visible in increasing order of key. (a) Prove that, as
+long as the client keeps polling, every post with a key above the first cursor is delivered exactly once, in increasing
+order of key. Show that the last assumption is needed. (b) With $\mathrm{RTT} = 100\,\mathrm{ms}$ and $b = 20$, a burst of
+$50$ posts becomes visible while a poll is held. When does each answer arrive, and how does the last delay compare with
+the bound of @prp-rt-polling (b)? (c) Bound the polls a client makes in a day of $20$ posts with $\theta = 30\,\mathrm{s}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Every key of an answer is above the cursor it was sent with, and that cursor is at least every key received before,
+so the keys received are strictly increasing, as in @prp-api-keyset-pagination (a): no post twice, and in order. Let $x$
+have key $k$ above the first cursor and suppose it is never delivered. No answer moves the cursor from some $c < k$ to
+some $c' \geq k$: $c' = k$ would deliver $x$, and if $c' > k$, post $c'$ was visible when the answer was computed, so $x$
+was too, by the order of visibility; $k$ lies in $(c, c')$ and the answer held the smallest visible keys above $c$ up
+to $c'$, so it held $k$. Hence every cursor stays below $k$. Once $x$ is visible, every poll has a visible key above its
+cursor and is answered at once, with keys above the cursor and below $k$ (an answer of fewer than $b$ posts holds all
+visible keys above $c$, including $k$). Each answer raises the cursor by at least one, and there are finitely many
+integers between the first cursor and $k$, so after finitely many polls an answer must hold $k$, a contradiction. Without
+the order of visibility the claim fails: with cursor $6$, if post $8$ becomes visible before post $7$, the answer is
+$\{8\}$, the cursor becomes $8$, and post $7$ is never delivered.
+
+(b) The first answer carries $20$ posts and arrives $\mathrm{RTT}/2 = 50\,\mathrm{ms}$ after the burst. The next poll
+reaches the server $\mathrm{RTT}$ after the answer left, finds posts waiting and is answered at once, so the answers
+arrive at $50$, $150$ and $250\,\mathrm{ms}$ with $20$, $20$ and $10$ posts. The last delay, $2.5\,\mathrm{RTT}$, exceeds
+the bound $\frac32\mathrm{RTT} = 150\,\mathrm{ms}$ of @prp-rt-polling (b), whose model answers with all undelivered events;
+a page size trades the delay of bursts for bounded answers, and a burst of $B$ posts takes $\lceil B/b\rceil$ answers, the
+last at $(2\lceil B/b\rceil - 1)\mathrm{RTT}/2$.
+
+(c) By @prp-rt-polling (b), at most $N_e(T) + T/\theta + 1 = 20 + 2880 + 1 = 2901$ polls; the count still holds with pages,
+because every nonempty answer delivers at least one post.
+
+## Python
+
+The cursor protocol on ten posts that become visible in order and with $8$ before $7$, then the burst and the count.
+
+```{.python .run}
+from math import ceil
+
+def deliver(visible_order, b):
+    """Posts received by a client that polls after each post becomes visible, then until nothing is left."""
+    visible, cursor, got = [], 0, []
+    def poll():
+        nonlocal cursor
+        page = sorted(k for k in visible if k > cursor)[:b]
+        if page:
+            got.extend(page); cursor = page[-1]
+        return page
+    for key in visible_order:
+        visible.append(key); poll()
+    while poll():
+        pass
+    return got
+
+print("(a) in key order:", deliver(range(1, 11), 3) == list(range(1, 11)),
+      "| 8 before 7:", sorted(set(range(1, 11)) - set(deliver([1, 2, 3, 4, 5, 6, 8, 7, 9, 10], 3))), "never delivered")
+RTT, B, b = 100, 50, 20
+answers = ceil(B / b)
+print(f"(b) {answers} answers, received at {[RTT / 2 + i * RTT for i in range(answers)]} ms; last delay "
+      f"{(2 * answers - 1) * RTT / 2:.0f} ms against the bound {1.5 * RTT:.0f} ms")
+print(f"(c) at most {20 + 86400 / 30 + 1:.0f} long polls a day")
+```
+
+```{.text .run-output}
+(a) in key order: True | 8 before 7: [7] never delivered
+(b) 3 answers, received at [50.0, 150.0, 250.0] ms; last delay 250 ms against the bound 150 ms
+(c) at most 2901 long polls a day
+```
+::::
+:::
+
+The sixth integrative exercise designs the delivery of notifications. It combines the real-time delivery of
+@sec-real-time, connection servers, the random assignment of @sec-load-balancing and reconnection.
 
 ::: {#exr-the-web-stack-int-2}
 #### Notifications for the photo service
@@ -124,8 +405,8 @@ print(f"(d) {mean / 10:,.0f} reconnections/s in all, {mean / 10 / 50:,.0f} per s
 ::::
 :::
 
-The third integrative exercise authorises a third-party printing service. It combines the OAuth grant, idempotent orders
-and the lifetime of tokens.
+The seventh integrative exercise authorises a third-party printing service. It combines the OAuth grant of @sec-auth,
+idempotent orders from @sec-apis and the lifetime of tokens.
 
 ::: {#exr-the-web-stack-int-3}
 #### A printing partner
@@ -172,6 +453,260 @@ print(f"(c) lifetime 5 min: {renewals:,.0f} renewals/day, {renewals / 86400:.1f}
 (a) 200 ms of network time
 (b) key store 0.84 MB
 (c) lifetime 5 min: 2,400,000 renewals/day, 27.8/s
+```
+::::
+:::
+
+The eighth integrative exercise asks for the tail of a whole feed page. It combines the round trips of
+@sec-request-path, the hit ratio of @sec-cdn and the fan-out and latency budgets of the previous chapter, and finds that
+one thumbnail's miss decides the page's 99th percentile.
+
+::: {#exr-the-web-stack-int-page-tail}
+#### The 99th percentile of a feed page
+
+As in @exr-the-web-stack-int-1, the phone has open connections to an edge at $\mathrm{RTT} = 15\,\mathrm{ms}$, which keeps
+a persistent connection to the origin at $120\,\mathrm{ms}$; the private feed page always goes to the origin, and its ten
+thumbnails are then fetched in parallel, each a hit ($15\,\mathrm{ms}$) with probability $h$ and a miss ($135\,
+\mathrm{ms}$) otherwise, independently. Count each response as arriving with its first byte. (a) With $t_{\mathrm{srv}} =
+40\,\mathrm{ms}$ and $h = 0.99884$, give the median and the 99th percentile of the page (@prp-net-round-trips (c),
+@prp-fan-out-tail (a)). (b) How large must $h$ be for the 99th percentile to equal the median, and what lifetime does that
+need at $0.01$ requests per second (@prp-fan-out-tail (c), @prp-cdn-ttl-hit-ratio (b))? (c) With versioned thumbnails and
+$\Delta = 1$ week, and an origin time $t_{\mathrm{srv}}$ that is now random with 99.5th percentile $80\,\mathrm{ms}$, bound
+the page's 99th percentile, whatever the dependence between the two phases (@prp-latency-budget (d)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The page takes $15 + 120 + 40 = 175\,\mathrm{ms}$ on the open connections. The thumbnail phase is the maximum of ten
+times, so it takes $15\,\mathrm{ms}$ with probability $h^{10}$ and $135\,\mathrm{ms}$ otherwise; $1 - h^{10} = 0.0115$
+by @prp-fan-out-tail (a). Since $\mathbb P(T \leq 190) = 0.9885$, the median is $190\,\mathrm{ms}$ and $t_{0.99} =
+175 + 135 = 310\,\mathrm{ms}$: a hit ratio of $99.9\%$ per thumbnail leaves more than $1\%$ of pages with a miss.
+
+(b) $t_{0.99} = 190$ requires $\mathbb P(\text{some miss}) \leq 0.01$, that is $h \geq 0.99^{1/10} = 0.998995$ by
+@prp-fan-out-tail (c). By @prp-cdn-ttl-hit-ratio (b) this is $\lambda\Delta \geq h/(1 - h) = 994.5$, so $\Delta \geq
+99\,450\,\mathrm{s} = 27.6$ hours at $\lambda = 0.01$: a lifetime of one day is not quite enough.
+
+(c) Take $q_1 = q_2 = 0.995$, so $(1 - q_1) + (1 - q_2) = 0.01$. The page's phase has $t_{0.995} = 135 + 80 = 215\,
+\mathrm{ms}$. With $\lambda\Delta = 0.01 \times 604\,800 = 6048$, $h = 0.999835$ and $1 - h^{10} = 0.00165 \leq 0.005$, so
+the thumbnails' $t_{0.995}$ is $15\,\mathrm{ms}$. By @prp-latency-budget (d) the page's $t_{0.99}$ is at most $215 + 15 =
+230\,\mathrm{ms}$.
+
+## Python
+
+The three parts, and a seeded run of $10^6$ pages for (c) with $t_{\mathrm{srv}}$ equal to $40\,\mathrm{ms}$ plus an
+exponential time whose 99.5th percentile is $80\,\mathrm{ms}$.
+
+```{.python .run}
+import numpy as np
+from math import log
+lam = 0.01
+ratio = lambda delta: lam * delta / (1 + lam * delta)
+h = ratio(86400)
+print(f"(a) h = {h:.5f}, P(some miss among 10) = {1 - h**10:.4f}; median {175 + 15} ms, p99 {175 + 135} ms")
+h_min = 0.99 ** 0.1
+print(f"(b) h >= {h_min:.6f}, lambda*Delta >= {h_min / (1 - h_min):.1f}, Delta >= {h_min / (1 - h_min) / lam / 3600:.1f} h")
+h7 = ratio(7 * 86400)
+print(f"(c) one week: h = {h7:.6f}, P(some miss) = {1 - h7**10:.5f} <= 0.005, bound t_0.99 <= {135 + 80 + 15} ms")
+rng = np.random.default_rng(11)
+pages = 1_000_000
+t_srv = 40 + rng.exponential(40 / log(200), pages)
+thumbs = np.where((rng.random((pages, 10)) < h7).all(axis=1), 15, 135)
+T = 15 + 120 + t_srv + thumbs
+print(f"    simulated: t_0.995 of t_srv {np.quantile(t_srv, 0.995):.1f} ms, t_0.99 of the page {np.quantile(T, 0.99):.1f} ms")
+```
+
+```{.text .run-output}
+(a) h = 0.99884, P(some miss among 10) = 0.0115; median 190 ms, p99 310 ms
+(b) h >= 0.998995, lambda*Delta >= 994.5, Delta >= 27.6 h
+(c) one week: h = 0.999835, P(some miss) = 0.00165 <= 0.005, bound t_0.99 <= 230 ms
+    simulated: t_0.995 of t_srv 80.0 ms, t_0.99 of the page 226.1 ms
+```
+::::
+:::
+
+The ninth integrative exercise caches the pages of a public listing at the edges. It combines the freshness of @sec-cdn
+with the pagination of @sec-apis, and proves how far the guarantee of keyset pagination survives when pages are served
+from copies up to one lifetime old.
+
+::: {#exr-the-web-stack-int-cached-pages}
+#### Pages from the cache
+
+A public listing in increasing order of key is cached at an edge with lifetime $\Delta$, the cache key being the URL with
+its cursor or offset; a page served at time $r$ is the origin's answer computed at some time $s$ with $r - \Delta < s \leq
+r$ (@def-cdn (2)-(3)). A traversal starts at $t_0$ and ends at $t_1$. (a) Prove that under keyset pagination no item is
+returned twice, and that every item present throughout $[t_0 - \Delta, t_1]$ is returned; show that an item present
+throughout $[t_0, t_1]$ may be missed (@prp-api-keyset-pagination (a)). (b) Show that under offset pagination one insertion
+before $t_0$ can make an item appear twice, although nothing changes during the traversal (@prp-api-keyset-pagination (b)).
+(c) With $\Delta = 10\,\mathrm{s}$ and a listing that does not change for an hour, page 1 is requested $2$ times and page 2
+$0.5$ times per second at each of $100$ edges. Give the hit ratios and the origin's requests for the two pages in the hour,
+expected and at most (@prp-cdn-ttl-hit-ratio).
+:::
+
+::: {.callout-note .solution collapse="true" title="Proof"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) Every page, fresh copy or not, holds the $b$ smallest keys above its cursor in the list at the time $s$ it was computed,
+or all of them if fewer, and the next cursor is its largest key. The first part of the proof of
+@prp-api-keyset-pagination (a) uses only that each key of page $j + 1$ is above $c_j$, so the keys are again strictly
+increasing and no item is returned twice. For the second, let $x$ with key $k$ be present throughout $[t_0 - \Delta, t_1]$.
+Each page is requested at some $r \in [t_0, t_1]$ and computed at $s \in (r - \Delta, r] \subset (t_0 - \Delta, t_1]$, so
+$x$ was present when every page was computed. The second part of that proof uses only this: if $c_j < k \leq c_{j+1}$, page
+$j + 1$ held the $b$ smallest keys above $c_j$ present when it was computed, the largest being $c_{j+1} \geq k$, and $x$
+was present, so $x$ was on it; if every
+cursor is below $k$, the last page, with fewer than $b$ items, held every present key above its cursor, including $k$.
+Either way $x$ is returned. An item may be missed if it was inserted in $(t_0 - \Delta, t_0)$: with $b = 2$, let page 1,
+computed at $t_0 - \Delta/2$ from the keys $\{1, 3, 4, 5\}$, be $\{1, 3\}$, let key $2$ be inserted at $t_0 - \Delta/4$ and
+stay; the traversal receives $\{1, 3\}$ from the cache and then $\{4, 5\}$ and an empty page from the origin, and never key
+$2$, which was present throughout $[t_0, t_1]$.
+
+(b) Let the list be $10, 11, \dots, 19$ with $b = 5$, page 1 be cached at $s_1 < t_0$ as $10, \dots, 14$, key $5$ be inserted at
+$s_2 \in (s_1, t_0)$, and page 2 be computed at $s_3 > s_2$. By the argument of @prp-api-keyset-pagination (b), the
+insertion moves every item one position up, so page 2 is $14, \dots, 18$ and item $14$ is returned twice. The pages were
+computed at different times, so for offset pagination the changes that matter are those since the oldest cached page, up to
+$\Delta$ before the traversal.
+
+(c) Since the listing does not change, the cursor after page 1 and hence the URL of page 2 are fixed, and each page is one
+object in the model of @prp-cdn-ttl-hit-ratio (b): $\lambda\Delta = 20$ and $5$, so $h_1 = 20/21 = 0.952$ and $h_2 = 5/6 = 0.833$.
+The edges miss $100(2/21 + 0.5/6) = 17.9$ times per second, $64\,286$ times in the hour, out of $900\,000$ requests;
+@prp-cdn-ttl-hit-ratio (a) bounds them by $2 \times 100 \times (3600/10 + 1) = 72\,200$.
+
+## Python
+
+Check on $2000$ seeded traversals of a listing that changes about once a second, with $b = 5$, $\Delta = 10\,\mathrm{s}$ and
+pages cached by earlier traversals in the last lifetime; then the example of (b) and the numbers of (c).
+
+```{.python .run}
+import numpy as np
+rng = np.random.default_rng(8)
+DELTA, b = 10.0, 5
+
+def traversals(trials=2000):
+    dupes = missed_old = missed_new = 0
+    for _ in range(trials):
+        keys, t = set(rng.choice(1000, 40, replace=False).tolist()), 0.0
+        history = [(t, frozenset(keys))]               # the list after each change
+        while t < 60:
+            t += rng.exponential(1.0)
+            if rng.random() < 0.5 and keys:
+                keys.discard(rng.choice(sorted(keys)))
+            else:
+                keys.add(int(rng.integers(1000)))
+            history.append((t, frozenset(keys)))
+        state_at = lambda s: [k for (u, k) in history if u <= s][-1]
+        t0, cache = 40.0, {}                           # cursor -> (time computed, page)
+        for c in [-1] + sorted(state_at(t0))[b - 1::b]:
+            s = t0 - rng.uniform(0, DELTA)
+            cache[c] = (s, sorted(k for k in state_at(s) if k > c)[:b])
+        r, cursor, got = t0, -1, []
+        while True:
+            if cursor in cache and r - cache[cursor][0] < DELTA:
+                page = cache[cursor][1]
+            else:
+                page = sorted(k for k in state_at(r) if k > cursor)[:b]
+                cache[cursor] = (r, page)
+            got += page
+            if len(page) < b:
+                break
+            cursor, r = page[-1], r + 0.5
+        dupes += len(got) != len(set(got))
+        present = lambda a: set(state_at(a)).intersection(*[k for (u, k) in history if a <= u <= r])
+        missed_old += len(present(t0 - DELTA) - set(got))
+        missed_new += len(present(t0) - present(t0 - DELTA) - set(got))
+    return dupes, missed_old, missed_new
+
+d, mo, mn = traversals()
+print(f"(a) {d} traversals with a duplicate; missed: {mo} items present since t0 - Delta, "
+      f"{mn} items inserted in the last lifetime before t0")
+listing = list(range(10, 20)); page1 = listing[:b]
+listing = [5] + listing; page2 = listing[b:2 * b]
+print(f"(b) offset pages {page1} and {page2}: {sorted(set(page1) & set(page2))} twice")
+h = lambda lam: lam * DELTA / (1 + lam * DELTA)
+print(f"(c) h1 = {h(2):.4f}, h2 = {h(0.5):.4f}; origin in the hour: expected "
+      f"{100 * 3600 * (2 * (1 - h(2)) + 0.5 * (1 - h(0.5))):,.0f}, at most {2 * 100 * (3600 / DELTA + 1):,.0f}, "
+      f"of {100 * 3600 * 2.5:,.0f} requests")
+```
+
+```{.text .run-output}
+(a) 0 traversals with a duplicate; missed: 0 items present since t0 - Delta, 1445 items inserted in the last lifetime before t0
+(b) offset pages [10, 11, 12, 13, 14] and [14, 15, 16, 17, 18]: [14] twice
+(c) h1 = 0.9524, h2 = 0.8333; origin in the hour: expected 64,286, at most 72,200, of 900,000 requests
+```
+::::
+:::
+
+The tenth integrative exercise computes the share of feed requests lost to server crashes. It combines the health checks
+and random assignment of @sec-load-balancing, the stateless pool of @sec-stateless-scaling, the safe and idempotent
+operations of @sec-apis and the sessions of @sec-auth, and ends in an error budget that no section computes.
+
+::: {#exr-the-web-stack-int-error-budget}
+#### Crashes and retries
+
+The feed's $146$ stateless servers receive $57\,870$ requests per second by random assignment. Each server crashes four
+times a year, independently, at times independent of the requests; a crashed server refuses connections at once, and the
+balancer marks it down after $k = 3$ failed probes sent every $\Delta_h = 2\,\mathrm{s}$ with a timeout of $1\,\mathrm{s}$
+(@def-load-balancer (3), @exr-lb-probe-count). (a) Without retries, bound the expected failed requests per crash and per
+year, and their fraction (@prp-lb-random-assignment (b)). (b) The balancer resends a refused `GET /feed` once, to a server
+chosen at random among the others. Why is that allowed and correct (@def-web-api (2), @def-stateless-service (2)), and what
+fraction now fails? (c) May it resend a refused `POST /photos`? What makes it safe, and what does that cost
+(@exr-api-key-store)? (d) If the servers kept the logins in memory instead, how often per year would a user have to log in
+again because of crashes (@def-auth-session-token (3))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A crashed server is marked down at most $2k + 1 = 7\,\mathrm{s}$ after the crash (@exr-lb-probe-count). Under random
+assignment it receives $57\,870/146 = 396$ requests per second in expectation (@prp-lb-random-assignment (b)), whether or
+not it is up, so at most $7 \times 396 = 2775$ fail per crash. With $4 \times 146 = 584$ crashes a year, at most $1.62
+\times 10^6$ of the $57\,870 \times 3.15 \times 10^7 = 1.83 \times 10^{12}$ yearly requests fail, a fraction $8.9 \times
+10^{-7}$.
+
+(b) `GET` is safe and idempotent, so a second attempt has the same effect on the state as one, and the first attempt was
+refused anyway; since the pool is stateless, every server answers it correctly. The retry fails only if its server is
+itself crashed and not yet marked down. Each server spends in expectation at most $4 \times 7 = 28\,\mathrm{s}$ a year in that window, a
+fraction $8.9 \times 10^{-7}$ of the time, independently of the first crash, so the failed fraction falls to at most
+$(8.9 \times 10^{-7})^2 = 7.9 \times 10^{-13}$: in a typical year no feed request fails from a crash, and the cost is one
+extra data-centre round trip for $8.9 \times 10^{-7}$ of the requests.
+
+(c) Not blindly: `POST` is not idempotent, and if the server crashed after storing the photo but before answering, a
+resend would store it twice. With an idempotency key recorded in a store that every server reaches, the retry on another
+server returns the first outcome, or performs the upload once if there is none (@exr-api-idempotency-key-proof). Keeping a
+day of keys costs $2 \times 10^7 \times 84\,\mathrm{B} = 1.7\,\mathrm{GB}$ (@exr-api-key-store).
+
+(d) A crash then deletes the session records of one server, about $10^8/146 = 6.8 \times 10^5$ users, and each server
+crashes four times a year, so every user logs in again about four times a year; with sessions in a shared store, never.
+
+## Python
+
+The four parts, and a seeded run of $1000$ years of crashes counting the years in which two crash windows overlap, the
+only years in which a retried request can fail.
+
+```{.python .run}
+import numpy as np
+n, lam, year = 146, 57_870, 365 * 86400
+crashes, window = 4 * n, 2 * 3 + 1
+failed = crashes * window * lam / n
+p_fail = failed / (lam * year)
+print(f"(a) {window * lam / n:,.0f} failed requests per crash, {failed:,.0f} a year, fraction {p_fail:.1e}")
+p_other = 4 * window / year
+print(f"(b) a retry meets a crashed server with probability {p_other:.1e}; failed fraction {p_fail * p_other:.1e}")
+rng = np.random.default_rng(4)
+overlap = sum(np.any(np.diff(np.sort(rng.uniform(0, year, rng.poisson(crashes)))) < window) for _ in range(1000))
+print(f"    simulated: {overlap / 10:.1f}% of 1000 years have two crash windows overlapping")
+print(f"(c) idempotency keys for a day of uploads: {2e7 * 84 / 1e9:.2f} GB")
+print(f"(d) sessions in memory: {crashes / n:.0f} forced logins per user and year, {1e8 / n:,.0f} per crash")
+```
+
+```{.text .run-output}
+(a) 2,775 failed requests per crash, 1,620,360 a year, fraction 8.9e-07
+(b) a retry meets a crashed server with probability 8.9e-07; failed fraction 7.9e-13
+    simulated: 7.6% of 1000 years have two crash windows overlapping
+(c) idempotency keys for a day of uploads: 1.68 GB
+(d) sessions in memory: 4 forced logins per user and year, 684,932 per crash
 ```
 ::::
 :::
