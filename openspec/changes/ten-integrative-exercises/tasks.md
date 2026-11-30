@@ -7,7 +7,7 @@
 
 ## 2. Write the exercises (one chapter per brief, E4)
 
-- [ ] 2.1 Fundamentals of Mathematics for Physicists (15 chapters, 104 exercises); verify `check_content.py fundamentals-of-mathematics-for-physicists --run --figures` has 0 findings and `harvest.py` no problems
+- [x] 2.1 Fundamentals of Mathematics for Physicists (15 chapters, 104 exercises); verify `check_content.py fundamentals-of-mathematics-for-physicists --run --figures` has 0 findings and `harvest.py` no problems
 - [ ] 2.2 Fundamentals of Theoretical Physics (10 chapters below ten, 62 exercises); same verification
 - [ ] 2.3 Kaluza-Klein Theories (8 chapters, 56 exercises); same verification
 - [ ] 2.4 Fundamentals of Mathematics for Machine Learning and Fundamentals of Machine Learning (5 chapters, 35 exercises); same verification, with their existing findings unchanged apart from the new exercises
