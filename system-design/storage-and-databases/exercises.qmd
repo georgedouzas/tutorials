@@ -5,7 +5,93 @@ pagetitle: "Storage and databases: exercises"
 # Exercises {#sec-storage-and-databases-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first designs the photo service's metadata database.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first three turn
+the photo documents into tables in normal form, design the metadata database with its indexes, and build an LSM store
+whose Bloom filters spare its reads. The middle four race two clients on a denormalised like count, ask why a caption
+search needs its own index, make an upload one transaction across a table, a counter and the search index, and lay the
+metadata out as SSTables on a distributed file system. The last three build snapshot isolation from timestamped
+versions, prove that an inverted index kept in segments answers its queries correctly, and size the single writer of the
+metadata database at the peak upload rate.
+
+The first integrative exercise combines the two neighbouring sections at the start of the chapter. It starts from the
+document model of @sec-data-models and normalises the photo documents with the dependencies and the decomposition
+theorem of @sec-schema-design.
+
+::: {#exr-storage-and-databases-int-documents-to-tables}
+#### From documents to tables
+
+A first version of the photo service stores each photo as a document (@def-data-model (3)) with the fields `photo_id`,
+`caption`, `owner` (an object with `user_id` and `name`) and `likes` (the list of the users who liked it). (a) Which
+normal form fails for a table with one row per document (@def-normal-forms (1))? Flatten it to a relation
+`photo_likes(photo_id, caption, owner_id, owner_name, liker_id)` with one row per like, give its functional dependencies
+and its candidate key, and say which of 2NF, 3NF and BCNF it satisfies. (b) Decompose it into BCNF in two splits and show
+that each split is lossless (@prp-lossless-decomposition (b)). (c) For $P$ photos by $U$ owners with $\ell$ likes each,
+count the stored values before and after, evaluate the counts for $P = 10^4$, $U = 10^3$, $\ell = 20$, and say what the
+flattened table cannot store.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The list of likes is a repeated group, so the table of documents is not in 1NF (@def-normal-forms (1)); neither is
+the nested `owner`. In `photo_likes` the dependencies are $\mathrm{photo\_id} \to \{\mathrm{caption}, \mathrm{owner\_id}\}$
+and $\mathrm{owner\_id} \to \mathrm{owner\_name}$, hence $\mathrm{photo\_id} \to \mathrm{owner\_name}$, and nothing
+determines `liker_id` but itself. The candidate key is $\{\mathrm{photo\_id}, \mathrm{liker\_id}\}$: it determines every
+attribute, a photo with two likes shows that `photo_id` alone does not, and a user who likes two photos shows that
+`liker_id` alone does not; every key must contain `liker_id`, and with it `photo_id`, assuming that captions and owners do
+not identify photos. The non-prime attribute `caption` depends on the proper subset $\{\mathrm{photo\_id}\}$ of the key,
+so the relation is in 1NF but not in 2NF, and hence not in 3NF or BCNF.
+
+(b) First split with $X = \{\mathrm{photo\_id}\}$, $Y = \{\mathrm{caption}, \mathrm{owner\_id}, \mathrm{owner\_name}\}$
+and $Z = \{\mathrm{liker\_id}\}$: since $X \to Y$ holds, @prp-lossless-decomposition (b) gives `photos_wide(photo_id,
+caption, owner_id, owner_name)` $\bowtie$ `likes(photo_id, liker_id)` $=$ `photo_likes`. Then split `photos_wide` with
+$X = \{\mathrm{owner\_id}\}$, $Y = \{\mathrm{owner\_name}\}$ and $Z = \{\mathrm{photo\_id}, \mathrm{caption}\}$, lossless
+by the same part, into `users(owner_id, owner_name)` and `photos(photo_id, caption, owner_id)`; the chain of two lossless
+splits is lossless (@exm-ld-chain). `photos` and `users` have a single-attribute key that is the left side of every
+nontrivial dependency, and `likes` has only trivial ones, so all three are in BCNF (@def-normal-forms (4)).
+
+(c) Before, $5P\ell = 10^6$ values; after, $3P + 2U + 2P\ell = 3 \times 10^4 + 2 \times 10^3 + 4 \times 10^5 = 432\,000$,
+a ratio of $0.432$, which tends to $2/5$ as $\ell$ grows. The flattened table has a row only per like: a new photo
+cannot be stored before its first like, and removing its last like deletes the photo, the insertion and deletion
+anomalies of @exm-nf-anomalies.
+
+## Python
+
+The dependencies, the key, the join of the three projections and the counts on a random instance with $P = 10^4$,
+$U = 10^3$, $\ell = 20$.
+
+```{.python .run}
+import random
+random.seed(1)
+P, U, l = 10**4, 10**3, 20
+owner = {p: random.randrange(U) for p in range(P)}
+r = {(p, f"caption {p}", owner[p], f"user {owner[p]}", u) for p in range(P) for u in random.sample(range(10**5), l)}
+def proj(rel, idx):
+    return {tuple(row[i] for i in idx) for row in rel}
+def fd(rel, X, Y):
+    seen = {}
+    return all(seen.setdefault(tuple(row[i] for i in X), tuple(row[i] for i in Y)) == tuple(row[i] for i in Y) for row in rel)
+print("photo_id -> caption, owner_id:", fd(r, [0], [1, 2]), "| owner_id -> owner_name:", fd(r, [2], [3]),
+      "| photo_id -> liker_id:", fd(r, [0], [4]), "| (photo_id, liker_id) is a key:", len(proj(r, [0, 4])) == len(r))
+photos, users, likes = proj(r, [0, 1, 2]), proj(r, [2, 3]), proj(r, [0, 4])
+name = dict(users); info = {p: (c, o) for p, c, o in photos}
+rejoined = {(p, info[p][0], info[p][1], name[info[p][1]], u) for p, u in likes}
+print("join equals r:", rejoined == r)
+before, after = 5 * len(r), 3 * len(photos) + 2 * len(users) + 2 * len(likes)
+print(f"values before {before}, after {after} (users {len(users)}), ratio {after / before:.3f}")
+```
+
+```{.text .run-output}
+photo_id -> caption, owner_id: True | owner_id -> owner_name: True | photo_id -> liker_id: False | (photo_id, liker_id) is a key: True
+join equals r: True
+values before 1000000, after 432000 (users 1000), ratio 0.432
+```
+::::
+:::
+
+The second integrative exercise designs the metadata database of the photo service. It combines the normal forms of
+@sec-schema-design with the indexes and the B-tree height of @sec-storage-engines, the next section.
 
 ::: {#exr-storage-and-databases-int-1}
 #### The metadata database
@@ -58,7 +144,9 @@ H <= 4
 ::::
 :::
 
-The second exercise builds a small LSM store with Bloom filters and checks the read cost against the proposition.
+The third integrative exercise builds a small LSM store with Bloom filters and checks its read cost against the
+proposition. It stays within @sec-storage-engines but joins its two structures, the LSM tree of item 3 and the filter of
+item 4, with the probability of @prp-bloom-false-positive.
 
 ::: {#exr-storage-and-databases-int-2}
 #### An LSM store with filters
@@ -122,7 +210,177 @@ after major compaction: mean reads 0.0104, f = 0.0082
 ::::
 :::
 
-The third exercise makes an upload one transaction across the table, a counter and the search index.
+The fourth integrative exercise races two clients on a denormalised counter. The counter comes from the denormalisation
+of @sec-schema-design, and the race, its precedence graph and its repairs from @sec-transactions.
+
+::: {#exr-storage-and-databases-int-counter-race}
+#### A like count under concurrency
+
+The `photos` table keeps a denormalised `like_count` (@def-normal-forms, last paragraph; @exr-nf-like-count), and a like
+inserts a row into `likes` and adds one to the count. (a) Which constraint does the denormalised column add, and why does
+the normalised schema not need it? (b) Two clients like photo $1$ at once. Each reads the count $c$, inserts its row
+($l_1$ or $l_2$) and writes back the value it read plus one, in the schedule $r_1(c)\,r_2(c)\,w_1(l_1)\,w_2(l_2)\,
+w_1(c)\,w_2(c)$. Name the anomaly (@def-transaction-isolation (3)), draw the precedence graph and decide with
+@prp-serializability (a) whether the schedule is serialisable; what are the count and the number of likes afterwards?
+(c) Give two repairs, one with SQLite's single writer and one with two-phase locking (@def-transaction-isolation (5)),
+and say what each does with the schedule of (b).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The constraint is that `like_count` equals the number of rows of `likes` for the photo. In the normalised schema the
+count is not stored but computed by `COUNT(*)` over the photo's range of the `likes` key, so there is nothing to keep
+equal; the denormalised column saves that count at every read and pays with a constraint that every write must keep,
+which is the consistency of @def-transaction-isolation (1).
+
+(b) Both transactions read $c$ and both write it, and the first write is overwritten unread: a lost update
+(@def-transaction-isolation (3)). On the item $c$, $r_1(c)$ precedes $w_2(c)$, giving $T_1 \to T_2$, and $r_2(c)$
+precedes $w_1(c)$, giving $T_2 \to T_1$; the rows $l_1$ and $l_2$ are different items and add no edge. The graph has the
+cycle $T_1 \to T_2 \to T_1$, so by @prp-serializability (a) the schedule is not conflict-serialisable. Starting from
+$c = 0$, the count ends at $1$ while `likes` has $2$ rows: the constraint of (a) is broken although each transaction
+alone keeps it.
+
+(c) First repair: make each like one write transaction, `BEGIN IMMEDIATE`, the insert, and `UPDATE photos SET like_count =
+like_count + 1`. SQLite serialises writes, so the second `BEGIN IMMEDIATE` is refused (or waits) while the first is open,
+the schedule of (b) cannot occur, and the second like runs after the first and reads its result. Second repair: two-phase
+locking. Both transactions take shared locks on $c$ for their reads; each then needs an exclusive lock on $c$, which
+conflicts with the other's shared lock, so they deadlock (@exm-ser-2pl-deadlock). The database aborts one, the other
+commits, and the aborted one retries and reads the new count; by @prp-serializability (b) every schedule that completes is
+serialisable. Either way the count equals the number of likes.
+
+## Python
+
+The precedence graph of (b), the lost update with two SQLite connections, and the repair with one write transaction per
+like, whose second writer is refused while the first is open.
+
+```{.python .run}
+import sqlite3, tempfile, os
+from graphlib import TopologicalSorter, CycleError
+def serial_order(s):
+    ts = TopologicalSorter({t: set() for t, _, _ in s})
+    for i, a in enumerate(s):
+        for b in s[i + 1:]:
+            if a[0] != b[0] and a[2] == b[2] and "w" in (a[1], b[1]):
+                ts.add(b[0], a[0])
+    try:
+        return list(ts.static_order())
+    except CycleError:
+        return None
+s = [(1, "r", "c"), (2, "r", "c"), (1, "w", "l1"), (2, "w", "l2"), (1, "w", "c"), (2, "w", "c")]
+print("(b) serial order:", serial_order(s))
+path = os.path.join(tempfile.mkdtemp(), "likes.db")
+a, b = (sqlite3.connect(path, isolation_level=None, timeout=0) for _ in range(2))
+a.executescript("""CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, like_count INT NOT NULL DEFAULT 0); INSERT INTO photos(photo_id) VALUES (1);
+                   CREATE TABLE likes(photo_id INT, user_id INT, PRIMARY KEY (photo_id, user_id));""")
+def state():
+    return a.execute("SELECT like_count, (SELECT COUNT(*) FROM likes) FROM photos").fetchone()
+ca = a.execute("SELECT like_count FROM photos WHERE photo_id = 1").fetchone()[0]
+cb = b.execute("SELECT like_count FROM photos WHERE photo_id = 1").fetchone()[0]
+for conn, user, c in ((a, 10, ca), (b, 20, cb)):
+    conn.execute("INSERT INTO likes VALUES (1, ?)", (user,))
+    conn.execute("UPDATE photos SET like_count = ? WHERE photo_id = 1", (c + 1,))
+print("(b) read then write: like_count %d, likes %d" % state())
+a.execute("UPDATE photos SET like_count = (SELECT COUNT(*) FROM likes WHERE photo_id = 1)")
+def like(conn, user):
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("INSERT INTO likes VALUES (1, ?)", (user,))
+    conn.execute("UPDATE photos SET like_count = like_count + 1 WHERE photo_id = 1")
+a.execute("BEGIN IMMEDIATE"); a.execute("INSERT INTO likes VALUES (1, 30)")
+try:
+    like(b, 40)
+except sqlite3.OperationalError as e:
+    print("(c) second writer refused while the first is open:", e.sqlite_errorname)
+a.execute("UPDATE photos SET like_count = like_count + 1 WHERE photo_id = 1"); a.execute("COMMIT")
+like(b, 40); b.execute("COMMIT")
+print("(c) one transaction per like: like_count %d, likes %d" % state())
+```
+
+```{.text .run-output}
+(b) serial order: None
+(b) read then write: like_count 1, likes 2
+(c) second writer refused while the first is open: SQLITE_BUSY
+(c) one transaction per like: like_count 4, likes 4
+```
+::::
+:::
+
+The fifth integrative exercise asks why a search of the captions needs an index of its own. It sets the B-tree and its
+height from @sec-storage-engines against the inverted index of @sec-full-text-search and counts the pages each reads.
+
+::: {#exr-storage-and-databases-int-infix-search}
+#### Why captions need their own index
+
+After five years the service holds $3.65 \times 10^{10}$ captions of $50$ bytes in $4096$-byte pages. (a) An index on
+`photos(caption)` (@def-storage-engine (1)) finds the captions with a given prefix. Why can it not answer `caption LIKE
+'%harbour%'`, and how many pages does the scan read (@exm-ii-like-scan)? (b) In an inverted index (@def-inverted-index
+(2)) the term dictionary is a B-tree with $t = 128$ (@exm-bt-page-fanout) over $10^7$ terms, and the posting list of
+"harbour" has $\mathrm{df} = 10^6$ entries of $4$ bytes (@exr-ii-index-size). Bound the pages a query for "harbour" reads
+with @prp-btree-height, and compare with (a). (c) Check the three query plans, the infix pattern, a prefix range and an
+FTS5 `MATCH`, in SQLite, and that `LIKE` and `MATCH` return the same captions on a sample.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The index stores the captions in sorted order, so the captions with a given prefix form one key range, found by one
+descent; the captions that contain "harbour" somewhere are scattered over the whole order, since sorting by the first
+characters says nothing about the later ones. The query reads every caption: $3.65 \times 10^{10} \times 50/4096 = 4.46
+\times 10^8$ pages.
+
+(b) By @prp-btree-height, $H \leq \log_{128}((10^7 + 1)/2) = 3.18$, so $H \leq 3$ and the term's entry is found in at
+most $4$ page reads. Its posting list has $4 \times 10^6$ bytes, $\lceil 4 \times 10^6/4096\rceil = 977$ pages if stored
+contiguously. The query reads at most $981$ pages, about $4.5 \times 10^5$ times fewer than the scan, and the work is
+proportional to $\mathrm{df}$, the size of the answer, rather than to the collection.
+
+(c) SQLite scans for the infix pattern, searches the caption index for the range `caption >= 'harbour' AND caption <
+'harbous'`, which is the prefix query, and passes the `MATCH` constraint to the FTS5 virtual table, which answers it from
+its own inverted index (the plan's `INDEX 0:M1`). On captions of three distinct words out of ten, "harbour" occurs in a
+fraction $3/10$ of them, and both queries return the same set.
+
+## Python
+
+The page counts, the three plans, and the two queries on $10^5$ random captions.
+
+```{.python .run}
+import sqlite3, math, random
+captions, page = 3.65e10, 4096
+print(f"(a) scan: {captions * 50 / page:.2e} pages")
+H = math.floor(math.log((1e7 + 1) / 2, 128))
+post = math.ceil(1e6 * 4 / page)
+print(f"(b) term B-tree H <= {H}, {H + 1} pages; postings {post} pages; total {H + 1 + post}, ratio {captions * 50 / page / (H + 1 + post):.1e}")
+db = sqlite3.connect(":memory:")
+db.executescript("""CREATE TABLE photos(photo_id INTEGER PRIMARY KEY, caption TEXT); CREATE INDEX by_caption ON photos(caption);
+                    CREATE VIRTUAL TABLE captions USING fts5(caption);""")
+random.seed(4)
+words = ["sunset", "harbour", "night", "market", "boats", "old", "wall", "quiet", "morning", "city"]
+rows = [(i, " ".join(random.sample(words, 3))) for i in range(10**5)]
+db.executemany("INSERT INTO photos VALUES (?, ?)", rows); db.executemany("INSERT INTO captions(rowid, caption) VALUES (?, ?)", rows)
+for q in ("SELECT photo_id FROM photos WHERE caption LIKE '%harbour%'",
+          "SELECT photo_id FROM photos WHERE caption >= 'harbour' AND caption < 'harbous'",
+          "SELECT rowid FROM captions WHERE captions MATCH 'harbour'"):
+    print("(c)", [r[-1] for r in db.execute("EXPLAIN QUERY PLAN " + q)])
+like = {r[0] for r in db.execute("SELECT photo_id FROM photos WHERE caption LIKE '%harbour%'")}
+match = {r[0] for r in db.execute("SELECT rowid FROM captions WHERE captions MATCH 'harbour'")}
+print(f"(c) LIKE and MATCH find the same {len(like)} of {len(rows)} captions: {like == match}")
+```
+
+```{.text .run-output}
+(a) scan: 4.46e+08 pages
+(b) term B-tree H <= 3, 4 pages; postings 977 pages; total 981, ratio 4.5e+05
+(c) ['SCAN photos']
+(c) ['SEARCH photos USING COVERING INDEX by_caption (caption>? AND caption<?)']
+(c) ['SCAN captions VIRTUAL TABLE INDEX 0:M1']
+(c) LIKE and MATCH find the same 30018 of 100000 captions: True
+```
+::::
+:::
+
+The sixth integrative exercise makes an upload one transaction across the table, a counter and the search index. It
+combines the transactions of @sec-transactions with the object store of @sec-storage-services and the inverted index of
+@sec-full-text-search.
 
 ::: {#exr-storage-and-databases-int-3}
 #### An atomic upload with search
@@ -187,6 +445,400 @@ print("search:", [(r[0], round(r[1], 3)) for r in db.execute("SELECT rowid, bm25
 photo_count: [(1, 2), (2, 3)] | rows: 5
 orphaned objects: ['photos/u1/3.jpg']
 search: [(2, -0.336), (1, -0.296)]
+```
+::::
+:::
+
+The seventh integrative exercise lays the photo metadata out as Bigtable does. It combines the wide-column model of
+@sec-data-models, the LSM tree and Bloom filters of @sec-storage-engines and the distributed file system of
+@sec-storage-services, and shows why the three fit together.
+
+::: {#exr-storage-and-databases-int-sstables-on-dfs}
+#### SSTables on a distributed file system
+
+The metadata of five years of photos ($3.65 \times 10^{10}$ rows of $1\,\mathrm{kB}$) is kept in a wide-column store
+(@def-data-model (4)) whose SSTables (@def-storage-engine (3)) are files of one $64\,\mathrm{MB}$ chunk on a distributed
+file system with three replicas, whose master keeps under $64$ bytes per chunk (@def-storage-kinds (4),
+@exm-st-gfs-metadata). (a) How many SSTables are there, how much chunk metadata does the master keep, and how does that
+compare with storing each row as its own file (@exr-st-master-memory)? (b) Each SSTable has a Bloom filter with $10$ bits
+per key and $k = 7$. How much memory do the filters take, and how many SSTables does a lookup read on average for a
+missing row and at most for a row in the oldest of a tablet's $L = 8$ SSTables (@prp-bloom-false-positive (c))? (c) The
+row key is `user_id#(max_time - taken)` (@exr-dm-row-keys), so a profile page is a scan of one user's range. Why do the
+filters not help the scan, and how many of the $8$ SSTables does it read if each was flushed from a memtable of $2000$
+uploads by $1000$ users chosen uniformly?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) The rows take $3.65 \times 10^{13}\,\mathrm{B} = 36.5\,\mathrm{TB}$, $109.5\,\mathrm{TB}$ in replicas, in
+$\lceil 3.65 \times 10^{13}/(6.4 \times 10^7)\rceil = 5.7 \times 10^5$ SSTables, for which the master keeps at most
+$36.5\,\mathrm{MB}$. One file per row would put $3.65 \times 10^{10}$ names of $64$ bytes in the master's namespace,
+$2.3\,\mathrm{TB}$, more than one machine's memory. The LSM tree turns many small writes into few large immutable files
+written once, which is the workload for which the distributed file system is designed.
+
+(b) $3.65 \times 10^{10}$ keys at $10$ bits are $45.6\,\mathrm{GB}$ of filters, spread over the servers of the tablets.
+With $k = 7$ the rate is $f = (1 - e^{-0.7})^7 = 0.0082$ (@prp-bloom-false-positive (c) gives the optimum $k = 6.9$). A
+missing row reads an SSTable only on a false positive, so by linearity of expectation $8f = 0.066$ SSTables on average.
+A row in the oldest SSTable is read there, and each of the $7$ newer ones is read only on a false positive: at most
+$1 + 7f = 1.057$ on average.
+
+(c) A filter answers whether one key may be in its SSTable; a scan asks for every key in a range, whose keys are not known
+in advance, so the filters cannot rule a table out. Extended to a range, the read rule of @def-storage-engine (3) reads
+every SSTable that holds rows of the range and merges them, newest version first. An SSTable contains at least one of the user's uploads with probability
+$1 - (1 - 1/1000)^{2000} = 0.865$, so the scan touches $8 \times 0.865 = 6.92$ SSTables on average, and one after a major
+compaction. Point lookups are cheap in an LSM store with filters; range scans pay for the number of SSTables, which is
+what compaction keeps small.
+
+## Python
+
+The estimates, a simulation of the filters of $8$ SSTables of $2000$ keys, and the count of SSTables that a user's range
+meets.
+
+```{.python .run}
+import math, numpy as np, zlib
+photos = 2e7 * 365 * 5
+data = photos * 1e3
+sstables = math.ceil(data / 64e6)
+print(f"(a) data {data / 1e12:.1f} TB, {3 * data / 1e12:.1f} TB in replicas; {sstables:.2e} SSTables of one chunk; "
+      f"master <= {sstables * 64 / 1e6:.1f} MB; one file per record: {photos * 64 / 1e12:.1f} TB of namespace")
+f = (1 - math.exp(-0.7))**7
+L = 8
+print(f"(b) filters {photos * 10 / 8 / 1e9:.1f} GB; f = {f:.4f}; missing key {L * f:.3f} SSTable reads, "
+      f"present key in the oldest <= {1 + (L - 1) * f:.3f}")
+K, BITS, n = 7, 10, 2000
+def positions(key, m):
+    return np.random.default_rng(zlib.crc32(key.encode())).integers(0, m, K)
+filters = []
+for j in range(L):
+    bits = np.zeros(BITS * n, bool)
+    for i in range(n):
+        bits[positions(f"row{j}-{i}", BITS * n)] = True
+    filters.append(bits)
+reads = [sum(b[positions(f"absent{q}", BITS * n)].all() for b in filters) for q in range(5000)]
+print(f"(b) simulated: {np.mean(reads):.3f} SSTable reads per missing key")
+import random
+random.seed(7)
+MAX, t, tables = 10**10, 0, []
+for j in range(L):
+    rows = []
+    for _ in range(n):
+        t += 1; rows.append(f"{random.randrange(1000):06d}#{MAX - t:010d}")
+    tables.append(sorted(rows))
+touched = [sum(any(k.startswith(f"{u:06d}#") for k in tb) for tb in tables) for u in range(1000)]
+print(f"(c) a user's range touches {np.mean(touched):.2f} of {L} SSTables on average (expected {L * (1 - (1 - 1 / 1000)**n):.2f}); "
+      f"after a major compaction 1")
+```
+
+```{.text .run-output}
+(a) data 36.5 TB, 109.5 TB in replicas; 5.70e+05 SSTables of one chunk; master <= 36.5 MB; one file per record: 2.3 TB of namespace
+(b) filters 45.6 GB; f = 0.0082; missing key 0.066 SSTable reads, present key in the oldest <= 1.057
+(b) simulated: 0.067 SSTable reads per missing key
+(c) a user's range touches 6.90 of 8 SSTables on average (expected 6.92); after a major compaction 1
+```
+::::
+:::
+
+The eighth integrative exercise builds snapshot isolation from versions. The timestamps of the wide-column model of
+@sec-data-models and the newest-first read of the LSM tree of @sec-storage-engines give the snapshots, and the isolation
+levels and precedence graphs of @sec-transactions say what they guarantee and what they miss.
+
+::: {#exr-storage-and-databases-int-snapshot-versions}
+#### Snapshots from timestamped versions
+
+A store keeps every key as a list of versions with commit timestamps, as in @def-data-model (4). One counter issues all
+timestamps. A transaction receives a start timestamp $s$, reads for each key the newest version with timestamp at most
+$s$ (its own writes first), buffers its writes, and at commit aborts if a key it writes has a version newer than $s$;
+otherwise it receives a commit timestamp $c$ and appends its versions. (a) Show that this is snapshot isolation
+(@def-transaction-isolation (4)) and that it has no dirty or non-repeatable reads. (b) A compaction (@def-storage-engine
+(3)) may drop old versions. Let $s_{\min}$ be the smallest start timestamp of the open transactions. Prove that a version
+can be dropped if the next version of the same key has a timestamp at most $s_{\min}$, and that a version must stay if it
+is the newest or if its timestamp is at most $s_{\min}$ and the next one's is larger. (c) A shared album must
+keep at least one of its two admins $a$ and $b$. $T_1$ and $T_2$ start together, each reads $a = b = 1$, and $T_1$ writes
+$a = 0$, $T_2$ writes $b = 0$. Do both commit? Is the schedule serialisable (@prp-serializability (a))? (d) Repair it by
+materialising the conflict in a shared row (@exm-tx-phantom).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Take each commit, its check and its appends as one atomic step. A version with timestamp at most $s$ was committed
+before the transaction started, because the counter gives every later commit a larger timestamp, and the newest such version is the committed value as of the start; this is the read
+rule of snapshot isolation, and the commit check is its first-committer-wins rule (@def-transaction-isolation (4)).
+Uncommitted writes are buffered and have no version, so no read sees them: no dirty reads. Two reads of a key by one
+transaction use the same $s$ and a version list that only grows by versions newer than $s$, so they return the same value
+(unless the transaction itself wrote the key in between): no non-repeatable reads. The lookup is the read rule of the LSM
+tree, newest first, restricted to timestamps at most $s$.
+
+(b) Let a key have versions $\tau_1 < \tau_2 < \cdots < \tau_v$. Every open transaction has $s \geq s_{\min}$, and every
+future one has $s$ larger than every timestamp issued so far. A reader with start $s$ reads $\tau_j = \max\{\tau_i \leq
+s\}$. If $\tau_{i+1} \leq s_{\min}$, every present or future reader has $\tau_{i+1} \leq s$, so it reads a version at
+least $\tau_{i+1} > \tau_i$ and never version $i$, which can be dropped. The newest version is read by every future
+transaction, so it must stay. If $\tau_i \leq s_{\min} < \tau_{i+1}$, the open transaction with start $s_{\min}$ reads
+version $i$, so it must stay too. The rule is safe rather than exact: a version between $s_{\min}$ and the newest is
+needed only if some open transaction started between its timestamp and the next one, and the rule keeps it in any case. A
+long-running reader therefore keeps every later version of the keys it might read.
+
+(c) Both commit: each writes one key, and neither key has a version newer than the writer's start, so the
+first-committer-wins check passes, and the album ends with no admin. This is write skew (@def-transaction-isolation (3),
+@exm-tx-write-skew). In the schedule $r_1(a)\,r_1(b)\,r_2(a)\,r_2(b)\,w_1(a)\,w_2(b)$, $r_2(a)$ precedes $w_1(a)$, giving
+$T_2 \to T_1$, and $r_1(b)$ precedes $w_2(b)$, giving $T_1 \to T_2$: a cycle, so by @prp-serializability (a) it is not
+serialisable, although snapshot isolation allows it.
+
+(d) Store the number of admins in a row `admins` that every removal reads and decrements. Both transactions now write
+`admins`; the first commits and creates a version newer than the second's start, so the second aborts, and when it
+retries it reads $a = 0$ and does not remove $b$. The conflict that was spread over two rows is now on one row, where the
+commit check sees it.
+
+## Python
+
+The store with its compaction rule, a reader that keeps old versions alive, the write skew with its precedence graph, and
+the repair.
+
+```{.python .run}
+import itertools
+from graphlib import TopologicalSorter, CycleError
+class Store:
+    def __init__(self, init):
+        self.clock = itertools.count(1)
+        self.versions = {k: [(0, v)] for k, v in init.items()}    # (commit timestamp, value), oldest first
+    def begin(self):
+        return {"s": next(self.clock), "writes": {}}
+    def read(self, tx, key):
+        if key in tx["writes"]:
+            return tx["writes"][key]
+        return next(v for ts, v in reversed(self.versions[key]) if ts <= tx["s"])   # newest first, as an LSM read
+    def commit(self, tx):
+        if any(ts > tx["s"] for k in tx["writes"] for ts, _ in self.versions[k]):   # first committer wins
+            return False
+        c = next(self.clock)
+        for k, v in tx["writes"].items():
+            self.versions[k].append((c, v))
+        return True
+    def compact(self, s_min):
+        for k, vs in self.versions.items():
+            keep = [i for i in range(len(vs)) if i + 1 == len(vs) or vs[i + 1][0] > s_min]
+            self.versions[k] = [vs[i] for i in keep]
+db = Store({"x": 0})
+old = db.begin()
+for _ in range(3):
+    t = db.begin(); t["writes"]["x"] = db.read(t, "x") + 1; db.commit(t)
+new = db.begin()
+print("(a) old snapshot reads", db.read(old, "x"), "| new reads", db.read(new, "x"), "| versions", db.versions["x"])
+db.compact(old["s"])
+print("(b) compaction while old is open keeps", len(db.versions["x"]), "versions | old still reads", db.read(old, "x"))
+db.compact(new["s"])
+print("(b) compaction after old ends keeps", db.versions["x"], "| new still reads", db.read(new, "x"))
+def skew(shared):
+    db = Store({"a": 1, "b": 1, "admins": 2})
+    t1, t2 = db.begin(), db.begin()
+    for t, me in ((t1, "a"), (t2, "b")):
+        if db.read(t, "a") + db.read(t, "b") == 2:
+            t["writes"][me] = 0
+            if shared:
+                t["writes"]["admins"] = db.read(t, "admins") - 1
+    r = (db.commit(t1), db.commit(t2))
+    end = db.begin()
+    return r, db.read(end, "a") + db.read(end, "b")
+print("(c) commits", *skew(False), "admins left")
+s = [(1, "r", "a"), (1, "r", "b"), (2, "r", "a"), (2, "r", "b"), (1, "w", "a"), (2, "w", "b")]
+ts = TopologicalSorter({1: set(), 2: set()})
+for i, p in enumerate(s):
+    for q in s[i + 1:]:
+        if p[0] != q[0] and p[2] == q[2] and "w" in (p[1], q[1]):
+            ts.add(q[0], p[0])
+try:
+    print("(c) serial order", list(ts.static_order()))
+except CycleError:
+    print("(c) precedence graph has a cycle")
+print("(d) with the shared row: commits", *skew(True), "admins left")
+```
+
+```{.text .run-output}
+(a) old snapshot reads 0 | new reads 3 | versions [(0, 0), (3, 1), (5, 2), (7, 3)]
+(b) compaction while old is open keeps 4 versions | old still reads 0
+(b) compaction after old ends keeps [(7, 3)] | new still reads 3
+(c) commits (True, True) 0 admins left
+(c) precedence graph has a cycle
+(d) with the shared row: commits (True, False) 1 admins left
+```
+::::
+:::
+
+The ninth integrative exercise keeps the inverted index of @sec-full-text-search as an LSM tree of segments, as FTS5 does
+(@exm-ii-fts5-merge). It needs the tombstones, the compactions and the Bloom filters of @sec-storage-engines, and asks for
+a proof that no single section contains.
+
+::: {#exr-storage-and-databases-int-segmented-index}
+#### An inverted index in segments
+
+Captions get increasing identifiers at upload and are not edited. New captions are indexed in memory; when $1000$ have
+arrived, their inverted index (@def-inverted-index (2)) is written as an immutable segment, so that the segments, oldest
+first, cover consecutive ranges of identifiers; the index in memory counts as the newest segment. Deleting a photo adds
+its identifier to a set $\Delta$ of tombstones
+(@def-storage-engine (3)). (a) Prove that the posting list of a term $t$ in the live collection is the concatenation of the
+segments' posting lists of $t$, oldest first, with the elements of $\Delta$ removed, and that it is sorted without a merge.
+(b) What do the segments give for $|\mathcal D|$ and $\mathrm{df}_t$ in the tf-idf weight $\ln(|\mathcal D|/\mathrm{df}_t)$
+(@def-inverted-index (4)), and when are they exact? (c) Each segment has a Bloom filter over its terms with $10$ bits per
+term and $k = 7$. How many segments does a query for a term in no caption read on average with $L = 30$ segments
+(@prp-bloom-false-positive (c))? Check all three on $3 \times 10^4$ random captions with $10\%$ deleted.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Let the segments $S_1, \dots, S_L$ hold the identifier ranges $I_1 < I_2 < \cdots < I_L$ (every element of $I_j$
+below every element of $I_{j+1}$), and let $P_j(t)$ be the posting list of $t$ in $S_j$, sorted by item 2 of
+@def-inverted-index. Each caption is in exactly one segment, the one whose range holds its identifier, and since captions
+are not edited, $d \in P_j(t)$ if and only if $d \in I_j$ and caption $d$ contains $t$. So the union of the $P_j(t)$ is
+the set of all captions containing $t$, and removing $\Delta$ leaves the live ones: the concatenation has the right elements,
+each once. Within $P_j(t)$ the order is increasing, and every element of $P_j(t)$ is below every element of
+$P_{j+1}(t)$ because $I_j < I_{j+1}$; so the concatenation is increasing, and removing elements keeps it so. No heap merge
+(@exr-ii-merge-k) is needed, because the ranges do not overlap.
+
+(b) The segments count the deleted captions too: $\sum_j|P_j(t)| = \mathrm{df}_t + |\Delta \cap \bigcup_jP_j(t)|$ and the
+number of indexed captions is $|\mathcal D| + |\Delta|$. Both are exact after a major compaction, which merges the segments, drops the
+postings in $\Delta$ and then $\Delta$ itself (@def-storage-engine (3)). When deletions are spread evenly, numerator and denominator
+are inflated by about the same factor and the weight barely moves; the run shows $6.005$ against $5.999$.
+
+(c) Each segment is read only on a false positive of its filter, with probability $f = (1 - e^{-0.7})^7 = 0.0082$, so
+by linearity of expectation $30f = 0.246$ segments on average, instead of $30$ lookups in the term dictionaries.
+
+## Python
+
+The segments, the tombstones, the comparison with an index of the live captions for every term, the weights for one term
+and the filters.
+
+```{.python .run}
+import random, zlib, math
+import numpy as np
+random.seed(9)
+vocab = [f"w{i}" for i in range(3000)]
+docs = {d: set(random.choices(vocab, k=8)) for d in range(30_000)}       # identifiers in order of upload
+deleted = set(random.sample(range(30_000), 3000))
+SEG, K, BITS = 1000, 7, 10
+def positions(term, m):
+    return np.random.default_rng(zlib.crc32(term.encode())).integers(0, m, K)
+segments = []
+for start in range(0, 30_000, SEG):
+    index = {}
+    for d in range(start, start + SEG):
+        for t in docs[d]:
+            index.setdefault(t, []).append(d)
+    bits = np.zeros(BITS * len(index), bool)
+    for t in index:
+        bits[positions(t, bits.size)] = True
+    segments.append((index, bits))
+def postings(t):
+    return [d for index, _ in segments for d in index.get(t, []) if d not in deleted]
+live = {d: ts for d, ts in docs.items() if d not in deleted}
+direct = {t: sorted(d for d, ts in live.items() if t in ts) for t in vocab}
+print("(a) concatenation equals the live index for every term:", all(postings(t) == direct[t] for t in vocab))
+t = "w42"
+df_seg, df_live = sum(len(ix.get(t, [])) for ix, _ in segments), len(direct[t])
+print(f"(b) idf from segments ln({len(docs)}/{df_seg}) = {math.log(len(docs) / df_seg):.3f}, "
+      f"live ln({len(live)}/{df_live}) = {math.log(len(live) / df_live):.3f}")
+f = (1 - math.exp(-K / BITS))**K
+absent = [f"x{i}" for i in range(2000)]
+reads = np.mean([sum(b[positions(a, b.size)].all() for _, b in segments) for a in absent])
+print(f"(c) L = {len(segments)}: segments read per absent term {reads:.3f}, L f = {len(segments) * f:.3f}")
+```
+
+```{.text .run-output}
+(a) concatenation equals the live index for every term: True
+(b) idf from segments ln(30000/74) = 6.005, live ln(27000/67) = 5.999
+(c) L = 30: segments read per absent term 0.242, L f = 0.246
+```
+::::
+:::
+
+The tenth integrative exercise spans the chapter and ends in a computation that no section contains. The single writer of
+SQLite (@sec-transactions) holds the upload transaction of @exr-storage-and-databases-int-3, whose writes go to the
+B-trees of @sec-storage-engines and the index of @sec-full-text-search, and the M/M/1 queue of
+[Performance and queueing](../performance-and-queueing/index.qmd) says how long uploads wait for it at the peak.
+
+::: {#exr-storage-and-databases-int-single-writer}
+#### One writer at the peak
+
+SQLite serialises writes, so the upload transactions of @exr-storage-and-databases-int-3 hold one database-wide write lock
+in turn. Assume that uploads arrive as a Poisson process at the peak rate $\lambda = 694$ per second
+(@exm-load-photoshare-rates) and that each holds the lock for an exponential time of mean $1\,\mathrm{ms}$, mostly writing
+the changed B-tree leaves and the index entries to disk. (a) Treat the lock as an M/M/1 queue (@thm-mm1): give the
+utilisation, the mean time an upload spends waiting for and holding the lock, and its 99th percentile. (b) What mean hold
+time keeps that percentile within $10\,\mathrm{ms}$, and what peak rate does a $1\,\mathrm{ms}$ hold time allow?
+(c) With a lock per row and two-phase locking instead (@def-transaction-isolation (5)), which uploads would still have to
+wait for each other? Use @thm-littles-law. (d) Check (a) with a SimPy simulation of ten minutes at the peak.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) With $\mu = 1000$ per second, $\rho = 0.694$. By @thm-mm1 (c) an upload spends $W = 1/(\mu - \lambda) = 3.27\,
+\mathrm{ms}$ on average, $2.27\,\mathrm{ms}$ of them waiting, and by part (d) its time is $\operatorname{Exp}(306)$, with
+99th percentile $\log 100/306 = 15.0\,\mathrm{ms}$.
+
+(b) The percentile is at most $10\,\mathrm{ms}$ if $\mu - \lambda \geq \log 100/0.01 = 460.5$, so $\mu \geq 1155$ per
+second, a mean hold time of at most $0.866\,\mathrm{ms}$; with $1\,\mathrm{ms}$ the peak may be at most $1000 - 460.5 =
+539$ uploads per second, below the $694$ of the estimate. The single writer is a limit of the engine: halving the hold time,
+or splitting the writes over several databases, is needed before the peak.
+
+(c) By @thm-littles-law, or @thm-mm1 (b), $L = \lambda W = 2.27$ uploads are in progress on average. Under two-phase
+locking two uploads wait for each other only if they write a common item, and the resulting schedules are serialisable by
+@prp-serializability (b). Each upload writes a new photo row with a new key, so the rows do not conflict; the shared item is
+the owner's denormalised `photo_count`. An owner uploads $0.2 \times 3/86\,400 = 6.9 \times 10^{-6}$ times per second at
+the peak, so an upload meets another by the same owner with probability of order $6.9 \times 10^{-6} \times W = 2.3
+\times 10^{-8}$. The remaining shared items are in the indexes: an index that updated one posting list per term in place
+would make every two uploads with a common caption word conflict, whereas FTS5 writes each transaction's postings as a new
+b-tree (@exm-ii-fts5-merge), the segments of @exr-storage-and-databases-int-segmented-index. The queue of (a) is
+therefore a property of the database-wide lock, not of the workload.
+
+(d) The simulation gives a mean of $3.31\,\mathrm{ms}$ and a 99th percentile of $15.3\,\mathrm{ms}$, within sampling
+error of (a).
+
+## Python
+
+The formulas of (a) to (c), and a SimPy model with the lock as a resource of capacity one; the first tenth of the run is
+dropped as warm-up.
+
+```{.python .run}
+import math, random, simpy
+import numpy as np
+lam, mu = 694.0, 1000.0
+print(f"(a) rho = {lam / mu:.3f}, W = {1000 / (mu - lam):.2f} ms, W_q = {1000 * lam / mu / (mu - lam):.2f} ms, "
+      f"p99 = {1000 * math.log(100) / (mu - lam):.1f} ms")
+mu_min = lam + math.log(100) / 0.010
+print(f"(b) p99 <= 10 ms needs mu >= {mu_min:.0f}/s, a mean hold of at most {1000 / mu_min:.3f} ms; "
+      f"with 1 ms holds the peak may be at most {mu - math.log(100) / 0.010:.0f}/s")
+W = 1 / (mu - lam)
+owner_rate = 0.2 * 3 / 86400
+print(f"(c) uploads in progress lambda W = {lam * W:.2f}; same-owner overlap of order {owner_rate * W:.1e}")
+random.seed(10)
+env, times = simpy.Environment(), []
+lock = simpy.Resource(env, capacity=1)
+def upload(env):
+    t0 = env.now
+    with lock.request() as req:
+        yield req
+        yield env.timeout(random.expovariate(mu))
+    times.append(env.now - t0)
+def arrivals(env):
+    while True:
+        yield env.timeout(random.expovariate(lam))
+        env.process(upload(env))
+env.process(arrivals(env)); env.run(until=600)
+T = np.array(times[len(times) // 10:]) * 1000
+print(f"(d) SimPy, {len(T)} uploads: W = {T.mean():.2f} ms, p99 = {np.quantile(T, 0.99):.1f} ms")
+```
+
+```{.text .run-output}
+(a) rho = 0.694, W = 3.27 ms, W_q = 2.27 ms, p99 = 15.0 ms
+(b) p99 <= 10 ms needs mu >= 1155/s, a mean hold of at most 0.866 ms; with 1 ms holds the peak may be at most 539/s
+(c) uploads in progress lambda W = 2.27; same-owner overlap of order 2.3e-08
+(d) SimPy, 375474 uploads: W = 3.31 ms, p99 = 15.3 ms
 ```
 ::::
 :::
