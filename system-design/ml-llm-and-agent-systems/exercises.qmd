@@ -5,7 +5,13 @@ pagetitle: "ML, LLM and agent systems: exercises"
 # Exercises {#sec-ml-llm-and-agent-systems-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first sizes the assistant end to end.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first four size the assistant end to end, follow a skewed feature
+through the captioning cascade, make the print agent reliable, and ship a new captioning model. The middle three put retrieved chunks into the KV cache, choose a
+retraining period that pays for its own evaluation, and measure a semantic cache through a biased judge. The last three guard the print agent against injected tool
+outputs, price an agent's growing context against its budget, and compare static and continuous batching of the assistant's decode server, in theory and in a simulation.
+
+The first integrative exercise sizes the assistant end to end. It joins the load of @exm-llm-assistant and the decode capacity of @sec-llm-serving with the retrieved
+context and the semantic cache of @sec-rag, and prices the result through an API.
 
 ::: {#exr-ml-llm-and-agent-systems-int-1}
 #### Capacity and cost of the assistant
@@ -37,7 +43,67 @@ print(f"{pin:.2e} {pout:.2e}", math.ceil(pout / 86400 * 2 / 1000), round(pin * 3
 ::::
 :::
 
-The second exercise combines agents with the reliability chapter. Steps, idempotency, budgets and SLOs.
+The second integrative exercise joins the two neighbouring sections on the captioning model. It runs the train-serve skew of @sec-ml-system through the cascade of
+@sec-model-serving, where the skew changes both the error of the cheap model and the share of uploads it keeps, and asks which signal reveals it.
+
+::: {#exr-ml-llm-and-agent-systems-int-cascade-with-skew}
+#### A skewed feature in the captioning cascade
+
+The caption cascade of @exm-srv-cascade sends every upload to a small model costing $c_1 = \$0.0001$, which keeps its caption for the fraction $h = 0.75$ of uploads and passes the rest to a large model costing $c_2 = \$0.001$. The
+small model errs on $e_1 = 15\%$ of the uploads it keeps; take as given that the large model errs on $e_2 = 10\%$ of the uploads it receives. (a) Find the cost per upload, check that the cascade pays (@prp-dynamic-batching (d)),
+and find its error rate. (b) A time-zone bug skews a feature of the small model on the fraction $s = 0.04$ of uploads (@def-ml-system (2)); on them it errs with probability $e_s = 40\%$. If it keeps skewed uploads at the
+same rate $h$, how much does the cascade's error rise (@prp-freshness (d))? (c) Suppose instead that it keeps only $h_s = 30\%$ of skewed uploads. Find the cost per upload, the error rate and the extra daily cost at
+$2 \times 10^7$ uploads, and name a monitor that sees the change on its first day (@def-model-serving (5)).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-dynamic-batching (d) the cost per upload is $c_1 + (1 - h)c_2 = 0.0001 + 0.25 \times 0.001 = \$0.00035$, below $c_2$ because $c_1 = 0.0001 < hc_2 = 0.00075$. An upload is kept with probability $h$ and is then
+wrong with probability $e_1$, or passed with probability $1 - h$ and then wrong with probability $e_2$, so the error rate is $he_1 + (1 - h)e_2 = 0.1125 + 0.025 = 0.1375$.
+
+(b) The kept uploads are now a mixture: by @prp-freshness (d), applied to the small model's share, its error on them is $(1 - s)e_1 + se_s$, which exceeds $e_1$ by $s(e_s - e_1) = 0.04 \times 0.25 = 0.01$. The passed uploads
+are unchanged, so the cascade's error rises by $hs(e_s - e_1) = 0.0075$, to $0.145$. The cost does not move, and neither does any signal of the serving path: the bug is invisible without labels.
+
+(c) Now an upload is kept with probability $h' = (1 - s)h + sh_s = 0.72 + 0.012 = 0.732$, so the cost is $c_1 + (1 - h')c_2 = \$0.000368$ and the error rate is $(1 - s)he_1 + sh_se_s + (1 - h')e_2 = 0.108 + 0.0048 + 0.0268 =
+0.1396$. The error rises less than in (b), because the large model now captions most skewed uploads, but the cascade costs $\$0.000018$ more per upload, $\$360$ a day. The pass rate $1 - h'$ rises from $0.25$ to $0.268$: the
+fraction of uploads passed to the large model is an output of the small model, logged for free, and a change in it is the prediction-bias and drift signal of @def-ml-system (5) and @def-model-serving (5). At $2 \times 10^7$
+uploads a day its daily standard deviation is $\sqrt{0.25 \times 0.75/(2 \times 10^7)} \approx 10^{-4}$, so the rise of $0.018$ is seen on the first day, while the error itself waits for kept-caption labels.
+
+## Python
+
+The formulas against $2 \times 10^6$ simulated uploads for each case.
+
+```{.python .run}
+import numpy as np
+c1, c2, h, e1, e2, e_s = 1e-4, 1e-3, 0.75, 0.15, 0.10, 0.40
+def formula(s, hs):
+    hk = (1 - s) * h + s * hs
+    return c1 + (1 - hk) * c2, (1 - s) * h * e1 + s * hs * e_s + (1 - hk) * e2, 1 - hk
+def simulate(s, hs, n=2 * 10**6, seed=1360):
+    rng = np.random.default_rng(seed)
+    skewed = rng.random(n) < s
+    kept = rng.random(n) < np.where(skewed, hs, h)
+    wrong = rng.random(n) < np.where(kept, np.where(skewed, e_s, e1), e2)
+    return c1 + (~kept).mean() * c2, wrong.mean(), (~kept).mean()
+for name, s, hs in (("(a) no skew", 0.0, h), ("(b) skew, same h", 0.04, h), ("(c) skew, h_s = 0.3", 0.04, 0.3)):
+    f, m = formula(s, hs), simulate(s, hs)
+    print(f"{name}: cost {f[0]:.6f} / {m[0]:.6f}, error {f[1]:.4f} / {m[1]:.4f}, passed {f[2]:.3f} / {m[2]:.3f}")
+print("extra cost a day in (c):", round(2e7 * (formula(0.04, 0.3)[0] - formula(0.0, h)[0])))
+```
+
+```{.text .run-output}
+(a) no skew: cost 0.000350 / 0.000350, error 0.1375 / 0.1376, passed 0.250 / 0.250
+(b) skew, same h: cost 0.000350 / 0.000350, error 0.1450 / 0.1450, passed 0.250 / 0.250
+(c) skew, h_s = 0.3: cost 0.000368 / 0.000368, error 0.1396 / 0.1396, passed 0.268 / 0.268
+extra cost a day in (c): 360
+```
+::::
+:::
+
+The third integrative exercise combines agents with the reliability chapter. It compounds the steps of @prp-agent-reliability, spends the failed runs against a task SLO
+of @def-slo, and asks what idempotency keys and user consent from @sec-operating-ai guarantee.
 
 ::: {#exr-ml-llm-and-agent-systems-int-2}
 #### A reliable print agent
@@ -69,7 +135,8 @@ print(round(s, 3), round((1 - s) / 0.01, 2))
 ::::
 :::
 
-The third exercise combines the ML system with rollout. Freshness, batching, cascades and evaluation.
+The fourth integrative exercise combines the ML system with its rollout. It takes the freshness of @sec-ml-system, the batching capacity of @sec-model-serving and the
+evaluation of @sec-operating-ai, and plans how a slower but longer-lived captioning model reaches production.
 
 ::: {#exr-ml-llm-and-agent-systems-int-3}
 #### Shipping a new captioning model
@@ -96,6 +163,409 @@ print(round(0.7 + 0.1 * 30 / 7 * (1 - math.exp(-7 / 30)), 4), round(32 / (1.5 * 
 
 ```{.text .run-output}
 0.7892 288 4
+```
+::::
+:::
+
+The fifth integrative exercise follows the retrieved context into the serving GPU. The chunks of @sec-rag set how many tokens a prompt carries and which facts stay whole,
+and the memory, batch and cost results of @sec-llm-serving turn those tokens into sequences per GPU and dollars per million output tokens.
+
+::: {#exr-ml-llm-and-agent-systems-int-retrieval-in-the-kv-cache}
+#### Retrieved chunks in the KV cache
+
+The assistant serves a 13B model with $\kappa = 819\,200$ bytes of KV cache per token (@exm-llm-kv-opt), $M - W = 12\,\mathrm{GB}$ for caches, a paged cache with blocks of $\beta = 16$ tokens, decode steps of $t(b) = 20 + b$
+milliseconds and a GPU at $\$2.50$ an hour. A request has $1500$ prompt tokens of its own and $200$ output tokens, and RAG adds $K = 10$ retrieved chunks of $c$ tokens to the prompt. Album notes of $L = 1200$ tokens are chunked with
+$c = 300$ and overlap $o = 150$ (@exm-ann-chunks). (a) Which spans of a note are guaranteed to lie whole in one chunk, and how many chunks does a note yield (@prp-retrieval (c))? (b) How many requests fit in the cache at once,
+with and without RAG, and at what throughput and cost per million output tokens, if every request in the batch has the same length (@prp-llm-capacity (a)–(c))? (c) Halve the chunks to $c = 150$ with $o = 75$, still
+retrieving $K = 10$. Redo (a) and (b), and find the cache memory a batch of $8$ RAG requests of (b) would need.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-retrieval (c), every span of at most $o + 1 = 151$ consecutive tokens lies wholly inside some chunk, and since $L = 1200 > c$ the note yields $\lceil(L - o)/(c - o)\rceil = \lceil 1050/150\rceil = 7$ chunks. A fact
+stated in at most $151$ tokens is therefore retrieved whole or not at all.
+
+(b) With RAG a request holds $n = 1500 + 10 \times 300 + 200 = 4700$ tokens at its end, and by @prp-llm-capacity (a) its paged cache is $\kappa\beta\lceil n/\beta\rceil = \kappa \times 4704$ bytes, $3.85\,\mathrm{GB}$; the
+cache holds $\lfloor 12 \times 10^9/(819\,200 \times 4704)\rfloor = 3$ of them. Without RAG, $n = 1700$, a request holds $\kappa \times 1712$ bytes and $8$ fit. By @prp-llm-capacity (b) a batch of $b$ generates $b/t(b)$ tokens
+a second: $3/0.023 = 130$ with RAG and $8/0.028 = 286$ without; by @prp-llm-capacity (c) a million output tokens cost $p\,t(b)/b \times 10^6$ with $p = 2.5/3600$ dollars a second, $\$5.32$ with RAG against $\$2.43$
+without. The retrieved context more than doubles the cost of an output token, not through the prefill but because its KV cache crowds other sequences out of memory.
+
+(c) Now spans of $o + 1 = 76$ tokens are guaranteed whole, and a note yields $\lceil 1125/75\rceil = 15$ chunks, so the index more than doubles. A request holds $1500 + 1500 + 200 = 3200$ tokens, exactly $200$ blocks, and
+$\lfloor 12 \times 10^9/(819\,200 \times 3200)\rfloor = 4$ fit: $4/0.024 = 167$ tokens a second at $\$4.17$ per million. Smaller chunks buy memory at the price of shorter guaranteed spans and a larger index. Eight RAG
+requests of (b) need $8\kappa \times 4704 = 30.8\,\mathrm{GB}$ of cache, more than twice what this GPU has: the batch of $8$ needs a GPU with more memory or fewer retrieved tokens.
+
+## Python
+
+The chunk positions of @prp-retrieval (c) built and checked span by span, then the memory, throughput and cost.
+
+```{.python .run}
+import math
+def chunks(L, c, o):
+    starts = list(range(0, L - c + 1, c - o)); return starts if starts[-1] + c >= L else starts + [L - c]
+def longest_whole_span(L, c, o):
+    st = chunks(L, c, o)
+    return max(w for w in range(1, c + 1) if all(any(s <= a and a + w <= s + c for s in st) for a in range(L - w + 1)))
+kappa, mem, beta, p = 819200, 12e9, 16, 2.5 / 3600
+t = lambda b: 0.020 + 0.001 * b
+for c, o in ((300, 150), (150, 75)):
+    print(f"c = {c}, o = {o}: {len(chunks(1200, c, o))} chunks, formula {math.ceil((1200 - o) / (c - o))}; longest whole span {longest_whole_span(1200, c, o)}")
+for name, n in (("no RAG", 1700), ("RAG c = 300", 4700), ("RAG c = 150", 3200)):
+    held = beta * math.ceil(n / beta); b = int(mem // (kappa * held))
+    print(f"{name}: {held} tokens held, {b} fit, {b / t(b):.0f} tokens/s, ${p * t(b) / b * 1e6:.2f} per million")
+print("cache for 8 RAG requests:", round(8 * kappa * 4704 / 1e9, 1), "GB")
+```
+
+```{.text .run-output}
+c = 300, o = 150: 7 chunks, formula 7; longest whole span 151
+c = 150, o = 75: 15 chunks, formula 15; longest whole span 76
+no RAG: 1712 tokens held, 8 fit, 286 tokens/s, $2.43 per million
+RAG c = 300: 4704 tokens held, 3 fit, 130 tokens/s, $5.32 per million
+RAG c = 150: 3200 tokens held, 4 fit, 167 tokens/s, $4.17 per million
+cache for 8 RAG requests: 30.8 GB
+```
+::::
+:::
+
+The sixth integrative exercise lets the evaluation of @sec-operating-ai price the retraining of @sec-ml-system. Every retrained model must show a gain on labelled items
+before it ships, the gain shrinks with the retraining period, and so the evaluation's size, and with it the best period, depends on the decay of accuracy.
+
+::: {#exr-ml-llm-and-agent-systems-int-retraining-by-paired-evaluation}
+#### A retraining period that pays for its evaluation
+
+The captioning model has $a(u) = 0.70 + 0.10e^{-u/21}$ at age $u$ days, retraining costs $K = \$60$ and lost accuracy costs $c = \$2000$ per unit per day (@exm-frs-optimum). Before a retrained model replaces the old one,
+which is then $P$ days old, both are scored on labelled items, and the new one ships only if its measured gain is positive. Take as given that the two models disagree on $\delta = 0.05$ of items and that a labelled
+item costs $\$0.02$. (a) Find the gain $\Delta(P) = a(0) - a(P)$ for $P = 2, 4, 7$ and the cost per day of each period without evaluation (@prp-freshness (b), (c)). (b) How many items make the probability of measuring a
+gain $\leq 0$ at most $\alpha = 0.05$, with a paired comparison and with two independent sets (@prp-evaluation (d), Chebyshev's inequality)? (c) Add the labels to $K$ and find the best whole number of days $P$ for each
+design.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) $\Delta(P) = 0.1(1 - e^{-P/21})$: $0.0091$ at $P = 2$, $0.0173$ at $P = 4$ and $0.0283$ at $P = 7$. By @prp-freshness (b), (c) the cost per day is $K/P + c(a_0 - \bar a(P))$ with $\bar a(P) = 0.7 + 0.1(21/P)(1 -
+e^{-P/21})$, which @exm-frs-optimum minimises at $P = 4$ with $\$32.89$ a day.
+
+(b) Let $\bar D$ be the measured gain, with mean $\Delta$. A gain $\leq 0$ is measured only if $|\bar D - \Delta| \geq \Delta$, so by [Chebyshev's
+inequality](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-chebyshev-inequality) its probability is at most $\operatorname{Var}(\bar D)/\Delta^2$. Paired, by @prp-evaluation (d), the
+variance is at most $\delta/n$, so $n \geq \delta/(\alpha\Delta^2)$ items suffice: $12\,118$ at $P = 2$, $3325$ at $P = 4$, $1245$ at $P = 7$, each item labelled once and scored by both models. With two independent sets
+of $n$ items the variance is $(a_0(1 - a_0) + a(P)(1 - a(P)))/n$, about $0.33/n$, which needs $n \geq 0.33/(\alpha\Delta^2)$ for each set: $78\,853$, $21\,949$ and $8369$, and twice as many labels. The paired design needs
+$6.6$ times fewer items because the two models agree on $95\%$ of them, and agreements contribute no variance.
+
+(c) The labels cost $0.02\,n(P)$ per retraining, so the cost per day becomes $(K + 0.02\,n(P))/P + c(a_0 - \bar a(P))$, where $n(P)$ grows like $1/\Delta(P)^2 \approx (21/(0.1P))^2$ for small $P$: frequent retraining
+now needs large evaluations, because each retraining has little to show. With the paired design the label cost at $P = 4$ is $\$66.50$ and the cost per day is $\$49.52$; minimising over whole days moves the optimum
+to $P = 6$, at $\$41.43$ a day. With independent sets the labels cost $2 \times 0.02 \times 21\,949 = \$878$ at $P = 4$, $\$252$ a day, and the optimum moves to $P = 12$, at $\$64.76$. The design of the evaluation, not
+only the decay, sets how often the model can be retrained.
+
+## Python
+
+The costs per day by period for the three designs, and a check of the paired bound at $P = 4$: $2000$ evaluations of $3325$ items each, drawn from the joint distribution of the two models' scores (both right, new only,
+old only, both wrong).
+
+```{.python .run}
+import math, numpy as np
+a0, ainf, T, K, c, delta, alpha, label = 0.80, 0.70, 21, 60, 2000, 0.05, 0.05, 0.02
+abar = lambda P: ainf + (a0 - ainf) * T / P * (1 - math.exp(-P / T))
+gain = lambda P: (a0 - ainf) * (1 - math.exp(-P / T))
+n_paired = lambda P: math.ceil(delta / (alpha * gain(P) ** 2))
+n_indep = lambda P: math.ceil((a0 * (1 - a0) + (a0 - gain(P)) * (1 - a0 + gain(P))) / (alpha * gain(P) ** 2))
+print("gain:", [round(gain(P), 4) for P in (2, 4, 7)], "| paired n:", [n_paired(P) for P in (2, 4, 7)], "| independent n:", [n_indep(P) for P in (2, 4, 7)])
+for name, labels in (("no evaluation", lambda P: 0), ("paired", lambda P: label * n_paired(P)), ("independent", lambda P: 2 * label * n_indep(P))):
+    cost = lambda P: (K + labels(P)) / P + c * (a0 - abar(P))
+    best = min(range(1, 61), key=cost)
+    print(f"{name}: cost at P = 4 {cost(4):.2f}, best P = {best} at {cost(best):.2f} a day")
+D, n = gain(4), n_paired(4)
+x, y = (delta + D) / 2, (delta - D) / 2                 # new only right, old only right
+probs = [a0 - x, x, y, 1 - (a0 - x) - delta]
+counts = np.random.default_rng(1361).multinomial(n, probs, size=2000)
+Dbar = (counts[:, 1] - counts[:, 2]) / n
+print(f"paired at P = 4: mean gain {Dbar.mean():.4f} (true {D:.4f}), measured gain <= 0 in {np.mean(Dbar <= 0):.4f} of evaluations (bound {alpha})")
+```
+
+```{.text .run-output}
+gain: [0.0091, 0.0173, 0.0283] | paired n: [12118, 3325, 1245] | independent n: [78853, 21949, 8369]
+no evaluation: cost at P = 4 32.89, best P = 4 at 32.89 a day
+paired: cost at P = 4 49.52, best P = 6 at 41.43 a day
+independent: cost at P = 4 252.38, best P = 12 at 64.76 a day
+paired at P = 4: mean gain 0.0175 (true 0.0173), measured gain <= 0 in 0.0000 of evaluations (bound 0.05)
+```
+::::
+:::
+
+The seventh integrative exercise measures a semantic cache through a judge. The cost and false hits of @sec-rag, the token prices of @sec-llm-serving and the judge
+correction and set size of @sec-operating-ai together decide the cache threshold and whether its false hits can be monitored at all.
+
+::: {#exr-ml-llm-and-agent-systems-int-semantic-cache-through-a-judge}
+#### A semantic cache seen through a judge
+
+The assistant of @exr-ml-llm-and-agent-systems-int-1 takes $4500$ input and $200$ output tokens a call at $\$3$ and $\$15$ per million, serves $1.5 \times 10^6$ queries a day, and puts in front a semantic cache with lookup cost
+$c_\ell = \$0.00002$ that answers $h = 0.3$ of queries, of which $\phi = 0.02$ are false hits (@exm-ann-cache). (a) Find the cost per query, the daily cost with and without the cache, and the wrong answers a day
+(@prp-retrieval (d)). (b) To monitor $\phi$, an LLM judge reads $n$ sampled hits and accepts a fitting cached answer with probability $s = 0.95$ and a false hit with probability $w = 0.20$. Give an estimate of $\phi$ from
+the accepted fraction, and the $n$ that keeps its error below $0.01$ with probability at least $0.95$, by the bound of @prp-evaluation (a) and by the exact variance, if $\phi \leq 0.05$ is known (@prp-evaluation (a), (b)).
+(c) A stricter threshold gives $h = 0.2$ and $\phi = 0.005$. When does it pay, and how many hits must the judge read to keep the error below $0.0025$, if $\phi \leq 0.01$ is known?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A model call costs $c_m = 4500 \times 3 \times 10^{-6} + 200 \times 15 \times 10^{-6} = \$0.0165$. By @prp-retrieval (d) the cost per query is $c_\ell + (1 - h)c_m = 0.00002 + 0.7 \times 0.0165 = \$0.01157$, so a
+day costs $\$17\,355$ against $1.5 \times 10^6 \times 0.0165 = \$24\,750$ without the cache, and the fraction $h\phi = 0.006$ of answers, $9000$ a day, answer a different question.
+
+(b) Each sampled hit fits with probability $p = 1 - \phi$, and the judge accepts it independently, so by @prp-evaluation (b) the accepted fraction $\hat m$ has mean $m = w + (s - w)(1 - \phi)$, and $\hat\phi = 1 - (\hat m -
+w)/(s - w)$ has mean $\phi$; the raw rejection rate $1 - \hat m$, with mean $0.065$ at $\phi = 0.02$, would overstate $\phi$ threefold. The error is $|\hat\phi - \phi| = |\hat m - m|/(s - w)$, and $\hat m$ is a fraction of
+$n$ independent acceptances with variance $m(1 - m)/n \leq 1/(4n)$, as in the proof of @prp-evaluation (a). Chebyshev's inequality with margin $\varepsilon(s - w)$ gives $\mathbb P(|\hat\phi - \phi| \geq \varepsilon) \leq
+m(1 - m)/(n\varepsilon^2(s - w)^2)$. The bound $1/4$ needs $n \geq 1/(4\alpha\varepsilon^2(s - w)^2) = 88\,889$ hits for $\varepsilon = 0.01$, $\alpha = 0.05$. With $\phi \leq 0.05$, $m \geq 0.2 + 0.75 \times 0.95 = 0.9125$,
+and $m(1 - m)$ is decreasing for $m > 1/2$, so $m(1 - m) \leq 0.07984$ and $n \geq 0.07984/(0.05 \times 10^{-4} \times 0.5625) = 28\,389$ suffice, about $6\%$ of the day's $450\,000$ hits.
+
+(c) The stricter threshold costs $0.00002 + 0.8 \times 0.0165 = \$0.01322$ a query, $\$19\,830$ a day, $\$2475$ more, and leaves $0.2 \times 0.005 \times 1.5 \times 10^6 = 1500$ wrong answers a day, $7500$ fewer. It pays if a
+wrong answer costs more than $2475/7500 = \$0.33$. Monitoring it is harder: with $\phi \leq 0.01$, $m \geq 0.9425$ and $m(1 - m) \leq 0.05419$, so an error below $0.0025$ needs $n \geq 0.05419/(0.05 \times 0.0025^2 \times 0.5625)
+= 308\,303$ judged hits, more than the $300\,000$ hits of a day. The rarer the false hits, the longer the window over which they can be measured, here more than a day even if every hit is judged.
+
+## Python
+
+The costs and set sizes, and $20\,000$ simulated monitoring days of $28\,389$ judged hits at $\phi = 0.02$, for the corrected estimate and the raw rejection rate.
+
+```{.python .run}
+import math, numpy as np
+cm, cl, q = 4500 * 3e-6 + 200 * 15e-6, 2e-5, 1.5e6
+for h, phi in ((0.3, 0.02), (0.2, 0.005)):
+    cost = cl + (1 - h) * cm; print(f"h = {h}: cost {cost:.5f} a query, {cost * q:.0f} a day, {h * phi * q:.0f} wrong a day")
+print("without cache:", round(cm * q), "| break-even price of a wrong answer:", round(((cl + 0.8 * cm) - (cl + 0.7 * cm)) * q / 7500, 2))
+s, w, alpha = 0.95, 0.20, 0.05
+size = lambda var, eps: math.ceil(var / (alpha * eps ** 2 * (s - w) ** 2))
+m_low = lambda phi_max: w + (s - w) * (1 - phi_max)
+print("n:", size(0.25, 0.01), size(m_low(0.05) * (1 - m_low(0.05)), 0.01), size(m_low(0.01) * (1 - m_low(0.01)), 0.0025))
+phi, n = 0.02, size(m_low(0.05) * (1 - m_low(0.05)), 0.01)
+m_hat = np.random.default_rng(1362).binomial(n, w + (s - w) * (1 - phi), size=20000) / n
+phi_hat = 1 - (m_hat - w) / (s - w)
+print(f"corrected: mean {phi_hat.mean():.4f}, error >= 0.01 in {np.mean(abs(phi_hat - phi) >= 0.01):.4f} of days | raw rejection rate: mean {np.mean(1 - m_hat):.4f}")
+```
+
+```{.text .run-output}
+h = 0.3: cost 0.01157 a query, 17355 a day, 9000 wrong a day
+h = 0.2: cost 0.01322 a query, 19830 a day, 1500 wrong a day
+without cache: 24750 | break-even price of a wrong answer: 0.33
+n: 88889 28389 308303
+corrected: mean 0.0200, error >= 0.01 in 0.0000 of days | raw rejection rate: mean 0.0650
+```
+::::
+:::
+
+The eighth integrative exercise guards the print agent of the third against injected tool outputs. The guardrails of @sec-operating-ai screen every observation, their
+false blocks enter the step reliability of @sec-agents as detected failures, and their misses bound how often an injection reaches the model, so one choice of
+guardrails moves both the agent's success and its exposure.
+
+::: {#exr-ml-llm-and-agent-systems-int-guarded-agent}
+#### Guarding the print agent's tool outputs
+
+The print agent of @exr-ml-llm-and-agent-systems-int-2 has $n = 8$ steps; an attempt's action is right with probability $p = 0.97$, a wrong action is detected with probability $v = 0.9$, and each step has $r = 3$
+attempts. Every tool output now passes through the two guardrails of @exm-evl-layers before it enters the context; a blocked output discards the attempt, which counts as a detected failure. Take as given that the
+guardrails decide independently of the action, and that an output carries an indirect injection (@def-ai-operations (3)) with probability $\iota = 10^{-3}$, small enough to ignore in the success rate. (a) Show that
+@prp-agent-reliability (a) still applies with modified $p$ and $v$, and find the task success. (b) Bound the expected number of injections that reach the model per run and per $10^5$ runs a day. (c) Add a third guardrail
+that misses $50\%$ of injections and blocks $2\%$ of good outputs, and redo (a) and (b). What still bounds the damage of the injections that pass?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-evaluation (c) the two guardrails block a good output with probability $F = 1 - 0.99 \times 0.97 = 0.0397$ and miss an injection with probability $M = 0.4 \times 0.1 = 0.04$. An attempt now ends in one of three
+ways: success, with probability $p' = (1 - F)p$; a detected failure, when the output is blocked or the action is wrong and detected, with probability $x = F + (1 - F)(1 - p)v$; or a silent failure, with probability $(1 -
+F)(1 - p)(1 - v)$. The proof of @prp-agent-reliability (a) uses only that attempt $j + 1$ happens with probability $x^j$ and then succeeds with probability $p'$, so the step succeeds with probability $q' = p'(1 - x^r)/(1 -
+x)$, which is the formula with $p'$ and $v' = x/(1 - p')$ in place of $p$ and $v$. Here $p' = 0.9315$, $x = 0.0656$, $v' = 0.958$ and $q' = 0.9966$; the task succeeds with probability $q'^8 = 0.973$, against $0.975$ without
+guardrails. Silent failures fall slightly, since blocked outputs are retried, but successes fall more, since some good attempts are thrown away.
+
+(b) Within a step, attempt $j + 1$ happens with probability $x^j$, so a step makes on average $\sum_{j < r}x^j = (1 - x^r)/(1 - x) = 1.070$ attempts, and a run of at most $8$ steps produces on average at most $8.56$ outputs.
+Each carries an injection that passes both guardrails with probability $\iota M = 4 \times 10^{-5}$, so by linearity of expectation a run lets through at most $8.56 \times 4 \times 10^{-5} = 3.4 \times 10^{-4}$
+injections on average, at most $34$ a day over $10^5$ runs.
+
+(c) With the third guardrail $M = 0.02$ and $F = 1 - 0.99 \times 0.97 \times 0.98 = 0.0589$. Then $p' = 0.913$, $x = 0.0844$, $q' = 0.9963$ and the task succeeds with probability $0.971$, while at most $8.73 \times 2 \times
+10^{-5} = 1.7 \times 10^{-4}$ injections pass per run, $17$ a day. Halving the injections costs a quarter of a point of task success, which @exr-ml-llm-and-agent-systems-int-2 already found below its SLO. No layer of
+guardrails brings the passed injections to zero, so what bounds their damage is not detection but permission: the print tool requires the user's confirmation of every order, with items and total (@def-ai-operations (4)),
+so an injected instruction can at worst propose an order the user then sees.
+
+## Python
+
+The formulas, and $2 \times 10^5$ simulated runs for each set of guardrails, attempt by attempt.
+
+```{.python .run}
+import math, random
+p, v, r, n, iota = 0.97, 0.9, 3, 8, 1e-3
+def formulas(mu, f):
+    M, F = math.prod(mu), 1 - math.prod(1 - x for x in f)
+    pp, x = (1 - F) * p, F + (1 - F) * (1 - p) * v
+    q = pp * (1 - x ** r) / (1 - x); attempts = (1 - x ** r) / (1 - x)
+    return F, M, q ** n, n * attempts * iota * M
+def simulate(f, runs=200000, seed=1363):
+    rnd, ok = random.Random(seed), 0
+    for _ in range(runs):
+        for _ in range(n):
+            for _ in range(r):
+                if any(rnd.random() < fi for fi in f): continue          # a guardrail blocks: detected, retry
+                u = rnd.random()
+                if u < p: step = "ok"; break
+                if rnd.random() < v: continue                             # wrong action detected: retry
+                step = "silent"; break
+            else: step = "gave up"
+            if step != "ok": break
+        else: ok += 1
+    return ok / runs
+for name, mu, f in (("two guardrails", [0.4, 0.1], [0.01, 0.03]), ("three guardrails", [0.4, 0.1, 0.5], [0.01, 0.03, 0.02])):
+    F, M, success, injections = formulas(mu, f)
+    print(f"{name}: F = {F:.4f}, M = {M:.2f}, success {success:.4f} (simulated {simulate(f):.4f}), injections per run <= {injections:.2e}, per day <= {1e5 * injections:.0f}")
+print("no guardrails:", round(formulas([1.0], [0.0])[2], 4))
+```
+
+```{.text .run-output}
+two guardrails: F = 0.0397, M = 0.04, success 0.9734 (simulated 0.9728), injections per run <= 3.42e-04, per day <= 34
+three guardrails: F = 0.0589, M = 0.02, success 0.9709 (simulated 0.9709), injections per run <= 1.75e-04, per day <= 17
+no guardrails: 0.9754
+```
+::::
+:::
+
+The ninth integrative exercise prices an agent's context. The loop of @sec-agents re-sends its whole context at every step, the step budget of @prp-agent-reliability (b)
+sets how many steps a run takes, and the token prices and cost control of @sec-llm-serving and @sec-operating-ai turn the two into a cost per run that grows
+quadratically with its length.
+
+::: {#exr-ml-llm-and-agent-systems-int-agent-context-cost}
+#### An agent's growing context against its budget
+
+An agent's model call at step $t$ receives the context $c_t$ of @def-agent (1): a system prompt and tool definitions of $n_0 = 2000$ tokens, plus $\Delta = 500$ tokens for each earlier step's action and observation. Each call
+generates $100$ tokens, at $\$3$ and $\$15$ per million input and output tokens. Each step completes the task with probability $g = 0.2$, independently, and runs stop after $S = 15$ steps (@exm-agr-budget). (a) Find the cost
+$C(T)$ of a run of $T$ steps, its mean over runs and its maximum (@prp-agent-reliability (b)). (b) The operator caps each run at $\$0.10$ instead (@def-ai-operations (6)). How many steps does the cap allow, and which fraction
+of runs does it stop before the task completes? Which cap leaves the step budget of $15$ unchanged? (c) A sliding window keeps only the last $w = 4$ steps' actions and observations in the context. Redo (a) and the
+first question of (b), and say what the window costs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Step $t$ sends $n_0 + (t - 1)\Delta$ input tokens and receives $100$, so it costs $0.0075 + 0.0015(t - 1)$ dollars, and a run of $T$ steps costs $C(T) = 0.0075\,T + 0.0015\,T(T - 1)/2$, quadratic in $T$. Its mean needs
+$\mathbb E[T]$ and $\mathbb E[T(T - 1)/2]$. The steps taken are $T = \min(G, S)$ with $G$ the completing step, and by @prp-agent-reliability (b) $\mathbb E[T] = (1 - 0.8^{15})/0.2 = 4.824$. Write $T(T - 1)/2 = \sum_{k \geq
+1}k\,\mathbf 1\{T \geq k + 1\}$; $T \geq j$ if and only if the first $j - 1$ steps did not complete and $j \leq S$, so $\mathbb P(T \geq k + 1) = (1 - g)^k$ for $k \leq S - 1$, and $\mathbb E[T(T - 1)/2] = \sum_{k = 1}^{14}
+k\,0.8^k = 16.66$. The mean cost is $0.0075 \times 4.824 + 0.0015 \times 16.66 = \$0.0612$, $69\%$ more than $4.824$ steps at the first step's price, and the maximum is $C(15) = 0.1125 + 0.1575 = \$0.27$, of which
+more than half pays for re-sent context.
+
+(b) $C(7) = 0.084 \leq 0.10 < C(8) = 0.102$, so the cap stops every run at $7$ steps. A run is stopped before completion if none of its first $7$ steps completes, probability $0.8^7 = 0.21$, against $0.8^{15} = 0.035$
+for the step budget: a cost cap set by the average step cost fails six times as many tasks. The cap that leaves the budget of $15$ steps unchanged is $C(15) = \$0.27$; caps are set from $C(T)$, not from a cost per step.
+
+(c) Step $t$ now sends $n_0 + \min(t - 1, w)\Delta$ tokens, so $C_w(T) = 0.0075\,T + 0.0015\sum_{k = 1}^{T - 1}\min(k, w)$, linear in $T$ beyond $w$, and by the same argument the mean is $0.0075\,\mathbb E[T] + 0.0015
+\sum_{k = 1}^{14}\min(k, 4)\,0.8^k = \$0.0528$, $14\%$ less, with maximum $C_w(15) = 0.1125 + 0.0015 \times 50 = \$0.1875$, $31\%$ less. The $\$0.10$ cap now allows $8$ steps, since $C_w(8) = 0.06 + 0.0015 \times 22 = 0.093$, and stops
+$0.8^8 = 0.17$ of runs. The window costs what the model no longer sees: an observation older than four steps, such as the album the user chose, is lost unless the agent writes it into its memory (@def-agent (3)), which is
+the design work the saving demands.
+
+## Python
+
+$C(T)$ built step by step from the tokens, its mean over $10^6$ simulated runs against the formulas, and the caps.
+
+```{.python .run}
+import numpy as np
+n0, Delta, out, a_in, a_out, g, S = 2000, 500, 100, 3e-6, 15e-6, 0.2, 15
+def C(T, w=10**9): return sum((n0 + min(t - 1, w) * Delta) * a_in + out * a_out for t in range(1, T + 1))
+ET = (1 - (1 - g) ** S) / g
+exact = lambda w: 0.0075 * ET + 0.0015 * sum(min(k, w) * (1 - g) ** k for k in range(1, S))
+T = np.minimum(np.random.default_rng(1364).geometric(g, size=10**6), S)
+for name, w in (("full context", 10**9), ("window w = 4", 4)):
+    table = np.array([0.0] + [C(t, w) for t in range(1, S + 1)])
+    steps = max(t for t in range(1, S + 1) if C(t, w) <= 0.10)
+    print(f"{name}: mean {exact(w):.4f} (simulated {table[T].mean():.4f}), max {C(S, w):.4f}, $0.10 allows {steps} steps, stops {(1 - g) ** steps:.3f} of runs")
+print("E[T] =", round(ET, 3), "| E[T(T-1)/2] =", round(sum(k * (1 - g) ** k for k in range(1, S)), 2), "| step budget stops", round((1 - g) ** S, 3))
+```
+
+```{.text .run-output}
+full context: mean 0.0612 (simulated 0.0611), max 0.2700, $0.10 allows 7 steps, stops 0.210 of runs
+window w = 4: mean 0.0528 (simulated 0.0528), max 0.1875, $0.10 allows 8 steps, stops 0.168 of runs
+E[T] = 4.824 | E[T(T-1)/2] = 16.66 | step budget stops 0.035
+```
+::::
+:::
+
+The tenth integrative exercise spans model and LLM serving. It compares the two batching policies of @sec-llm-serving at the decode server's full batch, turns the slot
+efficiency of @prp-llm-capacity (d) into a long-run throughput by the law of large numbers, applies the keep-up condition of @sec-model-serving to the arrivals, and checks
+all three in a simulation.
+
+::: {#exr-ml-llm-and-agent-systems-int-static-or-continuous}
+#### Static or continuous batching of the assistant
+
+The assistant's decode server runs batches of up to $b = 8$ sequences, with steps of $t(k) = 20 + k$ milliseconds for a batch of $k$ and a GPU at $\$2.50$ an hour (@exm-kvc-knob). Output lengths are independent and geometric
+with mean $200$, $\mathbb P(n = j) = (1 - g)^{j - 1}g$ for $j \geq 1$ with $g = 1/200$. (a) With at least $b$ requests always waiting, find the tokens and requests per second and the cost per million tokens under
+continuous batching (@prp-llm-capacity (b)–(d)). (b) Under static batching with full batches, show that the long-run tokens per second are $b\,\mathbb E[n]/(\mathbb E[\max_in_i]\,t(b))$, compute $\mathbb E[\max_in_i]$, and
+find the throughput and cost per million tokens. Why is the long-run slot efficiency not the mean of $\bar n/\max_in_i$ of @exm-kvc-waste? (c) Requests arrive as a Poisson stream at $\lambda = 1.2$ a second. Which policy can
+keep up (@prp-dynamic-batching (c))?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-llm-capacity (d), with at least $b$ sequences waiting every slot produces a token at every step, so by @prp-llm-capacity (b) the server generates $b/t(b) = 8/0.028 = 285.7$ tokens a second. A request needs $200$
+tokens on average, so the server completes $285.7/200 = 1.43$ requests a second in the long run, and by @prp-llm-capacity (c) a million tokens cost $p\,t(b)/b \times 10^6 = \$2.43$ at $p = 2.5/3600$ dollars a second.
+
+(b) Batch $j$ has $N_j = \sum_in_i$ tokens and lasts $M_jt(b)$, with $M_j = \max_in_i$ steps (@prp-llm-capacity (d)), and the pairs $(N_j, M_j)$ are independent and identically distributed. Over $m$ batches the throughput
+is $\sum_jN_j/(t(b)\sum_jM_j) = (\frac1m\sum_jN_j)/(t(b)\frac1m\sum_jM_j)$, and by the [strong law of large
+numbers](../../fundamentals-of-mathematics-for-physicists/probability/limit-theorems.qmd#thm-strong-law-large-numbers) numerator and denominator tend to $\mathbb E[N] = b\,\mathbb E[n]$ and $t(b)\,\mathbb E[M]$, which proves
+the formula. Since $\mathbb P(n \leq k) = 1 - (1 - g)^k$ and the lengths are independent, $\mathbb P(M \leq k) = (1 - (1 - g)^k)^b$ and $\mathbb E[M] = \sum_{k \geq 0}\mathbb P(M > k) = \sum_{k \geq 0}(1 - (1 - (1 -
+g)^k)^b) = 542.7$, close to $200(1 + \frac12 + \dots + \frac18) = 543.6$, the value for exponential lengths. The slot efficiency is $200/542.7 = 0.369$, so the server generates $285.7 \times 0.369 = 105.3$ tokens a second,
+$0.526$ requests a second, at $\$2.43/0.369 = \$6.60$ per million tokens. The long-run efficiency is the ratio of means $\mathbb E[N]/(b\,\mathbb E[M])$, a ratio of totals, while the mean of $\bar n/\max_in_i$ weights a short
+batch as much as a long one although it occupies the server for less time. For $b = 16$ the ratio of means is $200/675.0 = 0.296$, below the $0.31$ of @exm-kvc-waste.
+
+(c) The arrivals demand $1.2 \times 200 = 240$ tokens a second on average. By @prp-llm-capacity (b) a batch of $k \leq b$ generates $k/t(k) \leq b/t(b)$ tokens a second, so no policy exceeds $285.7$; as in the proof of
+@prp-dynamic-batching (c), a policy whose long-run rate is below the demand has a backlog growing without bound. Static batching completes at most $0.526$ requests a second, so its backlog grows by about $1.2 - 0.526
+= 0.67$ requests a second, about $2400$ an hour, and its waits grow with it. Continuous batching meets the necessary condition, $240 < 285.7$, at a utilisation of $0.84$; the condition alone does not prove stability, and the
+simulation shows a backlog that stays bounded. The same GPU and model serve $2.7$ times the requests by changing only when sequences join a batch.
+
+## Python
+
+The exact $\mathbb E[M]$ against $10^6$ sampled batches, and a SimPy run of $3000$ seconds of Poisson arrivals under each policy, with the backlog at half time and at the end.
+
+```{.python .run}
+import math, random, numpy as np, simpy
+g, b, p = 1 / 200, 8, 2.5 / 3600
+t = lambda k: 0.020 + 0.001 * k
+EM = lambda b: sum(1 - (1 - (1 - g) ** k) ** b for k in range(20000))
+n = np.random.default_rng(1365).geometric(g, size=(10**6, b))
+print(f"E[max] {EM(b):.1f} (sampled {n.max(1).mean():.1f}); tokens/s continuous {b / t(b):.1f}, static {b * 200 / (EM(b) * t(b)):.1f} (sampled {n.sum() / (n.max(1).sum() * t(b)):.1f})")
+print(f"$ per million tokens: continuous {p * t(b) / b * 1e6:.2f}, static {p * t(b) / b * 1e6 * EM(b) / 200:.2f}")
+n16 = np.random.default_rng(1366).geometric(g, size=(10**5, 16))
+print(f"b = 16: ratio of means {200 / EM(16):.3f}, mean of ratios {(n16.mean(1) / n16.max(1)).mean():.3f}")
+def serve(policy, lam=1.2, T=3000, seed=1367):
+    rnd, env = random.Random(seed), simpy.Environment()
+    waiting, done, wake = [], [0], [env.event()]
+    length = lambda: int(math.log(1 - rnd.random()) / math.log(1 - g)) + 1      # geometric with mean 200
+    def source(env):
+        while True:
+            yield env.timeout(rnd.expovariate(lam)); waiting.append(length())
+            if not wake[0].triggered: wake[0].succeed()
+    def server(env):
+        active = []
+        while True:
+            if not active and not waiting:
+                wake[0] = env.event(); yield wake[0]
+            if policy == "continuous":                                         # join and leave after every step
+                while waiting and len(active) < b: active.append(waiting.pop(0))
+                yield env.timeout(t(len(active)))
+                active = [x - 1 for x in active]; done[0] += active.count(0); active = [x for x in active if x > 0]
+            else:                                                              # the batch keeps its slots until its longest finishes
+                batch = [waiting.pop(0) for _ in range(min(b, len(waiting)))]
+                yield env.timeout(max(batch) * t(len(batch))); done[0] += len(batch)
+    env.process(source(env)); env.process(server(env))
+    env.run(until=T / 2); half = len(waiting); env.run(until=T)
+    return half, len(waiting), done[0] / T
+for policy in ("continuous", "static"):
+    half, end, rate = serve(policy); print(f"{policy}: backlog {half} at 1500 s, {end} at 3000 s, {rate:.3f} requests/s completed")
+```
+
+```{.text .run-output}
+E[max] 542.7 (sampled 542.8); tokens/s continuous 285.7, static 105.3 (sampled 105.3)
+$ per million tokens: continuous 2.43, static 6.60
+b = 16: ratio of means 0.296, mean of ratios 0.316
+continuous: backlog 0 at 1500 s, 1 at 3000 s, 1.211 requests/s completed
+static: backlog 1055 at 1500 s, 2101 at 3000 s, 0.511 requests/s completed
 ```
 ::::
 :::
