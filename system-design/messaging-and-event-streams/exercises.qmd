@@ -5,7 +5,189 @@ pagetitle: "Messaging and event streams: exercises"
 # Exercises {#sec-messaging-and-event-streams-exercises}
 
 :::: {.exercises-list}
-The three integrative exercises below combine the sections of the chapter. The first sizes the thumbnail pipeline from its rates.
+The ten integrative exercises below combine the sections of the chapter, in increasing difficulty. The first two stop
+one subscription of the upload topic for half an hour and compare the two orders of committing an offset and sending a
+push notification. The middle four size the thumbnail pipeline, count likes from a log, compare two guards against
+reordered events and publish uploads to the feed through the outbox. The last four follow a poison message through a
+busy consumer, size the batches of the outbox relay, catch up a new projection in parallel while the log grows, and
+prove that the chain from the outbox to a projection applies every row once and in order.
+
+The first integrative exercise combines the two neighbouring sections at the start of the chapter. It stops one
+subscription of the upload topic for half an hour, so that the independence of subscriptions in @sec-pubsub decides who
+is affected and the fluid model of @sec-async says how large the damage is and how long it lasts.
+
+::: {#exr-messaging-and-event-streams-int-search-outage}
+#### A subscription that stops
+
+The upload topic receives $\lambda = 694$ messages per second, the rate of the busiest hour, taken as constant here, and
+has three subscriptions: feed, search and notifications (@def-pubsub (1)). The search subscription is consumed by $c =
+10$ workers of rate $\mu = 100$ per second, which stop for $\Delta = 1800\,\mathrm{s}$ and then restart. (a) Which
+backlogs grow during the outage (@def-pubsub (2))? Find the search backlog when the workers restart with
+@prp-backlog (a). (b) When is the search backlog empty again, and how long does the message published just before the
+restart wait before its processing begins (@prp-backlog (b), (c))? (c) Find the age of the oldest unprocessed search
+message, which the retention period of a broker that retains messages must cover (@def-pubsub (4)), and the storage
+the search backlog occupies with messages of $1\,\mathrm{kB}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Each subscription keeps its own backlog and acknowledgements (@def-pubsub (2)), so the feed and notification
+backlogs are not affected and only the search backlog grows. During the outage no search message departs: this is the
+fluid model of @prp-backlog with no workers, $c\mu = 0 < \lambda$, and part (a) gives $B(t) = \lambda t$, so $B(\Delta) =
+694 \times 1800 = 1.25 \times 10^6$ messages.
+
+(b) From $\Delta$ on, the backlog is positive, so departures have rate $c\mu = 1000$ per second against arrivals at
+$\lambda$. By the definition of the fluid model the backlog falls at $c\mu - \lambda = 306$ per second, as in part (b),
+where the arrival rate changes at $\Delta$ instead of the capacity, and it is zero from
+$$
+\Delta + \frac{B(\Delta)}{c\mu - \lambda} = 1800 + 4091 = 5891\,\mathrm{s}
+$$
+on, $98$ minutes after the outage began, although the outage lasted $30$. After the restart the capacity is constant, so
+part (c) applies: the message published just before the restart waits $B(\Delta)/(c\mu) = 1250\,\mathrm{s}$, about
+$21$ minutes.
+
+(c) Messages are processed in order of arrival. A message published at time $t \in [0, \Delta]$ has the $\lambda t$
+earlier messages ahead of it at the restart, so its processing begins at $\Delta + \lambda t/(c\mu)$, at the age
+$$
+\Delta - t + \frac{\lambda t}{c\mu} = \Delta - t\left(1 - \frac{\lambda}{c\mu}\right) \leq \Delta,
+$$
+with equality for $t = 0$; messages published after the restart wait $B(t)/(c\mu) \leq 1250\,\mathrm{s}$ by part (c). The
+oldest unprocessed message is therefore $\Delta = 30$ minutes old, and a retention period of days covers it with a
+wide margin; an outage longer than the retention period would lose search messages. A broker that removes a message
+once every subscription has acknowledged it (@def-pubsub (4)) keeps the search backlog for search alone: $1.25 \times
+10^6 \times 1\,\mathrm{kB} = 1.25\,\mathrm{GB}$ at the restart.
+
+## Python
+
+The fluid values, and a simulation with Poisson arrivals in one-second steps, no capacity during the outage and
+$1000$ per second after it.
+
+```{.python .run}
+import numpy as np
+lam, cap, outage = 3 * 2e7 / 86400, 10 * 100, 1800
+peak = lam * outage
+print(f"fluid: peak {peak:.3g} at t = 1800 s, empty at t = {outage + peak / (cap - lam):.0f} s,"
+      f" wait at the restart {peak / cap:.0f} s")
+rng = np.random.default_rng(1)
+B, trace, waits = 0, [], []
+for t in range(4 * 3600):
+    a = rng.poisson(lam)
+    B = max(0, B + a - (0 if t < outage else cap))
+    trace.append(B)
+trace = np.array(trace)
+empty = np.argmax((np.arange(trace.size) > outage) & (trace == 0))
+print(f"simulated (Poisson arrivals, one-second steps): peak {trace.max():.3g} at t = {trace.argmax() + 1} s, empty at t = {empty + 1} s")
+print(f"feed backlog during the outage: 0 (its own subscription); search storage at 1 kB: {peak * 1e3 / 1e9:.2f} GB")
+```
+
+```{.text .run-output}
+fluid: peak 1.25e+06 at t = 1800 s, empty at t = 5891 s, wait at the restart 1250 s
+simulated (Poisson arrivals, one-second steps): peak 1.25e+06 at t = 1800 s, empty at t = 5882 s
+feed backlog during the outage: 0 (its own subscription); search storage at 1 kB: 1.25 GB
+```
+::::
+:::
+
+The second integrative exercise combines the delivery semantics of @sec-delivery with the committed offsets of
+@sec-partitioned-log. A consumer that sends push notifications can commit its offset before or after sending, and
+neither order, nor a store of the keys already sent, makes the push exactly once: the end-to-end argument at work.
+
+::: {#exr-messaging-and-event-streams-int-commit-order}
+#### Committing around a push notification
+
+The notification service consumes the upload topic and sends one push notification per message to an external push
+provider, committing its offset once per $k = 100$ messages (@def-partitioned-log (4)). It may crash after any of its
+atomic steps: a push, a commit, or a write to its own store. (a) The consumer commits after the hundredth push of each
+batch. Which processing does a notification get (@def-delivery-semantics (1))? Bound the duplicates caused by a crash
+with @prp-consumer-group (c), and find their mean if the crash follows each step of a batch with equal probability.
+(b) Answer the same questions for a consumer that commits the offset $100$ ahead and then sends the hundred pushes.
+(c) The consumer of (a) now records each message's key in its own store after the push, and skips messages whose key is
+recorded (@def-delivery-semantics (3)). Show that a crash causes at most one duplicate, and that recording before the
+push turns it into at most one loss. Explain with @prp-idempotent-consumer (b) and the end-to-end argument
+(@def-delivery-semantics (4)) why no order of these steps gives exactly-once pushes, and what would.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A message's push always happens before an offset past it is committed, so the committed offset is never beyond the
+first unprocessed message, the first case of @prp-consumer-group (c): after a crash the new owner repeats the $o_u -
+o_c$ messages pushed since the last commit and skips none. Every notification is sent at least once, possibly more
+often: at-least-once processing. The steps of a batch are push $1$, ..., push $100$, commit; a crash right after push
+$j$ repeats $j$ pushes and a crash right after the commit repeats none, so a crash causes between $0$ and $k = 100$
+duplicates. With the $k + 1$ crash points equally likely the mean is
+$$
+\frac{0 + 1 + \cdots + k}{k + 1} = \frac k2 = 50.
+$$
+
+(b) Now the committed offset is ahead of the first unprocessed message, the second case of @prp-consumer-group (c):
+the $o_c - o_u$ messages not yet pushed are never pushed, and none is pushed twice, which is at-most-once processing.
+The steps are commit, push $1$, ..., push $100$; a crash right after the commit loses $100$ and one right after push $j$
+loses $100 - j$, between $0$ and $k$ in all, with the same mean $(k + (k - 1) + \cdots + 0)/(k + 1) = k/2 = 50$.
+
+(c) After a restart at $o_c$ the consumer skips every message whose key is recorded. A message pushed again was pushed
+and not recorded, so its push was the last step before the crash: at most one message per crash, pushed twice. A crash
+after a record or a commit causes no duplicate, so with the $2k + 1$ steps of a batch equally likely the mean is $k/(2k +
+1) \approx 1/2$. Recording before pushing exchanges the two steps: a crash between them leaves a recorded key without a
+push, which is skipped for ever, at most one loss per crash. The pair (record, push) behaves like the pair
+(acknowledge, apply) of @prp-idempotent-consumer (a), with the same two outcomes. Part (b) of that proposition removes
+duplicates only because the check, the effect and the record happen in one atomic step; here the effect happens in the
+provider's system, outside any transaction of the consumer's store, so no order of the steps closes the gap. By the
+end-to-end argument the duplicate check belongs at the end that applies the effect: if the provider accepts the
+message's key as an idempotency key and deduplicates, the at-least-once consumer of (a) becomes effectively-once
+(@def-delivery-semantics (3)); otherwise the application on the phone can drop a notification whose key it has shown.
+
+## Python
+
+Check on a stream of $2 \times 10^6$ messages, with a crash after each atomic step with probability $2 \times 10^{-4}$:
+duplicates and losses per crash for the three consumers.
+
+```{.python .run}
+import random
+def run(mode, n=2_000_000, k=100, p=2e-4, seed=0):
+    rng = random.Random(seed)
+    pushes, committed, recorded, per_crash = [0] * n, 0, set(), []
+    step = lambda: rng.random() < p                 # a crash may follow every atomic step
+    o = committed
+    while o < n:
+        crashed = False
+        if mode == "B" and o % k == 0:
+            committed = min(o + k, n); crashed = step()
+        if not crashed:
+            if mode == "C" and o in recorded: pass
+            else:
+                pushes[o] += 1; crashed = step()
+                if not crashed and mode == "C":
+                    recorded.add(o); crashed = step()
+            if not crashed:
+                o += 1
+                if mode != "B" and o % k == 0:
+                    committed = o; crashed = step()
+        if crashed:
+            per_crash.append(o); o = committed
+    return pushes, per_crash
+for mode, name in (("A", "push, then commit every 100"), ("B", "commit 100 ahead, then push"),
+                   ("C", "push, record the key, commit every 100")):
+    pushes, crashes = run(mode)
+    dup = sum(max(0, c - 1) for c in pushes); lost = pushes.count(0)
+    print(f"{name}: {len(crashes)} crashes, {dup / len(crashes):.2f} duplicates and {lost / len(crashes):.2f} losses per crash,"
+          f" largest number of pushes of one message {max(pushes)}")
+```
+
+```{.text .run-output}
+push, then commit every 100: 443 crashes, 49.66 duplicates and 0.00 losses per crash, largest number of pushes of one message 3
+commit 100 ahead, then push: 433 crashes, 0.00 duplicates and 50.23 losses per crash, largest number of pushes of one message 1
+push, record the key, commit every 100: 794 crashes, 0.51 duplicates and 0.00 losses per crash, largest number of pushes of one message 2
+```
+::::
+:::
+
+The third integrative exercise sizes the thumbnail pipeline from its rates. It combines the cost of retries from
+@sec-failure-handling with the range assignment of @sec-partitioned-log and the backlog of @sec-async, and ends with the
+inflow of the dead-letter queue.
 
 ::: {#exr-messaging-and-event-streams-int-1}
 #### The thumbnail pipeline
@@ -56,7 +238,9 @@ print(f"(d) DLQ per day {2e7 * 1e-4 + 2e7 * q ** na:.0f}")
 ::::
 :::
 
-The second exercise builds likes from a log. It combines delivery semantics, consumer groups and replay.
+The fourth integrative exercise builds the like counter from a log. It combines the idempotent effects of
+@sec-delivery, the order of one key in a consumer group from @sec-partitioned-log and the replay of
+@sec-event-sourcing, which repairs a day of wrong counts.
 
 ::: {#exr-messaging-and-event-streams-int-2}
 #### An event-sourced like counter
@@ -96,7 +280,99 @@ rebuild: 4.2 days from scratch, at most 1000 s from a daily snapshot
 ::::
 :::
 
-The third exercise publishes uploads to the feed. It combines the outbox, topics, failure handling and freshness.
+The fifth integrative exercise compares the two guards of the chapter against reordered and repeated events. The
+version guard of @sec-delivery and the sequence guard of @sec-event-sourcing both survive duplicates, but they protect
+different kinds of effect, and they fail in different ways when an event is lost.
+
+::: {#exr-messaging-and-event-streams-int-two-guards}
+#### Two guards against reordering
+
+Each photo's events carry a sequence number $1, 2, 3, \dots$ assigned in the database transaction that makes them, so
+that they form the log of one entity in the sense of @def-event-sourcing (1). The relay publishes them with several
+threads, so that a consumer may receive them out of order and repeated, as in @exr-cg-retry-reorder. A caption event
+sets the photo's caption to a new text, and a like event adds one to its count of likes. (a) The consumer applies an
+event only if its sequence number exceeds the one stored for the photo, as in @prp-idempotent-consumer (d). Show that
+the caption ends right for any order and any duplicates, and give two deliveries after which the count is wrong.
+(b) The consumer instead uses the sequence number as the offset of @prp-replay (c), with a buffer per photo. Why does it
+end right for both kinds of event? (c) Event $4$ of a photo with $8$ caption events is lost for good. What does each
+guard hold, and which guard suits which kind of event?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A caption event $m$ sets the key $x(m)$, the photo, to the value $v(m)$, the text, with the version $t(m)$, its
+sequence number, and distinct events of one photo have distinct sequence numbers. By @prp-idempotent-consumer (d),
+after any finite sequence of processed copies the photo holds the text of the highest sequence number processed, which
+is the last caption written in the database once all events have arrived, whatever their order and duplicates. For
+likes, deliver like events $2$ and then $1$: the guard applies event $2$ ($2 > 0$), stores $2$ and skips event $1$
+($1 < 2$), so the count is $1$ instead of $2$. Part (d) is about effects that overwrite: a late event with a smaller
+version is superseded, so dropping it is right for a caption and wrong for an increment, which no later event repeats.
+
+(b) For one photo the events $e_1, \dots, e_n$, with their sequence numbers as offsets, are a log, and the consumer is
+the one of @prp-replay (c): for any finite sequence of deliveries that contains each $e_i$ at least once, in any order
+and with any duplicates, it ends in $\Sigma_n$. It applies the events in offset order and each once, so its state is
+the one of @prp-replay (b) whatever $\operatorname{apply}$ is: the last caption and the full count alike.
+
+(c) The version guard applies whatever arrives with a larger number, so it ends with the text of event $8$, the right
+caption: event $4$ was superseded by event $5$ anyway. The sequence guard applies events $1$ to $3$ and buffers $5$ to
+$8$: it holds $\Sigma_3$, the caption of event $3$, and waits until event $4$ is read again from the log
+(@exr-rp-gap). For effects that overwrite, the version guard is enough: one number per photo, and it even tolerates a
+lost intermediate event. For effects that accumulate, such as counts, the order or at least the completeness matters,
+so the sequence guard is needed, together with a way to fetch a missing offset again; the alternative is to make the
+effect idempotent and commuting, a set of likers instead of a count, so that @prp-idempotent-consumer (c) applies and
+no order is needed at all.
+
+## Python
+
+The two guards on $2000$ random orders of eight events with three of them repeated, and then on the eight caption
+events with event $4$ lost.
+
+```{.python .run}
+import random
+random.seed(5)
+def version_guard(copies, apply, s):
+    v = 0
+    for t, e in copies:
+        if t > v: s, v = apply(s, e), t
+    return s
+def sequence_guard(copies, apply, s):
+    j, buf = 0, {}
+    for t, e in copies:
+        if t > j: buf[t] = e
+        while j + 1 in buf: j += 1; s = apply(s, buf.pop(j))
+    return s
+caption = lambda s, e: e                            # set the caption
+like = lambda s, e: s + 1                           # add one like
+n, trials = 8, 2000
+ok = {(g, k): 0 for g in ("version", "sequence") for k in ("caption", "like")}
+for _ in range(trials):
+    copies = [(t, t) for t in range(1, n + 1)] + [(t, t) for t in random.sample(range(1, n + 1), 3)]
+    random.shuffle(copies)
+    for k, apply in (("caption", caption), ("like", like)):
+        ok["version", k] += version_guard(copies, apply, 0) == n
+        ok["sequence", k] += sequence_guard(copies, apply, 0) == n
+for (g, k), c in ok.items():
+    print(f"{g:8s} guard, {k:7s} events: right final state in {c}/{trials} random orders")
+missing = [(t, t) for t in range(1, n + 1) if t != 4]
+print("event 4 lost, captions: version guard ends at", version_guard(missing, caption, 0),
+      "| sequence guard ends at", sequence_guard(missing, caption, 0))
+```
+
+```{.text .run-output}
+version  guard, caption events: right final state in 2000/2000 random orders
+version  guard, like    events: right final state in 0/2000 random orders
+sequence guard, caption events: right final state in 2000/2000 random orders
+sequence guard, like    events: right final state in 2000/2000 random orders
+event 4 lost, captions: version guard ends at 8 | sequence guard ends at 3
+```
+::::
+:::
+
+The sixth integrative exercise publishes uploads to the feed through the outbox. It combines the outbox of
+@sec-event-sourcing, idempotent consumers from @sec-delivery, the lag of a partition from @sec-partitioned-log and the
+dead-letter queue of @sec-failure-handling under one freshness requirement.
 
 ::: {#exr-messaging-and-event-streams-int-3}
 #### The feed from the upload service
@@ -133,4 +409,430 @@ relay + lag = 2.85 s, left for processing 2.15 s
 ::::
 :::
 
+The seventh integrative exercise follows one poison message through a busy consumer of the thumbnail pipeline. The
+bound of @sec-failure-handling limits the delay of each later message, but the backlog of @sec-async, drained at the
+small spare capacity that the range assignment of @sec-partitioned-log leaves, makes the delay last for minutes.
+
+::: {#exr-messaging-and-event-streams-int-poison-drain}
+#### A poison message on a busy consumer
+
+In the thumbnail pipeline of @exr-messaging-and-event-streams-int-1 with $N_p = 300$ partitions and $N_c = 150$
+consumers, each consumer owns two partitions (@prp-consumer-group (a)) and processes their messages one at a time, in
+order of arrival. It receives $\lambda_c = 2 \times 694/300 = 4.63$ messages per second and completes $\mu_e = 4.75$
+per second, retries of transient failures included (part (a) of that exercise). A corrupt image arrives; attempts last
+$s = 0.2\,\mathrm{s}$, with $n_a = 4$ and $t_0 = 1\,\mathrm{s}$. (a) How long is the consumer blocked, and by how much at
+most is each later message delayed (@prp-retry-dlq (b), (c))? (b) In the fluid model, find the backlog at the end of the
+block and the time until it is drained (@prp-backlog (a), (b)), the largest extra wait of a message, and the number of
+messages delayed. (c) One upload in $10^4$ is corrupt. How often does a consumer meet a poison message in the busiest
+hour, what fraction of its time do poison messages take, and does it still keep up? What happens without a DLQ?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) By @prp-retry-dlq (b) the poison message makes $n_a = 4$ attempts of $0.2\,\mathrm{s}$ and waits $t_0(2^{n_a - 1} -
+1) = 7\,\mathrm{s}$ between them, so the consumer is blocked for
+$$
+D = n_as + t_0(2^{n_a - 1} - 1) = 0.8 + 7 = 7.8\,\mathrm{s},
+$$
+and by part (c) each later message of its two partitions is delayed by at most $7.8\,\mathrm{s}$.
+
+(b) During the block the consumer completes nothing, the fluid model of @prp-backlog with no capacity, so by part (a)
+the backlog at the end of the block is $\lambda_cD = 4.63 \times 7.8 = 36.1$ messages. Afterwards it completes $\mu_e$ per
+second while the backlog is positive, so the backlog falls at $\mu_e - \lambda_c = 0.120$ per second, as in part (b),
+and is empty after $36.1/0.120 = 300\,\mathrm{s}$. A message arriving at time $t$ of the drain waits $B(t)/\mu_e$ before
+its processing begins (part (c)), where without the poison message it would not have waited, so its extra wait is at
+most $36.1/4.75 = 7.6\,\mathrm{s}$, within the bound of (a). The messages delayed are those that arrive during the block
+and the drain, $\lambda_c(7.8 + 300) \approx 1420$. The bound of @prp-retry-dlq (c) is small, but with $2.5\%$ of spare
+capacity the consumer needs $38$ times the block to recover, so a block of $8\,\mathrm{s}$ delays five minutes of
+messages.
+
+(c) Corrupt images reach the consumer at $10^{-4}\lambda_c = 4.63 \times 10^{-4}$ per second, one every $36$ minutes,
+and each takes $D = 7.8\,\mathrm{s}$ of its time: a fraction $4.63 \times 10^{-4} \times 7.8 = 0.36\%$. The capacity
+left for the other messages is about $4.75 \times (1 - 0.0036) = 4.73$ per second, above $4.63$, so the consumer keeps
+up, with its margin cut from $0.12$ to $0.10$ per second. Each poison message delays about $300\,\mathrm{s}$ of
+arrivals, a little more with the smaller margin, so the consumer is recovering from one about $14\%$ of the busiest
+hour. Without a DLQ, by the first statement of @prp-retry-dlq (c) the poison message holds back both partitions for
+ever: the backlog grows at $\lambda_c$, with $B(t)/t \to \lambda_c$ as in @prp-backlog (b), until retention removes the
+message (@exr-rtq-retention-block).
+
+## Python
+
+SimPy with arrivals every $1/\lambda_c$ and processing times $1/\mu_e$, both fixed so that the run follows the fluid
+model: the consumer with and without a poison message after the $500$-th message, comparing each message's completion
+time.
+
+```{.python .run}
+import simpy
+load = 2 * (3 * 2e7 / 86400) / 300                 # two partitions of the upload topic
+eff = 5 / ((1 - 0.05 ** 4) / (1 - 0.05))            # completions per second with transient retries
+s, t0, na = 0.2, 1.0, 4
+D = na * s + t0 * (2 ** (na - 1) - 1)               # attempts and backoff of the poison message
+print(f"fluid: block {D:.1f} s, backlog {load * D:.1f}, drained after {load * D / (eff - load):.0f} s")
+def run(poison):
+    env, done, backlog = simpy.Environment(), {}, []
+    queue = simpy.Store(env)
+    def source():
+        i = 0
+        while True:
+            yield env.timeout(1 / load)
+            i += 1; queue.put((i, env.now))
+            if poison and i == 500: queue.put(("poison", env.now))
+    def consumer():
+        while True:
+            m, _ = yield queue.get()
+            yield env.timeout(D if m == "poison" else 1 / eff)
+            if m != "poison": done[m] = env.now
+    def watch():
+        while True:
+            backlog.append(len(queue.items)); yield env.timeout(0.1)
+    env.process(source()); env.process(consumer()); env.process(watch()); env.run(until=1000)
+    return done, backlog
+base, _ = run(False); hit, backlog = run(True)
+extra = {m: hit[m] - base[m] for m in hit if m in base}
+late = [m for m, d in extra.items() if d > 1e-9]
+print(f"simulated: largest backlog {max(backlog)}, {len(late)} messages delayed, over {(late[-1] - 500) / load:.0f} s,"
+      f" largest extra delay {max(extra.values()):.2f} s (bound {D:.1f} s)")
+```
+
+```{.text .run-output}
+fluid: block 7.8 s, backlog 36.1, drained after 300 s
+simulated: largest backlog 37, 1424 messages delayed, over 308 s, largest extra delay 7.79 s (bound 7.8 s)
+```
+::::
+:::
+
+The eighth integrative exercise sizes the outbox relay of the feed exercise. It joins the outbox of
+@sec-event-sourcing to the batching of @sec-failure-handling, uses the backlog of @sec-async to find the smallest batch
+that keeps up, and uses the acknowledgement order of @sec-delivery to count what a relay crash repeats or loses.
+
+::: {#exr-messaging-and-event-streams-int-relay-batching}
+#### Batching the outbox relay
+
+The relay of @exr-messaging-and-event-streams-int-3 polls the outbox every $P = 1\,\mathrm{s}$, or as soon as it has
+finished if a poll takes longer, reads the unsent rows in order, and publishes them in requests of at most $b$ rows
+(@def-failure-handling (5)), each costing $5\,\mathrm{ms}$ plus $0.1\,\mathrm{ms}$ per row, as in @exr-bl-batching. It
+waits for the broker's acknowledgement of each request and then marks its rows as sent (@def-event-sourcing (4)). Rows
+are written at $\lambda = 694$ per second. (a) Find the relay's capacity as a function of $b$ and the smallest $b$ that
+keeps up. What does @prp-backlog (a) say about $b = 1$ after ten minutes? (b) When the relay keeps up, find in the fluid
+model the delay from the writing of a row to the acknowledgement of its request, at worst and on average, for $b = 4$
+and $b = 50$. (c) With the argument of @prp-idempotent-consumer (a), say what a relay crash does if rows are marked after
+the acknowledgement, and if they are marked before publishing, and how many rows it affects at most. Which $b$ would
+you choose?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) A request of $b$ rows takes $0.005 + 0.0001b$ seconds, so a relay that is never idle publishes
+$$
+R_b = \frac b{0.005 + 0.0001b}
+$$
+rows per second: $196$ for $b = 1$, $741$ for $b = 4$ and $5000$ for $b = 50$, approaching $10^4$. It keeps up if and only
+if $R_b \geq \lambda$, that is $b(1 - 0.0001\lambda) \geq 0.005\lambda$, or $b \geq 3.47/0.931 = 3.73$: the smallest batch is
+$b = 4$. With $b = 1$ the relay is a single server of capacity $196 < 694$, so by @prp-backlog (a) its unpublished rows
+grow at $694 - 196 = 498$ per second, $3.0 \times 10^5$ after ten minutes, and the feed falls behind without limit.
+
+(b) In the fluid model a poll finds the $\lambda P$ rows written since the previous poll and publishes them in order,
+which takes $\lambda P/R_b < P$, so it ends before the next poll. A row written $u$ seconds after a poll, $0 \leq u \leq P$,
+is found by the next poll $P - u$ later, behind the $\lambda u$ rows written before it, so its request is acknowledged
+after about
+$$
+P - u + \frac{\lambda u}{R_b} = P - u\left(1 - \frac\lambda{R_b}\right),
+$$
+up to one request's time. This is largest for $u = 0$, about $P = 1\,\mathrm{s}$ (plus $5$ or $10\,\mathrm{ms}$) for both
+batch sizes, and its mean over a uniform $u$ is $P/2 + \lambda P/(2R_b)$: $0.97\,\mathrm{s}$ for $b = 4$ and $0.57\,
+\mathrm{s}$ for $b = 50$. Polling sets the worst delay, and batching the mean and the spare capacity: with $b = 4$ the
+relay is busy $94\%$ of the time, so a second with more rows than usual runs into the next poll.
+
+(c) Publishing a row is the effect and marking it is the acknowledgement on the outbox. Marking after the broker's
+acknowledgement is "apply, then acknowledge" in @prp-idempotent-consumer (a): every marked row has been published, and
+after a restart the unmarked rows are published again, so every row reaches the topic at least once; a crash between
+the acknowledgement and the marking republishes at most one request, $b$ duplicates, which the feed consumer removes by
+the row's identifier (part (b) of @exr-messaging-and-event-streams-int-3). Marking before publishing is "acknowledge,
+then apply": at most once, and a crash between the marking and the acknowledgement loses up to $b$ rows for ever,
+photos missing from the feed. Mark after the acknowledgement, with $b = 50$: it cuts the mean delay from $0.97$ to $0.57\,\mathrm{s}$, gives
+seven times the busiest hour's rate as headroom for bursts and for catching up after a relay outage, and costs at most
+$50$ duplicates per crash, which deduplication makes harmless. Either way the delay of about $1\,\mathrm{s}$ fits the
+budget of $5\,\mathrm{s}$.
+
+## Python
+
+The fluid values, and a simulation of ten minutes of Poisson writes with the relay's polls and requests.
+
+```{.python .run}
+import numpy as np
+lam, P, T = 3 * 2e7 / 86400, 1.0, 600
+cost = lambda b: 0.005 + 0.0001 * b                 # one publish request of b rows, in seconds
+for b in (1, 4, 50):
+    R = b / cost(b)
+    if R > lam:
+        print(f"b = {b:2d}: capacity {R:5.0f}/s, fluid worst delay {P + cost(b):.2f} s, mean {P / 2 + lam * P / (2 * R):.2f} s")
+    else:
+        print(f"b = {b:2d}: capacity {R:5.0f}/s, below {lam:.0f}/s")
+rng = np.random.default_rng(8)
+arr = np.cumsum(rng.exponential(1 / lam, int(lam * T * 1.1)))
+arr = arr[arr < T]
+for b in (1, 4, 50):
+    pub = np.full(arr.size, np.nan); t, nxt, i = 0.0, 0, 0
+    while t < T:
+        t = max(t, nxt); nxt = t + P                # poll, at most once per P
+        j = np.searchsorted(arr, t)                 # rows committed by the poll
+        while i < j and t < T:
+            k = min(i + b, j); t += cost(k - i); pub[i:k] = t; i = k
+    d = pub - arr; done = ~np.isnan(d)
+    if b == 1: print(f"b =  1: simulated, unpublished after {T} s: {(~done).sum():.3g} (fluid {(lam - 1 / cost(1)) * T:.3g})")
+    else: print(f"b = {b:2d}: simulated mean delay {np.nanmean(d):.2f} s, largest {np.nanmax(d):.2f} s")
+```
+
+```{.text .run-output}
+b =  1: capacity   196/s, below 694/s
+b =  4: capacity   741/s, fluid worst delay 1.01 s, mean 0.97 s
+b = 50: capacity  5000/s, fluid worst delay 1.01 s, mean 0.57 s
+b =  1: simulated, unpublished after 600 s: 2.99e+05 (fluid 2.99e+05)
+b =  4: simulated mean delay 0.97 s, largest 1.09 s
+b = 50: simulated mean delay 0.57 s, largest 1.01 s
+```
+::::
+:::
+
+The ninth integrative exercise builds a new projection from a year of likes while the log keeps growing. It combines
+the rebuild time of @sec-event-sourcing with the draining backlog of @sec-async, and uses the range assignment and the
+order of one key from @sec-partitioned-log to run the rebuild in parallel without changing its result.
+
+::: {#exr-messaging-and-event-streams-int-catch-up}
+#### Catching up a new projection
+
+A new projection keeps, for every photo, its number of likes and the last user who liked it. It is built from the
+beginning of the like topic of @exr-messaging-and-event-streams-int-2, which holds a year of $10^9$ events a day, $n =
+3.65 \times 10^{11}$, in $N_p = 64$ partitions keyed by photo, while new events arrive at the mean rate $\lambda =
+10^9/86400 = 1.16 \times 10^4$ per second, spread evenly over the partitions. A consumer applies $r = 10^6$ events per
+second, each once. (a) With one consumer, when does the projection catch up with the end of the log? Compare with
+@prp-replay (d). (b) With a consumer group of $N_c$ consumers and the range assignment (@prp-consumer-group (a)), find
+the catch-up time for $N_c = 16$, $32$, $48$, $64$ and $100$. (c) Prove with @prp-consumer-group (b) and @prp-replay (b)
+that the parallel rebuild ends in the projection that one consumer applying each photo's events in order would build,
+and show that it need not if the topic were keyed by user. (d) Why can the new projection not start from the daily
+snapshots of the like counter?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Treat the events not yet applied as a backlog: it is $n$ at the start, grows at $\lambda$ and falls at $r$ while it
+is positive, so in the fluid model of @prp-backlog it falls at $r - \lambda$, as in part (b) with the burst replaced by
+the initial backlog, and is zero at
+$$
+T = \frac n{r - \lambda} = \frac{3.65 \times 10^{11}}{9.88 \times 10^5} = 3.69 \times 10^5\,\mathrm{s} = 4.27\ \text{days},
+$$
+against $n/r = 4.22$ days for a log that does not grow (@prp-replay (d)): the $\lambda T = 4.3 \times 10^9$ events
+written during the rebuild add $1.2\%$. Since $r > \lambda$ the rebuild ends; with $r \leq \lambda$ it would never catch up.
+
+(b) Each partition holds $n/N_p$ old events and receives $\lambda/N_p$ per second. A consumer that owns $m$ partitions
+therefore has the backlog $mn/N_p$, receives $m\lambda/N_p$ and applies $r$, so by (a) it catches up after $T_m =
+(mn/N_p)/(r - m\lambda/N_p)$. The projection is caught up when the busiest consumer is, which owns $m = \lceil N_p/N_c
+\rceil$ partitions (@prp-consumer-group (a)): $m = 4$, $2$, $2$, $1$ and $1$, so $T = 6.34$, $3.17$, $3.17$, $1.58$ and
+$1.58$ hours. Forty-eight consumers are no faster than thirty-two, since sixteen of them own two partitions, and beyond
+$64$ the extra consumers own none; $N_c = N_p$ divides the time of (a) by about $N_p$.
+
+(c) A like event $(p, u)$ changes only the entry of photo $p$, adding one to its count and setting its last liker to
+$u$, so the projection is a family of independent states, one per photo, and the entry of $p$ is a function of $p$'s
+events alone. All of them are in one partition, since the key is the photo, and in the order they were produced. That
+partition is processed by one consumer at a time in offset order (@prp-consumer-group (b)), each event once, so by
+@prp-replay (b) applied to the log of $p$'s events, the entry of $p$ is the fold of its events in order, whatever the
+other consumers do and however their work interleaves. This is the entry that one consumer applying each photo's
+events in order builds. If the topic were keyed by user, the likes of one photo would be spread over several
+partitions, and the last sentence of @prp-consumer-group (b) gives no order between them: the counts would still be
+right, since additions commute, but the last liker would be whichever partition's consumer happened to apply its event
+last. The check finds a different projection in every interleaving it tries.
+
+(d) A snapshot is a state $\Sigma_k$ of one projection, and @prp-replay (a) continues it with the same
+$\operatorname{apply}$. The like counter's snapshots hold counts and no last liker, so they are not states of the new
+projection, which must be rebuilt from $\Sigma_0$; this is why the like topic must retain its events from the
+beginning, or be compacted into a form from which every projection can still be rebuilt.
+
+## Python
+
+The catch-up times, and a check of (c) on a log of $5000$ likes of $40$ photos in $8$ partitions owned by $3$ consumers,
+with $50$ random interleavings of the consumers' work for each choice of key.
+
+```{.python .run}
+import math, random
+n, r, lam, Np = 1e9 * 365, 1e6, 1e9 / 86400, 64
+print(f"one consumer: {n / (r - lam) / 86400:.2f} days (without new events {n / r / 86400:.2f})")
+for Nc in (16, 32, 48, 64, 100):
+    m = math.ceil(Np / min(Nc, Np))                 # partitions of the busiest consumer
+    print(f"Nc = {Nc:3d}: at most {m} per consumer, catch-up {m * n / Np / (r - m * lam / Np) / 3600:.2f} h")
+random.seed(9)                                       # check of (c) on a small log
+log = [(random.randrange(40), random.randrange(500)) for _ in range(5000)]   # (photo, user) likes
+def fold(events):
+    st = {}
+    for p, u in events: c, _ = st.get(p, (0, None)); st[p] = (c + 1, u)     # count, last liker
+    return st
+for key, name in ((0, "photo"), (1, "user")):
+    parts = [[e for e in log if e[key] % 8 == i] for i in range(8)]
+    owners = [parts[0:3], parts[3:6], parts[6:8]]   # range assignment of 8 partitions to 3 consumers
+    queues = [[e for part in own for e in part] for own in owners]
+    wrong = 0
+    for _ in range(50):
+        merged, pos = [], [0, 0, 0]                  # consumers advance in a random interleaving
+        while any(pos[c] < len(queues[c]) for c in range(3)):
+            c = random.choice([c for c in range(3) if pos[c] < len(queues[c])])
+            merged.append(queues[c][pos[c]]); pos[c] += 1
+        wrong += fold(merged) != fold(log)
+    print(f"partitioned by {name}: parallel rebuild differs from the sequential fold in {wrong}/50 interleavings")
+```
+
+```{.text .run-output}
+one consumer: 4.27 days (without new events 4.22)
+Nc =  16: at most 4 per consumer, catch-up 6.34 h
+Nc =  32: at most 2 per consumer, catch-up 3.17 h
+Nc =  48: at most 2 per consumer, catch-up 3.17 h
+Nc =  64: at most 1 per consumer, catch-up 1.58 h
+Nc = 100: at most 1 per consumer, catch-up 1.58 h
+partitioned by photo: parallel rebuild differs from the sequential fold in 0/50 interleavings
+partitioned by user: parallel rebuild differs from the sequential fold in 50/50 interleavings
+```
+::::
+:::
+
+The tenth integrative exercise spans the chapter. It follows an outbox row of @sec-event-sourcing through the relay and
+the partitioned log of @sec-partitioned-log to a consumer group, and proves that with the order of the outbox one
+integer per partition replaces the key store of @sec-delivery and applies every row once and in order, despite
+failed requests, relay crashes and consumer crashes.
+
+::: {#exr-messaging-and-event-streams-int-outbox-to-projection}
+#### From the outbox to a projection, once and in order
+
+The upload service writes outbox rows $r_1, r_2, \dots$ with identifiers $1, 2, \dots$, each naming a user $u(r_i)$ and a
+photo (@def-event-sourcing (4)). The projection keeps, for each user, the list of the user's photos in upload order, so
+applying a row appends its photo, an effect neither idempotent nor commuting. One relay repeatedly reads the unmarked
+rows in identifier order, publishes the first $b$ of them in one request to the partitions $h(u) \bmod N_p$ of a topic
+(@def-partitioned-log (1)), and marks them only after the broker's acknowledgement. The broker appends a request's rows
+for one partition in request order and acknowledges only when all are appended; a failed request may have appended,
+for each partition, all of that partition's rows of the request or none; the relay may crash at any point. A consumer
+group processes each partition in offset order, one consumer at a time, and commits an offset only after processing
+the messages before it (@prp-consumer-group (b), (c)). For each partition $p$ the projection stores an integer $\ell_p$,
+initially $0$, and processes a message carrying row $i$ in one transaction: it skips the message if $i \leq \ell_p$, and
+otherwise appends the photo to the user's list and sets $\ell_p = i$. (a) Assume that rows become visible to the relay
+in identifier order. Prove that in every partition the first copies of the rows appear in increasing order of
+identifier, and that every row appears if the relay eventually runs without crashing and its requests are eventually
+acknowledged. (b) Prove that once every partition has been processed to its end, each user's list holds the user's
+photos once each, in identifier order. (c) Show that the guard of @prp-replay (c) on the log offset instead of the row
+identifier is not enough, and that the integer guard loses row $45$ if its transaction commits after the relay has
+published later rows of the same partition. Why does the key store of @prp-idempotent-consumer (b) not lose it?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) First, the marked rows are always a prefix $r_1, \dots, r_m$. Initially none is marked. If the marked rows are $r_1,
+\dots, r_m$ and the visible rows $r_1, \dots, r_v$ (visibility in identifier order), the unmarked visible rows are
+$r_{m + 1}, \dots, r_v$ and a request carries $r_{m + 1}, \dots, r_{\min(m + b, v)}$; marking them after the
+acknowledgement leaves a prefix again. A crash changes nothing in the outbox, so the restarted relay continues from the
+same prefix. Now let $i < j$ be rows of one partition, and let the request $X$ append the first copy of $r_j$. When $X$
+was sent the marked prefix was $r_1, \dots, r_m$ with $m < j$, since $r_j$ was unmarked. If $i \leq m$, then $r_i$ was
+marked, so a request carrying it had been acknowledged and a copy of $r_i$ appended before $X$ was sent. If $m < i < j$,
+then $r_i$ is in $X$ too, before $r_j$, and $X$'s rows for this partition are appended all or none and in request order,
+so a copy of $r_i$ precedes the first copy of $r_j$. Either way the first copy of $r_i$ precedes that of $r_j$. For the
+second claim: once the relay no longer crashes and its requests are eventually acknowledged, each acknowledged request
+marks at least one more row, so the prefix grows until every visible row is marked, and every marked row has been
+appended to its partition. This is the second statement of @prp-idempotent-consumer (a), with publishing as the effect
+and marking as the acknowledgement.
+
+(b) Fix a partition $p$, let $x_1, x_2, \dots, x_L$ be the row identifiers at its offsets, duplicates included, and let
+$M_k = \max(x_1, \dots, x_k)$, $M_0 = 0$. By (a), $x_k$ is a first copy if and only if $x_k > M_{k - 1}$: every earlier
+$x_{k'}$ belongs to a row whose first copy is at an offset before $k$, hence is smaller than $x_k$ if $x_k$ is a first
+copy; and a duplicate equals some earlier $x_{k'} \leq M_{k - 1}$. By @prp-consumer-group (b) and (c), a consumer
+resumes at a committed offset that is never beyond the first unprocessed message, so if $K$ is the highest offset
+processed so far, the offsets $1, \dots, K$ have all been processed and the next one processed is at most $K + 1$. We
+show that $\ell_p = M_K$ after every transaction. It holds initially, with $K = 0$. If the next offset is $k \leq K$, then
+$x_k \leq M_K = \ell_p$ and the message is skipped. If it is $k = K + 1$ and $x_k$ is a first copy, then $x_k > M_K =
+\ell_p$, the photo is appended and $\ell_p = x_k = M_{K + 1}$; if $x_k$ is a duplicate, $x_k \leq M_K$, the message is
+skipped and $M_{K + 1} = M_K = \ell_p$. A crash happens between transactions, so the lists and $\ell_p$ always agree.
+Hence each first copy is applied exactly once, the first time its offset is processed, no duplicate is ever applied,
+and the first copies are applied in offset order, which by (a) is increasing identifier order. All the rows of a user
+$u$ are in partition $h(u) \bmod N_p$, and by (a) every row appears there, so after the partition has been processed to
+its end, $u$'s list holds $u$'s photos once each, in identifier order. The integer $\ell_p$ does the work of the key
+store of @prp-idempotent-consumer (b): the recorded keys are exactly the identifiers of the first copies up to $M_K$,
+and by (a) a message is a duplicate exactly when its identifier is at most $M_K$.
+
+(c) The guard of @prp-replay (c) skips a message whose offset has been applied, which removes the consumers'
+redeliveries, but a relay duplicate is a new message at a new offset, so it is applied again and the photo appears
+twice in the list: the offset guard is right only for a log without duplicate entries, which the relay does not give.
+If row $45$'s transaction commits late, the visibility assumption of (a) fails: the relay publishes $46, 47, \dots$,
+some of them in row $45$'s partition, so when row $45$ finally arrives there $\ell_p > 45$ and it is skipped for ever. A
+key store records exactly the keys processed, and $45$ is not among them, so it applies row $45$: present, although at
+the end of the user's list. The integer guard thus trades the store of every key for the ordering assumption of (a),
+which concurrent transactions that take identifiers before they commit can break; a relay that reads rows in commit
+order, as change data capture does from the transaction log (@def-event-sourcing (3)), restores it.
+
+## Python
+
+Check on $200$ runs of $2000$ rows of $100$ users in $4$ partitions: requests of $20$ rows fail with probability $0.1$,
+each partition's part of a failed request being appended with probability $1/2$; the relay crashes before marking with
+probability $0.05$; consumers commit every $25$ messages and crash after a transaction with probability $0.02$. Then one
+run in which row $45$ becomes visible only after half the rows have been marked.
+
+```{.python .run}
+import random
+def relay(rows, Np, b, rng, late=None):
+    """Publish unmarked rows in id order, b per request; a failed request appends each partition's part or none of it."""
+    log, marked = [[] for _ in range(Np)], set()
+    while len(marked) < len(rows):
+        visible = [r for r in rows if r[0] != late or len(marked) >= len(rows) // 2]   # a late commit
+        batch = [r for r in visible if r[0] not in marked][:b]
+        failed = rng.random() < 0.1
+        for p in range(Np):
+            if not failed or rng.random() < 0.5:
+                log[p] += [r for r in batch if r[1] % Np == p]
+        if failed or rng.random() < 0.05: continue  # no acknowledgement, or a crash before marking
+        marked.update(r[0] for r in batch)
+    return log
+def consume(log, guard, k, rng):
+    """One partition at a time, offset order, commit every k, crash after any transaction."""
+    state, committed = {}, 0
+    last = 0                                        # stored in the same transaction as the state
+    o = 0
+    while o < len(log):
+        i, u = log[o]
+        if guard == "row id" and i > last or guard == "offset" and o + 1 > last:
+            state.setdefault(u, []).append(i); last = i if guard == "row id" else o + 1
+        o += 1
+        if o % k == 0: committed = o
+        if rng.random() < 0.02: o = committed       # crash: the new owner resumes at the committed offset
+    return state
+ok = {"row id": 0, "offset": 0}; dups = 0
+for seed in range(200):
+    rng = random.Random(seed)
+    rows = [(i, rng.randrange(100)) for i in range(1, 2001)]
+    want = {}
+    for i, u in rows: want.setdefault(u, []).append(i)
+    log = relay(rows, 4, 20, rng)
+    dups += sum(len(l) for l in log) - len(rows)
+    for guard in ok:
+        got = {}
+        for part in log: got.update(consume(part, guard, 25, rng))
+        ok[guard] += got == want
+print(f"200 runs, {dups / 200:.0f} relay duplicates per run on average")
+for g, c in ok.items(): print(f"guard on the {g:6s}: projection equals the fold of the outbox in {c}/200 runs")
+rng = random.Random(1)
+rows = [(i, rng.randrange(100)) for i in range(1, 2001)]
+log = relay(rows, 4, 20, rng, late=45)
+got = {}
+for part in log: got.update(consume(part, "row id", 25, rng))
+print("row 45 committed late: applied" if 45 in got.get(rows[44][1], []) else "row 45 committed late: skipped for ever")
+```
+
+```{.text .run-output}
+200 runs, 210 relay duplicates per run on average
+guard on the row id: projection equals the fold of the outbox in 200/200 runs
+guard on the offset: projection equals the fold of the outbox in 0/200 runs
+row 45 committed late: skipped for ever
+```
+::::
+:::
 ::::
